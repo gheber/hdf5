@@ -256,9 +256,9 @@ typedef enum H5B2_update_status_t {
 
 /* Callback info for loading a v2 B-tree header into the cache */
 typedef struct H5B2_hdr_cache_ud_t {
-    H5F_t  *f;         /* File that v2 b-tree header is within */
-    haddr_t addr;      /* Address of B-tree header in the file */
-    void   *ctx_udata; /* User-data for protecting */
+    H5F_t              *f;            /* File that v2 b-tree header is within */
+    haddr_t             addr;         /* Address of B-tree header in the file */
+    void               *ctx_udata;    /* User-data for protecting */
     const H5B2_class_t *expected_cls; /* Optional required class before callback setup */
 } H5B2_hdr_cache_ud_t;
 
@@ -347,7 +347,7 @@ H5_DLL size_t H5B2__hdr_fuse_decr(H5B2_hdr_t *hdr);
 H5_DLL herr_t H5B2__hdr_dirty(H5B2_hdr_t *hdr);
 H5_DLL H5B2_hdr_t *H5B2__hdr_protect(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags);
 H5_DLL H5B2_hdr_t *H5B2__hdr_protect_checked(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags,
-                                           const H5B2_class_t *expected_cls);
+                                             const H5B2_class_t *expected_cls);
 H5_DLL herr_t      H5B2__hdr_unprotect(H5B2_hdr_t *hdr, unsigned cache_flags);
 H5_DLL herr_t      H5B2__hdr_delete(H5B2_hdr_t *hdr);
 

@@ -488,7 +488,7 @@ done:
 
 H5B2_hdr_t *
 H5B2__hdr_protect_checked(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags,
-                         const H5B2_class_t *expected_cls)
+                          const H5B2_class_t *expected_cls)
 {
     H5B2_hdr_cache_ud_t udata;            /* User data for cache callbacks */
     H5B2_hdr_t         *hdr       = NULL; /* v2 B-tree header */
@@ -504,9 +504,9 @@ H5B2__hdr_protect_checked(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned 
     assert((flags & (unsigned)(~H5AC__READ_ONLY_FLAG)) == 0);
 
     /* Set up user data for cache callbacks */
-    udata.f         = f;
-    udata.addr      = hdr_addr;
-    udata.ctx_udata = ctx_udata;
+    udata.f            = f;
+    udata.addr         = hdr_addr;
+    udata.ctx_udata    = ctx_udata;
     udata.expected_cls = expected_cls;
 
     /* Protect the header */

@@ -25,18 +25,18 @@
 /* Headers */
 /***********/
 
-#include "H5private.h"  /* Generic Functions                        */
-#include "H5Aprivate.h" /* Attributes                               */
-#include "H5Dprivate.h" /* Datasets                                 */
-#include "H5Eprivate.h" /* Error handling                           */
-#include "H5Fprivate.h" /* Files                                    */
-#include "H5Gprivate.h" /* Groups                                   */
-#include "H5Iprivate.h" /* IDs                                      */
+#include "H5private.h"        /* Generic Functions                        */
+#include "H5Aprivate.h"       /* Attributes                               */
+#include "H5Dprivate.h"       /* Datasets                                 */
+#include "H5Eprivate.h"       /* Error handling                           */
+#include "H5Fprivate.h"       /* Files                                    */
+#include "H5Gprivate.h"       /* Groups                                   */
+#include "H5Iprivate.h"       /* IDs                                      */
 #include "H5Mnativeprivate.h" /* Native map prototype                  */
-#include "H5Oprivate.h" /* Object headers                           */
-#include "H5Pprivate.h" /* Property lists                           */
-#include "H5Tprivate.h" /* Datatypes                                */
-#include "H5VLpkg.h"    /* Virtual Object Layer                     */
+#include "H5Oprivate.h"       /* Object headers                           */
+#include "H5Pprivate.h"       /* Property lists                           */
+#include "H5Tprivate.h"       /* Datatypes                                */
+#include "H5VLpkg.h"          /* Virtual Object Layer                     */
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
 
