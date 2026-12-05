@@ -30,6 +30,7 @@
 #include "H5FLprivate.h" /* Free Lists                               */
 #include "H5Gprivate.h"  /* Groups                                   */
 #include "H5Iprivate.h"  /* IDs                                      */
+#include "H5Mnativeprivate.h" /* Native map prototype */
 #include "H5MFprivate.h" /* File memory management                   */
 #include "H5MMprivate.h" /* Memory management                        */
 #include "H5Pprivate.h"  /* Property lists                           */
@@ -716,8 +717,8 @@ H5F__get_objects_cb(void *obj_ptr, hid_t obj_id, void *key)
                 break;
 
             case H5I_MAP:
-                HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, H5_ITER_ERROR,
-                            "maps not supported in native VOL connector");
+                oloc = H5M_native_oloc(obj_ptr);
+                break;
 
             case H5I_UNINIT:
             case H5I_BADID:

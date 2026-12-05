@@ -192,6 +192,11 @@ H5O_refresh_metadata(H5O_loc_t *oloc, hid_t oid)
 
     FUNC_ENTER_NOAPI(FAIL)
 
+    /* Refresh currently closes and reopens the object. Map reopen is not
+     * implemented there, so refuse before invalidating the caller's ID. */
+    if (H5I_get_type(oid) == H5I_MAP)
+        HGOTO_ERROR(H5E_OHDR, H5E_UNSUPPORTED, FAIL, "native map refresh is not supported");
+
     /* If the file is opened with write access, no need to perform refresh actions. */
     if (!(H5F_INTENT(oloc->file) & H5F_ACC_RDWR)) {
         H5G_loc_t         obj_loc;

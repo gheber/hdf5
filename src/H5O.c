@@ -24,6 +24,7 @@
 /****************/
 
 #include "H5Omodule.h" /* This source code file is part of the H5O module */
+#define H5VL_FRIEND
 
 /***********/
 /* Headers */
@@ -34,7 +35,9 @@
 #include "H5ESprivate.h" /* Event Sets                               */
 #include "H5Iprivate.h"  /* IDs                                      */
 #include "H5Lprivate.h"  /* Links                                    */
+#include "H5Mprivate.h"  /* Map close after failed registration       */
 #include "H5Opkg.h"      /* Object headers                           */
+#include "H5VLpkg.h"     /* Borrowed VOL wrapper for map cleanup      */
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
 
@@ -82,6 +85,23 @@ static htri_t H5O__close_check_type(hid_t object_id);
 /* Local Variables */
 /*******************/
 
+/* A failed registration leaves the connector's map owned by this caller.
+ * Use a borrowed wrapper to close it, never the file/group location object. */
+static herr_t
+H5O__close_unregistered_map(void *map, const H5VL_object_t *loc)
+{
+    H5VL_object_t        map_obj   = {map, H5VL_OBJ_CONNECTOR(loc), 1};
+    H5VL_optional_args_t args      = {H5VL_MAP_CLOSE, NULL};
+    herr_t               ret_value = SUCCEED;
+
+    FUNC_ENTER_PACKAGE
+
+    if (H5VL_optional(&map_obj, &args, H5P_DATASET_XFER_DEFAULT, H5_REQUEST_NULL) < 0)
+        HGOTO_ERROR(H5E_OHDR, H5E_CLOSEERROR, FAIL, "unable to close unregistered map");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
 /*-------------------------------------------------------------------------
  * Function:    H5O__open_api_common
  *
@@ -123,6 +143,9 @@ H5O__open_api_common(hid_t loc_id, const char *name, hid_t lapl_id, void **token
         HGOTO_ERROR(H5E_OHDR, H5E_CANTREGISTER, H5I_INVALID_HID, "unable to atomize object handle");
 
 done:
+    if (ret_value < 0 && opened_obj && opened_type == H5I_MAP)
+        if (H5O__close_unregistered_map(opened_obj, *vol_obj_ptr) < 0)
+            HDONE_ERROR(H5E_OHDR, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     FUNC_LEAVE_NOAPI(ret_value)
 } /* H5O__open_api_common() */
 
@@ -246,6 +269,9 @@ H5O__open_by_idx_api_common(hid_t loc_id, const char *group_name, H5_index_t idx
         HGOTO_ERROR(H5E_OHDR, H5E_CANTREGISTER, H5I_INVALID_HID, "unable to register object handle");
 
 done:
+    if (ret_value < 0 && opened_obj && opened_type == H5I_MAP)
+        if (H5O__close_unregistered_map(opened_obj, *vol_obj_ptr) < 0)
+            HDONE_ERROR(H5E_OHDR, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     FUNC_LEAVE_NOAPI(ret_value)
 } /* H5O__open_by_idx_api_common() */
 
@@ -378,6 +404,9 @@ H5Oopen_by_token(hid_t loc_id, H5O_token_t token)
         HGOTO_ERROR(H5E_OHDR, H5E_CANTREGISTER, H5I_INVALID_HID, "unable to register object handle");
 
 done:
+    if (ret_value < 0 && opened_obj && opened_type == H5I_MAP)
+        if (H5O__close_unregistered_map(opened_obj, vol_obj) < 0)
+            HDONE_ERROR(H5E_OHDR, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     FUNC_LEAVE_API(ret_value)
 } /* end H5Oopen_by_token() */
 

@@ -15,6 +15,7 @@
 /****************/
 
 #include "H5Mmodule.h" /* This source code file is part of the H5M module */
+#define H5VL_FRIEND
 
 /***********/
 /* Headers */
@@ -25,7 +26,7 @@
 #include "H5Eprivate.h"  /* Error handling                           */
 #include "H5ESprivate.h" /* Event Sets                               */
 #include "H5Iprivate.h"  /* IDs                                      */
-#include "H5VLprivate.h" /* Virtual Object Layer                     */
+#include "H5VLpkg.h"     /* VOL wrapper for an unregistered map */
 
 /****************/
 /* Local Macros */
@@ -236,6 +237,22 @@ done:
 
 #ifdef H5_HAVE_MAP_API
 
+/* Registration can fail after the connector returned a valid map. A borrowed
+ * wrapper closes that map without allocating another wrapper, and never sends
+ * MAP_CLOSE to the file/group object used to create or open it. */
+static herr_t
+H5M__close_unregistered(void *map, const H5VL_object_t *loc)
+{
+    H5VL_object_t        map_obj   = {map, H5VL_OBJ_CONNECTOR(loc), 1};
+    H5VL_optional_args_t args      = {H5VL_MAP_CLOSE, NULL};
+    herr_t               ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    if (H5VL_optional(&map_obj, &args, H5P_DATASET_XFER_DEFAULT, H5_REQUEST_NULL) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "unable to close unregistered map");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
 /*-------------------------------------------------------------------------
  * Function:    H5M__create_api_common
  *
@@ -305,12 +322,8 @@ H5M__create_api_common(hid_t loc_id, const char *name, hid_t key_type_id, hid_t 
 done:
     /* Cleanup on failure */
     if (H5I_INVALID_HID == ret_value) {
-        /* Set up VOL callback arguments */
-        vol_cb_args.op_type = H5VL_MAP_CLOSE;
-        vol_cb_args.args    = NULL;
-
-        if (map && H5VL_optional(*vol_obj_ptr, &vol_cb_args, H5P_DATASET_XFER_DEFAULT, H5_REQUEST_NULL) < 0)
-            HDONE_ERROR(H5E_DATASET, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
+        if (map && H5M__close_unregistered(map, *vol_obj_ptr) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     } /* end if */
 
     FUNC_LEAVE_NOAPI(ret_value)
@@ -473,12 +486,8 @@ H5Mcreate_anon(hid_t loc_id, hid_t key_type_id, hid_t val_type_id, hid_t mcpl_id
 done:
     /* Cleanup on failure */
     if (H5I_INVALID_HID == ret_value) {
-        /* Set up VOL callback arguments */
-        vol_cb_args.op_type = H5VL_MAP_CLOSE;
-        vol_cb_args.args    = NULL;
-
-        if (map && H5VL_optional(vol_obj, &vol_cb_args, H5P_DATASET_XFER_DEFAULT, H5_REQUEST_NULL) < 0)
-            HDONE_ERROR(H5E_DATASET, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
+        if (map && H5M__close_unregistered(map, vol_obj) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     } /* end if */
 
     FUNC_LEAVE_API(ret_value)
@@ -537,12 +546,8 @@ H5M__open_api_common(hid_t loc_id, const char *name, hid_t mapl_id, void **token
 done:
     /* Cleanup on failure */
     if (H5I_INVALID_HID == ret_value) {
-        /* Set up VOL callback arguments */
-        vol_cb_args.op_type = H5VL_MAP_CLOSE;
-        vol_cb_args.args    = NULL;
-
-        if (map && H5VL_optional(*vol_obj_ptr, &vol_cb_args, H5P_DATASET_XFER_DEFAULT, H5_REQUEST_NULL) < 0)
-            HDONE_ERROR(H5E_DATASET, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
+        if (map && H5M__close_unregistered(map, *vol_obj_ptr) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, H5I_INVALID_HID, "unable to release map");
     } /* end if */
 
     FUNC_LEAVE_NOAPI(ret_value)
@@ -1251,7 +1256,7 @@ H5Mexists(hid_t map_id, hid_t key_mem_type_id, const void *key, bool *exists, hi
 
     /* Check if key exists */
     if (H5VL_optional(vol_obj, &vol_cb_args, dxpl_id, H5_REQUEST_NULL) < 0)
-        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, ret_value, "unable to check if key exists");
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "unable to check if key exists");
 
     /* Set value to return */
     if (exists)

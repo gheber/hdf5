@@ -233,6 +233,7 @@ typedef struct H5O_copy_t {
 /* (this should never exist in a file) */
 #define H5O_DELETED_ID 0x001a /* Placeholder in mesg array in memory for a deleted message */
 /* (this should never exist in a file) */
+#define H5O_MAP_ID 0x001c /* Map prototype; 0x001b is kept unknown for existing bogus-message fixtures. */
 /*
  * Note: Must increment H5O_MSG_TYPES in H5Opkg.h and update H5O_msg_class_g
  *      in H5O.c when creating a new message type.  Also bump the value of
@@ -241,7 +242,7 @@ typedef struct H5O_copy_t {
  *
  * (this should never exist in a file)
  */
-#define H5O_BOGUS_INVALID_ID 0x001b /* "Bogus invalid" Message.  */
+#define H5O_BOGUS_INVALID_ID 0x001b /* "Bogus invalid" Message; retain existing test-file encoding. */
 
 /* Shared object message types.
  * Shared objects can be committed, in which case the shared message contains

@@ -1,0 +1,166 @@
+# Native map discovery prototype
+
+This branch implements an experimental native VOL backend for the existing
+`H5M` API. It tests whether the version 2 B-tree and fractal heap primitives
+can implement a useful map without a new storage engine. It is not a release
+proposal, and its files must not be used for long-term storage.
+
+## Build and test
+
+Run these commands from the workspace root. All build and test output stays
+outside the source checkout.
+
+```sh
+cmake -S worktrees/hdf5/default-map -B build/hdf5/debug/default-map -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DHDF5_ENABLE_MAP_API=ON \
+  -DBUILD_TESTING=ON -DHDF5_BUILD_TOOLS=OFF -DHDF5_BUILD_EXAMPLES=OFF
+cmake --build build/hdf5/debug/default-map --parallel 6
+ctest --test-dir build/hdf5/debug/default-map \
+  -R '^H5TEST-native_map$' --output-on-failure
+```
+
+The test is registered only when the map API is enabled. Its cases cover tree
+growth and removal of 2,000 entries, datatype conversion, replacement without
+duplicates, multiple handles, reopen, read-only refusal, missing keys, iteration
+stop/resume and callback errors, anonymous maps, hard links, live unlinks,
+all three heap storage classes, getters, an actual lookup3 collision, generic
+object open/close, link rename, weak file close, refresh refusal, unsupported
+file modes and types, identifier-registration failure cleanup through both H5M
+and generic object-open APIs, failed link insertion cleanup, object-copy
+refusal, and checksum-valid malformed storage.
+
+Use `H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST)` for
+experiments. Creation and map access require a latest-format high bound.
+With the map API disabled, the new header message is treated as unknown and
+its mandatory-unknown flag prevents opening the map object.
+
+## Minimal use
+
+The existing public API does not need a new entry point. After checking each
+returned identifier and status in application code, the core operations are:
+
+```c
+hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST);
+hid_t file = H5Fcreate("experiment.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
+hid_t map = H5Mcreate(file, "squares", H5T_STD_I32LE, H5T_STD_I32LE,
+                      H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+int key = 7, value = 49, result = 0;
+H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT);
+H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &result, H5P_DEFAULT);
+H5Mclose(map);
+H5Fclose(file);
+H5Pclose(fapl);
+```
+
+This abbreviated example omits error handling. The regression tests include
+checked calls and reopening the file before reading values.
+
+## Storage design
+
+A native map has an object header, one version 2 B-tree, and one fractal heap.
+Its key and value datatypes are embedded in the map message. Separate datatype
+messages would interfere with the existing detection of named datatypes and
+datasets.
+
+Each index record contains a 32-bit lookup3 hash and a 16-byte heap identifier.
+The heap object contains the converted key bytes followed by the converted
+value bytes. The comparator first compares the hashes, then compares all key
+bytes when the hashes match. Distinct keys with the same hash remain distinct.
+
+The heap's existing tiny-object encoding stores sufficiently small pairs inside
+the identifier itself. This gives an inline small-pair case without another
+B-tree record class. Larger pairs use managed or huge heap objects.
+
+Replacement inserts a new heap object, publishes its identifier in the existing
+index record, then releases the old heap object. This also works for tiny
+objects, which `H5HF_write` does not support rewriting. It is not a transaction:
+a failure after publication can leave an update applied or old space unreclaimed.
+
+Mutable tree and heap handles are opened for each operation. Separate map
+handles share storage through the metadata cache. The map object does not need
+to retain or synchronize these storage handles. The existing open-object tracking delays deletion of
+an unlinked map until its final handle closes.
+
+`H5Mget_count` uses the B-tree's stored total record count. Iteration uses
+`H5B2_index` to retrieve each key by its ordinal in the index. It does not hold
+a protected node across an application callback. This prototype therefore
+costs O(n log n) for a full traversal; a bulk iterator is a future optimization.
+The order is hash order with a bytewise key tie break, not numeric key order or
+insertion order. Restart positions assume that the map has not been modified.
+Do not modify the map, or close participating identifiers, in an iteration
+callback.
+
+## Experimental format
+
+The map message uses experimental identifier `0x001c` and the
+`H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS` flag. Identifier `0x001b` remains unknown
+so that existing unknown-message test fixtures keep their meaning.
+The B-tree class uses experimental identifier 13. Neither identifier is a
+published allocation. A release would
+need assigned identifiers and an explicit file-format compatibility policy;
+this discovery branch does not add a new superblock version or library bound.
+
+The map message body is encoded as follows. Integers use the HDF5 metadata
+encoding, and addresses use the containing file's address width.
+
+| Field | Bytes |
+|---|---:|
+| Message version, currently 0 | 1 |
+| Hash algorithm, currently 0 for lookup3 | 1 |
+| Heap identifier length, currently 16 | 1 |
+| Reserved, zero | 1 |
+| Hash seed, currently written as zero | 4 |
+| Encoded key datatype length | 4 |
+| Encoded value datatype length | 4 |
+| Fractal heap header address | File address width |
+| B-tree header address | File address width |
+| Key datatype encoding | Key datatype length |
+| Value datatype encoding | Value datatype length |
+
+The map B-tree uses 4,096-byte nodes, 20-byte records, a split threshold of 100
+percent, and a merge threshold of 40 percent. The decoder accepts depths up to
+8 for this prototype. Map open validates the actual heap identifier width and
+the index class. The new checked B-tree open rejects an unexpected class before
+constructing that class's callback context. Record widths are validated before
+node decoding. These checks are not a complete audit of the reused decoders.
+
+## Supported datatype contract
+
+Keys and values can be fixed-length integers, floating-point numbers,
+bitfields, or strings. Numeric datatypes must use their full storage precision
+and have a zero bit offset. The combined stored key and value size is limited
+to one MiB. Memory and file datatypes may differ; conversion uses separate
+buffers and never modifies the caller's buffer.
+
+Key equality is equality of all bytes after conversion to the map's stored
+key datatype. It is deliberately not language-level numeric or string equality.
+For example, positive and negative floating-point zero are distinct if their
+converted encodings differ. NaN payloads are not normalized. Same-type fixed
+strings include their trailing bytes in identity; callers must initialize the
+whole buffer. Compound padding and variable-length serialization remain outside
+this checkpoint.
+
+## Limits and non-goals
+
+- The backend is serial only. It rejects MPI file drivers and files opened in
+  single-writer/multiple-reader mode.
+- Strong file close is rejected for map access. Close map handles explicitly.
+  File-wide object enumeration has not been extended to report maps.
+- Variable-length types, references, compound types, arrays, enums and opaque
+  datatypes are not supported as keys or values.
+- Connector capability flags and optional-operation queries do not yet
+  advertise map support. This checkpoint tests direct `H5M` API calls.
+- Heap filters are not supported.
+- `H5Ocopy` of a map is refused rather than copying unrelocated addresses.
+- `H5Orefresh` is refused before closing the caller's map handle.
+- There is no crash recovery, journal, transaction guarantee or new durability
+  promise. Flush remains subject to ordinary HDF5 and file-driver behavior.
+- There is no complete command-line tool integration, compact map storage,
+  insertion-order index, dedicated inline record class, bulk API or parallel
+  metadata protocol.
+- The hash is not a security boundary. No collision-resistance or performance
+  superiority over GDBM has been established by this prototype.
+
+The main implementation files are `src/H5Mnative.c`, `src/H5Mbtree.c`, and
+`src/H5Omap.c`. The focused tests are in `test/native_map.c`.

@@ -1363,7 +1363,10 @@ H5O__chunk_deserialize(H5O_t *oh, haddr_t addr, size_t chunk_size, const uint8_t
 
             /* Point unknown messages at 'unknown' message class */
             /* (Usually from future versions of the library) */
-            if (id >= H5O_UNKNOWN_ID ||
+            if (id >= H5O_MSG_TYPES || id == H5O_UNKNOWN_ID || id == H5O_DELETED_ID ||
+#ifndef H5_HAVE_MAP_API
+                id == H5O_MAP_ID ||
+#endif
 #ifdef H5O_ENABLE_BOGUS
                 id == H5O_BOGUS_VALID_ID ||
 #endif

@@ -43,6 +43,7 @@
 #include "H5VLprivate.h" /* Virtual Object Layer                     */
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
+#include "H5Mnativeprivate.h"   /* Native map prototype                     */
 
 /****************/
 /* Local Macros */
@@ -118,7 +119,9 @@ const H5O_msg_class_t *const H5O_msg_class_g[] = {
     H5O_MSG_FSINFO,      /*0x0017 Free-space manager info         */
     H5O_MSG_MDCI,        /*0x0018 Metadata cache image            */
     H5O_MSG_UNKNOWN,     /*0x0019 Placeholder for unknown message */
-    H5O_MSG_DELETED      /*0x001a Placeholder for deleted message */
+    H5O_MSG_DELETED,     /*0x001a Placeholder for deleted message */
+    NULL,               /*0x001b Remains unknown for existing test fixtures */
+    H5O_MSG_MAP          /*0x001c Map (experimental prototype)    */
 };
 
 /* Format version bounds for object header */
@@ -175,6 +178,7 @@ static const H5O_obj_class_t *const H5O_obj_class_g[] = {
     H5O_OBJ_DATATYPE, /* Datatype object (H5O_TYPE_NAMED_DATATYPE - 2) */
     H5O_OBJ_DATASET,  /* Dataset object (H5O_TYPE_DATASET - 1) */
     H5O_OBJ_GROUP,    /* Group object (H5O_TYPE_GROUP - 0) */
+    H5O_OBJ_MAP,      /* Map object (H5O_TYPE_MAP); most specific, checked first */
 };
 
 /*-------------------------------------------------------------------------
@@ -1763,8 +1767,15 @@ H5O_get_loc(hid_t object_id)
                 HGOTO_ERROR(H5E_OHDR, H5E_CANTGET, NULL, "unable to get object location from datatype ID");
             break;
 
-        case H5I_MAP:
-            HGOTO_ERROR(H5E_OHDR, H5E_BADTYPE, NULL, "maps not supported in native VOL connector");
+        case H5I_MAP: {
+            void *map_obj;
+
+            if (NULL == (map_obj = H5VL_object(object_id)))
+                HGOTO_ERROR(H5E_OHDR, H5E_CANTGET, NULL, "unable to get map object from ID");
+            if (NULL == (ret_value = H5M_native_oloc(map_obj)))
+                HGOTO_ERROR(H5E_OHDR, H5E_CANTGET, NULL, "unable to get object location from map ID");
+            break;
+        }
 
         case H5I_UNINIT:
         case H5I_BADID:
@@ -2367,7 +2378,7 @@ H5O_obj_create(H5F_t *f, H5O_type_t obj_type, void *crt_info, H5G_loc_t *obj_loc
 
     /* Sanity checks */
     assert(f);
-    assert(obj_type >= H5O_TYPE_GROUP && obj_type <= H5O_TYPE_NAMED_DATATYPE);
+    assert(obj_type >= H5O_TYPE_GROUP && obj_type < H5O_TYPE_NTYPES);
     assert(crt_info);
     assert(obj_loc);
 

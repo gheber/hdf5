@@ -80,6 +80,7 @@ extern const H5B2_class_t H5A_BT2_CORDER[1];
 extern const H5B2_class_t H5D_BT2[1];
 extern const H5B2_class_t H5D_BT2_FILT[1];
 extern const H5B2_class_t H5B2_TEST2[1];
+extern const H5B2_class_t H5M_BT2[1];
 
 const H5B2_class_t *const H5B2_client_class_g[] = {
     H5B2_TEST,                /* 0 - H5B2_TEST_ID 			*/
@@ -94,7 +95,8 @@ const H5B2_class_t *const H5B2_client_class_g[] = {
     H5A_BT2_CORDER,           /* 9 - H5B2_ATTR_DENSE_CORDER_ID 	*/
     H5D_BT2,                  /* 10 - H5B2_CDSET_ID                   */
     H5D_BT2_FILT,             /* 11 - H5B2_CDSET_FILT_ID              */
-    H5B2_TEST2                /* 12 - H5B2_TEST_ID 			*/
+    H5B2_TEST2,               /* 12 - H5B2_TEST2_ID 			*/
+    H5M_BT2                   /* 13 - H5B2_MAP_ID 			*/
 };
 
 /*****************************/
@@ -189,6 +191,19 @@ done:
 H5B2_t *
 H5B2_open(H5F_t *f, haddr_t addr, void *ctx_udata)
 {
+    H5B2_t *ret_value = NULL;
+    FUNC_ENTER_NOAPI_NOINIT
+    if (NULL == (ret_value = H5B2_open_checked(f, addr, ctx_udata, NULL)))
+        HGOTO_ERROR(H5E_BTREE, H5E_CANTOPENOBJ, NULL, "can't open v2 B-tree");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+/* Check the class before constructing its callback context, not only before
+ * using its records. NULL expected_cls retains the untyped open behavior. */
+H5B2_t *
+H5B2_open_checked(H5F_t *f, haddr_t addr, void *ctx_udata, const H5B2_class_t *expected_cls)
+{
     H5B2_t     *bt2       = NULL; /* Pointer to the B-tree */
     H5B2_hdr_t *hdr       = NULL; /* Pointer to the B-tree header */
     H5B2_t     *ret_value = NULL; /* Return value */
@@ -200,7 +215,7 @@ H5B2_open(H5F_t *f, haddr_t addr, void *ctx_udata)
     assert(H5_addr_defined(addr));
 
     /* Look up the B-tree header */
-    if (NULL == (hdr = H5B2__hdr_protect(f, addr, ctx_udata, H5AC__READ_ONLY_FLAG)))
+    if (NULL == (hdr = H5B2__hdr_protect_checked(f, addr, ctx_udata, H5AC__READ_ONLY_FLAG, expected_cls)))
         HGOTO_ERROR(H5E_BTREE, H5E_CANTPROTECT, NULL, "unable to protect v2 B-tree header");
 
     /* Check for pending heap deletion */

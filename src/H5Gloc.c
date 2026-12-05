@@ -35,6 +35,7 @@
 #include "H5Gpkg.h"     /* Groups		  		*/
 #include "H5Iprivate.h" /* IDs			  		*/
 #include "H5Lprivate.h" /* Links				*/
+#include "H5Mnativeprivate.h" /* Native map prototype		*/
 
 /****************/
 /* Local Macros */
@@ -202,7 +203,11 @@ H5G_loc_real(void *obj, H5I_type_t type, H5G_loc_t *loc)
             HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unable to get group location of dataspace");
 
         case H5I_MAP:
-            HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "maps not supported in native VOL connector");
+            if (NULL == (loc->oloc = H5M_native_oloc(obj)))
+                HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unable to get object location of map");
+            if (NULL == (loc->path = H5M_native_nameof(obj)))
+                HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unable to get path of map");
+            break;
 
         case H5I_GENPROP_CLS:
         case H5I_GENPROP_LST:

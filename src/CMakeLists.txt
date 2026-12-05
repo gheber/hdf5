@@ -556,6 +556,8 @@ set (H5L_PRIVATE_HDRS
 
 set (H5M_SOURCES
     ${HDF5_SRC_DIR}/H5M.c
+    ${HDF5_SRC_DIR}/H5Mbtree.c
+    ${HDF5_SRC_DIR}/H5Mnative.c
 )
 set (H5M_PUBLIC_HDRS
     ${HDF5_SRC_DIR}/H5Mpublic.h
@@ -563,6 +565,7 @@ set (H5M_PUBLIC_HDRS
 IDE_GENERATED_PROPERTIES ("H5M" "${H5M_HDRS}" "${H5M_SOURCES}")
 
 set (H5M_PRIVATE_HDRS
+    ${HDF5_SRC_DIR}/H5Mnativeprivate.h
     ${HDF5_SRC_DIR}/H5Mpkg.h
     ${HDF5_SRC_DIR}/H5Mprivate.h
 )
@@ -626,6 +629,7 @@ set (H5O_SOURCES
     ${HDF5_SRC_DIR}/H5Olayout.c
     ${HDF5_SRC_DIR}/H5Olinfo.c
     ${HDF5_SRC_DIR}/H5Olink.c
+    ${HDF5_SRC_DIR}/H5Omap.c
     ${HDF5_SRC_DIR}/H5Omessage.c
     ${HDF5_SRC_DIR}/H5Omtime.c
     ${HDF5_SRC_DIR}/H5Oname.c

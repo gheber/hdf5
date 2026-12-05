@@ -478,6 +478,18 @@ done:
 H5B2_hdr_t *
 H5B2__hdr_protect(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags)
 {
+    H5B2_hdr_t *ret_value = NULL;
+    FUNC_ENTER_PACKAGE
+    if (NULL == (ret_value = H5B2__hdr_protect_checked(f, hdr_addr, ctx_udata, flags, NULL)))
+        HGOTO_ERROR(H5E_BTREE, H5E_CANTPROTECT, NULL, "can't protect v2 B-tree header");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+H5B2_hdr_t *
+H5B2__hdr_protect_checked(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags,
+                         const H5B2_class_t *expected_cls)
+{
     H5B2_hdr_cache_ud_t udata;            /* User data for cache callbacks */
     H5B2_hdr_t         *hdr       = NULL; /* v2 B-tree header */
     H5B2_hdr_t         *ret_value = NULL; /* Return value */
@@ -495,12 +507,16 @@ H5B2__hdr_protect(H5F_t *f, haddr_t hdr_addr, void *ctx_udata, unsigned flags)
     udata.f         = f;
     udata.addr      = hdr_addr;
     udata.ctx_udata = ctx_udata;
+    udata.expected_cls = expected_cls;
 
     /* Protect the header */
     if (NULL == (hdr = (H5B2_hdr_t *)H5AC_protect(f, H5AC_BT2_HDR, hdr_addr, &udata, flags)))
         HGOTO_ERROR(H5E_BTREE, H5E_CANTPROTECT, NULL, "unable to load v2 B-tree header, address = %llu",
                     (unsigned long long)hdr_addr);
     hdr->f = f; /* (Must be set again here, in case the header was already in the cache -QAK) */
+
+    if (expected_cls && hdr->cls != expected_cls)
+        HGOTO_ERROR(H5E_BTREE, H5E_BADTYPE, NULL, "unexpected B-tree class");
 
     /* Create top proxy, if it doesn't exist */
     if (hdr->swmr_write && NULL == hdr->top_proxy) {

@@ -54,6 +54,7 @@ typedef enum H5B2_subid_t {
     H5B2_CDSET_ID,             /* B-tree is for non-filtered chunked dataset storage w/ >1 unlim dims */
     H5B2_CDSET_FILT_ID,        /* B-tree is for filtered chunked dataset storage w/ >1 unlim dims */
     H5B2_TEST2_ID,             /* Another B-tree is for testing (do not use for actual data) */
+    H5B2_MAP_ID,               /* B-tree is for native map prototype (experimental, unpublished) */
     H5B2_NUM_BTREE_ID          /* Number of B-tree IDs (must be last)  */
 } H5B2_subid_t;
 
@@ -125,6 +126,7 @@ typedef struct H5B2_t H5B2_t;
 /***************************************/
 H5_DLL H5B2_t *H5B2_create(H5F_t *f, const H5B2_create_t *cparam, void *ctx_udata);
 H5_DLL H5B2_t *H5B2_open(H5F_t *f, haddr_t addr, void *ctx_udata);
+H5_DLL H5B2_t *H5B2_open_checked(H5F_t *f, haddr_t addr, void *ctx_udata, const H5B2_class_t *expected_cls);
 H5_DLL herr_t  H5B2_get_addr(const H5B2_t *bt2, haddr_t *addr /*out*/);
 H5_DLL herr_t  H5B2_insert(H5B2_t *bt2, void *udata);
 H5_DLL herr_t  H5B2_iterate(H5B2_t *bt2, H5B2_operator_t op, void *op_data);

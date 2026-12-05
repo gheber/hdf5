@@ -769,6 +769,12 @@ H5VL_register(H5I_type_t type, void *object, H5VL_connector_t *vol_connector, bo
         HGOTO_ERROR(H5E_VOL, H5E_CANTREGISTER, H5I_INVALID_HID, "unable to register handle");
 
 done:
+    /* Registration does not transfer ownership of the connector's object on
+     * failure. Release only its wrapper. Named datatypes use a separate H5T_t
+     * owner rather than an ordinary H5VL_object_t. */
+    if (ret_value < 0 && vol_obj && type != H5I_DATATYPE)
+        if (H5VL_free_object(vol_obj) < 0)
+            HDONE_ERROR(H5E_VOL, H5E_CANTRELEASE, H5I_INVALID_HID, "can't release unregistered VOL wrapper");
     FUNC_LEAVE_NOAPI(ret_value)
 } /* end H5VL_register() */
 

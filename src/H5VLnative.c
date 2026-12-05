@@ -32,6 +32,7 @@
 #include "H5Fprivate.h" /* Files                                    */
 #include "H5Gprivate.h" /* Groups                                   */
 #include "H5Iprivate.h" /* IDs                                      */
+#include "H5Mnativeprivate.h" /* Native map prototype                  */
 #include "H5Oprivate.h" /* Object headers                           */
 #include "H5Pprivate.h" /* Property lists                           */
 #include "H5Tprivate.h" /* Datatypes                                */
@@ -176,7 +177,7 @@ static const H5VL_class_t H5VL_native_cls_g = {
         H5VL__native_token_to_str, /* to_str         */
         H5VL__native_str_to_token  /* from_str       */
     },
-    NULL /* optional     */
+    H5VL__native_map_optional /* optional (map operations; experimental prototype) */
 };
 
 /*-------------------------------------------------------------------------
@@ -589,7 +590,8 @@ H5VL_native_get_file_struct(void *obj, H5I_type_t type, H5F_t **file)
             break;
 
         case H5I_MAP:
-            HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, FAIL, "maps not supported in native VOL connector");
+            oloc = H5M_native_oloc(obj);
+            break;
 
         case H5I_UNINIT:
         case H5I_BADID:

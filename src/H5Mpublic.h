@@ -210,9 +210,9 @@ typedef union H5VL_map_args_t {
 extern "C" {
 #endif
 
-/* The map API is only built when requested since there's no support in
- * the native file format at this time. It's only supported in a few VOL
- * connectors.
+/* The map API is only built when requested. The native VOL connector has an
+ * experimental, opt-in prototype implementation (fixed atomic key/value types
+ * only; no published file format, no parallel or SWMR support).
  */
 #ifdef H5_HAVE_MAP_API
 

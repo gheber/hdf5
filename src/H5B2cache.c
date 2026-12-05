@@ -35,6 +35,7 @@
 #include "H5Fprivate.h"  /* Files                                    */
 #include "H5FLprivate.h" /* Free Lists                               */
 #include "H5MMprivate.h" /* Memory Management                        */
+#include "H5Mnativeprivate.h" /* Experimental map record width             */
 
 /****************/
 /* Local Macros */
@@ -254,7 +255,7 @@ H5B2__cache_hdr_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
 
     /* B-tree class */
     id = (H5B2_subid_t)*image++;
-    if (id >= H5B2_NUM_BTREE_ID)
+    if (id >= H5B2_NUM_BTREE_ID || (udata->expected_cls && id != udata->expected_cls->id))
         HGOTO_ERROR(H5E_BTREE, H5E_BADTYPE, NULL, "incorrect B-tree type");
 
     /* Node size (in bytes) */
@@ -269,6 +270,13 @@ H5B2__cache_hdr_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
     /* Split & merge %s */
     cparam.split_percent = *image++;
     cparam.merge_percent = *image++;
+
+    /* The prototype has one fixed layout. Validate before header allocation
+     * arithmetic or a node decoder can trust file-supplied record widths. */
+    if (id == H5B2_MAP_ID &&
+        (cparam.rrec_size != H5M_NATIVE_RECORD_SIZE || cparam.node_size != 4096 ||
+         cparam.split_percent != 100 || cparam.merge_percent != 40 || depth > 8))
+        HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map B-tree layout");
 
     /* Root node pointer */
     H5F_addr_decode(udata->f, (const uint8_t **)&image, &(hdr->root.addr));
@@ -287,6 +295,9 @@ H5B2__cache_hdr_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
     cparam.cls = H5B2_client_class_g[id];
     if (H5B2__hdr_init(hdr, &cparam, udata->ctx_udata, depth) < 0)
         HGOTO_ERROR(H5E_BTREE, H5E_CANTINIT, NULL, "can't initialize B-tree header info");
+
+    if (id == H5B2_MAP_ID && hdr->root.node_nrec > hdr->node_info[depth].max_nrec)
+        HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map root record count");
 
     /* Set the B-tree header's address */
     hdr->addr = udata->addr;
@@ -564,6 +575,11 @@ H5B2__cache_int_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, voi
     /* Check arguments */
     assert(image);
     assert(udata);
+
+    if (udata->hdr->cls->id == H5B2_MAP_ID &&
+        (udata->depth == 0 || udata->depth > udata->hdr->depth ||
+         udata->nrec > udata->hdr->node_info[udata->depth].max_nrec))
+        HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "invalid native map internal record count");
 
     /* Internal node prefix header + records + child pointer triplets: size with checksum at the end */
     chk_size = H5B2_INT_PREFIX_SIZE + (udata->nrec * udata->hdr->rrec_size) +
@@ -965,6 +981,9 @@ H5B2__cache_leaf_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, vo
     /* Check arguments */
     assert(image);
     assert(udata);
+
+    if (udata->hdr->cls->id == H5B2_MAP_ID && udata->nrec > udata->hdr->node_info[0].max_nrec)
+        HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "invalid native map leaf record count");
 
     /* Leaf node prefix header + records: size with checksum at the end */
     chk_size = H5B2_LEAF_PREFIX_SIZE + (udata->nrec * udata->hdr->rrec_size);

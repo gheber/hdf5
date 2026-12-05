@@ -36,6 +36,7 @@
 #include "H5Iprivate.h"  /* IDs			  		*/
 #include "H5Lprivate.h"  /* Links                                */
 #include "H5MMprivate.h" /* Memory wrappers			*/
+#include "H5Mnativeprivate.h" /* Native map prototype		*/
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
 
@@ -686,7 +687,9 @@ H5G__name_replace_cb(void *obj_ptr, hid_t obj_id, void *key)
             break;
 
         case H5I_MAP:
-            HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, FAIL, "maps not supported in native VOL connector");
+            oloc     = H5M_native_oloc(obj_ptr);
+            obj_path = H5M_native_nameof(obj_ptr);
+            break;
 
         case H5I_UNINIT:
         case H5I_BADID:
@@ -920,6 +923,7 @@ H5G_name_replace(const H5O_link_t *lnk, H5G_names_op_t op, H5F_t *src_file, H5RS
         bool search_group    = false; /* Flag to indicate that groups are to be searched */
         bool search_dataset  = false; /* Flag to indicate that datasets are to be searched */
         bool search_datatype = false; /* Flag to indicate that datatypes are to be searched */
+        bool search_map      = false; /* Flag to indicate that maps are to be searched */
 
         /* Check for particular link to operate on */
         if (lnk) {
@@ -955,8 +959,9 @@ H5G_name_replace(const H5O_link_t *lnk, H5G_names_op_t op, H5F_t *src_file, H5RS
                             break;
 
                         case H5O_TYPE_MAP:
-                            HGOTO_ERROR(H5E_SYM, H5E_BADTYPE, FAIL,
-                                        "maps not supported in native VOL connector");
+                            /* Search and replace names through map IDs */
+                            search_map = true;
+                            break;
 
                         case H5O_TYPE_UNKNOWN:
                         case H5O_TYPE_NTYPES:
@@ -969,7 +974,7 @@ H5G_name_replace(const H5O_link_t *lnk, H5G_names_op_t op, H5F_t *src_file, H5RS
 
                 case H5L_TYPE_SOFT:
                     /* Symbolic links might resolve to any object, so we need to search all IDs */
-                    search_group = search_dataset = search_datatype = true;
+                    search_group = search_dataset = search_datatype = search_map = true;
                     break;
 
                 case H5L_TYPE_ERROR:
@@ -989,11 +994,11 @@ H5G_name_replace(const H5O_link_t *lnk, H5G_names_op_t op, H5F_t *src_file, H5RS
         }     /* end if */
         else {
             /* We pass NULL as link pointer when we need to search all IDs */
-            search_group = search_dataset = search_datatype = true;
+            search_group = search_dataset = search_datatype = search_map = true;
         }
 
         /* Check if we need to operate on the objects affected */
-        if (search_group || search_dataset || search_datatype) {
+        if (search_group || search_dataset || search_datatype || search_map) {
             H5G_names_t names; /* Structure to hold operation information for callback */
 
             /* Find top file in src location's mount hierarchy */
@@ -1021,6 +1026,11 @@ H5G_name_replace(const H5O_link_t *lnk, H5G_names_op_t op, H5F_t *src_file, H5RS
             if (search_datatype)
                 if (H5I_iterate(H5I_DATATYPE, H5G__name_replace_cb, &names, false) < 0)
                     HGOTO_ERROR(H5E_SYM, H5E_BADITER, FAIL, "can't iterate over datatypes");
+
+            /* Search through map IDs */
+            if (search_map)
+                if (H5I_iterate(H5I_MAP, H5G__name_replace_cb, &names, false) < 0)
+                    HGOTO_ERROR(H5E_SYM, H5E_BADITER, FAIL, "can't iterate over maps");
         } /* end if */
     }     /* end if */
 
