@@ -124,6 +124,10 @@ H5TOOLS_DLL void print_manager_output(void);
  *-------------------------------------------------------------------------
  */
 
+#ifdef H5_HAVE_MAP_API
+hsize_t diff_map(hid_t map1_id, hid_t map2_id, const char *path1, const char *path2, diff_opt_t *opts);
+#endif
+
 hsize_t diff_dataset(hid_t file1_id, hid_t file2_id, const char *obj1_name, const char *obj2_name,
                      diff_opt_t *opts);
 

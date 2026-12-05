@@ -1406,10 +1406,21 @@ diff(hid_t file1_id, const char *path1, hid_t file2_id, const char *path2, diff_
                 argdata->type[1] = h5trav_type_from_h5o(linkinfo2.trg_type);
         }
     }
-    /* Refuse maps even when both paths refer to the same object. */
+#ifndef H5_HAVE_MAP_API
     if (argdata->type[0] == H5TRAV_TYPE_MAP || argdata->type[1] == H5TRAV_TYPE_MAP) {
-        error_msg("map operation not supported: comparison of <%s> and <%s>\n", path1, path2);
-        H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "map comparison not supported");
+        error_msg("map comparison requires the map API: <%s> and <%s>\n", path1, path2);
+        H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "map API disabled");
+    }
+#endif
+
+    /* Do not report a map versus a different object class as equal. */
+    if (argdata->type[0] != argdata->type[1] &&
+        (argdata->type[0] == H5TRAV_TYPE_MAP || argdata->type[1] == H5TRAV_TYPE_MAP)) {
+        if (!opts->mode_quiet)
+            parallel_print("Not comparable: <%s> is of type %s and <%s> is of type %s\n", path1,
+                           get_type(argdata->type[0]), path2, get_type(argdata->type[1]));
+        opts->not_cmp = 1;
+        H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "map and non-map object types");
     }
 
     /* if objects are not the same type */
@@ -1437,7 +1448,7 @@ diff(hid_t file1_id, const char *path1, hid_t file2_id, const char *path2, diff_
      *
      * Perform this to match the outputs as bypassing.
      */
-    if (argdata->is_same_trgobj) {
+    if (argdata->is_same_trgobj && object_type != H5TRAV_TYPE_MAP) {
         H5TOOLS_DEBUG("argdata->is_same_trgobj");
         is_hard_link = (object_type == H5TRAV_TYPE_DATASET || object_type == H5TRAV_TYPE_NAMED_DATATYPE ||
                         object_type == H5TRAV_TYPE_GROUP);
@@ -1485,6 +1496,40 @@ diff(hid_t file1_id, const char *path1, hid_t file2_id, const char *path2, diff_
              * H5TRAV_TYPE_DATASET
              *----------------------------------------------------------------------
              */
+#ifdef H5_HAVE_MAP_API
+        case H5TRAV_TYPE_MAP: {
+            hid_t map1_id = H5I_INVALID_HID;
+            hid_t map2_id = H5I_INVALID_HID;
+
+            if ((map1_id = H5Mopen(file1_id, path1, H5P_DEFAULT)) >= 0)
+                map2_id = H5Mopen(file2_id, path2, H5P_DEFAULT);
+            if (map1_id < 0 || map2_id < 0) {
+                H5E_BEGIN_TRY
+                {
+                    H5Mclose(map1_id);
+                    H5Mclose(map2_id);
+                }
+                H5E_END_TRY
+                H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "H5Mopen failed");
+            }
+
+            if (opts->mode_verbose || opts->mode_report)
+                do_print_objname("map", path1, path2, opts);
+            nfound = diff_map(map1_id, map2_id, path1, path2, opts);
+            if (!opts->mode_quiet && (nfound || opts->mode_verbose || opts->mode_report)) {
+                if (!opts->mode_verbose && !opts->mode_report)
+                    do_print_objname("map", path1, path2, opts);
+                print_found(nfound);
+            }
+            if (path1 && !is_exclude_attr(path1, object_type, opts))
+                nfound += diff_attr(map1_id, map2_id, path1, path2, opts);
+            status = H5Mclose(map1_id);
+            if (H5Mclose(map2_id) < 0 || status < 0)
+                H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "H5Mclose failed");
+            break;
+        }
+#endif
+
         case H5TRAV_TYPE_DATASET:
             H5TOOLS_DEBUG("diff object type H5TRAV_TYPE_DATASET - errstat:%d", opts->err_stat);
             if ((dset1_id = H5Dopen2(file1_id, path1, H5P_DEFAULT)) < 0)

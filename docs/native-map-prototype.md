@@ -191,8 +191,8 @@ have the same printed text when only their trailing bytes differ. Floating
 point text does not preserve NaN payloads.
 
 XML output and raw or binary map export are refused with a nonzero status.
-`h5diff`, `h5copy`, `h5repack`, and `h5stat` also refuse map operations instead
-of silently comparing, dropping, copying, or counting maps as ordinary links.
+`h5copy`, `h5repack`, and `h5stat` refuse map operations instead
+of silently dropping, copying, or counting maps as ordinary links.
 Ordinary objects still use their existing tool paths. Copy checks resolve the
 selected source, expand nested soft or external links only when the corresponding
 copy flags request it, and respect shallow copy limits. A link to a map can be
@@ -200,6 +200,52 @@ preserved when its target is not copied. Repack checks include targets merged
 through links and run before creating or truncating the destination. Regression
 tests compare destination digests to verify that refusal preserves existing files.
 Builds without the map API continue to reject the mandatory unknown map message.
+
+## Map comparison
+
+`h5diff first.h5 second.h5 /squares /squares` compares maps by key. A whole-file
+or group comparison also compares maps alongside ordinary objects. Insertion
+order, tree layout and heap addresses do not affect equality. Hard links and
+followed soft or external links use the same comparison path.
+
+The stored key datatypes must satisfy `H5Tequal`. Lookup and both iteration
+passes use that stored datatype without native conversion. This preserves
+signed zero, NaN payloads, fixed-string trailing bytes and hash collisions.
+Numeric tolerances never apply to key identity.
+
+Values use the existing `h5diff` scalar comparator, including absolute and
+relative tolerances, system epsilon and NaN handling. Integer value types must
+have the same sign; numeric value types must have the same class and a common
+supported native representation. Endianness and width may differ. Verbose mode
+warns about different stored value types. Fixed-string value datatypes must be
+identical; their contents follow the existing string comparison rules, not the
+bytewise key rules. Bitfield values use the existing byte comparison.
+
+A key found in only one map counts as one difference. Value differences use
+the existing scalar comparison counts. The `-n` limit applies across entries
+of each map. Attributes use the existing attribute comparator and exclusion
+options. As with datasets, attributes have their own comparison counts.
+
+Report and verbose modes identify each missing key or changed value with
+`key bytes 0x...`, in stored byte order, before value details. Default mode
+prints difference counts; quiet mode prints nothing. Exit status is 0 for
+no differences, 1 for differences, and 2 for comparison errors or unsupported
+map comparisons. Different key types, incompatible value types, a map compared
+with another object class, and dataset subset notation on a map are rejected,
+not treated as equal. Map comparison requires an enabled map API.
+
+Comparison makes a forward pass for absent keys and common values, then a
+reverse pass for additional keys. It keeps two reusable value buffers rather
+than collecting or sorting keys. Memory use for entries is independent of the
+entry count, apart from the library metadata cache. Attribute traversal retains
+its existing memory behavior. This checkpoint does not change the file format.
+
+Run its generated-fixture tests with:
+
+```sh
+ctest --test-dir build/hdf5/debug/default-map-inspection \
+  -L map_comparison --output-on-failure
+```
 
 ## Limits and non-goals
 

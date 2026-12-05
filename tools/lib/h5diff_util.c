@@ -249,6 +249,9 @@ get_type(h5trav_type_t type)
         case H5TRAV_TYPE_UDLINK:
             return ("H5G_UDLINK");
 
+        case H5TRAV_TYPE_MAP:
+            return ("H5G_MAP");
+
         case H5TRAV_TYPE_UNKNOWN:
         default:
             return ("unknown type");

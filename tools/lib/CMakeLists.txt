@@ -15,6 +15,7 @@ set (H5_TOOLS_LIB_SOURCES
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5diff_array.c
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5diff_attr.c
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5diff_dset.c
+    ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5diff_map.c
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5diff_util.c
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5tools.c
     ${HDF5_TOOLS_LIB_SOURCE_DIR}/h5tools_dump.c
