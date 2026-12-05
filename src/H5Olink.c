@@ -701,11 +701,10 @@ H5O__link_pre_copy_file(H5F_t H5_ATTR_UNUSED *file_src, const void H5_ATTR_UNUSE
  *-------------------------------------------------------------------------
  */
 static void *
-H5O__link_copy_file(H5F_t H5_ATTR_UNUSED *file_src, void *native_src, H5F_t *file_dst,
-                    bool *recompute_size, unsigned H5_ATTR_UNUSED *mesg_flags,
-                    H5O_copy_t *cpy_info, void H5_ATTR_UNUSED *udata)
+H5O__link_copy_file(H5F_t H5_ATTR_UNUSED *file_src, void *native_src, H5F_t *file_dst, bool *recompute_size,
+                    unsigned H5_ATTR_UNUSED *mesg_flags, H5O_copy_t *cpy_info, void H5_ATTR_UNUSED *udata)
 {
-    H5O_link_t *link_src  = (H5O_link_t *)native_src;
+    H5O_link_t *link_src = (H5O_link_t *)native_src;
     H5O_link_t *link_dst;
     void       *ret_value = NULL; /* Return value */
 

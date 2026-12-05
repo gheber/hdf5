@@ -1126,12 +1126,14 @@ error:
 static void
 copy_key(unsigned which, unsigned index, unsigned char *key, size_t size)
 {
-    static const unsigned char strings[4][8] = {
-        {0xcc, 0x27, 0, 0, 0, 0, 0, 0}, {0xc7, 0xcf, 1, 0, 0, 0, 0, 0},
-        {'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
-    static const unsigned char floats[4][8] = {
-        {0, 0, 0, 0, 0, 0, 0, 0}, {0x80, 0, 0, 0, 0, 0, 0, 0},
-        {0x7f, 0xf8, 0, 0, 0, 0, 0, 1}, {0x7f, 0xf8, 0, 0, 0, 0, 0, 2}};
+    static const unsigned char strings[4][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0},
+                                                {0xc7, 0xcf, 1, 0, 0, 0, 0, 0},
+                                                {'a', 0, 'x', 0, 0, 0, 0, 0},
+                                                {'a', 0, 'y', 0, 0, 0, 0, 0}};
+    static const unsigned char floats[4][8]  = {{0, 0, 0, 0, 0, 0, 0, 0},
+                                                {0x80, 0, 0, 0, 0, 0, 0, 0},
+                                                {0x7f, 0xf8, 0, 0, 0, 0, 0, 1},
+                                                {0x7f, 0xf8, 0, 0, 0, 0, 0, 2}};
     memset(key, 0, size);
     if (which == 4)
         memcpy(key, strings[index], size);
@@ -1147,42 +1149,41 @@ copy_key(unsigned which, unsigned index, unsigned char *key, size_t size)
 static int
 test_copy_storage(hid_t fapl)
 {
-    char name[1024], dest_name[1024], attr_name[32];
+    char  name[1024], dest_name[1024], attr_name[32];
     hid_t file = H5I_INVALID_HID, dest = H5I_INVALID_HID, map = H5I_INVALID_HID;
     hid_t local = H5I_INVALID_HID, copied = H5I_INVALID_HID, kt = H5I_INVALID_HID, vt = H5I_INVALID_HID;
     hid_t text = H5I_INVALID_HID, huge = H5I_INVALID_HID, fcpl = H5I_INVALID_HID;
     hid_t space = H5I_INVALID_HID, attr = H5I_INVALID_HID, ocpl = H5I_INVALID_HID;
-    unsigned char key[8], *value = NULL, *out = NULL;
-    hsize_t count;
-    herr_t ret;
-    int nattrs, av, read_av;
-    hid_t key_types[6], val_types[6];
+    unsigned char  key[8], *value = NULL, *out = NULL;
+    hsize_t        count;
+    herr_t         ret;
+    int            nattrs, av, read_av;
+    hid_t          key_types[6], val_types[6];
     const unsigned counts[6] = {0, 5, N_BIG, 20, 4, 4};
 
     TESTING("H5Ocopy: independent storage, exact bytes, heap classes and address widths");
-    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, 8) < 0 ||
-        (huge = huge_str_type()) < 0 || (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 ||
-        H5Pset_sizes(fcpl, 4, 8) < 0 || (space = H5Screate(H5S_SCALAR)) < 0 ||
-        (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
-        H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 ||
-        NULL == (value = malloc(HUGE_LEN)) || NULL == (out = malloc(HUGE_LEN)))
+    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, 8) < 0 || (huge = huge_str_type()) < 0 ||
+        (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 || H5Pset_sizes(fcpl, 4, 8) < 0 ||
+        (space = H5Screate(H5S_SCALAR)) < 0 || (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
+        H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 || NULL == (value = malloc(HUGE_LEN)) ||
+        NULL == (out = malloc(HUGE_LEN)))
         TEST_ERROR;
     key_types[0] = key_types[2] = key_types[3] = H5T_STD_I64BE;
-    key_types[1] = H5T_STD_U8LE;
-    key_types[4] = text;
-    key_types[5] = H5T_IEEE_F64BE;
+    key_types[1]                               = H5T_STD_U8LE;
+    key_types[4]                               = text;
+    key_types[5]                               = H5T_IEEE_F64BE;
     val_types[0] = val_types[2] = H5T_IEEE_F64BE;
-    val_types[1] = H5T_STD_U8LE;
-    val_types[3] = huge;
-    val_types[4] = H5T_STD_I32BE;
-    val_types[5] = H5T_STD_B64BE;
+    val_types[1]                = H5T_STD_U8LE;
+    val_types[3]                = huge;
+    val_types[4]                = H5T_STD_I32BE;
+    val_types[5]                = H5T_STD_B64BE;
     h5_fixname(FILENAME[1], fapl, dest_name, sizeof(dest_name));
     for (unsigned c = 0; c < 6; c++) {
         size_t ks = H5Tget_size(key_types[c]), vs = H5Tget_size(val_types[c]);
         if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
             (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, fcpl, fapl)) < 0 ||
-            (map = H5Mcreate(file, "m", key_types[c], val_types[c], H5P_DEFAULT, H5P_DEFAULT,
-                              H5P_DEFAULT)) < 0)
+            (map = H5Mcreate(file, "m", key_types[c], val_types[c], H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+                0)
             TEST_ERROR;
         for (unsigned i = 0; i < counts[c]; i++) {
             copy_key(c, i, key, ks);
@@ -1199,8 +1200,8 @@ test_copy_storage(hid_t fapl)
             attr = H5I_INVALID_HID;
         }
         /* Copy a live map, then copy a closed map from a read-only file. */
-        if (H5Ocopy(file, "m", file, "local", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
-            H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        if (H5Ocopy(file, "m", file, "local", H5P_DEFAULT, H5P_DEFAULT) < 0 || H5Mclose(map) < 0 ||
+            H5Fclose(file) < 0)
             TEST_ERROR;
         map = file = H5I_INVALID_HID;
         if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 ||
@@ -1213,10 +1214,9 @@ test_copy_storage(hid_t fapl)
             (dest = H5Fopen(dest_name, H5F_ACC_RDWR, fapl)) < 0 ||
             (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
             (local = H5Mopen(file, "local", H5P_DEFAULT)) < 0 ||
-            (copied = H5Mopen(dest, "cross", H5P_DEFAULT)) < 0 ||
-            (kt = H5Mget_key_type(copied)) < 0 || (vt = H5Mget_val_type(copied)) < 0 ||
-            H5Tequal(kt, key_types[c]) <= 0 || H5Tequal(vt, val_types[c]) <= 0 ||
-            H5Tclose(kt) < 0 || H5Tclose(vt) < 0)
+            (copied = H5Mopen(dest, "cross", H5P_DEFAULT)) < 0 || (kt = H5Mget_key_type(copied)) < 0 ||
+            (vt = H5Mget_val_type(copied)) < 0 || H5Tequal(kt, key_types[c]) <= 0 ||
+            H5Tequal(vt, val_types[c]) <= 0 || H5Tclose(kt) < 0 || H5Tclose(vt) < 0)
             TEST_ERROR;
         kt = vt = H5I_INVALID_HID;
         if (H5Mget_count(copied, &count, H5P_DEFAULT) < 0 || count != counts[c] ||
@@ -1228,7 +1228,8 @@ test_copy_storage(hid_t fapl)
             memset(value, (int)(i % 251 + 1), vs);
             if (H5Mget(copied, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 ||
                 memcmp(value, out, vs) ||
-                H5Mget(local, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs))
+                H5Mget(local, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 ||
+                memcmp(value, out, vs))
                 TEST_ERROR;
         }
         for (av = 0; av < nattrs; av++) {
@@ -1253,29 +1254,30 @@ test_copy_storage(hid_t fapl)
             TEST_ERROR;
         if (counts[c]) {
             memset(value, 1, vs);
-            if (H5Mget(map, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs) ||
-                H5Mget(copied, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs) ||
-                H5Mdelete(copied, key_types[c], key, H5P_DEFAULT) < 0 ||
+            if (H5Mget(map, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 ||
+                memcmp(value, out, vs) ||
+                H5Mget(copied, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 ||
+                memcmp(value, out, vs) || H5Mdelete(copied, key_types[c], key, H5P_DEFAULT) < 0 ||
                 H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != counts[c])
                 TEST_ERROR;
         }
         /* Remove both source objects, then reopen and use the independent copy. */
         if (H5Mclose(local) < 0 || H5Mclose(map) < 0 || H5Ldelete(file, "m", H5P_DEFAULT) < 0 ||
-            H5Ldelete(file, "local", H5P_DEFAULT) < 0 || H5Fclose(file) < 0 ||
-            H5Mclose(copied) < 0 || H5Fclose(dest) < 0)
+            H5Ldelete(file, "local", H5P_DEFAULT) < 0 || H5Fclose(file) < 0 || H5Mclose(copied) < 0 ||
+            H5Fclose(dest) < 0)
             TEST_ERROR;
         local = map = file = copied = dest = H5I_INVALID_HID;
         if ((dest = H5Fopen(dest_name, H5F_ACC_RDWR, fapl)) < 0 ||
             (copied = H5Mopen(dest, "cross", H5P_DEFAULT)) < 0 ||
             H5Mget_count(copied, &count, H5P_DEFAULT) < 0 || count != (counts[c] ? counts[c] - 1 : 0) ||
-            H5Mput(copied, key_types[c], key, val_types[c], value, H5P_DEFAULT) < 0 ||
-            H5Mclose(copied) < 0 || H5Ldelete(dest, "cross", H5P_DEFAULT) < 0 ||
-            H5Ldelete(dest, "noattr", H5P_DEFAULT) < 0 || H5Fclose(dest) < 0)
+            H5Mput(copied, key_types[c], key, val_types[c], value, H5P_DEFAULT) < 0 || H5Mclose(copied) < 0 ||
+            H5Ldelete(dest, "cross", H5P_DEFAULT) < 0 || H5Ldelete(dest, "noattr", H5P_DEFAULT) < 0 ||
+            H5Fclose(dest) < 0)
             TEST_ERROR;
         copied = dest = H5I_INVALID_HID;
     }
-    if (H5Pclose(ocpl) < 0 || H5Sclose(space) < 0 || H5Pclose(fcpl) < 0 ||
-        H5Tclose(text) < 0 || H5Tclose(huge) < 0)
+    if (H5Pclose(ocpl) < 0 || H5Sclose(space) < 0 || H5Pclose(fcpl) < 0 || H5Tclose(text) < 0 ||
+        H5Tclose(huge) < 0)
         TEST_ERROR;
     free(value);
     free(out);
@@ -1307,26 +1309,26 @@ error:
 static int
 test_copy_groups(hid_t fapl)
 {
-    char name[1024];
-    hid_t file = H5I_INVALID_HID, group = H5I_INVALID_HID, map = H5I_INVALID_HID;
-    hid_t cp = H5I_INVALID_HID;
+    char        name[1024];
+    hid_t       file = H5I_INVALID_HID, group = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t       cp = H5I_INVALID_HID;
     H5O_info2_t first, second, source;
-    H5G_info_t gi;
-    int key = 3, value = 9, out = 0, cmp;
+    H5G_info_t  gi;
+    int         key = 3, value = 9, out = 0, cmp;
 
     TESTING("H5Ocopy: group hierarchy, map hard-link aliases and shallow limits");
     if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
-        (group = H5Gcreate2(file, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
-        H5Gclose(group) < 0 ||
+        (group = H5Gcreate2(file, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0 || H5Gclose(group) < 0 ||
         (group = H5Gcreate2(file, "g/deep", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
         H5Gclose(group) < 0 ||
-        (map = H5Mcreate(file, "g/m", H5T_STD_I32BE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
-                          H5P_DEFAULT)) < 0 ||
-        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT) < 0 ||
-        H5Mclose(map) < 0 || H5Lcreate_hard(file, "g/m", file, "g/alias", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        (map = H5Mcreate(file, "g/m", H5T_STD_I32BE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
+        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT) < 0 || H5Mclose(map) < 0 ||
+        H5Lcreate_hard(file, "g/m", file, "g/alias", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
         H5Lcreate_hard(file, "g/m", file, "g/deep/m", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
         H5Ocopy(file, "g", file, "full", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
-        (cp = H5Pcreate(H5P_OBJECT_COPY)) < 0 || H5Pset_copy_object(cp, H5O_COPY_SHALLOW_HIERARCHY_FLAG) < 0 ||
+        (cp = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
+        H5Pset_copy_object(cp, H5O_COPY_SHALLOW_HIERARCHY_FLAG) < 0 ||
         H5Ocopy(file, "g", file, "shallow", cp, H5P_DEFAULT) < 0 || H5Pclose(cp) < 0 || H5Fclose(file) < 0)
         TEST_ERROR;
     cp = map = group = file = H5I_INVALID_HID;
@@ -1360,17 +1362,17 @@ error:
 static int
 test_copy_failure(hid_t fapl)
 {
-    char name[1024], dest_name[1024];
-    hid_t file = H5I_INVALID_HID, dest = H5I_INVALID_HID, map = H5I_INVALID_HID;
-    hid_t restricted = H5I_INVALID_HID;
-    H5O_map_t *info = NULL;
-    H5O_loc_t *oloc = NULL;
-    H5CX_node_t ctx = {{0}, NULL};
-    bool pushed = false, extra = false;
-    hsize_t size;
-    hssize_t free_space, baseline = -1, used;
-    herr_t ret;
-    int key = 1, value = 2, out = 0;
+    char        name[1024], dest_name[1024];
+    hid_t       file = H5I_INVALID_HID, dest = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t       restricted = H5I_INVALID_HID;
+    H5O_map_t  *info       = NULL;
+    H5O_loc_t  *oloc       = NULL;
+    H5CX_node_t ctx        = {{0}, NULL};
+    bool        pushed = false, extra = false;
+    hsize_t     size;
+    hssize_t    free_space, baseline = -1, used;
+    herr_t      ret;
+    int         key = 1, value = 2, out = 0;
 
     TESTING("H5Ocopy: rollback after relocation and rejected destination modes");
     if (H5CX_push(&ctx) < 0)
@@ -1379,8 +1381,8 @@ test_copy_failure(hid_t fapl)
     h5_fixname(FILENAME[1], fapl, dest_name, sizeof(dest_name));
     if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
         (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) < 0 ||
-        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
-                          H5P_DEFAULT)) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
         H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT) < 0 ||
         NULL == (oloc = H5O_get_loc(map)) || H5AC_ignore_tags(oloc->file) < 0 ||
         NULL == (info = H5O_msg_read(oloc, H5O_MAP_ID, NULL)))
@@ -1399,8 +1401,7 @@ test_copy_failure(hid_t fapl)
         for (unsigned attempt = 0; attempt < 4; attempt++) {
             H5E_BEGIN_TRY
             {
-                ret = H5Ocopy(file, "m", dest, phase ? "failed" : "missing/failed",
-                              H5P_DEFAULT, H5P_DEFAULT);
+                ret = H5Ocopy(file, "m", dest, phase ? "failed" : "missing/failed", H5P_DEFAULT, H5P_DEFAULT);
             }
             H5E_END_TRY
             if (ret >= 0 || H5Lexists(dest, "failed", H5P_DEFAULT) != 0 ||
