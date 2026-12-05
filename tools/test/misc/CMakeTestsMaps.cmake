@@ -34,6 +34,16 @@ if (HDF5_ENABLE_MAP_API)
       set_tests_properties (H5TOOLS-map-compare-${case} PROPERTIES
           WORKING_DIRECTORY "${map_compare_dir}" FIXTURES_REQUIRED map_comparison LABELS "map_comparison")
     endforeach ()
+    foreach (case roundtrip noattr parents same existing root)
+      add_test (NAME H5TOOLS-map-copy-${case}
+          COMMAND ${CMAKE_COMMAND} -DCASE=${case}
+              -DH5COPY=$<TARGET_FILE:h5copy> -DH5DIFF=$<TARGET_FILE:h5diff>
+              -DH5DUMP=$<TARGET_FILE:h5dump>
+              -P ${HDF5_TOOLS_TEST_MISC_SOURCE_DIR}/map_copy.cmake)
+      set_tests_properties (H5TOOLS-map-copy-${case} PROPERTIES
+          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/map_inspection"
+          FIXTURES_REQUIRED map_inspection LABELS "map_copy")
+    endforeach ()
     set (map_test_dir "${CMAKE_CURRENT_BINARY_DIR}/map_inspection")
     file (MAKE_DIRECTORY "${map_test_dir}")
     add_test (NAME H5TOOLS-map-generate COMMAND $<TARGET_FILE:map_gentest>)

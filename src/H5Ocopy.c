@@ -774,6 +774,20 @@ done:
     /* Free destination object header on failure */
     if (ret_value < 0) {
         if (oh_dst && !inserted) {
+#ifdef H5_HAVE_MAP_API
+            /* Native map messages own newly allocated storage once their copy
+             * callback succeeds. H5O__free releases only the in-memory message. */
+            if (oh_dst->mesg) {
+                H5_BEGIN_TAG(H5AC__COPIED_TAG)
+                for (unsigned u = 0; u < oh_dst->nmesgs; u++) {
+                    H5O_mesg_t *mesg = &oh_dst->mesg[u];
+                    if (mesg->type == H5O_MSG_MAP && mesg->native)
+                        if (mesg->type->del(oloc_dst->file, oh_dst, mesg->native) < 0)
+                            HDONE_ERROR(H5E_OHDR, H5E_CANTDELETE, FAIL, "unable to delete failed map copy");
+                }
+                H5_END_TAG
+            }
+#endif
             if (H5O__free(oh_dst, true) < 0)
                 HDONE_ERROR(H5E_OHDR, H5E_CANTFREE, FAIL, "unable to destroy object header data");
             if (H5O_loc_reset(oloc_dst) < 0)
@@ -1032,6 +1046,7 @@ H5O__copy_obj(H5G_loc_t *src_loc, H5G_loc_t *dst_loc, const char *dst_name, hid_
     H5G_loc_t  new_loc;                  /* Group location of object copied */
     H5F_t     *cached_dst_file;          /* Cached destination file */
     bool       entry_inserted = false;   /* Flag to indicate that the new entry was inserted into a group */
+    bool       header_copied  = false;   /* Destination header is complete */
     herr_t     ret_value      = SUCCEED; /* Return value */
 
     FUNC_ENTER_PACKAGE
@@ -1057,6 +1072,8 @@ H5O__copy_obj(H5G_loc_t *src_loc, H5G_loc_t *dst_loc, const char *dst_name, hid_
     if (H5O__copy_header(src_loc->oloc, &new_oloc, ocpypl_id, lcpl_id) < 0)
         HGOTO_ERROR(H5E_OHDR, H5E_CANTCOPY, FAIL, "unable to copy object");
 
+    header_copied = true;
+
     /* Patch dst_loc.  Again, this can be removed once oloc's point to shared
      * file structs. */
     dst_loc->oloc->file = cached_dst_file;
@@ -1067,6 +1084,20 @@ H5O__copy_obj(H5G_loc_t *src_loc, H5G_loc_t *dst_loc, const char *dst_name, hid_
     entry_inserted = true;
 
 done:
+#ifdef H5_HAVE_MAP_API
+    /* H5L_link can fail after publishing the link. Only a map whose link
+     * count is still zero is safe to discard here. */
+    if (ret_value < 0 && header_copied && !entry_inserted) {
+        unsigned   rc;
+        H5O_type_t type;
+        if (H5O_get_rc_and_type(&new_oloc, &rc, &type) < 0)
+            HDONE_ERROR(H5E_OHDR, H5E_CANTGET, FAIL, "unable to identify failed copy");
+        else if (type == H5O_TYPE_MAP && rc == 0 && H5O_delete(new_oloc.file, new_oloc.addr) < 0)
+            HDONE_ERROR(H5E_OHDR, H5E_CANTDELETE, FAIL, "unable to delete unlinked map copy");
+    }
+#else
+    (void)header_copied;
+#endif
     /* Free the ID to name buffers */
     if (entry_inserted)
         H5G_loc_free(&new_loc);

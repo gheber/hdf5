@@ -503,6 +503,112 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
+typedef struct H5M_copy_ud_t {
+    H5HF_t         *src_heap;
+    H5B2_t         *dst_tree;
+    H5M_native_ud_t dst;
+    uint8_t        *pair;
+    uint32_t        seed;
+} H5M_copy_ud_t;
+
+static herr_t
+H5M__copy_record(const void *record, void *op_data)
+{
+    const H5M_native_rec_t *rec = (const H5M_native_rec_t *)record;
+    H5M_copy_ud_t         *ud  = (H5M_copy_ud_t *)op_data;
+    herr_t                 ret_value = SUCCEED;
+
+    FUNC_ENTER_PACKAGE
+
+    if (H5M__pair_read(ud->src_heap, rec, ud->dst.pair_size, ud->pair) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_READERROR, FAIL, "can't read copied map pair");
+    ud->dst.rec.hash = H5_checksum_lookup3(ud->pair, ud->dst.key_size, ud->seed);
+    if (ud->dst.rec.hash != rec->hash)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "map record hash does not match stored key");
+    if (H5HF_insert(ud->dst.heap, ud->dst.pair_size, ud->pair, ud->dst.rec.id) < 0 ||
+        H5B2_insert(ud->dst_tree, &ud->dst) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't copy map pair");
+
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+/* No conversion may change key identity or value encodings. Storage allocated
+ * here remains private until the message copy callback returns successfully. */
+herr_t
+H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t *copy)
+{
+    H5HF_t       *src_heap = NULL, *dst_heap = NULL;
+    H5B2_t       *src_tree = NULL, *dst_tree = NULL;
+    H5HF_create_t hc;
+    H5B2_create_t bc = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
+    H5M_copy_ud_t ud = {0};
+    size_t        key_size, val_size;
+    hsize_t       src_count, dst_count;
+    herr_t        ret_value = SUCCEED;
+
+    FUNC_ENTER_NOAPI_TAG(H5AC__COPIED_TAG, FAIL)
+
+    assert(!H5_addr_defined(copy->heap_addr) && !H5_addr_defined(copy->index_addr));
+    if (H5M__check_file(src, false) < 0 || H5M__check_file(dst, true) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "unsupported file for native map copy");
+    if (H5M__check_type(info->key_type) < 0 || H5M__check_type(info->val_type) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "unsupported copied map datatypes");
+    key_size = H5T_get_size(info->key_type);
+    val_size = H5T_get_size(info->val_type);
+    if (val_size > H5M_NATIVE_MAX_PAIR - key_size)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "copied map pair exceeds one MiB");
+    if (H5M_native_storage_open(src, info, &src_heap, &src_tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open source map storage");
+
+    /* Use the same unfiltered storage parameters as native map creation. */
+    memset(&hc, 0, sizeof(hc));
+    hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
+    hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
+    hc.managed.max_direct_size  = H5O_FHEAP_MAN_MAX_DIRECT_SIZE;
+    hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
+    hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
+    hc.checksum_dblocks         = true;
+    hc.max_man_size             = H5O_FHEAP_MAX_MAN_SIZE;
+    hc.id_len                   = H5M_NATIVE_HEAP_ID_LEN;
+    hc.pline.version            = H5O_PLINE_VERSION_2;
+    if (NULL == (dst_heap = H5HF_create(dst, &hc)) || H5HF_get_heap_addr(dst_heap, &copy->heap_addr) < 0 ||
+        NULL == (dst_tree = H5B2_create(dst, &bc, NULL)) || H5B2_get_addr(dst_tree, &copy->index_addr) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, FAIL, "can't create copied map storage");
+    if (NULL == (ud.pair = H5MM_malloc(key_size + val_size)))
+        HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate map copy buffer");
+    ud.src_heap      = src_heap;
+    ud.dst_tree      = dst_tree;
+    ud.dst.heap      = dst_heap;
+    ud.dst.key       = ud.pair;
+    ud.dst.key_size  = key_size;
+    ud.dst.pair_size = key_size + val_size;
+    ud.seed          = info->seed;
+    if (H5B2_iterate(src_tree, H5M__copy_record, &ud) < 0 ||
+        H5B2_get_nrec(src_tree, &src_count) < 0 || H5B2_get_nrec(dst_tree, &dst_count) < 0 ||
+        src_count != dst_count)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy all map index records");
+
+done:
+    if (src_tree && H5B2_close(src_tree) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close source map index");
+    if (src_heap && H5HF_close(src_heap) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close source map heap");
+    if (dst_tree && H5B2_close(dst_tree) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close copied map index");
+    if (dst_heap && H5HF_close(dst_heap) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close copied map heap");
+    if (ret_value < 0) {
+        if (H5_addr_defined(copy->index_addr) && H5B2_delete(dst, copy->index_addr, NULL, NULL, NULL) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't delete failed map index copy");
+        if (H5_addr_defined(copy->heap_addr) && H5HF_delete(dst, copy->heap_addr) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't delete failed map heap copy");
+        copy->heap_addr = copy->index_addr = HADDR_UNDEF;
+    }
+    H5MM_xfree(ud.pair);
+    FUNC_LEAVE_NOAPI_TAG(ret_value)
+}
+
 /* PUT/GET/EXISTS/DELETE share the same canonical key lookup. */
 static herr_t
 H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val_id, const void *value_in,

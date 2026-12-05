@@ -34,8 +34,9 @@ static size_t H5O__map_size(const H5F_t *f, bool disable_shared, const void *_me
 static herr_t H5O__map_reset(void *_mesg);
 static herr_t H5O__map_free(void *_mesg);
 static herr_t H5O__map_delete(H5F_t *f, H5O_t *open_oh, void *_mesg);
-static herr_t H5O__map_pre_copy_file(H5F_t *file_src, const void *mesg_src, bool *deleted,
-                                     const H5O_copy_t *cpy_info, void *udata);
+static void  *H5O__map_copy_file(H5F_t *file_src, void *native_src, H5F_t *file_dst,
+                                 bool *recompute_size, unsigned *mesg_flags, H5O_copy_t *cpy_info,
+                                 void *udata);
 static herr_t H5O__map_debug(H5F_t *f, const void *_mesg, FILE *stream, int indent, int fwidth);
 
 const H5O_msg_class_t H5O_MSG_MAP[1] = {{
@@ -53,8 +54,8 @@ const H5O_msg_class_t H5O_MSG_MAP[1] = {{
     NULL,                   /* link method                    */
     NULL,                   /* set share method               */
     NULL,                   /* can share method               */
-    H5O__map_pre_copy_file, /* pre copy native value to file  */
-    NULL,                   /* copy native value to file      */
+    NULL,                   /* pre copy native value to file  */
+    H5O__map_copy_file,     /* copy native value to file      */
     NULL,                   /* post copy native value to file */
     NULL,                   /* get creation index             */
     NULL,                   /* set creation index             */
@@ -336,21 +337,36 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
-/* Copying would duplicate file addresses without duplicating the heap and
- * index, so object copy of maps is always refused. */
-static herr_t
-H5O__map_pre_copy_file(H5F_t H5_ATTR_UNUSED *file_src, const void H5_ATTR_UNUSED *mesg_src,
-                       bool H5_ATTR_UNUSED *deleted, const H5O_copy_t H5_ATTR_UNUSED *cpy_info,
-                       void H5_ATTR_UNUSED *udata)
+/* Embedded datatypes stay transient; storage addresses and heap identifiers
+ * must be rebuilt even when the source and destination are in the same file. */
+static void *
+H5O__map_copy_file(H5F_t *file_src, void *native_src, H5F_t *file_dst, bool *recompute_size,
+                   unsigned H5_ATTR_UNUSED *mesg_flags, H5O_copy_t H5_ATTR_UNUSED *cpy_info,
+                   void H5_ATTR_UNUSED *udata)
 {
-    herr_t ret_value = SUCCEED;
+    H5O_map_t *dest      = NULL;
+    void      *ret_value = NULL;
 
-    FUNC_ENTER_PACKAGE
+    FUNC_ENTER_PACKAGE_TAG(H5AC__COPIED_TAG)
 
-    HGOTO_ERROR(H5E_OHDR, H5E_UNSUPPORTED, FAIL, "copying map objects is not supported");
+    if (NULL == (dest = H5O__map_copy(native_src, NULL)))
+        HGOTO_ERROR(H5E_OHDR, H5E_CANTCOPY, NULL, "can't copy map datatypes");
+    dest->heap_addr = dest->index_addr = HADDR_UNDEF;
+    if (H5T_set_version(file_dst, dest->key_type) < 0 || H5T_set_version(file_dst, dest->val_type) < 0)
+        HGOTO_ERROR(H5E_OHDR, H5E_CANTSET, NULL, "can't set copied map datatype versions");
+    if (H5M_native_storage_copy(file_src, native_src, file_dst, dest) < 0)
+        HGOTO_ERROR(H5E_OHDR, H5E_CANTCOPY, NULL, "can't copy map storage");
+
+    /* Address widths and embedded datatype encodings can differ between files. */
+    *recompute_size = true;
+    ret_value       = dest;
 
 done:
-    FUNC_LEAVE_NOAPI(ret_value)
+    if (!ret_value && dest) {
+        H5O__map_reset(dest);
+        H5FL_FREE(H5O_map_t, dest);
+    }
+    FUNC_LEAVE_NOAPI_TAG(ret_value)
 }
 
 static herr_t

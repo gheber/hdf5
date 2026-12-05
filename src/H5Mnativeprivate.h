@@ -45,6 +45,7 @@ typedef struct H5M_native_create_t {
 
 H5_DLLVAR const H5B2_class_t H5M_BT2[1];
 H5_DLL herr_t        H5M_native_storage_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap, H5B2_t **tree);
+H5_DLL herr_t        H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t *copy);
 H5_DLL H5O_loc_t    *H5M_native_oloc(void *map);
 H5_DLL H5G_name_t   *H5M_native_nameof(void *map);
 H5_DLL H5M_native_t *H5M_native_open(const H5G_loc_t *loc, hid_t mapl_id);

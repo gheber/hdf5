@@ -13,12 +13,13 @@
 #include "H5VLpkg.h"
 
 #ifdef H5_HAVE_MAP_API
+#include "H5Mnativeprivate.h"
 
 #define FILENAME_BASE "native_map"
 #define N_BIG         2000
 #define HUGE_LEN      8192
 
-static const char *FILENAME[] = {FILENAME_BASE, NULL};
+static const char *FILENAME[] = {FILENAME_BASE, "native_map_copy", NULL};
 
 static hid_t
 make_fapl(void)
@@ -521,7 +522,7 @@ test_reject(hid_t fapl)
     hid_t x;
     int   nerr = 0;
 
-    TESTING("rejected types, wrong object kinds, libver bounds, H5Ocopy");
+    TESTING("rejected types, wrong object kinds and libver bounds");
     if ((file = make_file(fapl, name, sizeof(name))) < 0)
         TEST_ERROR;
     if ((vl = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(vl, H5T_VARIABLE) < 0)
@@ -596,16 +597,6 @@ test_reject(hid_t fapl)
         TEST_ERROR;
     }
 
-    /* H5Ocopy must fail safely and leave the map usable */
-    H5E_BEGIN_TRY
-    {
-        x = H5Ocopy(file, "m", file, "m_copy", H5P_DEFAULT, H5P_DEFAULT);
-    }
-    H5E_END_TRY
-    if (x >= 0) {
-        /* copy unexpectedly succeeded */
-        TEST_ERROR;
-    }
     {
         int k = 1, v = 2, out = 0;
         if (H5Mput(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0 ||
@@ -1130,6 +1121,357 @@ error:
     H5E_END_TRY
     return 1;
 }
+/* These bytes must survive copying without conversion, including collisions,
+ * trailing string bytes, signed zero, and distinct NaN payloads. */
+static void
+copy_key(unsigned which, unsigned index, unsigned char *key, size_t size)
+{
+    static const unsigned char strings[4][8] = {
+        {0xcc, 0x27, 0, 0, 0, 0, 0, 0}, {0xc7, 0xcf, 1, 0, 0, 0, 0, 0},
+        {'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
+    static const unsigned char floats[4][8] = {
+        {0, 0, 0, 0, 0, 0, 0, 0}, {0x80, 0, 0, 0, 0, 0, 0, 0},
+        {0x7f, 0xf8, 0, 0, 0, 0, 0, 1}, {0x7f, 0xf8, 0, 0, 0, 0, 0, 2}};
+    memset(key, 0, size);
+    if (which == 4)
+        memcpy(key, strings[index], size);
+    else if (which == 5)
+        memcpy(key, floats[index], size);
+    else {
+        key[size - 1] = (unsigned char)index;
+        if (size > 1)
+            key[size - 2] = (unsigned char)(index >> 8);
+    }
+}
+
+static int
+test_copy_storage(hid_t fapl)
+{
+    char name[1024], dest_name[1024], attr_name[32];
+    hid_t file = H5I_INVALID_HID, dest = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t local = H5I_INVALID_HID, copied = H5I_INVALID_HID, kt = H5I_INVALID_HID, vt = H5I_INVALID_HID;
+    hid_t text = H5I_INVALID_HID, huge = H5I_INVALID_HID, fcpl = H5I_INVALID_HID;
+    hid_t space = H5I_INVALID_HID, attr = H5I_INVALID_HID, ocpl = H5I_INVALID_HID;
+    unsigned char key[8], *value = NULL, *out = NULL;
+    hsize_t count;
+    herr_t ret;
+    int nattrs, av, read_av;
+    hid_t key_types[6], val_types[6];
+    const unsigned counts[6] = {0, 5, N_BIG, 20, 4, 4};
+
+    TESTING("H5Ocopy: independent storage, exact bytes, heap classes and address widths");
+    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, 8) < 0 ||
+        (huge = huge_str_type()) < 0 || (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 ||
+        H5Pset_sizes(fcpl, 4, 8) < 0 || (space = H5Screate(H5S_SCALAR)) < 0 ||
+        (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
+        H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 ||
+        NULL == (value = malloc(HUGE_LEN)) || NULL == (out = malloc(HUGE_LEN)))
+        TEST_ERROR;
+    key_types[0] = key_types[2] = key_types[3] = H5T_STD_I64BE;
+    key_types[1] = H5T_STD_U8LE;
+    key_types[4] = text;
+    key_types[5] = H5T_IEEE_F64BE;
+    val_types[0] = val_types[2] = H5T_IEEE_F64BE;
+    val_types[1] = H5T_STD_U8LE;
+    val_types[3] = huge;
+    val_types[4] = H5T_STD_I32BE;
+    val_types[5] = H5T_STD_B64BE;
+    h5_fixname(FILENAME[1], fapl, dest_name, sizeof(dest_name));
+    for (unsigned c = 0; c < 6; c++) {
+        size_t ks = H5Tget_size(key_types[c]), vs = H5Tget_size(val_types[c]);
+        if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+            (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, fcpl, fapl)) < 0 ||
+            (map = H5Mcreate(file, "m", key_types[c], val_types[c], H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT)) < 0)
+            TEST_ERROR;
+        for (unsigned i = 0; i < counts[c]; i++) {
+            copy_key(c, i, key, ks);
+            memset(value, (int)(i % 251 + 1), vs);
+            if (H5Mput(map, key_types[c], key, val_types[c], value, H5P_DEFAULT) < 0)
+                TEST_ERROR;
+        }
+        nattrs = c == 2 ? 12 : 1; /* Exercise both compact and dense attributes. */
+        for (av = 0; av < nattrs; av++) {
+            snprintf(attr_name, sizeof(attr_name), "attr%d", av);
+            if ((attr = H5Acreate2(map, attr_name, H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
+                H5Awrite(attr, H5T_NATIVE_INT, &av) < 0 || H5Aclose(attr) < 0)
+                TEST_ERROR;
+            attr = H5I_INVALID_HID;
+        }
+        /* Copy a live map, then copy a closed map from a read-only file. */
+        if (H5Ocopy(file, "m", file, "local", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+            H5Mclose(map) < 0 || H5Fclose(file) < 0)
+            TEST_ERROR;
+        map = file = H5I_INVALID_HID;
+        if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 ||
+            H5Ocopy(file, "m", dest, "cross", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+            H5Ocopy(file, "m", dest, "noattr", ocpl, H5P_DEFAULT) < 0 || H5Fclose(file) < 0 ||
+            H5Fclose(dest) < 0)
+            TEST_ERROR;
+        file = dest = H5I_INVALID_HID;
+        if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+            (dest = H5Fopen(dest_name, H5F_ACC_RDWR, fapl)) < 0 ||
+            (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+            (local = H5Mopen(file, "local", H5P_DEFAULT)) < 0 ||
+            (copied = H5Mopen(dest, "cross", H5P_DEFAULT)) < 0 ||
+            (kt = H5Mget_key_type(copied)) < 0 || (vt = H5Mget_val_type(copied)) < 0 ||
+            H5Tequal(kt, key_types[c]) <= 0 || H5Tequal(vt, val_types[c]) <= 0 ||
+            H5Tclose(kt) < 0 || H5Tclose(vt) < 0)
+            TEST_ERROR;
+        kt = vt = H5I_INVALID_HID;
+        if (H5Mget_count(copied, &count, H5P_DEFAULT) < 0 || count != counts[c] ||
+            H5Mget_count(local, &count, H5P_DEFAULT) < 0 || count != counts[c] ||
+            H5Aexists_by_name(dest, "noattr", "attr0", H5P_DEFAULT) != 0)
+            TEST_ERROR;
+        for (unsigned i = 0; i < counts[c]; i++) {
+            copy_key(c, i, key, ks);
+            memset(value, (int)(i % 251 + 1), vs);
+            if (H5Mget(copied, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 ||
+                memcmp(value, out, vs) ||
+                H5Mget(local, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs))
+                TEST_ERROR;
+        }
+        for (av = 0; av < nattrs; av++) {
+            snprintf(attr_name, sizeof(attr_name), "attr%d", av);
+            if ((attr = H5Aopen(copied, attr_name, H5P_DEFAULT)) < 0 ||
+                H5Aread(attr, H5T_NATIVE_INT, &read_av) < 0 || read_av != av || H5Aclose(attr) < 0)
+                TEST_ERROR;
+            attr = H5I_INVALID_HID;
+        }
+        H5E_BEGIN_TRY
+        {
+            ret = H5Ocopy(file, "m", dest, "cross", H5P_DEFAULT, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            TEST_ERROR;
+        copy_key(c, 0, key, ks);
+        memset(value, 0x5a, vs);
+        if (H5Mput(local, key_types[c], key, val_types[c], value, H5P_DEFAULT) < 0 ||
+            H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != counts[c] ||
+            H5Mget_count(copied, &count, H5P_DEFAULT) < 0 || count != counts[c])
+            TEST_ERROR;
+        if (counts[c]) {
+            memset(value, 1, vs);
+            if (H5Mget(map, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs) ||
+                H5Mget(copied, key_types[c], key, val_types[c], out, H5P_DEFAULT) < 0 || memcmp(value, out, vs) ||
+                H5Mdelete(copied, key_types[c], key, H5P_DEFAULT) < 0 ||
+                H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != counts[c])
+                TEST_ERROR;
+        }
+        /* Remove both source objects, then reopen and use the independent copy. */
+        if (H5Mclose(local) < 0 || H5Mclose(map) < 0 || H5Ldelete(file, "m", H5P_DEFAULT) < 0 ||
+            H5Ldelete(file, "local", H5P_DEFAULT) < 0 || H5Fclose(file) < 0 ||
+            H5Mclose(copied) < 0 || H5Fclose(dest) < 0)
+            TEST_ERROR;
+        local = map = file = copied = dest = H5I_INVALID_HID;
+        if ((dest = H5Fopen(dest_name, H5F_ACC_RDWR, fapl)) < 0 ||
+            (copied = H5Mopen(dest, "cross", H5P_DEFAULT)) < 0 ||
+            H5Mget_count(copied, &count, H5P_DEFAULT) < 0 || count != (counts[c] ? counts[c] - 1 : 0) ||
+            H5Mput(copied, key_types[c], key, val_types[c], value, H5P_DEFAULT) < 0 ||
+            H5Mclose(copied) < 0 || H5Ldelete(dest, "cross", H5P_DEFAULT) < 0 ||
+            H5Ldelete(dest, "noattr", H5P_DEFAULT) < 0 || H5Fclose(dest) < 0)
+            TEST_ERROR;
+        copied = dest = H5I_INVALID_HID;
+    }
+    if (H5Pclose(ocpl) < 0 || H5Sclose(space) < 0 || H5Pclose(fcpl) < 0 ||
+        H5Tclose(text) < 0 || H5Tclose(huge) < 0)
+        TEST_ERROR;
+    free(value);
+    free(out);
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Aclose(attr);
+        H5Sclose(space);
+        H5Pclose(ocpl);
+        H5Pclose(fcpl);
+        H5Tclose(kt);
+        H5Tclose(vt);
+        H5Tclose(text);
+        H5Tclose(huge);
+        H5Mclose(local);
+        H5Mclose(map);
+        H5Mclose(copied);
+        H5Fclose(file);
+        H5Fclose(dest);
+    }
+    H5E_END_TRY
+    free(value);
+    free(out);
+    return 1;
+}
+
+static int
+test_copy_groups(hid_t fapl)
+{
+    char name[1024];
+    hid_t file = H5I_INVALID_HID, group = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t cp = H5I_INVALID_HID;
+    H5O_info2_t first, second, source;
+    H5G_info_t gi;
+    int key = 3, value = 9, out = 0, cmp;
+
+    TESTING("H5Ocopy: group hierarchy, map hard-link aliases and shallow limits");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (group = H5Gcreate2(file, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
+        H5Gclose(group) < 0 ||
+        (group = H5Gcreate2(file, "g/deep", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
+        H5Gclose(group) < 0 ||
+        (map = H5Mcreate(file, "g/m", H5T_STD_I32BE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT)) < 0 ||
+        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT) < 0 ||
+        H5Mclose(map) < 0 || H5Lcreate_hard(file, "g/m", file, "g/alias", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        H5Lcreate_hard(file, "g/m", file, "g/deep/m", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        H5Ocopy(file, "g", file, "full", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        (cp = H5Pcreate(H5P_OBJECT_COPY)) < 0 || H5Pset_copy_object(cp, H5O_COPY_SHALLOW_HIERARCHY_FLAG) < 0 ||
+        H5Ocopy(file, "g", file, "shallow", cp, H5P_DEFAULT) < 0 || H5Pclose(cp) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    cp = map = group = file = H5I_INVALID_HID;
+    if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 ||
+        H5Oget_info_by_name3(file, "full/m", &first, H5O_INFO_BASIC, H5P_DEFAULT) < 0 ||
+        H5Oget_info_by_name3(file, "full/deep/m", &second, H5O_INFO_BASIC, H5P_DEFAULT) < 0 ||
+        H5Otoken_cmp(file, &first.token, &second.token, &cmp) < 0 || cmp != 0 ||
+        H5Oget_info_by_name3(file, "full/alias", &second, H5O_INFO_BASIC, H5P_DEFAULT) < 0 ||
+        H5Otoken_cmp(file, &first.token, &second.token, &cmp) < 0 || cmp != 0 || first.rc != 3 ||
+        H5Oget_info_by_name3(file, "g/m", &source, H5O_INFO_BASIC, H5P_DEFAULT) < 0 ||
+        H5Otoken_cmp(file, &first.token, &source.token, &cmp) < 0 || cmp == 0 ||
+        H5Gget_info_by_name(file, "shallow/deep", &gi, H5P_DEFAULT) < 0 || gi.nlinks != 0 ||
+        (map = H5Mopen(file, "shallow/m", H5P_DEFAULT)) < 0 ||
+        H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != value ||
+        H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(map);
+        H5Gclose(group);
+        H5Pclose(cp);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_copy_failure(hid_t fapl)
+{
+    char name[1024], dest_name[1024];
+    hid_t file = H5I_INVALID_HID, dest = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t restricted = H5I_INVALID_HID;
+    H5O_map_t *info = NULL;
+    H5O_loc_t *oloc = NULL;
+    H5CX_node_t ctx = {{0}, NULL};
+    bool pushed = false, extra = false;
+    hsize_t size;
+    hssize_t free_space, baseline = -1, used;
+    herr_t ret;
+    int key = 1, value = 2, out = 0;
+
+    TESTING("H5Ocopy: rollback after relocation and rejected destination modes");
+    if (H5CX_push(&ctx) < 0)
+        TEST_ERROR;
+    pushed = true;
+    h5_fixname(FILENAME[1], fapl, dest_name, sizeof(dest_name));
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT)) < 0 ||
+        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &value, H5P_DEFAULT) < 0 ||
+        NULL == (oloc = H5O_get_loc(map)) || H5AC_ignore_tags(oloc->file) < 0 ||
+        NULL == (info = H5O_msg_read(oloc, H5O_MAP_ID, NULL)))
+        TEST_ERROR;
+
+    for (unsigned phase = 0; phase < 2; phase++) {
+        /* A second, deliberately invalid message fails after the first message
+         * has copied its storage but before the destination header is allocated. */
+        if (phase == 1) {
+            info->index_addr = info->heap_addr; /* Invalid B-tree signature, not an undefined address. */
+            if (H5O_msg_create(oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, info) < 0)
+                TEST_ERROR;
+            extra = true;
+        }
+        baseline = -1;
+        for (unsigned attempt = 0; attempt < 4; attempt++) {
+            H5E_BEGIN_TRY
+            {
+                ret = H5Ocopy(file, "m", dest, phase ? "failed" : "missing/failed",
+                              H5P_DEFAULT, H5P_DEFAULT);
+            }
+            H5E_END_TRY
+            if (ret >= 0 || H5Lexists(dest, "failed", H5P_DEFAULT) != 0 ||
+                H5Lexists(dest, "missing", H5P_DEFAULT) != 0 ||
+                H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != value ||
+                H5Fflush(dest, H5F_SCOPE_LOCAL) < 0 || H5Fget_filesize(dest, &size) < 0 ||
+                (free_space = H5Fget_freespace(dest)) < 0)
+                TEST_ERROR;
+            used = (hssize_t)size - free_space;
+            if (attempt == 0)
+                baseline = used;
+            else if (used != baseline)
+                TEST_ERROR;
+        }
+        if (extra) {
+            if (H5O_msg_remove(oloc, H5O_MAP_ID, 1, false) < 0)
+                TEST_ERROR;
+            extra = false;
+        }
+    }
+    info = H5O_msg_free(H5O_MAP_ID, info);
+    if (H5Fclose(dest) < 0 || (dest = H5Fopen(dest_name, H5F_ACC_RDONLY, fapl)) < 0)
+        TEST_ERROR;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Ocopy(file, "m", dest, "readonly", H5P_DEFAULT, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0 || H5Lexists(dest, "readonly", H5P_DEFAULT) != 0 || H5Fclose(dest) < 0 ||
+        (restricted = H5Pcopy(fapl)) < 0 ||
+        H5Pset_libver_bounds(restricted, H5F_LIBVER_EARLIEST, H5F_LIBVER_V18) < 0 ||
+        (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, H5P_DEFAULT, restricted)) < 0)
+        TEST_ERROR;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Ocopy(file, "m", dest, "old", H5P_DEFAULT, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0 || H5Lexists(dest, "old", H5P_DEFAULT) != 0 || H5Fclose(dest) < 0 ||
+        H5Pset_libver_bounds(restricted, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) < 0 ||
+        H5Pset_fclose_degree(restricted, H5F_CLOSE_STRONG) < 0 ||
+        (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, H5P_DEFAULT, restricted)) < 0)
+        TEST_ERROR;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Ocopy(file, "m", dest, "strong", H5P_DEFAULT, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0 || H5Lexists(dest, "strong", H5P_DEFAULT) != 0 || H5Fclose(dest) < 0 ||
+        H5Pclose(restricted) < 0 || H5Mclose(map) < 0 || H5Fclose(file) < 0 || H5CX_pop(false) < 0)
+        TEST_ERROR;
+    pushed = false;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        if (extra)
+            H5O_msg_remove(oloc, H5O_MAP_ID, 1, false);
+        if (info)
+            H5O_msg_free(H5O_MAP_ID, info);
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Fclose(dest);
+        H5Pclose(restricted);
+        if (pushed)
+            H5CX_pop(false);
+    }
+    H5E_END_TRY
+    return 1;
+}
 
 int
 main(void)
@@ -1160,6 +1502,9 @@ main(void)
     nerrors += test_generic_register_failure(fapl);
     nerrors += test_link_failure(fapl);
     nerrors += test_bad_storage();
+    nerrors += test_copy_storage(fapl);
+    nerrors += test_copy_groups(fapl);
+    nerrors += test_copy_failure(fapl);
 
     h5_cleanup(FILENAME, fapl);
     if (nerrors) {

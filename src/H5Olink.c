@@ -701,11 +701,12 @@ H5O__link_pre_copy_file(H5F_t H5_ATTR_UNUSED *file_src, const void H5_ATTR_UNUSE
  *-------------------------------------------------------------------------
  */
 static void *
-H5O__link_copy_file(H5F_t H5_ATTR_UNUSED *file_src, void *native_src, H5F_t H5_ATTR_UNUSED *file_dst,
-                    bool H5_ATTR_UNUSED *recompute_size, unsigned H5_ATTR_UNUSED *mesg_flags,
-                    H5O_copy_t H5_ATTR_UNUSED *cpy_info, void H5_ATTR_UNUSED *udata)
+H5O__link_copy_file(H5F_t H5_ATTR_UNUSED *file_src, void *native_src, H5F_t *file_dst,
+                    bool *recompute_size, unsigned H5_ATTR_UNUSED *mesg_flags,
+                    H5O_copy_t *cpy_info, void H5_ATTR_UNUSED *udata)
 {
     H5O_link_t *link_src  = (H5O_link_t *)native_src;
+    H5O_link_t *link_dst;
     void       *ret_value = NULL; /* Return value */
 
     FUNC_ENTER_PACKAGE
@@ -719,10 +720,19 @@ H5O__link_copy_file(H5F_t H5_ATTR_UNUSED *file_src, void *native_src, H5F_t H5_A
     if (link_src->type > H5L_TYPE_SOFT && link_src->type < H5L_TYPE_UD_MIN)
         HGOTO_ERROR(H5E_SYM, H5E_BADVALUE, NULL, "unrecognized built-in link type");
 
-    /* Allocate "blank" link for destination */
-    /* (values will be filled in during 'post copy' operation) */
-    if (NULL == (ret_value = H5FL_CALLOC(H5O_link_t)))
+    /* Reserve enough space for either the original link or its expanded hard
+     * link. A short soft target (for example ".") can encode smaller than an
+     * address. The final target address is filled in during post copy. */
+    if (NULL == (link_dst = H5O__link_copy(link_src, NULL)))
         HGOTO_ERROR(H5E_RESOURCE, H5E_NOSPACE, NULL, "memory allocation failed");
+    if (link_src->type == H5L_TYPE_SOFT && cpy_info->expand_soft_link &&
+        H5F_SIZEOF_ADDR(file_dst) > 3 + strlen(link_src->u.soft.name)) {
+        link_dst->u.soft.name = H5MM_xfree(link_dst->u.soft.name);
+        link_dst->type        = H5L_TYPE_HARD;
+        link_dst->u.hard.addr = HADDR_UNDEF;
+    }
+    *recompute_size = true;
+    ret_value       = link_dst;
 
 done:
     FUNC_LEAVE_NOAPI(ret_value)
@@ -755,6 +765,10 @@ H5O__link_post_copy_file(const H5O_loc_t *src_oloc, const void *mesg_src, H5O_lo
     assert(link_dst);
     assert(cpy_info);
     assert(cpy_info->max_depth < 0 || cpy_info->curr_depth < cpy_info->max_depth);
+
+    /* Discard the sizing copy before constructing the final link. */
+    if (H5O__link_reset(link_dst) < 0)
+        HGOTO_ERROR(H5E_OHDR, H5E_CANTFREE, FAIL, "unable to reset copied link");
 
     /* Copy the link (and the object it points to) */
     if (H5L__link_copy_file(dst_oloc->file, link_src, src_oloc, link_dst, cpy_info) < 0)

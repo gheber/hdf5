@@ -26,8 +26,8 @@ stop/resume and callback errors, anonymous maps, hard links, live unlinks,
 all three heap storage classes, getters, an actual lookup3 collision, generic
 object open/close, link rename, weak file close, refresh refusal, unsupported
 file modes and types, identifier-registration failure cleanup through both H5M
-and generic object-open APIs, failed link insertion cleanup, object-copy
-refusal, and checksum-valid malformed storage.
+and generic object-open APIs, failed link insertion cleanup, object copying
+with independent storage, and checksum-valid malformed storage.
 
 Use `H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST)` for
 experiments. Creation and map access require a latest-format high bound.
@@ -191,12 +191,9 @@ have the same printed text when only their trailing bytes differ. Floating
 point text does not preserve NaN payloads.
 
 XML output and raw or binary map export are refused with a nonzero status.
-`h5copy`, `h5repack`, and `h5stat` refuse map operations instead
-of silently dropping, copying, or counting maps as ordinary links.
-Ordinary objects still use their existing tool paths. Copy checks resolve the
-selected source, expand nested soft or external links only when the corresponding
-copy flags request it, and respect shallow copy limits. A link to a map can be
-preserved when its target is not copied. Repack checks include targets merged
+`h5repack` and `h5stat` still refuse map operations instead of silently
+omitting maps or counting them as ordinary links. Ordinary objects still use
+their existing tool paths. Repack checks include targets merged
 through links and run before creating or truncating the destination. Regression
 tests compare destination digests to verify that refusal preserves existing files.
 Builds without the map API continue to reject the mandatory unknown map message.
@@ -247,6 +244,55 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
   -L map_comparison --output-on-failure
 ```
 
+## Map copying
+
+`H5Ocopy` copies native maps within one file or between files. It creates a
+new fractal heap and B-tree, reads each stored pair without datatype conversion,
+and inserts it with a new destination heap identifier. The stored key and value
+bytes, datatype definitions, and hash seed are preserved. The map message is
+encoded using the destination file's address width and datatype versions.
+This does not change the experimental format.
+
+Source storage headers and pair lengths are validated before copying their
+contents. Each record's hash must match its stored key. Copying keeps a single
+pair buffer, bounded by the existing one MiB pair limit, rather than collecting
+all entries. The destination index is rebuilt; physical layout is not preserved.
+
+Attributes and hard-link aliases use the normal object-copy machinery. The
+`H5O_COPY_WITHOUT_ATTR_FLAG` option omits attributes, not entries. Shallow group
+copy includes all entries of immediate maps but does not copy the contents of
+deeper groups. Nested soft and external links are preserved or expanded according
+to the ordinary copy flags. A selected source link is resolved as before.
+
+`h5copy` now uses this support directly. For example:
+
+```sh
+h5copy -i experiment.h5 -s /squares -o copied.h5 -d /squares
+h5diff experiment.h5 copied.h5 /squares /squares
+```
+
+The map API must be enabled. Both files must satisfy the prototype's serial,
+non-SWMR, non-strong-close and latest-format-high-bound restrictions. Copying
+to a file does not make its format bounds more permissive. Existing destinations
+are not replaced. The callback releases its partial storage on failure; later
+message failures and failed insertion of the copied map's final link also
+release that map's new storage. This is not a transaction or a guarantee of
+rollback for an entire copied group hierarchy.
+
+Library tests cover empty maps, tree growth, all three heap storage classes,
+compact and dense attributes, different address widths, source deletion,
+independent updates, collision keys, trailing string bytes, signed zero and NaN
+payloads. Repeated failure tests check that map storage does not accumulate.
+The copy tests also exercise a short soft-link cycle whose expanded hard link
+needs more message space than the original soft link.
+
+Run the command-line copy cases with:
+
+```sh
+ctest --test-dir build/hdf5/debug/default-map-inspection \
+  -L 'map_copy|map_inspection' --output-on-failure
+```
+
 ## Limits and non-goals
 
 - The backend is serial only. It rejects MPI file drivers and files opened in
@@ -258,7 +304,6 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
 - Connector capability flags and optional-operation queries do not yet
   advertise map support. This checkpoint tests direct `H5M` API calls.
 - Heap filters are not supported.
-- `H5Ocopy` of a map is refused rather than copying unrelocated addresses.
 - `H5Orefresh` is refused before closing the caller's map handle.
 - There is no crash recovery, journal, transaction guarantee or new durability
   promise. Flush remains subject to ordinary HDF5 and file-driver behavior.
