@@ -304,8 +304,8 @@ copy_objects(const char *fnamein, const char *fnameout, pack_opt_t *options)
             error_msg("map operation not supported: cannot repack <%s>\n", travt->objs[i].name);
             H5TOOLS_GOTO_ERROR((-1), "map repacking not supported");
         }
-        if (options->merge && (travt->objs[i].type == H5TRAV_TYPE_LINK ||
-                               travt->objs[i].type == H5TRAV_TYPE_UDLINK)) {
+        if (options->merge &&
+            (travt->objs[i].type == H5TRAV_TYPE_LINK || travt->objs[i].type == H5TRAV_TYPE_UDLINK)) {
             h5tool_link_info_t linkinfo = {0};
             int                li_ret;
             herr_t             status = SUCCEED;
@@ -315,8 +315,7 @@ copy_objects(const char *fnamein, const char *fnameout, pack_opt_t *options)
              */
             li_ret = H5tools_get_symlink_info(fidin, travt->objs[i].name, &linkinfo, 1);
             if (li_ret != 0)
-                status = h5trav_copy_check_maps(fidin, travt->objs[i].name,
-                                                H5O_COPY_EXPAND_EXT_LINK_FLAG);
+                status = h5trav_copy_check_maps(fidin, travt->objs[i].name, H5O_COPY_EXPAND_EXT_LINK_FLAG);
             free(linkinfo.trg_path);
             if (status < 0)
                 H5TOOLS_GOTO_ERROR((-1), "source inspection failed");

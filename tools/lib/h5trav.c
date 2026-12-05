@@ -209,7 +209,7 @@ trav_copy_check_link(hid_t loc_id, const char *name, const H5L_info2_t *linfo, v
         return SUCCEED;
 
     return trav_copy_check_object(loc_id, name, linfo->type != H5L_TYPE_HARD,
-                                   !(check->flags & H5O_COPY_SHALLOW_HIERARCHY_FLAG), check);
+                                  !(check->flags & H5O_COPY_SHALLOW_HIERARCHY_FLAG), check);
 }
 
 /*-------------------------------------------------------------------------

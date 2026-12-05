@@ -133,8 +133,8 @@ main(void)
     CHECK(H5Fclose(file));
 
     CHECK(file = H5Fcreate("links.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
-    CHECK(map = H5Mcreate(file, "target", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
-                          H5P_DEFAULT));
+    CHECK(map =
+              H5Mcreate(file, "target", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
     CHECK(H5Mclose(map));
     CHECK(group = H5Gcreate2(file, "soft_group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
     CHECK(H5Lcreate_soft("/target", group, "entry", H5P_DEFAULT, H5P_DEFAULT));
