@@ -514,9 +514,9 @@ typedef struct H5M_copy_ud_t {
 static herr_t
 H5M__copy_record(const void *record, void *op_data)
 {
-    const H5M_native_rec_t *rec = (const H5M_native_rec_t *)record;
-    H5M_copy_ud_t         *ud  = (H5M_copy_ud_t *)op_data;
-    herr_t                 ret_value = SUCCEED;
+    const H5M_native_rec_t *rec       = (const H5M_native_rec_t *)record;
+    H5M_copy_ud_t          *ud        = (H5M_copy_ud_t *)op_data;
+    herr_t                  ret_value = SUCCEED;
 
     FUNC_ENTER_PACKAGE
 
@@ -584,9 +584,8 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
     ud.dst.key_size  = key_size;
     ud.dst.pair_size = key_size + val_size;
     ud.seed          = info->seed;
-    if (H5B2_iterate(src_tree, H5M__copy_record, &ud) < 0 ||
-        H5B2_get_nrec(src_tree, &src_count) < 0 || H5B2_get_nrec(dst_tree, &dst_count) < 0 ||
-        src_count != dst_count)
+    if (H5B2_iterate(src_tree, H5M__copy_record, &ud) < 0 || H5B2_get_nrec(src_tree, &src_count) < 0 ||
+        H5B2_get_nrec(dst_tree, &dst_count) < 0 || src_count != dst_count)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy all map index records");
 
 done:

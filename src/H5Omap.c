@@ -34,32 +34,31 @@ static size_t H5O__map_size(const H5F_t *f, bool disable_shared, const void *_me
 static herr_t H5O__map_reset(void *_mesg);
 static herr_t H5O__map_free(void *_mesg);
 static herr_t H5O__map_delete(H5F_t *f, H5O_t *open_oh, void *_mesg);
-static void  *H5O__map_copy_file(H5F_t *file_src, void *native_src, H5F_t *file_dst,
-                                 bool *recompute_size, unsigned *mesg_flags, H5O_copy_t *cpy_info,
-                                 void *udata);
+static void  *H5O__map_copy_file(H5F_t *file_src, void *native_src, H5F_t *file_dst, bool *recompute_size,
+                                 unsigned *mesg_flags, H5O_copy_t *cpy_info, void *udata);
 static herr_t H5O__map_debug(H5F_t *f, const void *_mesg, FILE *stream, int indent, int fwidth);
 
 const H5O_msg_class_t H5O_MSG_MAP[1] = {{
-    H5O_MAP_ID,             /* message id number              */
-    "map",                  /* message name for debugging     */
-    sizeof(H5O_map_t),      /* native message size            */
-    0,                      /* messages are not shareable     */
-    H5O__map_decode,        /* decode message                 */
-    H5O__map_encode,        /* encode message                 */
-    H5O__map_copy,          /* copy the native value          */
-    H5O__map_size,          /* size of raw message            */
-    H5O__map_reset,         /* reset method                   */
-    H5O__map_free,          /* free method                    */
-    H5O__map_delete,        /* file delete method             */
-    NULL,                   /* link method                    */
-    NULL,                   /* set share method               */
-    NULL,                   /* can share method               */
-    NULL,                   /* pre copy native value to file  */
-    H5O__map_copy_file,     /* copy native value to file      */
-    NULL,                   /* post copy native value to file */
-    NULL,                   /* get creation index             */
-    NULL,                   /* set creation index             */
-    H5O__map_debug          /* debug the message              */
+    H5O_MAP_ID,         /* message id number              */
+    "map",              /* message name for debugging     */
+    sizeof(H5O_map_t),  /* native message size            */
+    0,                  /* messages are not shareable     */
+    H5O__map_decode,    /* decode message                 */
+    H5O__map_encode,    /* encode message                 */
+    H5O__map_copy,      /* copy the native value          */
+    H5O__map_size,      /* size of raw message            */
+    H5O__map_reset,     /* reset method                   */
+    H5O__map_free,      /* free method                    */
+    H5O__map_delete,    /* file delete method             */
+    NULL,               /* link method                    */
+    NULL,               /* set share method               */
+    NULL,               /* can share method               */
+    NULL,               /* pre copy native value to file  */
+    H5O__map_copy_file, /* copy native value to file      */
+    NULL,               /* post copy native value to file */
+    NULL,               /* get creation index             */
+    NULL,               /* set creation index             */
+    H5O__map_debug      /* debug the message              */
 }};
 
 H5FL_DEFINE_STATIC(H5O_map_t);
