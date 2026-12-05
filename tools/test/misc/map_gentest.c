@@ -213,13 +213,13 @@ main(void)
      * stat_tiny_1.h5 and stat_tiny_500.h5 hold one map whose pairs all fit in a heap
      * identifier, to show that tiny pairs add no heap space. */
     for (int variant = 0; variant < 2; variant++) {
-        hid_t   stext, ltext, ptype;
-        char   *managed, *huge;
+        hid_t stext, ltext, ptype;
+        char *managed, *huge;
 
-        CHECK(file = H5Fcreate(variant ? "stat_noalias.h5" : "stat_alias.h5", H5F_ACC_TRUNC, H5P_DEFAULT,
-                               fapl));
-        CHECK(dataset = H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT,
-                                   H5P_DEFAULT));
+        CHECK(file =
+                  H5Fcreate(variant ? "stat_noalias.h5" : "stat_alias.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+        CHECK(dataset =
+                  H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
         CHECK(H5Dclose(dataset));
         CHECK(ptype = H5Tcopy(H5T_STD_I32LE));
         CHECK(H5Tcommit2(file, "ctype", ptype, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
