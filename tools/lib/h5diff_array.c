@@ -708,8 +708,8 @@ diff_datum(void *_mem1, void *_mem2, hsize_t elemtno, diff_opt_t *opts, hid_t co
                 if (s != NULL) {
                     /* try fast compare first */
                     if ((memcmp(s, sx, size) == 0) && (size1 != size2)) {
-                        for (u = size; u < sizex &&
-                                       (!opts->count_bool || u - size < opts->count - nfound); u++)
+                        for (u = size; u < sizex && (!opts->count_bool || u - size < opts->count - nfound);
+                             u++)
                             character_compare(s + u, sx + u, elemtno, u, opts);
                     }
                     else
