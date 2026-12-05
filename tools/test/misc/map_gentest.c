@@ -170,11 +170,11 @@ main(void)
     /* A map whose attributes need the repack code: an object reference and a
      * committed datatype, next to a chunked dataset that global options may change. */
     {
-        hid_t       dcpl, vspace, ctype, rspace;
-        hsize_t     dims = 64, chunk = 8;
-        int         data[64];
-        hobj_ref_t  ref;
-        int         one = 1;
+        hid_t      dcpl, vspace, ctype, rspace;
+        hsize_t    dims = 64, chunk = 8;
+        int        data[64];
+        hobj_ref_t ref;
+        int        one = 1;
 
         for (int i = 0; i < 64; i++)
             data[i] = i;
@@ -189,8 +189,8 @@ main(void)
         CHECK(H5Pclose(dcpl));
         CHECK(ctype = H5Tcopy(H5T_STD_I32LE));
         CHECK(H5Tcommit2(file, "ctype", ctype, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-        CHECK(map = H5Mcreate(file, "m", H5T_STD_I32BE, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT,
-                              H5P_DEFAULT));
+        CHECK(map =
+                  H5Mcreate(file, "m", H5T_STD_I32BE, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
         for (int i = 0; i < 2; i++)
             CHECK(H5Mput(map, H5T_NATIVE_INT, &values[i], H5T_NATIVE_INT, &values[1 - i], H5P_DEFAULT));
         CHECK(H5Rcreate(&ref, file, "/chunked", H5R_OBJECT, H5I_INVALID_HID));
