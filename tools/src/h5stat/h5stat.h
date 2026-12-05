@@ -45,6 +45,9 @@
  *                           than 0. The default threshold is 10.
  * \li <strong>\--dsetmetadata</strong>  Print file space information for datasets' metadata
  * \li <strong>\--dtypemetadata</strong> Print datasets' datatype information
+ * \li <strong>\--map</strong>  Print map information (unique maps, empty maps, entries) and file space
+ *                           information for maps' metadata. Maps require the map API; the same
+ *                           statistics are included in the default report when the file has maps.
  * \li <strong>\--attribute</strong>  Print attribute information
  * \li <strong>\--numattrs=N</strong> Set the threshold for the number of attributes when printing
  *                           information for small number of attributes. N is an integer greater

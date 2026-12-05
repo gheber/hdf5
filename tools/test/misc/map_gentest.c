@@ -207,6 +207,89 @@ main(void)
         CHECK(H5Fclose(file));
     }
 
+    /* h5stat fixtures.  stat_alias.h5 holds four distinct maps (tiny, managed, huge and
+     * empty pairs) with hard-link aliases; stat_noalias.h5 holds the same maps without
+     * aliases, so equal map statistics show that aliases are not counted twice.
+     * stat_tiny_1.h5 and stat_tiny_500.h5 hold one map whose pairs all fit in a heap
+     * identifier, to show that tiny pairs add no heap space. */
+    for (int variant = 0; variant < 2; variant++) {
+        hid_t   stext, ltext, ptype;
+        char   *managed, *huge;
+
+        CHECK(file = H5Fcreate(variant ? "stat_noalias.h5" : "stat_alias.h5", H5F_ACC_TRUNC, H5P_DEFAULT,
+                               fapl));
+        CHECK(dataset = H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT,
+                                   H5P_DEFAULT));
+        CHECK(H5Dclose(dataset));
+        CHECK(ptype = H5Tcopy(H5T_STD_I32LE));
+        CHECK(H5Tcommit2(file, "ctype", ptype, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Tclose(ptype));
+        CHECK(group = H5Gcreate2(file, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Gclose(group));
+
+        /* Tiny: 8 bytes per pair, stored in the index record itself. */
+        CHECK(map = H5Mcreate(file, "tiny", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT));
+        for (int i = 0; i < 3; i++)
+            CHECK(H5Mput(map, H5T_NATIVE_INT, &i, H5T_NATIVE_INT, &i, H5P_DEFAULT));
+        CHECK(attr = H5Acreate2(map, "units", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Awrite(attr, H5T_NATIVE_INT, values));
+        CHECK(H5Aclose(attr));
+        CHECK(H5Mclose(map));
+
+        /* Managed: 260 bytes per pair, below the 4 KiB managed object limit. */
+        CHECK(stext = H5Tcopy(H5T_C_S1));
+        CHECK(H5Tset_size(stext, 256));
+        managed = (char *)calloc(256, 1);
+        if (!managed)
+            return EXIT_FAILURE;
+        CHECK(map = H5Mcreate(file, "managed", H5T_STD_I32LE, stext, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        for (int i = 0; i < 2; i++) {
+            memset(managed, 'a' + i, 255);
+            CHECK(H5Mput(map, H5T_NATIVE_INT, &i, stext, managed, H5P_DEFAULT));
+        }
+        CHECK(H5Mclose(map));
+        free(managed);
+        CHECK(H5Tclose(stext));
+
+        /* Huge: 8 KiB value, above the managed object limit. */
+        CHECK(ltext = H5Tcopy(H5T_C_S1));
+        CHECK(H5Tset_size(ltext, 8192));
+        huge = (char *)calloc(8192, 1);
+        if (!huge)
+            return EXIT_FAILURE;
+        memset(huge, 'h', 8191);
+        CHECK(map = H5Mcreate(file, "huge", H5T_STD_I32LE, ltext, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Mput(map, H5T_NATIVE_INT, values, ltext, huge, H5P_DEFAULT));
+        CHECK(H5Mclose(map));
+        free(huge);
+        CHECK(H5Tclose(ltext));
+
+        CHECK(map = H5Mcreate(file, "empty", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT));
+        CHECK(H5Mclose(map));
+
+        if (!variant) {
+            CHECK(H5Lcreate_hard(file, "tiny", file, "tiny_alias", H5P_DEFAULT, H5P_DEFAULT));
+            CHECK(H5Lcreate_hard(file, "managed", file, "g/managed_alias", H5P_DEFAULT, H5P_DEFAULT));
+            CHECK(H5Lcreate_hard(file, "huge", file, "huge_alias", H5P_DEFAULT, H5P_DEFAULT));
+            CHECK(H5Lcreate_soft("/tiny", file, "tiny_soft", H5P_DEFAULT, H5P_DEFAULT));
+        }
+        CHECK(H5Fclose(file));
+    }
+    for (int variant = 0; variant < 2; variant++) {
+        int entries = variant ? 500 : 1;
+
+        CHECK(file = H5Fcreate(variant ? "stat_tiny_500.h5" : "stat_tiny_1.h5", H5F_ACC_TRUNC, H5P_DEFAULT,
+                               fapl));
+        CHECK(map = H5Mcreate(file, "tiny", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT));
+        for (int i = 0; i < entries; i++)
+            CHECK(H5Mput(map, H5T_NATIVE_INT, &i, H5T_NATIVE_INT, &i, H5P_DEFAULT));
+        CHECK(H5Mclose(map));
+        CHECK(H5Fclose(file));
+    }
+
     CHECK(H5Sclose(space));
     CHECK(H5Pclose(fapl));
     CHECK(H5close());

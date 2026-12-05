@@ -191,10 +191,78 @@ have the same printed text when only their trailing bytes differ. Floating
 point text does not preserve NaN payloads.
 
 XML output and raw or binary map export are refused with a nonzero status.
-`h5stat` still refuses map operations instead of silently counting maps as
-ordinary links. `h5repack` is described in the next section. Ordinary objects
-still use their existing tool paths.
+`h5stat` reports maps as their own object class; it is described in the next
+section. `h5repack` is described in a later section. Ordinary objects still use
+their existing tool paths.
 Builds without the map API continue to reject the mandatory unknown map message.
+
+## Map statistics
+
+`h5stat` counts maps as a separate object class. Maps are no longer refused,
+and they are not counted as groups, datasets, or "other" objects. With the map
+API disabled, `h5stat` still refuses a file that contains a map, because the
+library cannot open the map message.
+
+```sh
+h5stat experiment.h5        # whole report; map sections appear if there are maps
+h5stat -M experiment.h5     # map counts and map metadata only
+```
+
+The logical statistics are:
+
+- `# of unique maps`: a map reached by several hard links is counted once. The
+  traversal identifies objects by token, so it needs no special case here. Soft
+  and external links are counted as links, as before.
+- `# of empty maps`, `Total # of map entries` and `Max. # of entries in a map`.
+  Entry counts come from `H5Mget_count`, which reads the B-tree's stored record
+  count. `h5stat` never iterates entries.
+
+The storage accounting uses the native object information that already exists
+for groups and datasets, so no new public function is needed. A private
+object-class callback sums these parts for each unique map:
+
+- object header size and unused header space, shown as `Maps` beside the other
+  object header lines and in the map metadata section;
+- the map's version 2 B-tree, as `B-tree`;
+- the fractal heap, as `Heap`. This is the library's own heap size, which
+  includes the heap header, direct blocks, indirect blocks, huge object
+  storage and the huge object index, and the heap's free space manager.
+
+Map attributes are included in the existing attribute statistics. Their B-tree
+and heap are counted once per unique map, with the attributes of other objects.
+Map storage is added to the "File metadata" total of the `-S` summary.
+
+Key and value pairs are stored in the heap, or, for pairs small enough for the
+heap identifier, inside the B-tree records. The heap size therefore already
+includes the pair data, and the tiny case adds nothing there. A map whose pairs
+are all tiny grows only the B-tree. `h5stat` does not report a separate "raw
+data" figure for maps and does not count pair bytes again.
+
+Limitations:
+
+- The heap figure is not split into tiny, managed and huge storage, because the
+  existing internal size function returns one total. Free space inside the map's
+  own heap blocks is not reported separately.
+- The report does not include a histogram of entries per map, key or value
+  datatype statistics, or entry-size statistics.
+- Like the existing group and dataset figures, these are file space totals. They
+  do not predict the size of a repacked file. `h5repack` rebuilds each index
+  and heap, so counts are preserved while the byte figures can change.
+- Files without maps print exactly the report they printed before. `-M` on such
+  a file prints zero counts.
+
+Run the generated-fixture tests with:
+
+```sh
+ctest --test-dir build/hdf5/debug/default-map-inspection \
+  -R 'H5TOOLS-map-stat' --output-on-failure
+```
+
+The cases cover a mixed file, empty maps, hard-link aliases against an
+alias-free copy of the same maps, tiny, managed and huge storage, the default
+report, the storage summary, `h5repack` round trips, and files without maps.
+They compare numbers with each other rather than with fixed byte sizes, so
+they do not depend on the heap and header layout.
 
 ## Map comparison
 
@@ -342,9 +410,10 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
 - `H5Orefresh` is refused before closing the caller's map handle.
 - There is no crash recovery, journal, transaction guarantee or new durability
   promise. Flush remains subject to ordinary HDF5 and file-driver behavior.
-- There is no complete command-line tool integration, compact map storage,
-  insertion-order index, dedicated inline record class, bulk API or parallel
-  metadata protocol.
+- Command-line tool integration covers `h5dump`, `h5ls`, `h5diff`, `h5copy`,
+  `h5repack` and `h5stat`; other tools have not been checked. There is no
+  compact map storage, insertion-order index, dedicated inline record class,
+  bulk API or parallel metadata protocol.
 - The hash is not a security boundary. No collision-resistance or performance
   superiority over GDBM has been established by this prototype.
 

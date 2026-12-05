@@ -61,6 +61,7 @@ typedef struct iter_t {
     unsigned long uniq_groups; /* Number of unique groups */
     unsigned long uniq_dsets;  /* Number of unique datasets */
     unsigned long uniq_dtypes; /* Number of unique named datatypes */
+    unsigned long uniq_maps;   /* Number of unique maps (hard-link aliases counted once) */
     unsigned long uniq_links;  /* Number of unique links */
     unsigned long uniq_others; /* Number of other unique objects */
 
@@ -90,6 +91,12 @@ typedef struct iter_t {
     hsize_t        dset_storage_size;               /* Size of raw data for datasets */
     hsize_t        dset_external_storage_size;      /* Size of raw data for datasets with external storage */
     ohdr_info_t    dtype_ohdr_info;                 /* Object header information for datatypes */
+    unsigned long  empty_maps;                      /* Number of unique maps without entries */
+    hsize_t        map_entries;                     /* Total number of entries in unique maps */
+    hsize_t        max_map_entries;                 /* Largest number of entries in one map */
+    ohdr_info_t    map_ohdr_info;                   /* Object header information for maps */
+    hsize_t        maps_btree_storage_size;         /* btree size for maps */
+    hsize_t        maps_heap_storage_size;          /* fractal heap size for maps (includes pair data) */
     hsize_t        groups_btree_storage_size;       /* btree size for group */
     hsize_t        groups_heap_storage_size;        /* heap size for group */
     hsize_t        attrs_btree_storage_size;        /* btree size for attributes (1.8) */
@@ -138,6 +145,7 @@ static int display_group           = false; /* display groups information */
 static int display_dset            = false; /* display datasets information */
 static int display_dset_dtype_meta = false; /* display datasets' datatype information */
 static int display_attr            = false; /* display attributes information */
+static int display_map             = false; /* display maps information */
 static int display_free_sections   = false; /* display free space information */
 static int display_summary         = false; /* display summary of file space information */
 
@@ -158,12 +166,13 @@ struct handler_t {
     char **obj;
 };
 
-static const char *s_opts = "a:dfghl:m:sw:ADE*FGH:K:O:STV";
+static const char *s_opts = "a:dfghl:m:sw:ADE*FGH:K:MO:STV";
 /* e.g. "filemetadata" has to precede "file"; "groupmetadata" has to precede "group" etc. */
 static struct h5_long_options l_opts[] = {{"help", no_arg, 'h'},
                                           {"filemetadata", no_arg, 'F'},
                                           {"groupmetadata", no_arg, 'G'},
                                           {"links", require_arg, 'l'},
+                                          {"map", no_arg, 'M'},
                                           {"dsetmetadata", no_arg, 'D'},
                                           {"dims", require_arg, 'm'},
                                           {"dtypemetadata", no_arg, 'T'},
@@ -297,6 +306,9 @@ usage(const char *prog)
     PRINTVALSTREAM(rawoutstream,
                    "     -D, --dsetmetadata    Print file space information for datasets' metadata\n");
     PRINTVALSTREAM(rawoutstream, "     -T, --dtypemetadata   Print datasets' datatype information\n");
+    PRINTVALSTREAM(rawoutstream,
+                   "     -M, --map             Print map information and file space information for maps'\n");
+    PRINTVALSTREAM(rawoutstream, "                           metadata\n");
     PRINTVALSTREAM(rawoutstream, "     -A, --attribute       Print attribute information\n");
     PRINTVALSTREAM(rawoutstream,
                    "     -a N, --numattrs=N    Set the threshold for the # of attributes when printing\n");
@@ -663,6 +675,62 @@ done:
 } /* end datatype_stats() */
 
 /*-------------------------------------------------------------------------
+ * Function: map_stats
+ *
+ * Purpose: Gather statistics about the map.  Object header, B-tree and
+ *          fractal heap sizes come from the native object info.  The heap
+ *          size includes the key/value pairs stored in it, and pairs small
+ *          enough for the heap identifier live in the B-tree records, so the
+ *          pair data is never counted separately.
+ *
+ * Return:  Success: 0
+ *          Failure: -1
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifdef H5_HAVE_MAP_API
+static herr_t
+map_stats(iter_t *iter, const char *name, const H5O_info2_t *oi, const H5O_native_info_t *native_oi)
+{
+    hid_t   mid       = H5I_INVALID_HID; /* Map ID */
+    hsize_t count     = 0;               /* Number of entries */
+    herr_t  ret_value = SUCCEED;
+
+    if ((mid = H5Mopen(iter->fid, name, H5P_DEFAULT)) < 0)
+        H5TOOLS_GOTO_ERROR(FAIL, "H5Mopen() failed");
+    if (H5Mget_count(mid, &count, H5P_DEFAULT) < 0)
+        H5TOOLS_GOTO_ERROR(FAIL, "H5Mget_count() failed");
+
+    /* Gather statistics about this type of object */
+    iter->uniq_maps++;
+    if (count == 0)
+        iter->empty_maps++;
+    iter->map_entries += count;
+    if (count > iter->max_map_entries)
+        iter->max_map_entries = count;
+
+    /* Get object header information */
+    iter->map_ohdr_info.total_size += native_oi->hdr.space.total;
+    iter->map_ohdr_info.free_size += native_oi->hdr.space.free;
+
+    /* Update map metadata info */
+    iter->maps_btree_storage_size += native_oi->meta_size.obj.index_size;
+    iter->maps_heap_storage_size += native_oi->meta_size.obj.heap_size;
+
+    /* Update attribute metadata info */
+    if ((ret_value = attribute_stats(iter, oi, native_oi)) < 0)
+        H5TOOLS_GOTO_ERROR(FAIL, "attribute_stats() failed");
+
+done:
+    if (mid >= 0 && H5Mclose(mid) < 0) {
+        ret_value = FAIL;
+        H5TOOLS_ERROR(FAIL, "H5Mclose() failed");
+    }
+    return ret_value;
+} /* end map_stats() */
+#endif /* H5_HAVE_MAP_API */
+
+/*-------------------------------------------------------------------------
  * Function: obj_stats
  *
  * Purpose: Gather statistics about an object
@@ -707,8 +775,14 @@ obj_stats(const char *path, const H5O_info2_t *oi, bool already_visited,
                 break;
 
             case H5O_TYPE_MAP:
+#ifdef H5_HAVE_MAP_API
+                if (map_stats(iter, path, oi, &native_info) < 0)
+                    H5TOOLS_GOTO_ERROR(FAIL, "map_stats failed");
+                break;
+#else
                 error_msg("map operation not supported: statistics for <%s>\n", path);
                 H5TOOLS_GOTO_ERROR(FAIL, "map statistics not supported");
+#endif
 
             case H5O_TYPE_UNKNOWN:
             case H5O_TYPE_NTYPES:
@@ -950,6 +1024,11 @@ parse_command_line(int argc, const char *const *argv, struct handler_t **hand_re
             case 'A':
                 display_all  = false;
                 display_attr = true;
+                break;
+
+            case 'M':
+                display_all = false;
+                display_map = true;
                 break;
 
             case 'a':
@@ -1198,6 +1277,9 @@ print_file_info(const iter_t *iter)
     fprintf(rawoutstream, "\t# of unique groups: %lu\n", iter->uniq_groups);
     fprintf(rawoutstream, "\t# of unique datasets: %lu\n", iter->uniq_dsets);
     fprintf(rawoutstream, "\t# of unique named datatypes: %lu\n", iter->uniq_dtypes);
+    /* Printed only when present so that output for files without maps is unchanged */
+    if (iter->uniq_maps > 0)
+        fprintf(rawoutstream, "\t# of unique maps: %lu\n", iter->uniq_maps);
     fprintf(rawoutstream, "\t# of unique links: %lu\n", iter->uniq_links);
     fprintf(rawoutstream, "\t# of unique other: %lu\n", iter->uniq_others);
     fprintf(rawoutstream, "\tMax. # of links to object: %lu\n", iter->max_links);
@@ -1232,6 +1314,9 @@ print_file_metadata(const iter_t *iter)
             iter->dset_ohdr_info.total_size, iter->dset_ohdr_info.free_size);
     fprintf(rawoutstream, "\t\tDatatypes: %" PRIuHSIZE "/%" PRIuHSIZE "\n", iter->dtype_ohdr_info.total_size,
             iter->dtype_ohdr_info.free_size);
+    if (iter->uniq_maps > 0)
+        fprintf(rawoutstream, "\t\tMaps: %" PRIuHSIZE "/%" PRIuHSIZE "\n", iter->map_ohdr_info.total_size,
+                iter->map_ohdr_info.free_size);
 
     fprintf(rawoutstream, "\tGroups:\n");
     fprintf(rawoutstream, "\t\tB-tree/List: %" PRIuHSIZE "\n", iter->groups_btree_storage_size);
@@ -1246,6 +1331,12 @@ print_file_metadata(const iter_t *iter)
 
     fprintf(rawoutstream, "\tDatasets:\n");
     fprintf(rawoutstream, "\t\tHeap: %" PRIuHSIZE "\n", iter->datasets_heap_storage_size);
+
+    if (iter->uniq_maps > 0) {
+        fprintf(rawoutstream, "\tMaps:\n");
+        fprintf(rawoutstream, "\t\tB-tree: %" PRIuHSIZE "\n", iter->maps_btree_storage_size);
+        fprintf(rawoutstream, "\t\tHeap: %" PRIuHSIZE "\n", iter->maps_heap_storage_size);
+    }
 
     fprintf(rawoutstream, "\tShared Messages:\n");
     fprintf(rawoutstream, "\t\tHeader: %" PRIuHSIZE "\n", iter->SM_hdr_storage_size);
@@ -1330,6 +1421,55 @@ print_group_metadata(const iter_t *iter)
 
     return 0;
 } /* print_group_metadata() */
+
+/*-------------------------------------------------------------------------
+ * Function: print_map_info
+ *
+ * Purpose: Prints information about maps in the file
+ *
+ * Return: Success: 0
+ *
+ * Failure: Never fails
+ *
+ *-------------------------------------------------------------------------
+ */
+static herr_t
+print_map_info(const iter_t *iter)
+{
+    fprintf(rawoutstream, "Map information:\n");
+    fprintf(rawoutstream, "\t# of unique maps: %lu\n", iter->uniq_maps);
+    fprintf(rawoutstream, "\t# of empty maps: %lu\n", iter->empty_maps);
+    fprintf(rawoutstream, "\tTotal # of map entries: %" PRIuHSIZE "\n", iter->map_entries);
+    fprintf(rawoutstream, "\tMax. # of entries in a map: %" PRIuHSIZE "\n", iter->max_map_entries);
+
+    return 0;
+} /* print_map_info() */
+
+/*-------------------------------------------------------------------------
+ * Function: print_map_metadata
+ *
+ * Purpose: Prints file space information for maps' metadata
+ *
+ * Return: Success: 0
+ *
+ * Failure: Never fails
+ *
+ *-------------------------------------------------------------------------
+ */
+static herr_t
+print_map_metadata(const iter_t *iter)
+{
+    fprintf(rawoutstream, "File space information for maps' metadata (in bytes):\n");
+
+    fprintf(rawoutstream, "\tObject headers (total/unused): %" PRIuHSIZE "/%" PRIuHSIZE "\n",
+            iter->map_ohdr_info.total_size, iter->map_ohdr_info.free_size);
+
+    fprintf(rawoutstream, "\tB-tree: %" PRIuHSIZE "\n", iter->maps_btree_storage_size);
+    fprintf(rawoutstream, "\tHeap (includes key/value pairs): %" PRIuHSIZE "\n",
+            iter->maps_heap_storage_size);
+
+    return 0;
+} /* print_map_metadata() */
 
 /*-------------------------------------------------------------------------
  * Function: print_dataset_info
@@ -1598,8 +1738,9 @@ print_storage_summary(const iter_t *iter)
     fprintf(rawoutstream, "Summary of file space information:\n");
     total_meta =
         iter->super_size + iter->super_ext_size + iter->ublk_size + iter->group_ohdr_info.total_size +
-        iter->dset_ohdr_info.total_size + iter->dtype_ohdr_info.total_size + iter->groups_btree_storage_size +
-        iter->groups_heap_storage_size + iter->attrs_btree_storage_size + iter->attrs_heap_storage_size +
+        iter->dset_ohdr_info.total_size + iter->dtype_ohdr_info.total_size + iter->map_ohdr_info.total_size +
+        iter->groups_btree_storage_size + iter->groups_heap_storage_size + iter->maps_btree_storage_size +
+        iter->maps_heap_storage_size + iter->attrs_btree_storage_size + iter->attrs_heap_storage_size +
         iter->datasets_index_storage_size + iter->datasets_heap_storage_size + iter->SM_hdr_storage_size +
         iter->SM_index_storage_size + iter->SM_heap_storage_size + iter->free_hdr;
 
@@ -1649,6 +1790,7 @@ print_file_statistics(const iter_t *iter)
         display_dset            = true;
         display_dset_dtype_meta = true;
         display_attr            = true;
+        display_map             = (iter->uniq_maps > 0);
         display_free_sections   = true;
         display_summary         = true;
 
@@ -1674,6 +1816,10 @@ print_file_statistics(const iter_t *iter)
     if (!display_all && display_dset_metadata)
         print_dset_metadata(iter);
 
+    if (display_map) {
+        print_map_info(iter);
+        print_map_metadata(iter);
+    }
     if (display_attr)
         print_attr_info(iter);
     if (display_free_sections)

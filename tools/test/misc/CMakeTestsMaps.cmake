@@ -55,7 +55,7 @@ if (HDF5_ENABLE_MAP_API)
                   repack_preserve repack_latest repack_attrs repack_global repack_target_filter
                   repack_target_layout repack_old_format repack_merge_old_format copy copy_soft copy_ext copy_group copy_expand_soft copy_expand_ext
                   copy_shallow copy_shallow_map copy_preserve_soft copy_preserve_ext copy_soft_cycle
-                  copy_ext_cycle copy_dangling stat plain_dump plain_diff plain_repack plain_copy plain_stat)
+                  copy_ext_cycle copy_dangling plain_dump plain_diff plain_repack plain_copy plain_stat)
       add_test (NAME H5TOOLS-map-${case}
           COMMAND ${CMAKE_COMMAND}
               -DCASE=${case}
@@ -65,6 +65,14 @@ if (HDF5_ENABLE_MAP_API)
               -P ${HDF5_TOOLS_TEST_MISC_SOURCE_DIR}/map_inspection.cmake)
       set_tests_properties (H5TOOLS-map-${case} PROPERTIES WORKING_DIRECTORY "${map_test_dir}"
           FIXTURES_REQUIRED map_inspection LABELS "map_inspection")
+    endforeach ()
+    foreach (case mixed alias storage tiny default summary repack plain)
+      add_test (NAME H5TOOLS-map-stat-${case}
+          COMMAND ${CMAKE_COMMAND} -DCASE=${case}
+              -DH5STAT=$<TARGET_FILE:h5stat> -DH5REPACK=$<TARGET_FILE:h5repack>
+              -P ${HDF5_TOOLS_TEST_MISC_SOURCE_DIR}/map_stat.cmake)
+      set_tests_properties (H5TOOLS-map-stat-${case} PROPERTIES WORKING_DIRECTORY "${map_test_dir}"
+          FIXTURES_REQUIRED map_inspection LABELS "map_inspection;map_stat")
     endforeach ()
   endif ()
 endif ()

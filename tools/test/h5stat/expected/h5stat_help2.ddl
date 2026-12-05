@@ -53,6 +53,8 @@ usage: h5stat [OPTIONS] file
                            than 0.  The default threshold is 10.
      -D, --dsetmetadata    Print file space information for datasets' metadata
      -T, --dtypemetadata   Print datasets' datatype information
+     -M, --map             Print map information and file space information for maps'
+                           metadata
      -A, --attribute       Print attribute information
      -a N, --numattrs=N    Set the threshold for the # of attributes when printing
                            information for small # of attributes.  N is an integer greater
