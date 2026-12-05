@@ -13,6 +13,7 @@
 #include "H5private.h"
 #include "h5tools.h"
 #include "h5tools_utils.h"
+#include "h5trav.h"
 
 /* Name of tool */
 #define PROGRAMNAME "h5copy"
@@ -437,6 +438,10 @@ main(int argc, char *argv[])
             H5TOOLS_GOTO_ERROR(EXIT_FAILURE, "H5Lcopy failed");
     }
     else {
+        /* H5Ocopy resolves the selected source even without link expansion flags. */
+        if (h5trav_copy_check_maps(fid_src, oname_src, flag) < 0)
+            H5TOOLS_GOTO_ERROR(EXIT_FAILURE, "source inspection failed");
+
         /* valid link */
         if (H5Ocopy(fid_src,      /* Source file or group identifier */
                     oname_src,    /* Name of the source object to be copied */

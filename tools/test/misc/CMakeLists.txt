@@ -28,6 +28,8 @@ if (HDF5_ENABLE_FORMATTERS)
   clang_format (HDF5_TOOLS_TEST_MISC_h5clear_gentest_FORMAT h5clear_gentest)
 endif ()
 
+include (CMakeTestsMaps.cmake)
+
 add_subdirectory (vds)
 
 

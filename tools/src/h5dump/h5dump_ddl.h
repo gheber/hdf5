@@ -19,6 +19,8 @@ extern "C" {
 
 /* The dump functions of the dump_function_table */
 /* standard format:  no change */
+void dump_map(hid_t, const char *);
+void handle_maps(hid_t, const char *, void *, int, const char *);
 void dump_group(hid_t, const char *);
 void dump_named_datatype(hid_t, const char *);
 void dump_dataset(hid_t, const char *, struct subset_t *);

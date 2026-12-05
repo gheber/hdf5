@@ -389,6 +389,9 @@ dump_all_cb(hid_t group, const char *name, const H5L_info2_t *linfo, void H5_ATT
                 break;
 
             case H5O_TYPE_MAP:
+                handle_maps(group, name, NULL, 0, NULL);
+                break;
+
             case H5O_TYPE_UNKNOWN:
             case H5O_TYPE_NTYPES:
             default:
@@ -1429,7 +1432,8 @@ obj_search(const char *path, const H5O_info2_t *oi, bool H5_ATTR_UNUSED already_
     H5Aiterate_by_name(handle_data->fid, path, H5_INDEX_NAME, H5_ITER_INC, NULL, attr_search,
                        (void *)&attr_data, H5P_DEFAULT);
 
-    if (strcmp(path, op_name) == 0) {
+    if (strcmp(path, op_name) == 0 ||
+        (op_name[0] != '/' && path[0] == '/' && strcmp(path + 1, op_name) == 0)) {
         switch (oi->type) {
             case H5O_TYPE_GROUP:
                 handle_groups(handle_data->fid, path, NULL, 0, NULL);
@@ -1444,6 +1448,11 @@ obj_search(const char *path, const H5O_info2_t *oi, bool H5_ATTR_UNUSED already_
                 break;
 
             case H5O_TYPE_MAP:
+                dump_indent += COL;
+                handle_maps(handle_data->fid, path, NULL, 0, NULL);
+                dump_indent -= COL;
+                break;
+
             case H5O_TYPE_UNKNOWN:
             case H5O_TYPE_NTYPES:
             default:
@@ -2101,6 +2110,7 @@ dump_extlink(hid_t group, const char *linkname, const char *objname)
     table_t    *old_group_table = group_table;
     table_t    *old_dset_table  = dset_table;
     table_t    *old_type_table  = type_table;
+    table_t    *old_map_table   = map_table;
     bool        old_hit_elink;
     ssize_t     idx;
 
@@ -2129,6 +2139,7 @@ dump_extlink(hid_t group, const char *linkname, const char *objname)
         group_table = table_list.tables[idx].group_table;
         dset_table  = table_list.tables[idx].dset_table;
         type_table  = table_list.tables[idx].type_table;
+        map_table   = table_list.tables[idx].map_table;
 
         /* We will now traverse the external link, set this global to indicate this */
         old_hit_elink = hit_elink;
@@ -2152,6 +2163,9 @@ dump_extlink(hid_t group, const char *linkname, const char *objname)
                 break;
 
             case H5O_TYPE_MAP:
+                handle_maps(group, linkname, NULL, 0, objname);
+                break;
+
             case H5O_TYPE_UNKNOWN:
             case H5O_TYPE_NTYPES:
             default:
@@ -2164,6 +2178,7 @@ dump_extlink(hid_t group, const char *linkname, const char *objname)
         group_table = old_group_table;
         dset_table  = old_dset_table;
         type_table  = old_type_table;
+        map_table   = old_map_table;
 
         /* Reset hit_elink */
         hit_elink = old_hit_elink;

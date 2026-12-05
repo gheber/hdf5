@@ -25,6 +25,7 @@
  **/
 /* the table of dump functions */
 typedef struct dump_functions_t {
+    void (*dump_map_function)(hid_t, const char *);
     void (*dump_group_function)(hid_t, const char *);
     void (*dump_named_datatype_function)(hid_t, const char *);
     void (*dump_dataset_function)(hid_t, const char *, struct subset_t *);
@@ -44,11 +45,12 @@ typedef struct h5dump_table_list_t {
         table_t      *group_table; /* Table of groups */
         table_t      *dset_table;  /* Table of datasets */
         table_t      *type_table;  /* Table of datatypes */
+        table_t      *map_table;   /* Table of maps */
     } *tables;
 } h5dump_table_list_t;
 
 extern h5dump_table_list_t table_list;
-extern table_t            *group_table, *dset_table, *type_table;
+extern table_t            *group_table, *dset_table, *type_table, *map_table;
 
 extern unsigned    dump_indent; /* how far in to indent the line */
 extern int         unamedtype;  /* shared datatype with no name */

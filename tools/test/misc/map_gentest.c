@@ -1,0 +1,173 @@
+/*
+ * Copyright by The HDF Group.
+ * All rights reserved.
+ * See LICENSE in the source root for licensing information.
+ */
+
+#include "hdf5.h"
+#include "h5tools.h"
+#include "h5trav.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(call)                                                                                          \
+    do {                                                                                                     \
+        if ((call) < 0) {                                                                                    \
+            fprintf(stderr, "map fixture: %s failed at line %d\n", #call, __LINE__);                         \
+            return EXIT_FAILURE;                                                                             \
+        }                                                                                                    \
+    } while (0)
+
+int
+main(void)
+{
+    const unsigned char collision_keys[2][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0},
+                                                {0xc7, 0xcf, 1, 0, 0, 0, 0, 0}};
+    const char          tail_keys[2][8]      = {{'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
+    const char          escaped[8]           = "a\"b\\\n";
+    hid_t               fapl, file, map, space, dataset, attr, text, big_text, group;
+    int                 values[2] = {42, 99};
+    long long           key = 7, value = 49;
+    char               *large;
+    trav_info_t        *info  = NULL;
+    trav_table_t       *table = NULL;
+    ssize_t             index;
+    int                 table_index;
+
+    if (h5trav_type_from_h5o(H5O_TYPE_MAP) != H5TRAV_TYPE_MAP ||
+        h5trav_type_from_h5o(H5O_TYPE_UNKNOWN) != H5TRAV_TYPE_UNKNOWN ||
+        h5trav_type_from_h5o(H5O_TYPE_NTYPES) != H5TRAV_TYPE_UNKNOWN ||
+        h5trav_type_from_h5o(H5O_TYPE_GROUP) != H5TRAV_TYPE_GROUP ||
+        h5trav_type_from_h5o(H5O_TYPE_DATASET) != H5TRAV_TYPE_DATASET ||
+        h5trav_type_from_h5o(H5O_TYPE_NAMED_DATATYPE) != H5TRAV_TYPE_NAMED_DATATYPE)
+        return EXIT_FAILURE;
+
+    CHECK(fapl = H5Pcreate(H5P_FILE_ACCESS));
+    CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST));
+    CHECK(space = H5Screate(H5S_SCALAR));
+    CHECK(file = H5Fcreate("plain.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(dataset =
+              H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Dwrite(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values));
+    CHECK(H5Dclose(dataset));
+    CHECK(H5Fclose(file));
+
+    CHECK(file = H5Fcreate("maps.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(dataset =
+              H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Dwrite(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values));
+    CHECK(H5Dclose(dataset));
+    CHECK(group = H5Gcreate2(file, "nested", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(map =
+              H5Mcreate(file, "empty", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    CHECK(map = H5Mcreate(file, "squares", H5T_STD_I32BE, H5T_STD_I64BE, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT));
+    CHECK(H5Mput(map, H5T_NATIVE_LLONG, &key, H5T_NATIVE_LLONG, &value, H5P_DEFAULT));
+    key   = 3;
+    value = 9;
+    CHECK(H5Mput(map, H5T_NATIVE_LLONG, &key, H5T_NATIVE_LLONG, &value, H5P_DEFAULT));
+    CHECK(attr = H5Acreate2(map, "units", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Awrite(attr, H5T_NATIVE_INT, values));
+    CHECK(H5Aclose(attr));
+    CHECK(H5Mclose(map));
+    CHECK(H5Lcreate_hard(file, "squares", file, "squares_alias", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_hard(file, "squares", file, "nested/squares", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_soft("/squares", file, "soft", H5P_DEFAULT, H5P_DEFAULT));
+
+    CHECK(text = H5Tcopy(H5T_C_S1));
+    CHECK(H5Tset_size(text, 8));
+    CHECK(map = H5Mcreate(file, "collision", text, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    for (int i = 0; i < 2; i++)
+        CHECK(H5Mput(map, text, collision_keys[i], H5T_NATIVE_INT, &values[i], H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    CHECK(map = H5Mcreate(file, "tails", text, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    for (int i = 0; i < 2; i++)
+        CHECK(H5Mput(map, text, tail_keys[i], H5T_NATIVE_INT, &values[i], H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    CHECK(map = H5Mcreate(file, "escaped", text, text, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Mput(map, text, escaped, text, escaped, H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    CHECK(H5Tclose(text));
+
+    CHECK(map = H5Mcreate(file, "signed_zero", H5T_IEEE_F64BE, H5T_IEEE_F64BE, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT));
+    for (int i = 0; i < 2; i++) {
+        double zero = i ? -0.0 : 0.0, number = i ? 2.5 : 1.25;
+        CHECK(H5Mput(map, H5T_NATIVE_DOUBLE, &zero, H5T_NATIVE_DOUBLE, &number, H5P_DEFAULT));
+    }
+    CHECK(H5Mclose(map));
+
+    CHECK(big_text = H5Tcopy(H5T_C_S1));
+    CHECK(H5Tset_size(big_text, 65536));
+    large = (char *)calloc(65536, 1);
+    if (!large)
+        return EXIT_FAILURE;
+    memset(large, 'q', 65530);
+    memcpy(large + 65530, "tail", 4);
+    CHECK(map = H5Mcreate(file, "large", H5T_STD_I32LE, big_text, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Mput(map, H5T_NATIVE_INT, values, big_text, large, H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    free(large);
+    CHECK(H5Tclose(big_text));
+
+    trav_info_init("maps.h5", file, &info);
+    CHECK(h5trav_getinfo(file, info));
+    if ((index = h5trav_getindex(info, "/squares")) < 0 || info->paths[index].type != H5TRAV_TYPE_MAP)
+        return EXIT_FAILURE;
+    trav_info_free(info);
+    trav_table_init(file, &table);
+    CHECK(h5trav_gettable(file, table));
+    if ((table_index = h5trav_getindext("/squares", table)) < 0 ||
+        table->objs[table_index].type != H5TRAV_TYPE_MAP || table->objs[table_index].nlinks != 2)
+        return EXIT_FAILURE;
+    trav_table_free(table);
+    CHECK(H5Fclose(file));
+
+    CHECK(file = H5Fcreate("external.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(H5Lcreate_external("maps.h5", "/squares", file, "remote", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_external("maps.h5", "/squares_alias", file, "remote_alias", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Fclose(file));
+
+    CHECK(file = H5Fcreate("links.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(map = H5Mcreate(file, "target", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                          H5P_DEFAULT));
+    CHECK(H5Mclose(map));
+    CHECK(group = H5Gcreate2(file, "soft_group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_soft("/target", group, "entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "ext_group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_external("maps.h5", "/squares", group, "entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "hard_group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "hard_group/deep", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_hard(file, "/target", group, "entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "soft_cycle", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_soft(".", group, "a_back", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_soft("/target", group, "z_entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "ext_cycle", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_external("cycle_links.h5", "/", group, "a_back", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_external("maps.h5", "/squares", group, "z_entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(group = H5Gcreate2(file, "dangling", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Lcreate_soft("/absent", group, "entry", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Gclose(group));
+    CHECK(H5Fclose(file));
+
+    CHECK(file = H5Fcreate("cycle_links.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(H5Lcreate_external("links.h5", "/ext_cycle", file, "remote", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Fclose(file));
+    CHECK(file = H5Fcreate("group_links.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+    CHECK(H5Lcreate_external("links.h5", "/ext_group", file, "remote", H5P_DEFAULT, H5P_DEFAULT));
+    CHECK(H5Fclose(file));
+    CHECK(H5Sclose(space));
+    CHECK(H5Pclose(fapl));
+    CHECK(H5close());
+    return EXIT_SUCCESS;
+}

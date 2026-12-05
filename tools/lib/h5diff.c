@@ -778,7 +778,7 @@ h5diff(const char *fname1, const char *fname2, const char *objname1, const char 
                     parallel_print("Error: Could not get file contents\n");
                     H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "Error: Could not get file contents");
                 }
-                obj1type = (h5trav_type_t)oinfo1.type;
+                obj1type = h5trav_type_from_h5o(oinfo1.type);
                 trav_info_add(info1_obj, obj1fullname, obj1type);
                 idx = info1_obj->nused - 1;
                 memcpy(&info1_obj->paths[idx].obj_token, &oinfo1.token, sizeof(H5O_token_t));
@@ -828,7 +828,7 @@ h5diff(const char *fname1, const char *fname2, const char *objname1, const char 
                     parallel_print("Error: Could not get file contents\n");
                     H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "Error: Could not get file contents");
                 }
-                obj2type = (h5trav_type_t)oinfo2.type;
+                obj2type = h5trav_type_from_h5o(oinfo2.type);
                 trav_info_add(info2_obj, obj2fullname, obj2type);
                 idx = info2_obj->nused - 1;
                 memcpy(&info2_obj->paths[idx].obj_token, &oinfo2.token, sizeof(H5O_token_t));
@@ -895,14 +895,14 @@ h5diff(const char *fname1, const char *fname2, const char *objname1, const char 
             H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "Object could not be found");
         }
         else if (l_ret1 != 2) { /* symbolic link */
-            obj1type = (h5trav_type_t)trg_linfo1.trg_type;
+            obj1type = h5trav_type_from_h5o(trg_linfo1.trg_type);
             H5TOOLS_DEBUG("h5diff ... ... trg_linfo1.trg_type == H5L_TYPE_HARD");
             if (info1_lp != NULL) {
                 size_t idx = info1_lp->nused - 1;
 
                 H5TOOLS_DEBUG("h5diff ... ... ... info1_obj not null");
                 memcpy(&info1_lp->paths[idx].obj_token, &trg_linfo1.obj_token, sizeof(H5O_token_t));
-                info1_lp->paths[idx].type   = (h5trav_type_t)trg_linfo1.trg_type;
+                info1_lp->paths[idx].type   = h5trav_type_from_h5o(trg_linfo1.trg_type);
                 info1_lp->paths[idx].fileno = trg_linfo1.fileno;
             }
             H5TOOLS_DEBUG("h5diff check symbolic link (object1) finished");
@@ -936,13 +936,13 @@ h5diff(const char *fname1, const char *fname2, const char *objname1, const char 
             H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "Object could not be found");
         }
         else if (l_ret2 != 2) { /* symbolic link */
-            obj2type = (h5trav_type_t)trg_linfo2.trg_type;
+            obj2type = h5trav_type_from_h5o(trg_linfo2.trg_type);
             if (info2_lp != NULL) {
                 size_t idx = info2_lp->nused - 1;
 
                 H5TOOLS_DEBUG("h5diff ... ... ... info2_obj not null");
                 memcpy(&info2_lp->paths[idx].obj_token, &trg_linfo2.obj_token, sizeof(H5O_token_t));
-                info2_lp->paths[idx].type   = (h5trav_type_t)trg_linfo2.trg_type;
+                info2_lp->paths[idx].type   = h5trav_type_from_h5o(trg_linfo2.trg_type);
                 info2_lp->paths[idx].fileno = trg_linfo2.fileno;
             }
             H5TOOLS_DEBUG("h5diff check symbolic link (object1) finished");
@@ -956,7 +956,8 @@ h5diff(const char *fname1, const char *fname2, const char *objname1, const char 
      * comparing details of same objects.
      */
 
-    if (!(opts->mode_verbose || opts->mode_report)) {
+    if (!(opts->mode_verbose || opts->mode_report) && obj1type != H5TRAV_TYPE_MAP &&
+        obj2type != H5TRAV_TYPE_MAP && obj1type != H5TRAV_TYPE_GROUP && obj2type != H5TRAV_TYPE_GROUP) {
         H5TOOLS_DEBUG("h5diff NOT (opts->mode_verbose || opts->mode_report)");
         /* if no danglink links */
         if (l_ret1 > 0 && l_ret2 > 0)
@@ -1399,12 +1400,18 @@ diff(hid_t file1_id, const char *path1, hid_t file2_id, const char *path2, diff_
         /* follow symbolic link option */
         if (opts->follow_links) {
             if (linkinfo1.linfo.type == H5L_TYPE_SOFT || linkinfo1.linfo.type == H5L_TYPE_EXTERNAL)
-                argdata->type[0] = (h5trav_type_t)linkinfo1.trg_type;
+                argdata->type[0] = h5trav_type_from_h5o(linkinfo1.trg_type);
 
             if (linkinfo2.linfo.type == H5L_TYPE_SOFT || linkinfo2.linfo.type == H5L_TYPE_EXTERNAL)
-                argdata->type[1] = (h5trav_type_t)linkinfo2.trg_type;
+                argdata->type[1] = h5trav_type_from_h5o(linkinfo2.trg_type);
         }
     }
+    /* Refuse maps even when both paths refer to the same object. */
+    if (argdata->type[0] == H5TRAV_TYPE_MAP || argdata->type[1] == H5TRAV_TYPE_MAP) {
+        error_msg("map operation not supported: comparison of <%s> and <%s>\n", path1, path2);
+        H5TOOLS_GOTO_ERROR(H5DIFF_ERR, "map comparison not supported");
+    }
+
     /* if objects are not the same type */
     if (argdata->type[0] != argdata->type[1]) {
         H5TOOLS_DEBUG("diff objects are not the same");

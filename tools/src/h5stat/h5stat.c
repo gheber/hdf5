@@ -707,6 +707,9 @@ obj_stats(const char *path, const H5O_info2_t *oi, bool already_visited,
                 break;
 
             case H5O_TYPE_MAP:
+                error_msg("map operation not supported: statistics for <%s>\n", path);
+                H5TOOLS_GOTO_ERROR(FAIL, "map statistics not supported");
+
             case H5O_TYPE_UNKNOWN:
             case H5O_TYPE_NTYPES:
             default:

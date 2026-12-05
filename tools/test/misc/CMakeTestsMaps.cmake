@@ -1,0 +1,36 @@
+# Generated fixtures remain in the build tree. No binary map fixtures are committed.
+if (HDF5_ENABLE_MAP_API)
+  add_executable (map_gentest ${HDF5_TOOLS_TEST_MISC_SOURCE_DIR}/map_gentest.c)
+  target_include_directories (map_gentest PRIVATE "${HDF5_TOOLS_ROOT_DIR}/lib;${HDF5_SRC_INCLUDE_DIRS};${HDF5_SRC_BINARY_DIR}")
+  if (HDF5_BUILD_STATIC_TOOLS)
+    TARGET_C_PROPERTIES (map_gentest STATIC)
+    target_link_libraries (map_gentest PRIVATE ${HDF5_TOOLS_LIB_TARGET} ${HDF5_LIB_TARGET})
+  else ()
+    TARGET_C_PROPERTIES (map_gentest SHARED)
+    target_link_libraries (map_gentest PRIVATE ${HDF5_TOOLS_LIBSH_TARGET} ${HDF5_LIBSH_TARGET})
+  endif ()
+  set_target_properties (map_gentest PROPERTIES FOLDER tools)
+  if (HDF5_TEST_SERIAL)
+    set (map_test_dir "${CMAKE_CURRENT_BINARY_DIR}/map_inspection")
+    file (MAKE_DIRECTORY "${map_test_dir}")
+    add_test (NAME H5TOOLS-map-generate COMMAND $<TARGET_FILE:map_gentest>)
+    set_tests_properties (H5TOOLS-map-generate PROPERTIES
+        WORKING_DIRECTORY "${map_test_dir}" FIXTURES_SETUP map_inspection LABELS "map_inspection")
+    foreach (case dump header select relative alias nested contents attrs noattrs empty collision tails
+                  escaped zero large external ls ls_verbose ls_alias ls_external xml binary raw
+                  diff diff_selected diff_follow repack repack_merge repack_merge_group repack_merge_cycle
+                  repack_preserve copy copy_soft copy_ext copy_group copy_expand_soft copy_expand_ext
+                  copy_shallow copy_shallow_map copy_preserve_soft copy_preserve_ext copy_soft_cycle
+                  copy_ext_cycle copy_dangling stat plain_dump plain_diff plain_repack plain_copy plain_stat)
+      add_test (NAME H5TOOLS-map-${case}
+          COMMAND ${CMAKE_COMMAND}
+              -DCASE=${case}
+              -DH5DUMP=$<TARGET_FILE:h5dump> -DH5LS=$<TARGET_FILE:h5ls>
+              -DH5DIFF=$<TARGET_FILE:h5diff> -DH5REPACK=$<TARGET_FILE:h5repack>
+              -DH5COPY=$<TARGET_FILE:h5copy> -DH5STAT=$<TARGET_FILE:h5stat>
+              -P ${HDF5_TOOLS_TEST_MISC_SOURCE_DIR}/map_inspection.cmake)
+      set_tests_properties (H5TOOLS-map-${case} PROPERTIES WORKING_DIRECTORY "${map_test_dir}"
+          FIXTURES_REQUIRED map_inspection LABELS "map_inspection")
+    endforeach ()
+  endif ()
+endif ()

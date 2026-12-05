@@ -12,6 +12,7 @@
 
 #include "h5trav.h"
 #include "h5tools.h"
+#include "h5tools_utils.h"
 #include "H5private.h"
 #include "H5VLprivate.h"
 
@@ -87,6 +88,165 @@ static H5_index_t      trav_index_by    = H5_INDEX_NAME;
 static H5_iter_order_t trav_index_order = H5_ITER_INC;
 
 static int trav_verbosity = 0;
+
+/*-------------------------------------------------------------------------
+ * Function: h5trav_type_from_h5o
+ *
+ * Purpose:  Map a library object type to the traversal type.  The two enums
+ *           do not share values (H5O_TYPE_MAP and H5TRAV_TYPE_LINK are both
+ *           3), so a cast is wrong.
+ *
+ * Return:   The traversal type, or H5TRAV_TYPE_UNKNOWN for any object type
+ *           this table does not list
+ *-------------------------------------------------------------------------
+ */
+h5trav_type_t
+h5trav_type_from_h5o(H5O_type_t type)
+{
+    switch (type) {
+        case H5O_TYPE_GROUP:
+            return H5TRAV_TYPE_GROUP;
+        case H5O_TYPE_DATASET:
+            return H5TRAV_TYPE_DATASET;
+        case H5O_TYPE_NAMED_DATATYPE:
+            return H5TRAV_TYPE_NAMED_DATATYPE;
+        case H5O_TYPE_MAP:
+            return H5TRAV_TYPE_MAP;
+        case H5O_TYPE_UNKNOWN:
+        case H5O_TYPE_NTYPES:
+        default:
+            break;
+    }
+    return H5TRAV_TYPE_UNKNOWN;
+}
+
+/* Groups remain open until the copy inspection ends.  In particular, an
+ * external file must not close and acquire a new file number while its
+ * object tokens are still in this list.
+ */
+typedef struct trav_copy_group_t {
+    hid_t                     gid;
+    H5O_info2_t               info;
+    struct trav_copy_group_t *next;
+} trav_copy_group_t;
+
+typedef struct trav_copy_check_t {
+    unsigned           flags;
+    trav_copy_group_t *head;
+    trav_copy_group_t *tail;
+} trav_copy_check_t;
+
+static herr_t
+trav_copy_check_object(hid_t loc_id, const char *name, bool allow_dangling, bool descend,
+                       trav_copy_check_t *check)
+{
+    H5O_info2_t        info;
+    trav_copy_group_t *group;
+    hid_t              gid       = H5I_INVALID_HID;
+    herr_t             ret_value = SUCCEED;
+    herr_t             status;
+    int                cmp;
+
+    if (allow_dangling) {
+        H5E_BEGIN_TRY
+        {
+            status = H5Oget_info_by_name3(loc_id, name, &info, H5O_INFO_BASIC, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        /* H5Ocopy preserves nested links whose targets cannot be resolved. */
+        if (status < 0)
+            return SUCCEED;
+    }
+    else if (H5Oget_info_by_name3(loc_id, name, &info, H5O_INFO_BASIC, H5P_DEFAULT) < 0)
+        return FAIL;
+
+    if (info.type == H5O_TYPE_MAP) {
+        error_msg("map operation not supported: cannot copy <%s>\n", name);
+        return FAIL;
+    }
+    if (info.type != H5O_TYPE_GROUP || !descend)
+        return SUCCEED;
+
+    if ((gid = H5Gopen2(loc_id, name, H5P_DEFAULT)) < 0)
+        return FAIL;
+    /* Query identity again with the target file held open. */
+    if (H5Oget_info3(gid, &info, H5O_INFO_BASIC) < 0)
+        H5TOOLS_GOTO_ERROR(FAIL, "couldn't get copy source group info");
+    for (group = check->head; group; group = group->next) {
+        if (group->info.fileno != info.fileno)
+            continue;
+        if (H5Otoken_cmp(gid, &group->info.token, &info.token, &cmp) < 0)
+            H5TOOLS_GOTO_ERROR(FAIL, "couldn't compare copy source tokens");
+        if (cmp == 0)
+            goto done;
+    }
+    if (NULL == (group = malloc(sizeof(*group))))
+        H5TOOLS_GOTO_ERROR(FAIL, "couldn't allocate copy source group");
+    group->gid  = gid;
+    group->info = info;
+    group->next = NULL;
+    if (check->tail)
+        check->tail->next = group;
+    else
+        check->head = group;
+    check->tail = group;
+    gid         = H5I_INVALID_HID;
+
+done:
+    if (gid >= 0 && H5Gclose(gid) < 0)
+        ret_value = FAIL;
+    return ret_value;
+}
+
+static herr_t
+trav_copy_check_link(hid_t loc_id, const char *name, const H5L_info2_t *linfo, void *udata)
+{
+    trav_copy_check_t *check = (trav_copy_check_t *)udata;
+
+    if (linfo->type != H5L_TYPE_HARD &&
+        !(linfo->type == H5L_TYPE_SOFT && (check->flags & H5O_COPY_EXPAND_SOFT_LINK_FLAG)) &&
+        !(linfo->type == H5L_TYPE_EXTERNAL && (check->flags & H5O_COPY_EXPAND_EXT_LINK_FLAG)))
+        return SUCCEED;
+
+    return trav_copy_check_object(loc_id, name, linfo->type != H5L_TYPE_HARD,
+                                   !(check->flags & H5O_COPY_SHALLOW_HIERARCHY_FLAG), check);
+}
+
+/*-------------------------------------------------------------------------
+ * Function: h5trav_copy_check_maps
+ *
+ * Purpose:  Refuse maps in the group/link traversal H5Ocopy would perform.
+ *           Always resolve the selected source, but expand nested symbolic
+ *           links only when requested.  Shallow copies inspect immediate
+ *           members, not their descendants.
+ *
+ * Return:   Non-negative on success/negative on failure
+ *-------------------------------------------------------------------------
+ */
+herr_t
+h5trav_copy_check_maps(hid_t loc_id, const char *name, unsigned copy_flags)
+{
+    trav_copy_check_t  check = {0};
+    trav_copy_group_t *group;
+    herr_t             ret_value;
+
+    check.flags = copy_flags;
+    ret_value   = trav_copy_check_object(loc_id, name, false, true, &check);
+    /* The list is both a work queue and a visited set, so link cycles cannot
+     * cause recursion, including cycles through external files.
+     */
+    for (group = check.head; ret_value >= 0 && group; group = group->next)
+        ret_value = H5Literate2(group->gid, H5_INDEX_NAME, H5_ITER_INC, NULL, trav_copy_check_link, &check);
+
+    while (check.head) {
+        group      = check.head;
+        check.head = group->next;
+        if (H5Gclose(group->gid) < 0)
+            ret_value = FAIL;
+        free(group);
+    }
+    return ret_value;
+}
 
 /*-------------------------------------------------------------------------
  * Function: h5trav_set_index
@@ -372,7 +532,8 @@ traverse(hid_t file_id, const char *grp_name, bool visit_start, bool recurse, co
 
     /* Visit the starting object */
     if (visit_start && visitor->visit_obj)
-        (*visitor->visit_obj)(grp_name, &oinfo, false, NULL, visitor->udata);
+        if ((*visitor->visit_obj)(grp_name, &oinfo, false, NULL, visitor->udata) < 0)
+            H5TOOLS_GOTO_ERROR((-1), "object visitor failed");
 
     /* Go visiting, if the object is a group */
     if (oinfo.type == H5O_TYPE_GROUP) {
@@ -496,8 +657,8 @@ trav_info_visit_obj(const char *path, const H5O_info2_t *oinfo, bool H5_ATTR_UNU
     trav_info_t *info_p;
 
     /* Add the object to the 'info' struct */
-    /* (object types map directly to "traversal" types) */
-    trav_info_add((trav_info_t *)udata, path, (h5trav_type_t)oinfo->type);
+    /* (object types do not map directly to "traversal" types; see h5trav_type_from_h5o) */
+    trav_info_add((trav_info_t *)udata, path, h5trav_type_from_h5o(oinfo->type));
 
     /* set object addr and fileno. These are for checking same object */
     info_p = (trav_info_t *)udata;
@@ -802,7 +963,7 @@ trav_table_add(trav_table_t *table, const char *path, const H5O_info2_t *oinfo)
     table->objs[new_obj_idx].flags[0] = table->objs[new_obj_idx].flags[1] = 0;
     table->objs[new_obj_idx].is_same_trgobj                               = 0;
     table->objs[new_obj_idx].name                                         = (char *)strdup(path);
-    table->objs[new_obj_idx].type      = oinfo ? (h5trav_type_t)oinfo->type : H5TRAV_TYPE_LINK;
+    table->objs[new_obj_idx].type      = oinfo ? h5trav_type_from_h5o(oinfo->type) : H5TRAV_TYPE_LINK;
     table->objs[new_obj_idx].nlinks    = 0;
     table->objs[new_obj_idx].sizelinks = 0;
     table->objs[new_obj_idx].links     = NULL;
@@ -1112,6 +1273,9 @@ trav_print_visit_obj(const char *path, const H5O_info2_t *oinfo, bool already_vi
             break;
 
         case H5O_TYPE_MAP:
+            printf(" %-10s %s", "map", path);
+            break;
+
         case H5O_TYPE_UNKNOWN:
         case H5O_TYPE_NTYPES:
         default:

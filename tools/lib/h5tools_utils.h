@@ -63,6 +63,7 @@ typedef struct find_objs_t {
     table_t *group_table;
     table_t *type_table;
     table_t *dset_table;
+    table_t *map_table; /* only filled by init_objs_maps(); NULL after init_objs() */
 } find_objs_t;
 
 #ifdef H5_HAVE_ROS3_VFD
@@ -94,6 +95,8 @@ H5TOOLS_DLL void dump_tables(find_objs_t *info);
 #endif /* H5DUMP_DEBUG */
 H5TOOLS_DLL herr_t init_objs(hid_t fid, find_objs_t *info, table_t **group_table, table_t **dset_table,
                              table_t **type_table);
+H5TOOLS_DLL herr_t init_objs_maps(hid_t fid, find_objs_t *info, table_t **group_table, table_t **dset_table,
+                                  table_t **type_table, table_t **map_table);
 H5TOOLS_DLL obj_t *search_obj(table_t *temp, const H5O_token_t *obj_token);
 #ifndef H5_HAVE_TMPFILE
 H5TOOLS_DLL FILE *tmpfile(void);

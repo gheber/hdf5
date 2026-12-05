@@ -24,6 +24,11 @@
  *    H5TRAV_TYPE_TYPE,             Object is a named datatype
  *    H5TRAV_TYPE_LINK,             Object is a symbolic link
  *    H5TRAV_TYPE_UDLINK,           Object is a user-defined link
+ *    H5TRAV_TYPE_MAP,              Object is a map
+ *
+ * Existing values must not change.  H5TRAV_TYPE_LINK is 3, which is also the
+ * value of H5O_TYPE_MAP, so an H5O_type_t must never be cast to this enum;
+ * use h5trav_type_from_h5o().
  *-------------------------------------------------------------------------
  */
 typedef enum {
@@ -32,7 +37,8 @@ typedef enum {
     H5TRAV_TYPE_DATASET,        /* Object is a dataset */
     H5TRAV_TYPE_NAMED_DATATYPE, /* Object is a named datatype */
     H5TRAV_TYPE_LINK,           /* Object is a symbolic link */
-    H5TRAV_TYPE_UDLINK          /* Object is a user-defined link */
+    H5TRAV_TYPE_UDLINK,         /* Object is a user-defined link */
+    H5TRAV_TYPE_MAP             /* Object is a map */
 } h5trav_type_t;
 
 /*-------------------------------------------------------------------------
@@ -139,6 +145,11 @@ extern "C" {
  * "h5trav general" public functions
  *-------------------------------------------------------------------------
  */
+H5TOOLS_DLL h5trav_type_t h5trav_type_from_h5o(H5O_type_t type);
+/* Reject maps reached by H5Ocopy's group/link traversal with these copy flags.
+ * The selected source is always resolved; dangling nested links are preserved.
+ */
+H5TOOLS_DLL herr_t h5trav_copy_check_maps(hid_t loc_id, const char *name, unsigned copy_flags);
 H5TOOLS_DLL void   h5trav_set_index(H5_index_t print_index_by, H5_iter_order_t print_index_order);
 H5TOOLS_DLL int    h5trav_visit(hid_t file_id, const char *grp_name, bool visit_start, bool recurse,
                                 h5trav_obj_func_t visit_obj, h5trav_lnk_func_t visit_lnk, void *udata,

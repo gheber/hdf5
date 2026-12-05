@@ -141,6 +141,66 @@ strings include their trailing bytes in identity; callers must initialize the
 whole buffer. Compound padding and variable-length serialization remain outside
 this checkpoint.
 
+## Map inspection tools
+
+Build with `HDF5_BUILD_TOOLS=ON` as well as `HDF5_ENABLE_MAP_API=ON`.
+For the focused inspection tests, also enable `BUILD_TESTING=ON` and
+`HDF5_TEST_TOOLS=ON`. For example, from the workspace root:
+
+```sh
+cmake -S worktrees/hdf5/default-map -B build/hdf5/debug/default-map-inspection -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DHDF5_ENABLE_MAP_API=ON -DHDF5_BUILD_TOOLS=ON \
+  -DBUILD_TESTING=ON -DHDF5_TEST_TOOLS=ON -DHDF5_BUILD_EXAMPLES=OFF
+cmake --build build/hdf5/debug/default-map-inspection --parallel 6
+ctest --test-dir build/hdf5/debug/default-map-inspection \
+  -L map_inspection --output-on-failure
+```
+
+The fixtures are generated in the build tree. No binary map files are needed
+in the source tree. Inspection does not change the experimental file format.
+
+`h5dump experiment.h5` prints maps in mixed files, including key and value
+datatypes, entry count, attributes, and entries. `h5dump -H experiment.h5`
+prints metadata without reading the entries. Use
+`h5dump -N /squares experiment.h5` to select a map, `-n` for a contents listing,
+or `-a /squares/units` for an attribute. Multiple hard links are shown as
+aliases. External links to maps use the external file's object identity tables.
+`h5ls experiment.h5` lists maps and their entry counts. Its verbose mode also
+prints the key and value datatypes. It does not dump map entry data.
+
+The provisional text format is:
+
+```text
+MAP "squares" {
+   KEY_DATATYPE H5T_STD_I32LE;
+   VALUE_DATATYPE H5T_STD_I32LE;
+   COUNT 1;
+   DATA {
+      KEY 7 VALUE 49;
+   }
+}
+```
+
+There is no map dataspace. Entry order is the backend's hash order, not
+numeric or insertion order; group sorting options do not sort map entries.
+Entries are streamed with reusable buffers, so memory use does not grow with
+the number of entries. Lookup uses the original stored key bytes; a separate
+copy is converted for display. The text is for inspection, not a lossless or
+importable map serialization. In particular, distinct fixed string keys can
+have the same printed text when only their trailing bytes differ. Floating
+point text does not preserve NaN payloads.
+
+XML output and raw or binary map export are refused with a nonzero status.
+`h5diff`, `h5copy`, `h5repack`, and `h5stat` also refuse map operations instead
+of silently comparing, dropping, copying, or counting maps as ordinary links.
+Ordinary objects still use their existing tool paths. Copy checks resolve the
+selected source, expand nested soft or external links only when the corresponding
+copy flags request it, and respect shallow copy limits. A link to a map can be
+preserved when its target is not copied. Repack checks include targets merged
+through links and run before creating or truncating the destination. Regression
+tests compare destination digests to verify that refusal preserves existing files.
+Builds without the map API continue to reject the mandatory unknown map message.
+
 ## Limits and non-goals
 
 - The backend is serial only. It rejects MPI file drivers and files opened in

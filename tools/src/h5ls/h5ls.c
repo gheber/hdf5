@@ -135,6 +135,7 @@ static bool simple_output_g    = false; /* make output more machine-readable */
 static bool show_file_name_g   = false; /* show file name for full names */
 static bool no_line_wrap_g     = false; /* show data content without line wrap */
 static bool display_root_g     = false; /* show root group in output? */
+static bool list_error_g       = false; /* a listed object could not be shown (e.g. unsupported map) */
 
 /* Information about how to display each type of object */
 static struct dispatch_t {
@@ -2208,6 +2209,102 @@ datatype_list2(hid_t type, const char H5_ATTR_UNUSED *name)
 }
 
 /*-------------------------------------------------------------------------
+ * Function:    map_list1
+ *
+ * Purpose:     List information about a map which should appear on the
+ *              same line as the map name: the number of key/value pairs.
+ *              Never touches dataspace APIs; maps have no dataspace.
+ *
+ * Return:      Success: 0
+ *              Failure: -1 (and list_error_g is set)
+ *-------------------------------------------------------------------------
+ */
+#ifdef H5_HAVE_MAP_API
+static herr_t
+map_list1(hid_t map)
+{
+    hsize_t           count    = 0;
+    hsize_t           curr_pos = 0; /* total data element position   */
+    h5tools_str_t     buffer;       /* string into which to render   */
+    h5tools_context_t ctx;          /* print context  */
+    h5tool_format_t  *info      = &ls_dataformat;
+    herr_t            ret_value = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&buffer, 0, sizeof(h5tools_str_t));
+
+    h5tools_str_reset(&buffer);
+
+    if (H5Mget_count(map, &count, H5P_DEFAULT) < 0) {
+        h5tools_str_append(&buffer, " {*ERROR*}");
+        list_error_g = true;
+        ret_value    = -1;
+    }
+    else
+        h5tools_str_append(&buffer, " {%" PRIuHSIZE "}", count);
+    h5tools_render_element(rawoutstream, info, &ctx, &buffer, &curr_pos, (size_t)info->line_ncols, (hsize_t)0,
+                           (hsize_t)0);
+
+    h5tools_str_close(&buffer);
+
+    return ret_value;
+}
+
+/*-------------------------------------------------------------------------
+ * Function:    map_list2
+ *
+ * Purpose:     List information about a map which should appear after
+ *              information which is general to all objects: the key and
+ *              value datatypes, printed with the common datatype printer.
+ *
+ * Return:      Success: 0
+ *              Failure: -1 (and list_error_g is set)
+ *-------------------------------------------------------------------------
+ */
+static herr_t
+map_list2(hid_t map, const char H5_ATTR_UNUSED *name)
+{
+    herr_t ret_value = 0;
+
+    if (verbose_g > 0) {
+        hid_t             ktype    = H5I_INVALID_HID;
+        hid_t             vtype    = H5I_INVALID_HID;
+        hsize_t           curr_pos = 0; /* total data element position   */
+        h5tools_str_t     buffer;       /* string into which to render   */
+        h5tools_context_t ctx;          /* print context  */
+        h5tool_format_t  *info = &ls_dataformat;
+
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&buffer, 0, sizeof(h5tools_str_t));
+
+        h5tools_str_reset(&buffer);
+
+        if ((ktype = H5Mget_key_type(map)) < 0 || (vtype = H5Mget_val_type(map)) < 0) {
+            h5tools_str_append(&buffer, "    %-10s *ERROR*\n", "Key Type:");
+            list_error_g = true;
+            ret_value    = -1;
+        }
+        else {
+            h5tools_str_append(&buffer, "    %-10s ", "Key Type:");
+            print_type(&buffer, ktype, 15);
+            h5tools_str_append(&buffer, "\n    %-10s ", "Val Type:");
+            print_type(&buffer, vtype, 15);
+            h5tools_str_append(&buffer, "\n");
+        }
+        h5tools_render_element(rawoutstream, info, &ctx, &buffer, &curr_pos, (size_t)info->line_ncols,
+                               (hsize_t)0, (hsize_t)0);
+
+        h5tools_str_close(&buffer);
+        if (ktype >= 0)
+            H5Tclose(ktype);
+        if (vtype >= 0)
+            H5Tclose(vtype);
+    }
+    return ret_value;
+}
+#endif /* H5_HAVE_MAP_API */
+
+/*-------------------------------------------------------------------------
  * Function:    list_obj
  *
  * Purpose:     Prints information about an object
@@ -2265,6 +2362,19 @@ list_obj(const char *name, const H5O_info2_t *oinfo, bool already_visited,
     else {
         hid_t obj_id = H5I_INVALID_HID; /* ID of object opened */
 
+#ifndef H5_HAVE_MAP_API
+        /* This build cannot open maps.  Say so and fail instead of listing
+         * the object as if nothing were wrong. */
+        if (obj_type == H5O_TYPE_MAP) {
+            h5tools_str_reset(&buffer);
+            h5tools_str_append(&buffer, " *UNSUPPORTED* (map support not enabled in this build)\n");
+            h5tools_render_element(rawoutstream, info, &ctx, &buffer, &curr_pos, (size_t)info->line_ncols,
+                                   (hsize_t)0, (hsize_t)0);
+            list_error_g = true;
+            goto done;
+        }
+#endif
+
         /* Open the object.  Not all objects can be opened.  If this is the case
          * then return right away.
          */
@@ -2274,6 +2384,8 @@ list_obj(const char *name, const H5O_info2_t *oinfo, bool already_visited,
             h5tools_str_append(&buffer, " *ERROR*\n");
             h5tools_render_element(rawoutstream, info, &ctx, &buffer, &curr_pos, (size_t)info->line_ncols,
                                    (hsize_t)0, (hsize_t)0);
+            if (obj_type == H5O_TYPE_MAP)
+                list_error_g = true;
             goto done;
         } /* end if */
 
@@ -2630,8 +2742,10 @@ visit_obj(hid_t file, const char *oname, iter_t *iter)
         iter->name_start = iter->base_len;
 
         /* Specified name is a group. List the complete contents of the group. */
-        h5trav_visit(file, oname, (bool)(display_root_g || iter->symlink_target), recursive_g, list_obj,
-                     list_lnk, iter, H5O_INFO_BASIC | H5O_INFO_TIME);
+        retval = h5trav_visit(file, oname, (bool)(display_root_g || iter->symlink_target), recursive_g,
+                              list_obj, list_lnk, iter, H5O_INFO_BASIC | H5O_INFO_TIME);
+        if (retval < 0)
+            error_msg("unable to list group <%s>: an object is unsupported or unreadable\n", oname);
 
         /* Close group */
         if (!iter->symlink_target)
@@ -2840,6 +2954,11 @@ main(int argc, char *argv[])
     DISPATCH(H5O_TYPE_GROUP, "Group", NULL, NULL);
     DISPATCH(H5O_TYPE_DATASET, "Dataset", dataset_list1, dataset_list2);
     DISPATCH(H5O_TYPE_NAMED_DATATYPE, "Type", NULL, datatype_list2);
+#ifdef H5_HAVE_MAP_API
+    DISPATCH(H5O_TYPE_MAP, "Map", map_list1, map_list2);
+#else
+    DISPATCH(H5O_TYPE_MAP, "Map", NULL, NULL);
+#endif
 
     /* Default output width */
     width_g = get_width();
@@ -3363,7 +3482,7 @@ main(int argc, char *argv[])
     free(hdfs_fa);
 #endif
 
-    if (err_exit)
+    if (err_exit || list_error_g)
         leave(EXIT_FAILURE);
     else
         leave(EXIT_SUCCESS);

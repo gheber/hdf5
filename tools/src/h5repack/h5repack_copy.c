@@ -294,6 +294,35 @@ copy_objects(const char *fnamein, const char *fnameout, pack_opt_t *options)
         if (H5Pset_file_space_page_size(fcpl, set_pagesize) < 0)
             H5TOOLS_GOTO_ERROR((-1), "H5Pset_file_space_page_size failed to set file space page size");
 
+    /* Refuse maps before creating or truncating the destination. */
+    h5trav_set_index(sort_by, sort_order);
+    trav_table_init(fidin, &travt);
+    if (!travt || h5trav_gettable(fidin, travt) < 0)
+        H5TOOLS_GOTO_ERROR((-1), "source inspection failed");
+    for (size_t i = 0; i < travt->nobjs; i++) {
+        if (travt->objs[i].type == H5TRAV_TYPE_MAP) {
+            error_msg("map operation not supported: cannot repack <%s>\n", travt->objs[i].name);
+            H5TOOLS_GOTO_ERROR((-1), "map repacking not supported");
+        }
+        if (options->merge && (travt->objs[i].type == H5TRAV_TYPE_LINK ||
+                               travt->objs[i].type == H5TRAV_TYPE_UDLINK)) {
+            h5tool_link_info_t linkinfo = {0};
+            int                li_ret;
+            herr_t             status = SUCCEED;
+
+            /* Match do_copy_objects: dangling links are preserved or pruned,
+             * while each resolved target is copied with external expansion.
+             */
+            li_ret = H5tools_get_symlink_info(fidin, travt->objs[i].name, &linkinfo, 1);
+            if (li_ret != 0)
+                status = h5trav_copy_check_maps(fidin, travt->objs[i].name,
+                                                H5O_COPY_EXPAND_EXT_LINK_FLAG);
+            free(linkinfo.trg_path);
+            if (status < 0)
+                H5TOOLS_GOTO_ERROR((-1), "source inspection failed");
+        }
+    }
+
     /*-------------------------------------------------------------------------
      * create the output file
      *-------------------------------------------------------------------------
@@ -309,15 +338,7 @@ copy_objects(const char *fnamein, const char *fnameout, pack_opt_t *options)
      *-------------------------------------------------------------------------
      */
 
-    /* Initialize indexing options */
-    h5trav_set_index(sort_by, sort_order);
-    /* init table */
-    trav_table_init(fidin, &travt);
-
     if (travt) {
-        /* get the list of objects in the file */
-        if (h5trav_gettable(fidin, travt) < 0)
-            H5TOOLS_GOTO_ERROR((-1), "h5trav_gettable failed");
 
         /*-------------------------------------------------------------------------
          * do the copy
@@ -686,6 +707,10 @@ do_copy_objects(hid_t fidin, hid_t fidout, trav_table_t *travt, pack_opt_t *opti
             limit_maxdims = false;
 
             switch (travt->objs[i].type) {
+                case H5TRAV_TYPE_MAP:
+                    error_msg("map operation not supported: cannot repack <%s>\n", travt->objs[i].name);
+                    H5TOOLS_GOTO_ERROR((-1), "map repacking not supported");
+
                 case H5TRAV_TYPE_UNKNOWN:
                     break;
 

@@ -612,6 +612,8 @@ dump_tables(find_objs_t *info)
     dump_table(info->fid, "group_table", info->group_table);
     dump_table(info->fid, "dset_table", info->dset_table);
     dump_table(info->fid, "type_table", info->type_table);
+    if (info->map_table)
+        dump_table(info->fid, "map_table", info->map_table);
 }
 #endif /* H5DUMP_DEBUG */
 
@@ -709,6 +711,11 @@ find_objs_cb(const char *name, const H5O_info2_t *oinfo, bool already_seen,
             break;
 
         case H5O_TYPE_MAP:
+            /* Maps are recorded for identity only; no map API call is needed */
+            if (!already_seen && info->map_table)
+                add_obj(info->map_table, &oinfo->token, name, true);
+            break;
+
         case H5O_TYPE_UNKNOWN:
         case H5O_TYPE_NTYPES:
         default:
@@ -721,7 +728,8 @@ find_objs_cb(const char *name, const H5O_info2_t *oinfo, bool already_seen,
 /*-------------------------------------------------------------------------
  * Function:    init_objs
  *
- * Purpose:     Initialize tables for groups, datasets & named datatypes
+ * Purpose:     Initialize tables for groups, datasets & named datatypes.
+ *              Maps are not tracked; use init_objs_maps() for that.
  *
  * Return:      Success:    SUCCEED
  *
@@ -731,18 +739,49 @@ find_objs_cb(const char *name, const H5O_info2_t *oinfo, bool already_seen,
 herr_t
 init_objs(hid_t fid, find_objs_t *info, table_t **group_table, table_t **dset_table, table_t **type_table)
 {
+    table_t *map_table = NULL;
+    herr_t   ret_value;
+
+    ret_value = init_objs_maps(fid, info, group_table, dset_table, type_table, &map_table);
+
+    /* This caller did not ask for the map table, so do not hand it a leak */
+    if (map_table)
+        free_table(map_table);
+    info->map_table = NULL;
+
+    return ret_value;
+}
+
+/*-------------------------------------------------------------------------
+ * Function:    init_objs_maps
+ *
+ * Purpose:     Initialize tables for groups, datasets, named datatypes &
+ *              maps.  The caller owns all four tables and releases each with
+ *              free_table() on success.  On failure nothing is left allocated.
+ *
+ * Return:      Success:    SUCCEED
+ *
+ *              Failure:    FAIL
+ *-------------------------------------------------------------------------
+ */
+herr_t
+init_objs_maps(hid_t fid, find_objs_t *info, table_t **group_table, table_t **dset_table,
+               table_t **type_table, table_t **map_table)
+{
     herr_t ret_value = SUCCEED;
 
     /* Initialize the tables */
     init_table(fid, group_table);
     init_table(fid, dset_table);
     init_table(fid, type_table);
+    init_table(fid, map_table);
 
     /* Init the find_objs_t */
     info->fid         = fid;
     info->group_table = *group_table;
     info->type_table  = *type_table;
     info->dset_table  = *dset_table;
+    info->map_table   = *map_table;
 
     /* Find all shared objects */
     if ((ret_value = h5trav_visit(fid, "/", true, true, find_objs_cb, NULL, info, H5O_INFO_BASIC)) < 0)
@@ -752,11 +791,17 @@ done:
     /* Release resources */
     if (ret_value < 0) {
         free_table(*group_table);
+        *group_table      = NULL;
         info->group_table = NULL;
         free_table(*type_table);
+        *type_table      = NULL;
         info->type_table = NULL;
         free_table(*dset_table);
+        *dset_table      = NULL;
         info->dset_table = NULL;
+        free_table(*map_table);
+        *map_table      = NULL;
+        info->map_table = NULL;
     }
     return ret_value;
 }

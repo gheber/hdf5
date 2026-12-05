@@ -58,13 +58,14 @@ static H5FD_onion_fapl_info_t onion_fa_g = {
     "https://raw.githubusercontent.com/HDFGroup/hdf5/develop/tools/test/h5dump/testfiles/xml/HDF5-File.dtd"
 
 /* Standard DDL output */
-static const dump_functions ddl_function_table = {
-    dump_group, dump_named_datatype, dump_dataset, dump_dataspace, dump_datatype, dump_attr_cb, dump_data};
+static const dump_functions ddl_function_table = {dump_map,     dump_group,     dump_named_datatype,
+                                                  dump_dataset, dump_dataspace, dump_datatype,
+                                                  dump_attr_cb, dump_data};
 
 /* XML output */
 static const dump_functions xml_function_table = {
-    xml_dump_group,    xml_dump_named_datatype, xml_dump_dataset, xml_dump_dataspace,
-    xml_dump_datatype, xml_dump_attr,           xml_dump_data};
+    dump_map,           xml_dump_group,    xml_dump_named_datatype, xml_dump_dataset,
+    xml_dump_dataspace, xml_dump_datatype, xml_dump_attr,           xml_dump_data};
 
 /* internal functions */
 static void init_prefix(char **prfx, size_t prfx_len);
@@ -433,8 +434,8 @@ table_list_add(hid_t oid, unsigned long file_no)
         table_list.nused--;
         return -1;
     }
-    if (init_objs(oid, &info, &table_list.tables[idx].group_table, &table_list.tables[idx].dset_table,
-                  &table_list.tables[idx].type_table) < 0) {
+    if (init_objs_maps(oid, &info, &table_list.tables[idx].group_table, &table_list.tables[idx].dset_table,
+                       &table_list.tables[idx].type_table, &table_list.tables[idx].map_table) < 0) {
         H5Idec_ref(oid);
         table_list.nused--;
         return -1;
@@ -493,6 +494,7 @@ table_list_free(void)
         free_table(table_list.tables[u].group_table);
         free_table(table_list.tables[u].dset_table);
         free_table(table_list.tables[u].type_table);
+        free_table(table_list.tables[u].map_table);
     }
 
     /* Free the table list */
@@ -1561,6 +1563,7 @@ main(int argc, char *argv[])
         group_table = table_list.tables[0].group_table;
         dset_table  = table_list.tables[0].dset_table;
         type_table  = table_list.tables[0].type_table;
+        map_table   = table_list.tables[0].map_table;
 
         /* does there exist unnamed committed datatype */
         for (u = 0; u < type_table->nobjs; u++)
