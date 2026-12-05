@@ -166,6 +166,47 @@ main(void)
     CHECK(file = H5Fcreate("group_links.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
     CHECK(H5Lcreate_external("links.h5", "/ext_group", file, "remote", H5P_DEFAULT, H5P_DEFAULT));
     CHECK(H5Fclose(file));
+
+    /* A map whose attributes need the repack code: an object reference and a
+     * committed datatype, next to a chunked dataset that global options may change. */
+    {
+        hid_t       dcpl, vspace, ctype, rspace;
+        hsize_t     dims = 64, chunk = 8;
+        int         data[64];
+        hobj_ref_t  ref;
+        int         one = 1;
+
+        for (int i = 0; i < 64; i++)
+            data[i] = i;
+        CHECK(file = H5Fcreate("refs.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+        CHECK(dcpl = H5Pcreate(H5P_DATASET_CREATE));
+        CHECK(H5Pset_chunk(dcpl, 1, &chunk));
+        CHECK(vspace = H5Screate_simple(1, &dims, NULL));
+        CHECK(dataset = H5Dcreate2(file, "chunked", H5T_STD_I32LE, vspace, H5P_DEFAULT, dcpl, H5P_DEFAULT));
+        CHECK(H5Dwrite(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, data));
+        CHECK(H5Dclose(dataset));
+        CHECK(H5Sclose(vspace));
+        CHECK(H5Pclose(dcpl));
+        CHECK(ctype = H5Tcopy(H5T_STD_I32LE));
+        CHECK(H5Tcommit2(file, "ctype", ctype, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(map = H5Mcreate(file, "m", H5T_STD_I32BE, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT));
+        for (int i = 0; i < 2; i++)
+            CHECK(H5Mput(map, H5T_NATIVE_INT, &values[i], H5T_NATIVE_INT, &values[1 - i], H5P_DEFAULT));
+        CHECK(H5Rcreate(&ref, file, "/chunked", H5R_OBJECT, H5I_INVALID_HID));
+        CHECK(rspace = H5Screate(H5S_SCALAR));
+        CHECK(attr = H5Acreate2(map, "ref", H5T_STD_REF_OBJ, rspace, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Awrite(attr, H5T_STD_REF_OBJ, &ref));
+        CHECK(H5Aclose(attr));
+        CHECK(attr = H5Acreate2(map, "typed", ctype, rspace, H5P_DEFAULT, H5P_DEFAULT));
+        CHECK(H5Awrite(attr, H5T_NATIVE_INT, &one));
+        CHECK(H5Aclose(attr));
+        CHECK(H5Sclose(rspace));
+        CHECK(H5Mclose(map));
+        CHECK(H5Tclose(ctype));
+        CHECK(H5Fclose(file));
+    }
+
     CHECK(H5Sclose(space));
     CHECK(H5Pclose(fapl));
     CHECK(H5close());

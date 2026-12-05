@@ -294,31 +294,42 @@ copy_objects(const char *fnamein, const char *fnameout, pack_opt_t *options)
         if (H5Pset_file_space_page_size(fcpl, set_pagesize) < 0)
             H5TOOLS_GOTO_ERROR((-1), "H5Pset_file_space_page_size failed to set file space page size");
 
-    /* Refuse maps before creating or truncating the destination. */
+    /* Inspect the source before creating or truncating the destination.  Maps
+     * are copied by H5Ocopy, which needs the latest format on the destination
+     * (see H5M__check_file), so refuse an older high bound here instead of
+     * failing after the output file has been truncated.  Links reached through
+     * --merge may lead to maps that are not in this table, so they are checked
+     * with the same traversal H5Ocopy performs.
+     */
     h5trav_set_index(sort_by, sort_order);
     trav_table_init(fidin, &travt);
     if (!travt || h5trav_gettable(fidin, travt) < 0)
         H5TOOLS_GOTO_ERROR((-1), "source inspection failed");
-    for (size_t i = 0; i < travt->nobjs; i++) {
-        if (travt->objs[i].type == H5TRAV_TYPE_MAP) {
-            error_msg("map operation not supported: cannot repack <%s>\n", travt->objs[i].name);
-            H5TOOLS_GOTO_ERROR((-1), "map repacking not supported");
-        }
-        if (options->merge &&
-            (travt->objs[i].type == H5TRAV_TYPE_LINK || travt->objs[i].type == H5TRAV_TYPE_UDLINK)) {
-            h5tool_link_info_t linkinfo = {0};
-            int                li_ret;
-            herr_t             status = SUCCEED;
+    if (options->high_bound < H5F_LIBVER_LATEST) {
+        for (size_t i = 0; i < travt->nobjs; i++) {
+            if (travt->objs[i].type == H5TRAV_TYPE_MAP) {
+                error_msg("map operation not supported: cannot repack <%s> with a format high bound "
+                          "below latest\n",
+                          travt->objs[i].name);
+                H5TOOLS_GOTO_ERROR((-1), "map repacking requires the latest format");
+            }
+            if (options->merge &&
+                (travt->objs[i].type == H5TRAV_TYPE_LINK || travt->objs[i].type == H5TRAV_TYPE_UDLINK)) {
+                h5tool_link_info_t linkinfo = {0};
+                int                li_ret;
+                herr_t             status = SUCCEED;
 
-            /* Match do_copy_objects: dangling links are preserved or pruned,
-             * while each resolved target is copied with external expansion.
-             */
-            li_ret = H5tools_get_symlink_info(fidin, travt->objs[i].name, &linkinfo, 1);
-            if (li_ret != 0)
-                status = h5trav_copy_check_maps(fidin, travt->objs[i].name, H5O_COPY_EXPAND_EXT_LINK_FLAG);
-            free(linkinfo.trg_path);
-            if (status < 0)
-                H5TOOLS_GOTO_ERROR((-1), "source inspection failed");
+                /* Match do_copy_objects: dangling links are preserved or pruned,
+                 * while each resolved target is copied with external expansion.
+                 */
+                li_ret = H5tools_get_symlink_info(fidin, travt->objs[i].name, &linkinfo, 1);
+                if (li_ret != 0)
+                    status =
+                        h5trav_copy_check_maps(fidin, travt->objs[i].name, H5O_COPY_EXPAND_EXT_LINK_FLAG);
+                free(linkinfo.trg_path);
+                if (status < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "map repacking requires the latest format");
+            }
         }
     }
 
@@ -645,6 +656,8 @@ do_copy_objects(hid_t fidin, hid_t fidout, trav_table_t *travt, pack_opt_t *opti
     hid_t              ftype_id      = H5I_INVALID_HID; /* file type ID */
     hid_t              wtype_id      = H5I_INVALID_HID; /* read/write type ID */
     hid_t              ocpl_id       = H5I_INVALID_HID; /* property to pass copy options */
+    hid_t              map_in        = H5I_INVALID_HID; /* input map ID */
+    hid_t              map_out       = H5I_INVALID_HID; /* output map ID */
     hid_t              lcpl_id       = H5I_INVALID_HID; /* link creation property list */
     hid_t              dxpl_id       = H5I_INVALID_HID; /* dataset transfer property list */
     named_dt_t        *named_dt_head = NULL;            /* Pointer to the stack of named datatypes copied */
@@ -706,9 +719,48 @@ do_copy_objects(hid_t fidin, hid_t fidout, trav_table_t *travt, pack_opt_t *opti
             limit_maxdims = false;
 
             switch (travt->objs[i].type) {
+                /*-------------------------------------------------------------------------
+                 * H5TRAV_TYPE_MAP
+                 *
+                 * Maps are copied as stored (keys, values, hash seed); filter, layout
+                 * and native-type options describe datasets and do not apply.  Attributes
+                 * are copied separately, as for datasets, so references and committed
+                 * datatypes in them are handled by the repack code.  Hard link aliases
+                 * are created by do_copy_refobjs().
+                 *-------------------------------------------------------------------------
+                 */
                 case H5TRAV_TYPE_MAP:
-                    error_msg("map operation not supported: cannot repack <%s>\n", travt->objs[i].name);
-                    H5TOOLS_GOTO_ERROR((-1), "map repacking not supported");
+                    if (options->verbose > 0) {
+                        if (options->verbose == 2)
+                            printf(FORMAT_OBJ_NOTIME, "map", travt->objs[i].name);
+                        else
+                            printf(FORMAT_OBJ, "map", travt->objs[i].name);
+                    }
+
+                    if ((ocpl_id = H5Pcreate(H5P_OBJECT_COPY)) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Pcreate failed");
+                    if (H5Pset_copy_object(ocpl_id, H5O_COPY_WITHOUT_ATTR_FLAG) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Pset_copy_object failed");
+                    if (H5Ocopy(fidin, travt->objs[i].name, fidout, travt->objs[i].name, ocpl_id,
+                                H5P_DEFAULT) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Ocopy failed");
+                    if (H5Pclose(ocpl_id) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Pclose failed");
+                    ocpl_id = H5I_INVALID_HID;
+
+                    if ((map_in = H5Oopen(fidin, travt->objs[i].name, H5P_DEFAULT)) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Oopen failed");
+                    if ((map_out = H5Oopen(fidout, travt->objs[i].name, H5P_DEFAULT)) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Oopen failed");
+                    if (copy_attr(map_in, map_out, &named_dt_head, travt, options) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "copy_attr failed");
+                    if (H5Oclose(map_in) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Oclose failed");
+                    map_in = H5I_INVALID_HID;
+                    if (H5Oclose(map_out) < 0)
+                        H5TOOLS_GOTO_ERROR((-1), "H5Oclose failed");
+                    map_out = H5I_INVALID_HID;
+                    break;
 
                 case H5TRAV_TYPE_UNKNOWN:
                     break;
@@ -1507,6 +1559,8 @@ done:
         H5Gclose(grp_out);
         H5Pclose(lcpl_id);
         H5Pclose(ocpl_id);
+        H5Oclose(map_in);
+        H5Oclose(map_out);
         H5Pclose(dcpl_in);
         H5Pclose(gcpl_in);
         H5Pclose(gcpl_out);

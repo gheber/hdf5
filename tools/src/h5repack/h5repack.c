@@ -790,6 +790,7 @@ check_objects(const char *fname, pack_opt_t *options)
     hid_t         did = H5I_INVALID_HID;
     hid_t         sid = H5I_INVALID_HID;
     unsigned int  i;
+    int           idx;
     int           ifil;
     trav_table_t *travt     = NULL;
     int           ret_value = 0;
@@ -836,9 +837,15 @@ check_objects(const char *fname, pack_opt_t *options)
             printf(" <%s>", name);
 
         /* the input object names are present in the file and are valid */
-        if (h5trav_getindext(name, travt) < 0)
+        if ((idx = h5trav_getindext(name, travt)) < 0)
             H5TOOLS_GOTO_ERROR((-1), "%s Could not find <%s> in file <%s>. Exiting...\n",
                                (options->verbose > 0 ? "\n" : ""), name, fname);
+        /* filter and layout options describe datasets; fail before the output is created */
+        if (travt->objs[idx].type == H5TRAV_TYPE_MAP) {
+            error_msg("map operation not supported: filter and layout options cannot apply to map <%s>\n",
+                      name);
+            H5TOOLS_GOTO_ERROR((-1), "dataset options name a map");
+        }
         if (options->verbose > 0)
             printf("...Found\n");
 

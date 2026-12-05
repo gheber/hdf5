@@ -191,11 +191,9 @@ have the same printed text when only their trailing bytes differ. Floating
 point text does not preserve NaN payloads.
 
 XML output and raw or binary map export are refused with a nonzero status.
-`h5repack` and `h5stat` still refuse map operations instead of silently
-omitting maps or counting them as ordinary links. Ordinary objects still use
-their existing tool paths. Repack checks include targets merged
-through links and run before creating or truncating the destination. Regression
-tests compare destination digests to verify that refusal preserves existing files.
+`h5stat` still refuses map operations instead of silently counting maps as
+ordinary links. `h5repack` is described in the next section. Ordinary objects
+still use their existing tool paths.
 Builds without the map API continue to reject the mandatory unknown map message.
 
 ## Map comparison
@@ -291,6 +289,43 @@ Run the command-line copy cases with:
 ```sh
 ctest --test-dir build/hdf5/debug/default-map-inspection \
   -L 'map_copy|map_inspection' --output-on-failure
+```
+
+## Map repacking
+
+`h5repack` copies each map with `H5Ocopy`, so keys, values, datatypes and the
+hash seed are preserved and the destination index is rebuilt. Attributes are
+copied by the existing repack attribute code, so object references and committed
+datatypes in map attributes are recreated for the new file. Hard-link aliases of
+a map are recreated. With `--merge`, maps reached through external links are
+copied in place of the links, as for datasets.
+
+```sh
+h5repack experiment.h5 repacked.h5
+h5diff experiment.h5 repacked.h5
+```
+
+Filter, layout and native-type options describe datasets and do not apply to
+maps:
+
+- A global option (`-f SHUF`, `-l CHUNK=4`, `-n`) changes datasets and leaves
+  maps as they are.
+- An option that names a map (`-f /squares:SHUF`, `-l /squares:CONTI`) is
+  refused with a nonzero status before the destination is created or truncated.
+- A format high bound below the latest (`--high=N`) is refused before the
+  destination is created when the source contains a map, including a map reached
+  through `--merge`, because maps need the latest format in the destination.
+  `-L` is accepted.
+
+Other failures, such as a failed copy part way through, can leave a partial
+output file, as for ordinary repack. `H5Iget_file_id` accepts map identifiers so
+that attribute copying can find the destination file.
+
+Run the command-line repack cases with:
+
+```sh
+ctest --test-dir build/hdf5/debug/default-map-inspection \
+  -R 'H5TOOLS-map-repack' --output-on-failure
 ```
 
 ## Limits and non-goals

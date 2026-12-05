@@ -42,6 +42,8 @@ do_copy_refobjs(hid_t fidin, hid_t fidout, trav_table_t *travt, pack_opt_t *opti
     hid_t        dset_in  = H5I_INVALID_HID; /* read dataset ID */
     hid_t        dset_out = H5I_INVALID_HID; /* write dataset ID */
     hid_t        type_in  = H5I_INVALID_HID; /* named type ID */
+    hid_t        map_in   = H5I_INVALID_HID; /* read map ID */
+    hid_t        map_out  = H5I_INVALID_HID; /* write map ID */
     hid_t        dcpl_id  = H5I_INVALID_HID; /* dataset creation property list ID */
     hid_t        space_id = H5I_INVALID_HID; /* space ID */
     hid_t        ftype_id = H5I_INVALID_HID; /* file data type ID */
@@ -356,6 +358,36 @@ do_copy_refobjs(hid_t fidin, hid_t fidout, trav_table_t *travt, pack_opt_t *opti
                 break;
 
             /*-------------------------------------------------------------------------
+             * H5TRAV_TYPE_MAP
+             *
+             * The map and its non-reference attributes were copied in the first
+             * traversal; recreate reference attributes and hard link aliases.
+             *-------------------------------------------------------------------------
+             */
+            case H5TRAV_TYPE_MAP:
+                if ((map_out = H5Oopen(fidout, travt->objs[i].name, H5P_DEFAULT)) < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "H5Oopen failed");
+                if ((map_in = H5Oopen(fidin, travt->objs[i].name, H5P_DEFAULT)) < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "H5Oopen failed");
+
+                if (copy_refs_attr(map_in, map_out, travt, fidout) < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "copy_refs_attr failed");
+
+                if (H5Oclose(map_out) < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "H5Oclose failed");
+                map_out = H5I_INVALID_HID;
+                if (H5Oclose(map_in) < 0)
+                    H5TOOLS_GOTO_ERROR((-1), "H5Oclose failed");
+                map_in = H5I_INVALID_HID;
+
+                if (travt->objs[i].nlinks)
+                    for (j = 0; j < travt->objs[i].nlinks; j++)
+                        if (H5Lcreate_hard(fidout, travt->objs[i].name, H5L_SAME_LOC,
+                                           travt->objs[i].links[j].new_name, H5P_DEFAULT, H5P_DEFAULT) < 0)
+                            H5TOOLS_GOTO_ERROR((-1), "H5Lcreate_hard failed");
+                break;
+
+            /*-------------------------------------------------------------------------
              * H5TRAV_TYPE_NAMED_DATATYPE
              *-------------------------------------------------------------------------
              */
@@ -408,6 +440,8 @@ done:
         H5Tclose(ftype_id);
         H5Tclose(mtype_id);
         H5Tclose(type_in);
+        H5Oclose(map_in);
+        H5Oclose(map_out);
         named_datatype_free(&named_dt_head, 1);
     }
     H5E_END_TRY

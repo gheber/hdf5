@@ -801,7 +801,7 @@ H5Iget_file_id(hid_t obj_id)
 
     /* Call internal function */
     if (H5I_FILE == type || H5I_DATATYPE == type || H5I_GROUP == type || H5I_DATASET == type ||
-        H5I_ATTR == type) {
+        H5I_ATTR == type || H5I_MAP == type) {
         H5VL_object_t *vol_obj; /* Object of obj_id */
 
         /* Get the VOL object */

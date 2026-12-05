@@ -52,7 +52,8 @@ if (HDF5_ENABLE_MAP_API)
     foreach (case dump header select relative alias nested contents attrs noattrs empty collision tails
                   escaped zero large external ls ls_verbose ls_alias ls_external xml binary raw
                   diff diff_selected diff_follow repack repack_merge repack_merge_group repack_merge_cycle
-                  repack_preserve copy copy_soft copy_ext copy_group copy_expand_soft copy_expand_ext
+                  repack_preserve repack_latest repack_attrs repack_global repack_target_filter
+                  repack_target_layout repack_old_format repack_merge_old_format copy copy_soft copy_ext copy_group copy_expand_soft copy_expand_ext
                   copy_shallow copy_shallow_map copy_preserve_soft copy_preserve_ext copy_soft_cycle
                   copy_ext_cycle copy_dangling stat plain_dump plain_diff plain_repack plain_copy plain_stat)
       add_test (NAME H5TOOLS-map-${case}
