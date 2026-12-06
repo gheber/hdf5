@@ -14,7 +14,13 @@
 #include "H5Oprivate.h"
 #include "H5VLprivate.h"
 
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #c); exit(2); } } while (0)
+#define CHECK(c)                                                                                             \
+    do {                                                                                                     \
+        if (!(c)) {                                                                                          \
+            fprintf(stderr, "FAILED line %d: %s\n", __LINE__, #c);                                           \
+            exit(2);                                                                                         \
+        }                                                                                                    \
+    } while (0)
 static bool persistent;
 
 static hid_t
@@ -75,15 +81,20 @@ count(hid_t m, hsize_t expected)
 static void
 missing(hid_t m, hid_t t, size_t size, uint64_t key)
 {
-    bool exists = true;
-    herr_t status;
+    bool           exists = true;
+    herr_t         status;
     unsigned char *v = malloc(size);
     CHECK(v);
     memset(v, 0xa5, size);
     CHECK(H5Mexists(m, H5T_NATIVE_UINT64, &key, &exists, H5P_DEFAULT) >= 0 && !exists);
-    H5E_BEGIN_TRY { status = H5Mget(m, H5T_NATIVE_UINT64, &key, t, v, H5P_DEFAULT); } H5E_END_TRY
+    H5E_BEGIN_TRY
+    {
+        status = H5Mget(m, H5T_NATIVE_UINT64, &key, t, v, H5P_DEFAULT);
+    }
+    H5E_END_TRY
     CHECK(status < 0);
-    for (size_t i = 0; i < size; i++) CHECK(v[i] == 0xa5);
+    for (size_t i = 0; i < size; i++)
+        CHECK(v[i] == 0xa5);
     free(v);
 }
 
@@ -91,12 +102,12 @@ static void
 wrappers(hid_t m, size_t map_handles)
 {
     H5CX_node_t ctx = {{0}, NULL};
-    H5O_loc_t *loc;
-    H5O_map_t *info;
-    H5HF_t *heap;
-    H5B2_t *tree;
-    haddr_t previous_tag;
-    size_t expected = 1 + (persistent ? map_handles : 0);
+    H5O_loc_t  *loc;
+    H5O_map_t  *info;
+    H5HF_t     *heap;
+    H5B2_t     *tree;
+    haddr_t     previous_tag;
+    size_t      expected = 1 + (persistent ? map_handles : 0);
     CHECK(H5CX_push(&ctx) >= 0);
     CHECK((loc = H5M_native_oloc(H5VL_object(m))) != NULL);
     H5AC_tag(loc->addr, &previous_tag);
@@ -115,10 +126,11 @@ wrappers(hid_t m, size_t map_handles)
 static void
 visibility(size_t bytes, bool unlink_first, bool close_creator_first)
 {
-    char name[100];
-    hid_t p = fapl_for(H5F_CLOSE_WEAK), t = value_type(bytes), f, f2, a, b, c;
+    char           name[100];
+    hid_t          p = fapl_for(H5F_CLOSE_WEAK), t = value_type(bytes), f, f2, a, b, c;
     const uint64_t entries = 1024;
-    CHECK(snprintf(name, sizeof(name), "handle-v%zu-u%d-c%d.h5", bytes, (int)unlink_first, (int)close_creator_first) > 0);
+    CHECK(snprintf(name, sizeof(name), "handle-v%zu-u%d-c%d.h5", bytes, (int)unlink_first,
+                   (int)close_creator_first) > 0);
     CHECK((f = H5Fcreate(name, H5F_ACC_EXCL, H5P_DEFAULT, p)) >= 0);
     CHECK((a = H5Mcreate(f, "m", H5T_NATIVE_UINT64, t, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) >= 0);
     CHECK((b = H5Mopen(f, "m", H5P_DEFAULT)) >= 0);
@@ -127,7 +139,10 @@ visibility(size_t bytes, bool unlink_first, bool close_creator_first)
     for (uint64_t k = 0; k < entries; k++) {
         put(k % 2 ? a : c, t, bytes, k, 0);
         get(b, t, bytes, k, 0);
-        if (k % 128 == 0) { count(a, k + 1); count(c, k + 1); }
+        if (k % 128 == 0) {
+            count(a, k + 1);
+            count(c, k + 1);
+        }
     }
     for (uint64_t k = 0; k < entries; k += 3) {
         put(b, t, bytes, k, 1);
@@ -137,11 +152,17 @@ visibility(size_t bytes, bool unlink_first, bool close_creator_first)
     CHECK(H5Fflush(f2, H5F_SCOPE_GLOBAL) >= 0 && H5Oflush(b) >= 0);
     for (uint64_t k = 1; k < entries; k++) {
         CHECK(H5Mdelete(k % 2 ? b : c, H5T_NATIVE_UINT64, &k, H5P_DEFAULT) >= 0);
-        if (k % 128 == 0) { missing(a, t, bytes, k); count(c, entries - k); }
+        if (k % 128 == 0) {
+            missing(a, t, bytes, k);
+            count(c, entries - k);
+        }
     }
-    count(a, 1); count(b, 1); count(c, 1);
+    count(a, 1);
+    count(b, 1);
+    count(c, 1);
     get(c, t, bytes, 0, 1);
-    if (unlink_first) CHECK(H5Ldelete(f, "m", H5P_DEFAULT) >= 0);
+    if (unlink_first)
+        CHECK(H5Ldelete(f, "m", H5P_DEFAULT) >= 0);
     if (close_creator_first) {
         CHECK(H5Mclose(a) >= 0 && H5Mclose(b) >= 0);
         wrappers(c, 1);
@@ -161,14 +182,16 @@ visibility(size_t bytes, bool unlink_first, bool close_creator_first)
         CHECK(H5Mclose(a) >= 0 && H5Fclose(f) >= 0);
     }
     CHECK((f = H5Fopen(name, H5F_ACC_RDONLY, p)) >= 0);
-    if (unlink_first) CHECK(H5Lexists(f, "m", H5P_DEFAULT) == 0);
+    if (unlink_first)
+        CHECK(H5Lexists(f, "m", H5P_DEFAULT) == 0);
     else {
         CHECK((a = H5Mopen(f, "m", H5P_DEFAULT)) >= 0);
         get(a, t, bytes, 0, 2);
         CHECK(H5Mclose(a) >= 0);
     }
     CHECK(H5Fclose(f) >= 0 && H5Tclose(t) >= 0 && H5Pclose(p) >= 0 && remove(name) == 0);
-    printf("PASS visibility value_bytes=%zu unlink=%d creator_first=%d\n", bytes, (int)unlink_first, (int)close_creator_first);
+    printf("PASS visibility value_bytes=%zu unlink=%d creator_first=%d\n", bytes, (int)unlink_first,
+           (int)close_creator_first);
     fflush(stdout);
 }
 
@@ -196,10 +219,10 @@ strong(size_t bytes)
 static void
 weak_and_readonly(void)
 {
-    hid_t p = fapl_for(H5F_CLOSE_WEAK), t = value_type(64), f, a;
-    uint64_t k = 0;
+    hid_t         p = fapl_for(H5F_CLOSE_WEAK), t = value_type(64), f, a;
+    uint64_t      k     = 0;
     unsigned char v[64] = {0};
-    herr_t status;
+    herr_t        status;
     CHECK((f = H5Fcreate("handle-weak.h5", H5F_ACC_EXCL, H5P_DEFAULT, p)) >= 0);
     CHECK((a = H5Mcreate(f, "m", H5T_NATIVE_UINT64, t, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) >= 0);
     put(a, t, 64, 0, 0);
@@ -208,7 +231,11 @@ weak_and_readonly(void)
     put(a, t, 64, 0, 1);
     CHECK(H5Mclose(a) >= 0);
     CHECK((f = H5Fopen("handle-weak.h5", H5F_ACC_RDONLY, p)) >= 0 && (a = H5Mopen(f, "m", H5P_DEFAULT)) >= 0);
-    H5E_BEGIN_TRY { status = H5Mput(a, H5T_NATIVE_UINT64, &k, t, v, H5P_DEFAULT); } H5E_END_TRY
+    H5E_BEGIN_TRY
+    {
+        status = H5Mput(a, H5T_NATIVE_UINT64, &k, t, v, H5P_DEFAULT);
+    }
+    H5E_END_TRY
     CHECK(status < 0);
     get(a, t, 64, 0, 1);
     CHECK(H5Mclose(a) >= 0 && H5Fclose(f) >= 0 && H5Tclose(t) >= 0 && H5Pclose(p) >= 0);
@@ -219,14 +246,15 @@ weak_and_readonly(void)
 static void
 empty_huge(void)
 {
-    hid_t p = fapl_for(H5F_CLOSE_WEAK), t = value_type(8192), f, f2, a, b;
+    hid_t    p = fapl_for(H5F_CLOSE_WEAK), t = value_type(8192), f, f2, a, b;
     uint64_t k = 0;
     CHECK((f = H5Fcreate("handle-empty-huge.h5", H5F_ACC_EXCL, H5P_DEFAULT, p)) >= 0);
     CHECK((a = H5Mcreate(f, "m", H5T_NATIVE_UINT64, t, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) >= 0);
     CHECK((f2 = H5Freopen(f)) >= 0 && (b = H5Mopen(f2, "m", H5P_DEFAULT)) >= 0);
     put(a, t, 8192, 0, 0);
     CHECK(H5Mdelete(b, H5T_NATIVE_UINT64, &k, H5P_DEFAULT) >= 0);
-    count(a, 0); count(b, 0);
+    count(a, 0);
+    count(b, 0);
     CHECK(H5Mclose(a) >= 0 && H5Fclose(f) >= 0);
     wrappers(b, 1);
     missing(b, t, 8192, 0);
