@@ -253,8 +253,7 @@ run_raw(hid_t fapl, const char *title, const char *mapname, hid_t base, const un
         TEST_ERROR;
     if ((file = make_file(fapl, name, sizeof(name))) < 0)
         TEST_ERROR;
-    if (commit &&
-        H5Tcommit2(file, "named_type", stored, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) < 0)
+    if (commit && H5Tcommit2(file, "named_type", stored, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT) < 0)
         TEST_ERROR;
     if ((map = H5Mcreate(file, mapname, stored, stored, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
         TEST_ERROR;
@@ -383,10 +382,10 @@ test_raw_groups(hid_t fapl)
 {
     int nerrors = 0;
 
-    nerrors += run_raw(fapl, "exact signed integer bytes", "signed", H5T_STD_I32BE, &integer_keys[0][0], 4,
-                       false);
-    nerrors += run_raw(fapl, "exact unsigned integer bytes", "unsigned", H5T_STD_U32BE,
-                       &integer_keys[0][0], 4, false);
+    nerrors +=
+        run_raw(fapl, "exact signed integer bytes", "signed", H5T_STD_I32BE, &integer_keys[0][0], 4, false);
+    nerrors += run_raw(fapl, "exact unsigned integer bytes", "unsigned", H5T_STD_U32BE, &integer_keys[0][0],
+                       4, false);
     nerrors += run_raw(fapl, "exact bitfield bytes", "bits", H5T_STD_B32BE, &integer_keys[0][0], 4, false);
     nerrors += run_raw(fapl, "exact IEEE zero, signed zero and NaN payload bytes", "floating", H5T_IEEE_F64BE,
                        &f64be_keys[0][0], 8, false);
@@ -409,13 +408,13 @@ static int
 run_convert(hid_t fapl, const char *title, const char *mapname, hid_t source, hid_t stored, hid_t dest,
             const void *input)
 {
-    char          name[1024];
-    hid_t         file = H5I_INVALID_HID, map = H5I_INVALID_HID;
-    unsigned char in[GUARD_CAP], saved[GUARD_CAP], got[GUARD_CAP];
-    unsigned char expected[64], background[64] = {0};
-    const unsigned char key[4] = {7, 0, 0, 0};
-    size_t        source_size = H5Tget_size(source), stored_size = H5Tget_size(stored);
-    size_t        dest_size = H5Tget_size(dest);
+    char                name[1024];
+    hid_t               file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    unsigned char       in[GUARD_CAP], saved[GUARD_CAP], got[GUARD_CAP];
+    unsigned char       expected[64], background[64] = {0};
+    const unsigned char key[4]      = {7, 0, 0, 0};
+    size_t              source_size = H5Tget_size(source), stored_size = H5Tget_size(stored);
+    size_t              dest_size = H5Tget_size(dest);
 
     TESTING(title);
 
@@ -595,9 +594,8 @@ test_registered(hid_t fapl)
     map = file = H5I_INVALID_HID;
     memset(out, OUT_GUARD, sizeof(out));
     if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 ||
-        (map = H5Mopen(file, "registered", H5P_DEFAULT)) < 0 ||
-        H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != 1 ||
-        H5Mget(map, H5T_STD_U32LE, key, H5T_IEEE_F64LE, out + 1, H5P_DEFAULT) < 0 ||
+        (map = H5Mopen(file, "registered", H5P_DEFAULT)) < 0 || H5Mget_count(map, &count, H5P_DEFAULT) < 0 ||
+        count != 1 || H5Mget(map, H5T_STD_U32LE, key, H5T_IEEE_F64LE, out + 1, H5P_DEFAULT) < 0 ||
         memcmp(out + 1, f64le_2, 8) || H5Mclose(map) < 0 || H5Fclose(file) < 0)
         TEST_ERROR;
 
@@ -659,7 +657,7 @@ test_exception_callback(hid_t fapl)
     unsigned char       in[GUARD_CAP], out[GUARD_CAP], expected[8], background[8] = {0};
     except_count_t      except = {0, 0};
     unsigned            visits = 0;
-    hsize_t             index = 0, count;
+    hsize_t             index  = 0, count;
     bool                exists = false;
 
     TESTING("exception callback: silent for no-op, fires for overflow");
