@@ -2672,9 +2672,9 @@ H5F_try_close(H5F_t *f, bool *was_closed /*out*/)
 #ifdef H5_HAVE_MAP_API
             /* Maps hold their own object header reference; close every map ID (named, anonymous or
              * unlinked) so the file's open object count reaches zero */
-            while ((result = H5F_get_obj_ids(f, H5F_OBJ_LOCAL | H5F_OBJ_MAP,
-                                             (int)(sizeof(objs) / sizeof(objs[0])), objs, false,
-                                             &obj_count)) <= 0 &&
+            while ((result =
+                        H5F_get_obj_ids(f, H5F_OBJ_LOCAL | H5F_OBJ_MAP, (int)(sizeof(objs) / sizeof(objs[0])),
+                                        objs, false, &obj_count)) <= 0 &&
                    obj_count != 0) {
                 for (u = 0; u < obj_count; u++)
                     if (H5I_dec_ref(objs[u]) < 0)
