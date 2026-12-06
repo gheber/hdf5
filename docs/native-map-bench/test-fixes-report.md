@@ -50,14 +50,37 @@ successful rebuild. Both standalone programs compiled with `-Wall -Wextra
   native-map test and for the normal GET and EXISTS harness. No definite or
   indirect leaks were reported. No suppressions were added for these repairs.
 - Independent source review found no blocker.
+- The subsequent full configured CTest run executed and passed all 2,639
+  enabled cases in 292 seconds after a successful rebuild. The 37 cases
+  disabled by the configuration are not counted as passes. Every test name
+  and actual JUnit status was reconciled with the CTest inventory. There were
+  no runtime skips, failures or missing enabled cases. The tested source,
+  native-map binary and shared library digests were unchanged throughout.
 
-This is focused correctness validation, not a new performance comparison or a
-rerun of the full HDF5 suite. The Debug timing lines and the checked program's
-additional wrapper work must not be used as performance results.
+These are correctness checks, not a new performance comparison. The Debug
+timing lines and the checked program's additional wrapper work must not be used
+as performance results.
+
+The full configured suite uses the shared serial C Debug build with assertions
+enabled and the library, tool, API, shell and SWMR tests enabled. The configured
+test express level is 3. C++, Fortran, Java, the high-level library, examples,
+parallel builds, plugins and compression filters are not enabled in this build.
+
+After defining `BUILD` and `OUT` as in the reproduction commands below, run
+every configured case after a successful rebuild by omitting the test name
+filter:
+
+```sh
+ctest --test-dir "$BUILD" --parallel 6 --output-on-failure --no-tests=error \
+    --output-junit "$OUT/full-suite.xml"
+```
 
 Raw commands, output, source digests and completed exit receipts are retained in
 `build/hdf5/debug/test-fixes-20261206T202850Z/`. Its
 `validate_test_fixes.py` script records the executed matrix and negative controls.
+The full suite runner is `full-suite-20261206T204256Z.py` in the same directory.
+Its `full-suite-20261206T204256Z/` subdirectory holds the inventory, full output,
+JUnit results, completion receipts and reconciled `verified-results.json`.
 All generated binaries, HDF5 files and logs are outside the worktree.
 
 ## Reproduce the checks
