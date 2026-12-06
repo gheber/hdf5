@@ -26,12 +26,12 @@ typedef void *GDBM_FILE;
 #define GDBM_READER  0
 #define GDBM_NEWDB   3
 #define GDBM_REPLACE 1
-GDBM_FILE gdbm_open(const char *, int, int, int, void (*)(const char *));
-int       gdbm_close(GDBM_FILE);
-int       gdbm_store(GDBM_FILE, datum, datum, int);
-datum     gdbm_fetch(GDBM_FILE, datum);
-datum     gdbm_firstkey(GDBM_FILE);
-datum     gdbm_nextkey(GDBM_FILE, datum);
+GDBM_FILE          gdbm_open(const char *, int, int, int, void (*)(const char *));
+int                gdbm_close(GDBM_FILE);
+int                gdbm_store(GDBM_FILE, datum, datum, int);
+datum              gdbm_fetch(GDBM_FILE, datum);
+datum              gdbm_firstkey(GDBM_FILE);
+datum              gdbm_nextkey(GDBM_FILE, datum);
 extern const char *gdbm_version;
 
 #define KEY_LEN 8
@@ -105,9 +105,9 @@ run_h5(const char *path, size_t n, size_t nlook, result_t *r)
     CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
     CHECK(H5Tset_size(vt, val_len) >= 0 && H5Tset_strpad(vt, H5T_STR_NULLPAD) >= 0);
 
-    double t0  = now();
-    hid_t  f   = H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
-    hid_t  m   = H5Mcreate(f, "m", kt, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    double t0 = now();
+    hid_t  f  = H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
+    hid_t  m  = H5Mcreate(f, "m", kt, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     CHECK(f >= 0 && m >= 0);
     for (size_t i = 0; i < n; i++) {
         uint64_t k = mix(i);
@@ -131,7 +131,7 @@ run_h5(const char *path, size_t n, size_t nlook, result_t *r)
     }
     r->lookup = now() - t0;
 
-    t0 = now();
+    t0          = now();
     hsize_t idx = 0;
     size_t  cnt = 0;
     CHECK(H5Miterate(m, &idx, kt, count_cb, &cnt, H5P_DEFAULT) >= 0);
@@ -174,7 +174,7 @@ run_gdbm(const char *path, size_t n, size_t nlook, result_t *r)
     }
     r->lookup = now() - t0;
 
-    t0 = now();
+    t0         = now();
     size_t cnt = 0;
     datum  k   = gdbm_firstkey(db);
     while (k.dptr) {
@@ -210,10 +210,10 @@ main(int argc, char **argv)
         fprintf(stderr, "usage: %s dir entries lookups repeats [value_bytes]\n", argv[0]);
         return 1;
     }
-    const char *dir    = argv[1];
-    size_t      n      = strtoul(argv[2], NULL, 10);
-    size_t      nlook  = strtoul(argv[3], NULL, 10);
-    int         reps   = atoi(argv[4]);
+    const char *dir   = argv[1];
+    size_t      n     = strtoul(argv[2], NULL, 10);
+    size_t      nlook = strtoul(argv[3], NULL, 10);
+    int         reps  = atoi(argv[4]);
     if (argc > 5)
         val_len = strtoul(argv[5], NULL, 10);
     if (n == 0 || n > 1000000 || reps < 1 || reps > 9 || val_len == 0 || val_len > 4096) {
@@ -231,10 +231,14 @@ main(int argc, char **argv)
         result_t a, b;
         run_h5(hp, n, nlook, &a);
         run_gdbm(gp, n, nlook, &b);
-        h[0][i] = a.insert;  h[1][i] = a.lookup;  h[2][i] = a.iterate;
-        g[0][i] = b.insert;  g[1][i] = b.lookup;  g[2][i] = b.iterate;
-        hb = a.bytes;
-        gb = b.bytes;
+        h[0][i] = a.insert;
+        h[1][i] = a.lookup;
+        h[2][i] = a.iterate;
+        g[0][i] = b.insert;
+        g[1][i] = b.lookup;
+        g[2][i] = b.iterate;
+        hb      = a.bytes;
+        gb      = b.bytes;
     }
     printf("entries=%zu lookups=%zu key_bytes=%d value_bytes=%zu repeats=%d gdbm=%s\n", n, nlook, KEY_LEN,
            val_len, reps, gdbm_version);
