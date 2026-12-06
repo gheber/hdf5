@@ -6,9 +6,11 @@ latency fell from 2.402 to 2.098 microseconds at 10,000 entries and from 3.692 t
 microseconds at 100,000 entries. These are reductions of 12.7% and 10.3%, respectively.
 Callgrind measured about 1,172 fewer instructions per warm lookup at both sizes.
 
-**Outcome:** the tested fast path is now applied in `src/H5Mnative.c`, with permanent
-regression coverage in `test/native_map_convert.c`. The measurements below describe the
-isolated experiment before that integration. The change addresses part of the fixed lookup
+**Outcome:** this separate no-op check was first applied in `src/H5Mnative.c`, with
+permanent regression coverage in `test/native_map_convert.c`. It has since been replaced
+by the [single-path refinement](conversion-single-path-report.md), which avoids duplicate
+searches during genuine conversion. The measurements below describe the original isolated
+experiment, not the refined implementation. The change addresses part of the fixed lookup
 cost, not the remaining cache miss cost or all of the warm gap to GDBM. Heap geometry and
 checksum settings remain unchanged.
 
@@ -175,9 +177,13 @@ inspection confirms enabled checksums and a 64 KiB block cap. The timing matrix 
 The full HDF5 regression suite was not run during the isolated experiment. Integration
 validation is recorded below. Forced-conversion reference and variable-length types are
 outside the map's supported type set, so they are not admitted to exercise this fast path.
-Performance for genuine datatype conversion was not measured; its correctness was checked,
-but the extra no-op test may add fallback overhead. No combination with smaller heap blocks,
-hardware performance counters, GDBM rerun, or other host was measured.
+Performance for genuine datatype conversion was not measured in that isolated experiment.
+The follow-up [genuine-conversion measurements](conversion-fallback-report.md) close that
+gap: the separate-check helper duplicates conversion-table searches and slows warm lookups
+when both keys and values require conversion. The single-path refinement removes that
+duplicate search. The benefit reported here is limited to the original no-op experiment,
+not all lookups. No combination with smaller heap blocks, hardware performance counters,
+GDBM rerun, or other host was measured.
 
 ## Integration validation
 

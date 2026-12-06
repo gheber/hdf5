@@ -535,7 +535,7 @@ if (HDF5_BUILD_UTILS)
 endif ()
 
 if (HDF5_ENABLE_MAP_API)
-  set (H5_TESTS ${H5_TESTS} native_map native_map_convert)
+  set (H5_TESTS ${H5_TESTS} native_map native_map_convert native_map_policy)
 endif ()
 
 macro (ADD_H5_EXE file)

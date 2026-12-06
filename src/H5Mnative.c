@@ -121,7 +121,9 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
     if (!in || !out || H5M__check_type(src) < 0 || H5M__check_type(dst) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "unsupported datatype or null map buffer");
     /* Use the datatype layer's no-op policy, including forced conversions. */
-    if (H5T_noop_conv(src, dst)) {
+    if (NULL == (path = H5T_path_find(src, dst)))
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't find map conversion path");
+    if (H5T_path_noop(path)) {
         H5MM_memcpy(out, in, H5T_get_size(src));
         HGOTO_DONE(SUCCEED);
     }
@@ -129,7 +131,7 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
     if (NULL == (buf = H5MM_calloc(n)) || NULL == (bkg = H5MM_calloc(n)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate conversion buffers");
     H5MM_memcpy(buf, in, H5T_get_size(src));
-    if (NULL == (path = H5T_path_find(src, dst)) || H5T_convert(path, src, dst, 1, 0, 0, buf, bkg) < 0)
+    if (H5T_convert(path, src, dst, 1, 0, 0, buf, bkg) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't convert map element");
     H5MM_memcpy(out, buf, H5T_get_size(dst));
 done:

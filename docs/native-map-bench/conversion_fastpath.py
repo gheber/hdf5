@@ -34,6 +34,19 @@ FAST_PATH = '''    /* Use the datatype layer's no-op policy, including forced co
 '''
 
 
+SINGLE_PATH = '''    /* Use the datatype layer's no-op policy, including forced conversions. */
+    if (NULL == (path = H5T_path_find(src, dst)))
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't find map conversion path");
+    if (H5T_path_noop(path)) {
+        H5MM_memcpy(out, in, H5T_get_size(src));
+        HGOTO_DONE(SUCCEED);
+    }
+'''
+CONVERT_ONLY = "    if (H5T_convert(path, src, dst, 1, 0, 0, buf, bkg) < 0)"
+FIND_AND_CONVERT = ("    if (NULL == (path = H5T_path_find(src, dst)) || "
+                    "H5T_convert(path, src, dst, 1, 0, 0, buf, bkg) < 0)")
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -49,12 +62,17 @@ def manifest(out):
 
 
 def variant_sources(source):
-    """Reconstruct the old path when rerunning after the fast path was landed."""
+    """Reconstruct the original and separate-check helpers from any known revision."""
+    if source.count(SINGLE_PATH + ANCHOR) == 1:
+        if source.count(CONVERT_ONLY) != 1:
+            raise RuntimeError("source has an unrecognized single-path fallback")
+        source = source.replace(SINGLE_PATH, FAST_PATH, 1).replace(
+            CONVERT_ONLY, FIND_AND_CONVERT, 1)
     if source.count(FAST_PATH + ANCHOR) == 1:
         baseline = source.replace(FAST_PATH, "", 1).replace(
             "/* Nontrivial conversions use a separate aligned buffer, never the caller's storage. */",
             "/* Conversion uses a separate aligned buffer, never the caller's storage. */")
-    elif "H5T_noop_conv(" in source:
+    elif "H5T_noop_conv(" in source or "H5T_path_noop(" in source:
         raise RuntimeError("source has an unrecognized no-op fast path; cannot construct the baseline")
     else:
         baseline = source
