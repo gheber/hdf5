@@ -113,12 +113,13 @@ do_build(const char *path, size_t n)
 }
 
 static int
-do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, const char *pattern, int mdc_mb)
+do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, const char *pattern,
+          int mdc_mb)
 {
     int            is_get = strcmp(op, "get") == 0;
     int            same   = strcmp(pattern, "same") == 0;
-    unsigned char *exp    = malloc(val_len), *got = malloc(nlook * val_len);
-    uint64_t      *keys   = malloc(nlook * sizeof *keys);
+    unsigned char *exp = malloc(val_len), *got = malloc(nlook * val_len);
+    uint64_t      *keys = malloc(nlook * sizeof *keys);
     hid_t          fapl = make_fapl(mdc_mb), kt = H5T_STD_B64LE, vt = H5Tcopy(H5T_C_S1);
     CHECK(H5Tset_size(vt, val_len) >= 0 && H5Tset_strpad(vt, H5T_STR_NULLPAD) >= 0);
     CHECK(is_get || strcmp(op, "exists") == 0);
@@ -160,9 +161,9 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
                 CHECK(H5Mexists(m, kt, &keys[i], &ex, H5P_DEFAULT) >= 0 && ex);
             }
         }
-        double  hit;
-        size_t  mx, minclean, cur;
-        int     nent;
+        double hit;
+        size_t mx, minclean, cur;
+        int    nent;
         CHECK(H5Fget_mdc_hit_rate(f, &hit) >= 0);
         CHECK(H5Fget_mdc_size(f, &mx, &minclean, &cur, &nent) >= 0);
         printf("op=%s pattern=%s pass=%d lookups=%zu total=%.4f s per_op=%.3f us mdc_hit_rate=%.4f "
