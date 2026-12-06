@@ -109,7 +109,7 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
-/* Conversion uses a separate aligned buffer, never the caller's storage. */
+/* Nontrivial conversions use a separate aligned buffer, never the caller's storage. */
 static herr_t
 H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
 {
@@ -120,6 +120,11 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
     FUNC_ENTER_PACKAGE
     if (!in || !out || H5M__check_type(src) < 0 || H5M__check_type(dst) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "unsupported datatype or null map buffer");
+    /* Use the datatype layer's no-op policy, including forced conversions. */
+    if (H5T_noop_conv(src, dst)) {
+        H5MM_memcpy(out, in, H5T_get_size(src));
+        HGOTO_DONE(SUCCEED);
+    }
     n = MAX(H5T_get_size(src), H5T_get_size(dst));
     if (NULL == (buf = H5MM_calloc(n)) || NULL == (bkg = H5MM_calloc(n)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate conversion buffers");

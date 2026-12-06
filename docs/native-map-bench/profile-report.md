@@ -1,8 +1,8 @@
 # Native map lookup profile (discovery, not a release claim)
 
-Follow-up: [Smaller heap direct blocks with checksums enabled](heap-block-report.md)
-measures the block-size candidate below. The observations in this original report describe
-its earlier baseline, before that experiment.
+Follow-ups: [Smaller heap direct blocks with checksums enabled](heap-block-report.md)
+and [a datatype conversion no-op fast path](conversion-fastpath-report.md) measure two of
+the candidates below. The observations in this original report describe the earlier baseline.
 
 Branch `default-map`, base commit `0b341420908`. No library source in the worktree was
 changed for this profile. The lookup harness `map_lookup_profile.c` and this report are
@@ -167,8 +167,9 @@ about twice GDBM's total lookup time at 100k (0.83 us).
 
 ## Candidate changes at the time of this profile
 
-These were hypotheses from the original profile. The smaller-block candidate has since been
-measured in [the follow-up report](heap-block-report.md), with checksums kept enabled.
+These were hypotheses from the original profile. Smaller blocks have since been measured
+in [the heap report](heap-block-report.md), with checksums kept enabled. The identical-type
+conversion candidate has also been measured in [the conversion report](conversion-fastpath-report.md).
 The other library optimizations below remain unimplemented.
 
 - Turn off `checksum_dblocks` for map heaps, or checksum smaller blocks. Targets about 67% of
