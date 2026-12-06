@@ -21,8 +21,7 @@
         }                                                                                                    \
     } while (0)
 
-static const unsigned char keys[2][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0},
-                                         {0xc7, 0xcf, 1, 0, 0, 0, 0, 0}};
+static const unsigned char keys[2][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0}, {0xc7, 0xcf, 1, 0, 0, 0, 0, 0}};
 
 static herr_t
 copy_record(const void *record, void *out)
@@ -35,7 +34,7 @@ static herr_t
 replace_record(void *record, void *in, bool *changed)
 {
     *(H5M_native_rec_t *)record = *(const H5M_native_rec_t *)in;
-    *changed = true;
+    *changed                    = true;
     return 0;
 }
 
@@ -67,7 +66,7 @@ fill_value(unsigned char *value, size_t len, unsigned version)
 static void
 verify_get(hid_t map, hid_t kt, hid_t vt, unsigned which, size_t len, unsigned version)
 {
-    unsigned char key[8], saved[8];
+    unsigned char  key[8], saved[8];
     unsigned char *out = malloc(len + 2), *expected = malloc(len);
     CHECK(out && expected);
     memcpy(key, keys[which], sizeof(key));
@@ -85,8 +84,8 @@ static void
 verify_missing(hid_t map, hid_t kt, hid_t vt, unsigned which, size_t len)
 {
     unsigned char *out = malloc(len + 2);
-    herr_t status;
-    bool exists = true;
+    herr_t         status;
+    bool           exists = true;
     CHECK(out);
     memset(out, 0xa5, len + 2);
     H5E_BEGIN_TRY
@@ -104,32 +103,33 @@ verify_missing(hid_t map, hid_t kt, hid_t vt, unsigned which, size_t len)
 static unsigned
 verify_heap_class(hid_t map, size_t pair_size)
 {
-    H5CX_node_t ctx = {{0}, NULL};
-    H5O_loc_t *loc;
-    H5O_map_t *info;
-    H5HF_t *heap;
-    H5B2_t *tree;
-    H5M_native_ud_t ud = {0};
+    H5CX_node_t      ctx = {{0}, NULL};
+    H5O_loc_t       *loc;
+    H5O_map_t       *info;
+    H5HF_t          *heap;
+    H5B2_t          *tree;
+    H5M_native_ud_t  ud = {0};
     H5M_native_rec_t record;
-    bool found = false;
-    size_t len;
-    unsigned kind, expected;
+    bool             found = false;
+    size_t           len;
+    unsigned         kind, expected;
 
     CHECK(H5CX_push(&ctx) >= 0);
     CHECK((loc = H5M_native_oloc(H5VL_object(map))) != NULL);
     CHECK(H5AC_ignore_tags(loc->file) >= 0);
     CHECK((info = H5O_msg_read(loc, H5O_MAP_ID, NULL)) != NULL);
     CHECK(H5M_native_storage_open(loc->file, info, &heap, &tree) >= 0);
-    ud.heap = heap;
-    ud.key = keys[0];
-    ud.key_size = sizeof(keys[0]);
+    ud.heap      = heap;
+    ud.key       = keys[0];
+    ud.key_size  = sizeof(keys[0]);
     ud.pair_size = pair_size;
-    ud.rec.hash = H5_checksum_lookup3(ud.key, ud.key_size, info->seed);
+    ud.rec.hash  = H5_checksum_lookup3(ud.key, ud.key_size, info->seed);
     CHECK(H5B2_find(tree, &ud, &found, copy_record, &record) >= 0 && found);
     CHECK(H5HF_get_obj_len(heap, record.id, &len) >= 0 && len == pair_size);
-    kind = record.id[0] & H5HF_ID_TYPE_MASK;
-    expected = pair_size <= heap->hdr->tiny_max_len ? H5HF_ID_TYPE_TINY :
-               pair_size <= heap->hdr->max_man_size ? H5HF_ID_TYPE_MAN : H5HF_ID_TYPE_HUGE;
+    kind     = record.id[0] & H5HF_ID_TYPE_MASK;
+    expected = pair_size <= heap->hdr->tiny_max_len   ? H5HF_ID_TYPE_TINY
+               : pair_size <= heap->hdr->max_man_size ? H5HF_ID_TYPE_MAN
+                                                      : H5HF_ID_TYPE_HUGE;
     CHECK(kind == expected && heap->hdr->checksum_dblocks);
     CHECK(heap->hdr->max_man_size == 4096);
     CHECK(H5B2_close(tree) >= 0 && H5HF_close(heap) >= 0);
@@ -141,12 +141,12 @@ verify_heap_class(hid_t map, size_t pair_size)
 static void
 collision_case(size_t len)
 {
-    char filename[80];
-    hid_t fapl = make_fapl(), kt = string_type(8), vt = string_type(len);
-    hid_t file, first, second;
+    char           filename[80];
+    hid_t          fapl = make_fapl(), kt = string_type(8), vt = string_type(len);
+    hid_t          file, first, second;
     unsigned char *value = malloc(len), *alias = malloc(len + 2);
-    unsigned kind;
-    hsize_t count;
+    unsigned       kind;
+    hsize_t        count;
     CHECK(value && alias);
     CHECK(snprintf(filename, sizeof(filename), "reuse_v%zu.h5", len) > 0);
     CHECK((file = H5Fcreate(filename, H5F_ACC_EXCL, H5P_DEFAULT, fapl)) >= 0);
@@ -190,28 +190,28 @@ collision_case(size_t len)
 
 /* A one-record tree avoids comparing another object's correct length during restore. */
 static void
-swap_pair(hid_t map, size_t query_size, size_t replacement_size,
-          H5M_native_rec_t *saved, H5M_native_rec_t *temporary, bool restore)
+swap_pair(hid_t map, size_t query_size, size_t replacement_size, H5M_native_rec_t *saved,
+          H5M_native_rec_t *temporary, bool restore)
 {
-    H5CX_node_t ctx = {{0}, NULL};
-    H5O_loc_t *loc;
-    H5O_map_t *info;
-    H5HF_t *heap;
-    H5B2_t *tree;
-    H5M_native_ud_t ud = {0};
-    bool found = false;
-    unsigned char *pair = NULL;
+    H5CX_node_t     ctx = {{0}, NULL};
+    H5O_loc_t      *loc;
+    H5O_map_t      *info;
+    H5HF_t         *heap;
+    H5B2_t         *tree;
+    H5M_native_ud_t ud    = {0};
+    bool            found = false;
+    unsigned char  *pair  = NULL;
 
     CHECK(H5CX_push(&ctx) >= 0);
     CHECK((loc = H5M_native_oloc(H5VL_object(map))) != NULL);
     CHECK(H5AC_ignore_tags(loc->file) >= 0);
     CHECK((info = H5O_msg_read(loc, H5O_MAP_ID, NULL)) != NULL);
     CHECK(H5M_native_storage_open(loc->file, info, &heap, &tree) >= 0);
-    ud.heap = heap;
-    ud.key = keys[0];
-    ud.key_size = sizeof(keys[0]);
+    ud.heap      = heap;
+    ud.key       = keys[0];
+    ud.key_size  = sizeof(keys[0]);
     ud.pair_size = query_size;
-    ud.rec.hash = H5_checksum_lookup3(ud.key, ud.key_size, info->seed);
+    ud.rec.hash  = H5_checksum_lookup3(ud.key, ud.key_size, info->seed);
     if (!restore) {
         CHECK(H5B2_find(tree, &ud, &found, copy_record, saved) >= 0 && found);
         CHECK((pair = calloc(1, replacement_size)) != NULL && replacement_size >= 8);
@@ -233,13 +233,13 @@ swap_pair(hid_t map, size_t query_size, size_t replacement_size,
 static void
 malformed_case(size_t len, bool longer)
 {
-    char filename[80];
-    hid_t fapl = make_fapl(), kt = string_type(8), vt = string_type(len);
-    hid_t file, map;
-    unsigned char *value = malloc(len), *out = malloc(len + 2);
+    char             filename[80];
+    hid_t            fapl = make_fapl(), kt = string_type(8), vt = string_type(len);
+    hid_t            file, map;
+    unsigned char   *value = malloc(len), *out = malloc(len + 2);
     H5M_native_rec_t saved, temporary;
-    size_t actual = longer ? len + 9 : len + 7;
-    herr_t status;
+    size_t           actual = longer ? len + 9 : len + 7;
+    herr_t           status;
     CHECK(value && out);
     CHECK(snprintf(filename, sizeof(filename), "reuse_bad_v%zu_%u.h5", len, (unsigned)longer) > 0);
     CHECK((file = H5Fcreate(filename, H5F_ACC_EXCL, H5P_DEFAULT, fapl)) >= 0);
@@ -269,7 +269,7 @@ malformed_case(size_t len, bool longer)
 int
 main(void)
 {
-    const size_t sizes[] = {1, 7, 8, 64, 4088, 4089, 8192, 1048568};
+    const size_t sizes[]     = {1, 7, 8, 64, 4088, 4089, 8192, 1048568};
     const size_t bad_sizes[] = {1, 64, 8192};
     CHECK(H5open() >= 0);
     CHECK(H5_checksum_lookup3(keys[0], 8, 0) == H5_checksum_lookup3(keys[1], 8, 0));
