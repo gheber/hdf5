@@ -422,6 +422,89 @@ Notes on reproducing:
   They were not changed here.
 - The tests above were not run with MPI, with sanitizers, or in Release mode.
 
+## Benchmark: native map and GDBM
+
+`docs/native-map-bench/map_gdbm_bench.c` is a small, single-threaded program
+that loads the same deterministic fixed-size byte keys and values into a native
+map and into a GDBM file. It then reopens each file read-only, times random
+lookups, and times one full key iteration. Every fetched value is compared with
+the expected bytes, and the iteration count must equal the entry count, so a
+wrong result aborts the run. Keys are 8 bytes (`H5T_STD_B64LE`, hashed
+key values from splitmix64); values are fixed-length byte strings (default 64).
+The program is bounded: at most 1,000,000 entries, 9 repeats and 4,096 value
+bytes. It is not built by CMake.
+
+GDBM comes from the host's installed runtime library (`libgdbm6t64` 1.26, the
+`gdbm_version` string reports 1.26). No GDBM development header is installed on
+the measuring host, so the program declares the six GDBM functions it uses
+itself and links the shared library by path. Where the header is installed,
+the declarations can be replaced by `#include <gdbm.h>`.
+
+Reproduce from the workspace root:
+
+```sh
+cmake -S worktrees/hdf5/default-map -B build/hdf5/release/default-map-bench -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DHDF5_ENABLE_MAP_API=ON -DBUILD_TESTING=OFF \
+  -DHDF5_BUILD_TOOLS=OFF -DHDF5_BUILD_EXAMPLES=OFF -DBUILD_STATIC_LIBS=OFF
+cmake --build build/hdf5/release/default-map-bench --parallel 8 --target hdf5-shared
+B=$PWD/build/hdf5/release/default-map-bench; S=$PWD/worktrees/hdf5/default-map
+mkdir -p build/hdf5/release/bench-run
+gcc -O2 -Wall -Wextra -I$S/src -I$S/src/H5FDsubfiling -I$B/src \
+  -o build/hdf5/release/bench-run/map_gdbm_bench \
+  $S/docs/native-map-bench/map_gdbm_bench.c -L$B/bin -lhdf5 -Wl,-rpath,$B/bin \
+  /usr/lib/x86_64-linux-gnu/libgdbm.so.6
+cd build/hdf5/release/bench-run
+timeout 40  ./map_gdbm_bench . 10000  10000 3 64
+timeout 100 ./map_gdbm_bench . 100000 20000 3 64
+```
+
+Measured on one host (AMD EPYC processor, 12 logical CPUs, ext4 on `/dev/sda1`, GCC 15.2, HDF5 Release `-O3 -DNDEBUG`, GDBM 1.26). Times are the
+median of 3 repeats, in seconds. The machine was not idle (load average about
+1.6 during the runs). Each file had just been written, so the page cache was
+probably warm and lookup times probably do not include disk reads; this was
+not verified.
+
+| Entries | Lookups | Store | Insert (s) | Lookup (s) | Per lookup (µs) | Iterate (s) | File size (bytes) |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 10,000 | 10,000 | native map | 0.0491 | 0.0275 | 2.75 | 0.0085 | 972,966 |
+| 10,000 | 10,000 | GDBM | 0.0435 | 0.0048 | 0.48 | 0.0020 | 1,351,680 |
+| 100,000 | 20,000 | native map | 0.7490 | 0.4601 | 23.00 | 0.1371 | 9,519,067 |
+| 100,000 | 20,000 | GDBM | 0.6990 | 0.0183 | 0.92 | 0.0294 | 15,781,888 |
+
+A single 2,000 entry smoke run gave the same ordering. What the numbers show:
+
+- Insert time is within about 15 percent of GDBM at both sizes.
+- Random lookup is about 6 times slower than GDBM at 10,000 entries and about
+  25 times slower at 100,000 entries. The native map's per lookup cost grew
+  about 8 times for a 10 times larger map, while GDBM's grew about 2 times.
+  The cause was not investigated. Possible contributors are the per operation
+  open of the tree and heap handles described above and the default metadata
+  cache size, but neither was tested here.
+- Full iteration is about 4 to 5 times slower, consistent with the
+  `H5B2_index` per key traversal described above.
+- The native map file was 28 to 40 percent smaller than the GDBM file for
+  these fixed 8 byte keys and 64 byte values. GDBM's size depends on its block
+  size, which was left at the default. The reason for the difference was not
+  investigated.
+
+Limitations of these results:
+
+- One host, one run of the whole procedure, 3 repeats per size, no confidence
+  intervals. Treat differences under about 20 percent as noise.
+- Only one key size, one value size, one random access pattern and one
+  insert order were measured. No deletes, replacements, mixed read and write
+  loads, concurrent access, large values, or maps larger than 100,000 entries
+  were measured.
+- The insert time includes file creation and the final close for both stores.
+  The program does not call `fsync` itself. What either library does to flush
+  on close was not checked, so insert times may or may not include device flush.
+- HDF5 used default file access and metadata cache properties. No tuning of
+  either library was attempted. The HDF5 library was built with the map API
+  and without the test and tools targets.
+- This is a measurement of a discovery prototype against a mature library.
+  It does not establish a general ranking, and it does not support a claim of
+  performance parity with GDBM.
+
 ## Limits and non-goals
 
 - The backend is serial only. It rejects MPI file drivers and files opened in
@@ -447,7 +530,8 @@ Notes on reproducing:
   compact map storage, insertion-order index, dedicated inline record class,
   bulk API or parallel metadata protocol.
 - The hash is not a security boundary. No collision-resistance or performance
-  superiority over GDBM has been established by this prototype.
+  superiority over GDBM has been established by this prototype. The benchmark
+  above measured it slower than GDBM for lookup and iteration.
 
 The main implementation files are `src/H5Mnative.c`, `src/H5Mbtree.c`, and
 `src/H5Omap.c`. The focused tests are in `test/native_map.c`.
