@@ -103,8 +103,8 @@ main(void)
     CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
     h5_fixname(FILENAME[0], fapl, filename, sizeof(filename));
     CHECK((file = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) >= 0);
-    CHECK((map = H5Mcreate(file, "m", H5T_STD_U32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
-                           H5P_DEFAULT)) >= 0);
+    CHECK((map = H5Mcreate(file, "m", H5T_STD_U32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) >=
+          0);
     CHECK((forced = H5Tcopy(H5T_STD_I32LE)) >= 0);
     CHECK((type = H5I_object_verify(forced, H5I_DATATYPE)) != NULL);
     type->shared->force_conv = true;
@@ -172,7 +172,7 @@ main(void)
     PASSED();
 
     type->shared->force_conv = false;
-    type = NULL;
+    type                     = NULL;
     CHECK(H5Tclose(text) >= 0);
     text = H5I_INVALID_HID;
     CHECK(H5Tclose(forced) >= 0);
