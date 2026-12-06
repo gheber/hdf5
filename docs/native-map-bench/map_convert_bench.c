@@ -44,8 +44,8 @@ typedef struct {
     unsigned char stored_key[CAP], memory_key[CAP], stored_value[CAP], memory_value[CAP];
 } sample_t;
 
-static const char *case_names[] = {
-    "identical", "integer_endian", "integer_width", "float_width", "string_padding", "string_width"};
+static const char *case_names[] = {"identical",   "integer_endian", "integer_width",
+                                   "float_width", "string_padding", "string_width"};
 
 static double
 now(clockid_t clock_id)
@@ -75,7 +75,7 @@ string_type(size_t size, H5T_str_t padding)
 static types_t
 make_types(const char *name)
 {
-    types_t t = {IDENTICAL, H5I_INVALID_HID, H5I_INVALID_HID, 0, 0};
+    types_t  t = {IDENTICAL, H5I_INVALID_HID, H5I_INVALID_HID, 0, 0};
     unsigned i;
     for (i = 0; i < sizeof(case_names) / sizeof(case_names[0]); i++)
         if (!strcmp(name, case_names[i]))
@@ -130,8 +130,8 @@ encode_integer(unsigned char *out, uint64_t value, size_t size, int big_endian)
 static sample_t
 make_sample(types_t t, size_t index)
 {
-    sample_t s = {{0}, {0}, {0}, {0}};
-    int64_t value = (int64_t)(mix(index + 101) % UINT64_C(2000001)) - INT64_C(1000000);
+    sample_t s     = {{0}, {0}, {0}, {0}};
+    int64_t  value = (int64_t)(mix(index + 101) % UINT64_C(2000001)) - INT64_C(1000000);
 
     if (t.kind <= INTEGER_WIDTH) {
         int be = t.kind == INTEGER_ENDIAN;
@@ -151,8 +151,8 @@ make_sample(types_t t, size_t index)
     }
     else {
         char key[32], val[32];
-        int nk = snprintf(key, sizeof(key), "key-%08zu", index + 1);
-        int nv = snprintf(val, sizeof(val), "val-%08lld", (long long)value);
+        int  nk = snprintf(key, sizeof(key), "key-%08zu", index + 1);
+        int  nv = snprintf(val, sizeof(val), "val-%08lld", (long long)value);
         CHECK(nk > 0 && nk < 32 && nv > 0 && nv < 32);
         if (t.kind == STRING_PADDING) {
             memset(s.memory_key, ' ', t.memory_size);
@@ -184,16 +184,16 @@ static hid_t
 make_fapl(void)
 {
     H5AC_cache_config_t cfg;
-    hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+    hid_t               fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(fapl >= 0 && H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
     memset(&cfg, 0, sizeof(cfg));
     cfg.version = H5AC__CURR_CACHE_CONFIG_VERSION;
     CHECK(H5Pget_mdc_config(fapl, &cfg) >= 0);
     cfg.set_initial_size = 1;
     cfg.initial_size = cfg.min_size = cfg.max_size = 64 * 1024 * 1024;
-    cfg.incr_mode = H5C_incr__off;
-    cfg.flash_incr_mode = H5C_flash_incr__off;
-    cfg.decr_mode = H5C_decr__off;
+    cfg.incr_mode                                  = H5C_incr__off;
+    cfg.flash_incr_mode                            = H5C_flash_incr__off;
+    cfg.decr_mode                                  = H5C_decr__off;
     CHECK(H5Pset_mdc_config(fapl, &cfg) >= 0);
     return fapl;
 }
@@ -207,8 +207,8 @@ close_types(types_t t)
 static void
 build_map(const char *path, size_t entries, const char *name)
 {
-    types_t t = make_types(name);
-    hid_t fapl = make_fapl(), file = H5Fcreate(path, H5F_ACC_EXCL, H5P_DEFAULT, fapl), map;
+    types_t t    = make_types(name);
+    hid_t   fapl = make_fapl(), file = H5Fcreate(path, H5F_ACC_EXCL, H5P_DEFAULT, fapl), map;
     CHECK(file >= 0);
     CHECK((map = H5Mcreate(file, "m", t.stored, t.stored, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) >= 0);
     for (size_t i = 0; i < entries; i++) {
@@ -233,13 +233,13 @@ measured_batch(hid_t map, hid_t key_type, hid_t value_type, const unsigned char 
 static void
 lookup(const char *path, size_t entries, const char *name, const char *mode, size_t lookups, int passes)
 {
-    types_t t = make_types(name);
-    int value_only = !strcmp(mode, "value");
-    size_t key_size = value_only ? t.stored_size : t.memory_size, stride = t.memory_size + 2;
-    hid_t key_type = value_only ? t.stored : t.memory;
+    types_t        t          = make_types(name);
+    int            value_only = !strcmp(mode, "value");
+    size_t         key_size = value_only ? t.stored_size : t.memory_size, stride = t.memory_size + 2;
+    hid_t          key_type = value_only ? t.stored : t.memory;
     unsigned char *keys = malloc(lookups * key_size), *saved = malloc(lookups * key_size);
     unsigned char *expected = malloc(lookups * t.memory_size), *out = malloc(lookups * stride);
-    hid_t fapl = make_fapl(), file = H5Fopen(path, H5F_ACC_RDONLY, fapl), map, stored_key, stored_val;
+    hid_t   fapl = make_fapl(), file = H5Fopen(path, H5F_ACC_RDONLY, fapl), map, stored_key, stored_val;
     hsize_t count;
     CHECK(value_only || !strcmp(mode, "both"));
     CHECK(keys && saved && expected && out && file >= 0);
@@ -258,11 +258,11 @@ lookup(const char *path, size_t entries, const char *name, const char *mode, siz
 
     /* Populate the entire metadata working set and both conversion paths before timing. */
     for (size_t i = 0; i < entries; i++) {
-        sample_t s = make_sample(t, i);
+        sample_t      s = make_sample(t, i);
         unsigned char got[CAP + 2];
         memset(got, 0x5a, sizeof(got));
-        CHECK(H5Mget(map, key_type, value_only ? s.stored_key : s.memory_key, t.memory,
-                     got + 1, H5P_DEFAULT) >= 0);
+        CHECK(H5Mget(map, key_type, value_only ? s.stored_key : s.memory_key, t.memory, got + 1,
+                     H5P_DEFAULT) >= 0);
         CHECK(!memcmp(got + 1, s.memory_value, t.memory_size));
         CHECK(got[0] == 0x5a && got[t.memory_size + 1] == 0x5a);
     }
@@ -272,11 +272,11 @@ lookup(const char *path, size_t entries, const char *name, const char *mode, siz
         double wall0, cpu0, wall, cpu, hit;
         memset(out, 0x5a, lookups * stride);
         CHECK(H5Freset_mdc_hit_rate_stats(file) >= 0);
-        cpu0 = now(CLOCK_PROCESS_CPUTIME_ID);
+        cpu0  = now(CLOCK_PROCESS_CPUTIME_ID);
         wall0 = now(CLOCK_MONOTONIC);
         measured_batch(map, key_type, t.memory, keys, key_size, out, stride, lookups);
         wall = now(CLOCK_MONOTONIC) - wall0;
-        cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu0;
+        cpu  = now(CLOCK_PROCESS_CPUTIME_ID) - cpu0;
         CHECK(H5Fget_mdc_hit_rate(file, &hit) >= 0 && hit == 1.0);
         for (size_t i = 0; i < lookups; i++) {
             CHECK(!memcmp(out + i * stride + 1, expected + i * t.memory_size, t.memory_size));
@@ -286,16 +286,16 @@ lookup(const char *path, size_t entries, const char *name, const char *mode, siz
         printf("{\"case\":\"%s\",\"mode\":\"%s\",\"entries\":%zu,\"lookups\":%zu,\"pass\":%d,"
                "\"wall_us\":%.9f,\"cpu_us\":%.9f,\"mdc_hit_rate\":%.9f,"
                "\"key_equal\":%d,\"value_equal\":%d,\"verified\":true}\n",
-               name, mode, entries, lookups, p, wall * 1e6 / (double)lookups,
-               cpu * 1e6 / (double)lookups, hit, (int)H5Tequal(key_type, t.stored),
-               (int)H5Tequal(t.stored, t.memory));
+               name, mode, entries, lookups, p, wall * 1e6 / (double)lookups, cpu * 1e6 / (double)lookups,
+               hit, (int)H5Tequal(key_type, t.stored), (int)H5Tequal(t.stored, t.memory));
     }
     CALLGRIND_STOP_INSTRUMENTATION;
     {
         sample_t missing = make_sample(t, entries + 12345);
-        bool exists = true;
-        CHECK(H5Mexists(map, key_type, value_only ? missing.stored_key : missing.memory_key,
-                        &exists, H5P_DEFAULT) >= 0 && !exists);
+        bool     exists  = true;
+        CHECK(H5Mexists(map, key_type, value_only ? missing.stored_key : missing.memory_key, &exists,
+                        H5P_DEFAULT) >= 0 &&
+              !exists);
     }
     CHECK(H5Mclose(map) >= 0 && H5Fclose(file) >= 0 && H5Pclose(fapl) >= 0);
     close_types(t);
@@ -316,7 +316,7 @@ main(int argc, char **argv)
         build_map(argv[2], entries, argv[4]);
     else if (argc == 8 && !strcmp(argv[1], "lookup")) {
         size_t lookups = strtoul(argv[6], NULL, 10);
-        int passes = atoi(argv[7]);
+        int    passes  = atoi(argv[7]);
         CHECK(lookups >= 1 && lookups <= 1000000 && passes >= 1 && passes <= 10);
         lookup(argv[2], entries, argv[4], argv[5], lookups, passes);
     }
