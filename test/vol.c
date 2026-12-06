@@ -2227,6 +2227,16 @@ test_vol_cap_flags(void)
         if (vol_cap_flags_g != connector->cls->cap_flags)
             TEST_ERROR;
 
+        /* Map capability bits and map optional-operation queries exist only with the map API */
+#ifdef H5_HAVE_MAP_API
+        if ((vol_cap_flags_g & (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE)) !=
+            (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE))
+            TEST_ERROR;
+#else
+        if (vol_cap_flags_g & (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE))
+            TEST_ERROR;
+#endif
+
         if (H5VLclose(connector_id) < 0)
             TEST_ERROR;
     }

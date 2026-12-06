@@ -66,7 +66,7 @@ static void H5VL__release_dyn_op(H5VL_dyn_op_t *dyn_op);
 /*******************/
 
 /* The current optional operation values */
-static int H5VL_opt_vals_g[H5VL_SUBCLS_TOKEN + 1] = {
+static int H5VL_opt_vals_g[H5VL_SUBCLS_MAP + 1] = {
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_NONE */
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_INFO */
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_WRAP */
@@ -79,11 +79,12 @@ static int H5VL_opt_vals_g[H5VL_SUBCLS_TOKEN + 1] = {
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_OBJECT */
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_REQUEST */
     H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_BLOB */
-    H5VL_RESERVED_NATIVE_OPTIONAL  /* H5VL_SUBCLS_TOKEN */
+    H5VL_RESERVED_NATIVE_OPTIONAL, /* H5VL_SUBCLS_TOKEN */
+    H5VL_RESERVED_NATIVE_OPTIONAL  /* H5VL_SUBCLS_MAP */
 };
 
 /* The current optional operations' info */
-static H5SL_t *H5VL_opt_ops_g[H5VL_SUBCLS_TOKEN + 1] = {
+static H5SL_t *H5VL_opt_ops_g[H5VL_SUBCLS_MAP + 1] = {
     NULL, /* H5VL_SUBCLS_NONE */
     NULL, /* H5VL_SUBCLS_INFO */
     NULL, /* H5VL_SUBCLS_WRAP */
@@ -96,7 +97,8 @@ static H5SL_t *H5VL_opt_ops_g[H5VL_SUBCLS_TOKEN + 1] = {
     NULL, /* H5VL_SUBCLS_OBJECT */
     NULL, /* H5VL_SUBCLS_REQUEST */
     NULL, /* H5VL_SUBCLS_BLOB */
-    NULL  /* H5VL_SUBCLS_TOKEN */
+    NULL, /* H5VL_SUBCLS_TOKEN */
+    NULL  /* H5VL_SUBCLS_MAP */
 };
 
 /* Declare a free list to manage the H5VL_class_t struct */

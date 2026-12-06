@@ -880,16 +880,8 @@ test_modes(hid_t input_fapl)
     bool   exists;
     int    key = 1;
 
-    TESTING("strong file close and SWMR rejected; exists propagates conversion errors");
-    if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_STRONG) < 0 ||
-        (file = make_file(fapl, name, sizeof(name))) < 0)
-        TEST_ERROR;
-    H5E_BEGIN_TRY
-    {
-        map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-    }
-    H5E_END_TRY
-    if (map >= 0 || H5Fclose(file) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_WEAK) < 0)
+    TESTING("SWMR rejected; exists propagates conversion errors");
+    if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_WEAK) < 0)
         TEST_ERROR;
     file = H5I_INVALID_HID;
     if ((file = H5Fcreate(name, H5F_ACC_TRUNC | H5F_ACC_SWMR_WRITE, H5P_DEFAULT, fapl)) < 0)
@@ -1445,12 +1437,8 @@ test_copy_failure(hid_t fapl)
         H5Pset_fclose_degree(restricted, H5F_CLOSE_STRONG) < 0 ||
         (dest = H5Fcreate(dest_name, H5F_ACC_TRUNC, H5P_DEFAULT, restricted)) < 0)
         TEST_ERROR;
-    H5E_BEGIN_TRY
-    {
-        ret = H5Ocopy(file, "m", dest, "strong", H5P_DEFAULT, H5P_DEFAULT);
-    }
-    H5E_END_TRY
-    if (ret >= 0 || H5Lexists(dest, "strong", H5P_DEFAULT) != 0 || H5Fclose(dest) < 0 ||
+    if (H5Ocopy(file, "m", dest, "strong", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        H5Lexists(dest, "strong", H5P_DEFAULT) != 1 || H5Fclose(dest) < 0 ||
         H5Pclose(restricted) < 0 || H5Mclose(map) < 0 || H5Fclose(file) < 0 || H5CX_pop(false) < 0)
         TEST_ERROR;
     pushed = false;
@@ -1469,6 +1457,197 @@ error:
         H5Pclose(restricted);
         if (pushed)
             H5CX_pop(false);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- file-wide object enumeration ---- */
+static int
+test_enumerate(hid_t fapl)
+{
+    char    name[1024];
+    hid_t   file = H5I_INVALID_HID, map = H5I_INVALID_HID, map2 = H5I_INVALID_HID;
+    hid_t   ids[4] = {H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID};
+    ssize_t n;
+
+    TESTING("H5Fget_obj_count/ids report open maps");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
+        (map2 = H5Mopen(file, "m", H5P_DEFAULT)) < 0)
+        TEST_ERROR;
+    if (H5Fget_obj_count(file, H5F_OBJ_MAP) != 2 || H5Fget_obj_count(file, H5F_OBJ_MAP | H5F_OBJ_LOCAL) != 2 ||
+        H5Fget_obj_count(file, H5F_OBJ_ALL) != 3 || H5Fget_obj_count(file, H5F_OBJ_ALL & ~H5F_OBJ_MAP) != 1 ||
+        H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP) != 2)
+        TEST_ERROR;
+    if ((n = H5Fget_obj_ids(file, H5F_OBJ_MAP, 4, ids)) != 2 || H5Iget_type(ids[0]) != H5I_MAP ||
+        H5Iget_type(ids[1]) != H5I_MAP || ids[0] == ids[1])
+        TEST_ERROR;
+    if (H5Fget_obj_ids((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP, 4, ids) != 2 ||
+        H5Fget_obj_ids(file, H5F_OBJ_MAP, 1, ids) != 1)
+        TEST_ERROR;
+    if (H5Mclose(map2) < 0 || H5Fget_obj_count(file, H5F_OBJ_MAP) != 1 || H5Mclose(map) < 0 ||
+        H5Fget_obj_count(file, H5F_OBJ_MAP) != 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(map2);
+        H5Mclose(map);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- capability flags and optional-operation queries ---- */
+static int
+test_capabilities(hid_t fapl)
+{
+    char     name[1024];
+    hid_t    file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    uint64_t caps = 0, flags;
+    int      failed;
+    int      op_val = -1;
+    herr_t   ret;
+    static const int known[] = {H5VL_MAP_CREATE, H5VL_MAP_OPEN, H5VL_MAP_GET_VAL, H5VL_MAP_EXISTS,
+                                H5VL_MAP_PUT,    H5VL_MAP_GET,  H5VL_MAP_SPECIFIC, H5VL_MAP_CLOSE};
+
+    TESTING("native connector reports map capabilities and optional operation queries");
+    if (H5Pget_vol_cap_flags(fapl, &caps) < 0 || !(caps & H5VL_CAP_FLAG_NATIVE_FILES) ||
+        (caps & (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE)) !=
+            (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE))
+        TEST_ERROR;
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0)
+        TEST_ERROR;
+    /* Every defined map operation is supported, queried through a file and through a map */
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        flags = 0;
+        if (H5VLquery_optional(file, H5VL_SUBCLS_MAP, known[i], &flags) < 0 ||
+            !(flags & H5VL_OPT_QUERY_SUPPORTED))
+            TEST_ERROR;
+        flags = 0;
+        if (H5VLquery_optional(map, H5VL_SUBCLS_MAP, known[i], &flags) < 0 ||
+            !(flags & H5VL_OPT_QUERY_SUPPORTED))
+            TEST_ERROR;
+    }
+    flags = 0;
+    if (H5VLquery_optional(map, H5VL_SUBCLS_MAP, H5VL_MAP_PUT, &flags) < 0 ||
+        !(flags & H5VL_OPT_QUERY_WRITE_DATA) || (flags & H5VL_OPT_QUERY_READ_DATA))
+        TEST_ERROR;
+    flags = 0;
+    if (H5VLquery_optional(map, H5VL_SUBCLS_MAP, H5VL_MAP_GET_VAL, &flags) < 0 ||
+        !(flags & H5VL_OPT_QUERY_READ_DATA) || (flags & H5VL_OPT_QUERY_WRITE_DATA))
+        TEST_ERROR;
+    flags = 0;
+    if (H5VLquery_optional(map, H5VL_SUBCLS_MAP, H5VL_MAP_SPECIFIC, &flags) < 0 ||
+        !(flags & H5VL_OPT_QUERY_NO_ASYNC))
+        TEST_ERROR;
+    /* The unused generic optional id and unknown ids are not supported */
+    H5E_BEGIN_TRY
+    {
+        failed = (H5VLquery_optional(map, H5VL_SUBCLS_MAP, H5VL_MAP_OPTIONAL, &flags) < 0) +
+                 (H5VLquery_optional(map, H5VL_SUBCLS_MAP, 0, &flags) < 0) +
+                 (H5VLquery_optional(map, H5VL_SUBCLS_MAP, 1000, &flags) < 0);
+        ret = H5VLregister_opt_operation(H5VL_SUBCLS_MAP, "map-op", &op_val);
+    }
+    H5E_END_TRY
+    if (failed != 3 || ret >= 0 || op_val != -1)
+        TEST_ERROR;
+    if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(map);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- strong close invalidates maps ---- */
+static int
+test_strong_close(hid_t input_fapl)
+{
+    char  name[1024];
+    hid_t fapl = H5I_INVALID_HID, file = H5I_INVALID_HID, file2 = H5I_INVALID_HID;
+    hid_t named = H5I_INVALID_HID, named2 = H5I_INVALID_HID, anon = H5I_INVALID_HID, unlinked = H5I_INVALID_HID;
+    hid_t anon_alias = H5I_INVALID_HID;
+    int   k = 1, v = 2, out = 0;
+
+    TESTING("strong file close invalidates open, anonymous and unlinked maps; weak close defers");
+    if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_STRONG) < 0 ||
+        (file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (named = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
+                           H5P_DEFAULT)) < 0 ||
+        (named2 = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+        (anon = H5Mcreate_anon(file, H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT)) < 0 ||
+        (unlinked = H5Mcreate(file, "u", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT)) < 0 ||
+        H5Mput(named, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0 ||
+        H5Mput(anon, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0 ||
+        H5Ldelete(file, "u", H5P_DEFAULT) < 0)
+        TEST_ERROR;
+    if (H5Fget_obj_count(file, H5F_OBJ_MAP) != 4 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    file = H5I_INVALID_HID;
+    H5E_BEGIN_TRY
+    {
+        out = (H5Iis_valid(named) > 0) + (H5Iis_valid(named2) > 0) + (H5Iis_valid(anon) > 0) +
+              (H5Iis_valid(unlinked) > 0);
+    }
+    H5E_END_TRY
+    if (out != 0)
+        TEST_ERROR;
+    /* reopen: data persisted, anonymous map was never linked and is gone */
+    if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+        (named = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+        H5Mget(named, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != 2 ||
+        H5Lexists(file, "u", H5P_DEFAULT) != 0 || H5Fget_obj_count(file, H5F_OBJ_MAP) != 1)
+        TEST_ERROR;
+    /* second file handle on the same file: closing the first leaves the second's maps open */
+    if ((file2 = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (anon_alias = H5Mopen(file2, "m", H5P_DEFAULT)) < 0 ||
+        H5Fclose(file) < 0)
+        TEST_ERROR;
+    file = H5I_INVALID_HID;
+    /* strong close is per file handle: maps opened through it are gone, the other handle's are not */
+    if (H5Iis_valid(named) != 0 || H5Iis_valid(anon_alias) <= 0)
+        TEST_ERROR;
+    if (H5Mget(anon_alias, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != 2)
+        TEST_ERROR;
+    if (H5Fclose(file2) < 0)
+        TEST_ERROR;
+    file2 = H5I_INVALID_HID;
+    if (H5Iis_valid(anon_alias) != 0)
+        TEST_ERROR;
+    named = anon_alias = H5I_INVALID_HID;
+    /* weak close still defers until the last map closes */
+    if (H5Pset_fclose_degree(fapl, H5F_CLOSE_WEAK) < 0 || (file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+        (named = H5Mopen(file, "m", H5P_DEFAULT)) < 0 || H5Fclose(file) < 0 ||
+        H5Mget(named, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != 2 ||
+        H5Mclose(named) < 0 || H5Pclose(fapl) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(named);
+        H5Mclose(named2);
+        H5Mclose(anon);
+        H5Mclose(unlinked);
+        H5Mclose(anon_alias);
+        H5Fclose(file);
+        H5Fclose(file2);
+        H5Pclose(fapl);
     }
     H5E_END_TRY
     return 1;
@@ -1506,6 +1685,9 @@ main(void)
     nerrors += test_copy_storage(fapl);
     nerrors += test_copy_groups(fapl);
     nerrors += test_copy_failure(fapl);
+    nerrors += test_enumerate(fapl);
+    nerrors += test_strong_close(fapl);
+    nerrors += test_capabilities(fapl);
 
     h5_cleanup(FILENAME, fapl);
     if (nerrors) {

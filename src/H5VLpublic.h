@@ -193,7 +193,8 @@ typedef enum H5VL_subclass_t {
     H5VL_SUBCLS_OBJECT,   /**< 'Object' subclass */
     H5VL_SUBCLS_REQUEST,  /**< 'Request' subclass */
     H5VL_SUBCLS_BLOB,     /**< 'Blob' subclass */
-    H5VL_SUBCLS_TOKEN     /**< 'Token' subclass */
+    H5VL_SUBCLS_TOKEN,    /**< 'Token' subclass */
+    H5VL_SUBCLS_MAP       /**< 'Map' subclass (native operation ids are the H5VL_MAP_* values) */
                           /* NOTE: if more operations are added, the
                            * H5VL_opt_vals_g[] array size should be updated.
                            */

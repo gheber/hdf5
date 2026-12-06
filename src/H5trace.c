@@ -3590,6 +3590,10 @@ H5_trace_args(H5RS_str_t *rs, const char *type, va_list ap)
                                     H5RS_acat(rs, "H5VL_SUBCLS_TOKEN");
                                     break;
 
+                                case H5VL_SUBCLS_MAP:
+                                    H5RS_acat(rs, "H5VL_SUBCLS_MAP");
+                                    break;
+
                                 default:
                                     H5RS_asprintf_cat(rs, "%ld", (long)subclass);
                                     break;

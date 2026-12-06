@@ -25,7 +25,8 @@ duplicates, multiple handles, reopen, read-only refusal, missing keys, iteration
 stop/resume and callback errors, anonymous maps, hard links, live unlinks,
 all three heap storage classes, getters, an actual lookup3 collision, generic
 object open/close, link rename, weak file close, refresh refusal, unsupported
-file modes and types, identifier-registration failure cleanup through both H5M
+file modes and types, capability flags and optional-operation queries,
+file-wide enumeration of open maps, strong file close, identifier-registration failure cleanup through both H5M
 and generic object-open APIs, failed link insertion cleanup, object copying
 with independent storage, and checksum-valid malformed storage.
 
@@ -338,7 +339,7 @@ h5diff experiment.h5 copied.h5 /squares /squares
 ```
 
 The map API must be enabled. Both files must satisfy the prototype's serial,
-non-SWMR, non-strong-close and latest-format-high-bound restrictions. Copying
+non-SWMR and latest-format-high-bound restrictions. Copying
 to a file does not make its format bounds more permissive. Existing destinations
 are not replaced. The callback releases its partial storage on failure; later
 message failures and failed insertion of the copied map's final link also
@@ -396,16 +397,47 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
   -R 'H5TOOLS-map-repack' --output-on-failure
 ```
 
+## Lifecycle checkpoint results
+
+The capability flags, optional-operation queries, file-wide enumeration and
+strong close were checked in two separate Debug builds (Ninja, GCC), one with
+`-DHDF5_ENABLE_MAP_API=ON` and one with it `OFF`:
+
+| Build | Tests run | Result |
+|---|---|---|
+| Map API on | `native_map` (22 cases), `vol`, `testhdf5` (base, file, select), `links`, `links_env`, plugin `vol_plugin` | 14 of 14 CTest tests passed |
+| Map API off | `vol`, `testhdf5` (base, file, select) and their clear/clean steps | all passed |
+
+Notes on reproducing:
+
+- With the API off, `native_map` is not a target; the `vol` test checks that no
+  map capability flag is set in that build.
+- A map-disabled build tree must run `ninja test/HDF5_TEST_LIB_files` before
+  `testhdf5-base`, or `H5Fopen` of the `testfiles/*.h5` fixtures fails. That
+  failure came from missing fixtures in the build tree, not from the library.
+- The map-disabled build emitted 14 compiler warnings. All are in code this
+  checkpoint does not modify (`const` qualifier discards in `H5system.c`,
+  `H5FDfamily.c`, `H5FDsplitter.c`, `H5trace.c`, `tvlstr.c` and the `H5_GET_LAST_DELIMITER` macro use in `H5Fint.c`; always-true
+  `assert` pointer comparisons in `H5Bdbg.c`, `H5B2dbg.c` and `H5Doh.c`).
+  They were not changed here.
+- The tests above were not run with MPI, with sanitizers, or in Release mode.
+
 ## Limits and non-goals
 
 - The backend is serial only. It rejects MPI file drivers and files opened in
   single-writer/multiple-reader mode.
-- Strong file close is rejected for map access. Close map handles explicitly.
-  File-wide object enumeration has not been extended to report maps.
+- Strong file close closes any open map identifiers, as it does for other
+  objects. Weak close keeps the file open until map handles close.
+  File-wide object enumeration (`H5Fget_obj_count`, `H5Fget_obj_ids`) reports
+  open maps through `H5F_OBJ_MAP`. That flag exists only when the map API is
+  enabled, and it is part of `H5F_OBJ_ALL` in that case.
 - Variable-length types, references, compound types, arrays, enums and opaque
   datatypes are not supported as keys or values.
-- Connector capability flags and optional-operation queries do not yet
-  advertise map support. This checkpoint tests direct `H5M` API calls.
+- The native connector advertises `H5VL_CAP_FLAG_MAP_BASIC` and
+  `H5VL_CAP_FLAG_MAP_MORE` only when the map API is enabled. It answers
+  optional-operation queries for the new `H5VL_SUBCLS_MAP` subclass, using the
+  `H5VL_MAP_*` operation numbers. `H5VL_MAP_OPTIONAL` is unused and is refused.
+  Other connectors are not affected.
 - Heap filters are not supported.
 - `H5Orefresh` is refused before closing the caller's map handle.
 - There is no crash recovery, journal, transaction guarantee or new durability

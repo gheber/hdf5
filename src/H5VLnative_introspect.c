@@ -28,6 +28,10 @@
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
 
+#ifdef H5_HAVE_MAP_API
+#include "H5Mpublic.h" /* H5VL_MAP_* operation ids                 */
+#endif
+
 /****************/
 /* Local Macros */
 /****************/
@@ -250,6 +254,45 @@ H5VL__native_introspect_opt_query(void H5_ATTR_UNUSED *obj, H5VL_subclass_t subc
 
         case H5VL_SUBCLS_TOKEN:
             HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unknown optional token operation");
+
+        case H5VL_SUBCLS_MAP:
+#ifdef H5_HAVE_MAP_API
+            switch (opt_type) {
+                case H5VL_MAP_CREATE:
+                    *flags |= H5VL_OPT_QUERY_MODIFY_METADATA;
+                    break;
+
+                case H5VL_MAP_OPEN:
+                case H5VL_MAP_GET:
+                    *flags |= H5VL_OPT_QUERY_QUERY_METADATA;
+                    break;
+
+                case H5VL_MAP_GET_VAL:
+                case H5VL_MAP_EXISTS:
+                    *flags |= H5VL_OPT_QUERY_READ_DATA;
+                    break;
+
+                case H5VL_MAP_PUT:
+                    *flags |= H5VL_OPT_QUERY_WRITE_DATA;
+                    break;
+
+                case H5VL_MAP_SPECIFIC:
+                    /* Delete and iterate; iteration invokes application callbacks */
+                    *flags |= H5VL_OPT_QUERY_READ_DATA | H5VL_OPT_QUERY_WRITE_DATA | H5VL_OPT_QUERY_NO_ASYNC;
+                    break;
+
+                case H5VL_MAP_CLOSE:
+                    break;
+
+                /* H5VL_MAP_OPTIONAL is documented as unused and has no native handler */
+                default:
+                    HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unknown optional map operation");
+                    break;
+            } /* end switch */
+            break;
+#else
+            HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "map API is not enabled");
+#endif
 
         default:
             HGOTO_ERROR(H5E_ARGS, H5E_BADVALUE, FAIL, "unknown H5VL subclass");

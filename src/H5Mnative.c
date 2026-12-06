@@ -83,9 +83,6 @@ H5M__check_file(H5F_t *f, bool write)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "native map prototype does not support SWMR");
     if (H5F_HAS_FEATURE(f, H5FD_FEAT_HAS_MPI))
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "native map prototype is serial only");
-    if (H5F_get_fc_degree(f) == H5F_CLOSE_STRONG)
-        HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL,
-                    "native map prototype does not support strong file close");
     if (H5F_HIGH_BOUND(f) < H5F_LIBVER_LATEST)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "native map prototype requires latest format high bound");
 done:

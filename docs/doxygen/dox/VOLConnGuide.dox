@@ -3167,7 +3167,8 @@ typedef enum H5VL_subclass_t {
     H5VL_SUBCLS_OBJECT,   // 'Object' subclass
     H5VL_SUBCLS_REQUEST,  // 'Request' subclass
     H5VL_SUBCLS_BLOB,     // 'Blob' subclass
-    H5VL_SUBCLS_TOKEN     // 'Token' subclass
+    H5VL_SUBCLS_TOKEN,    // 'Token' subclass
+    H5VL_SUBCLS_MAP       // 'Map' subclass
 } H5VL_subclass_t;
 \endcode
 

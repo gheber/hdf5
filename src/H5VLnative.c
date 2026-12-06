@@ -44,6 +44,13 @@
 hid_t             H5VL_NATIVE_g      = H5I_INVALID_HID;
 H5VL_connector_t *H5VL_NATIVE_conn_g = NULL;
 
+/* Map operations exist only in builds with the experimental map API. */
+#ifdef H5_HAVE_MAP_API
+#define H5VL_NATIVE_MAP_CAP_FLAGS (H5VL_CAP_FLAG_MAP_BASIC | H5VL_CAP_FLAG_MAP_MORE)
+#else
+#define H5VL_NATIVE_MAP_CAP_FLAGS 0
+#endif
+
 #define H5VL_NATIVE_CAP_FLAGS                                                                                \
     (H5VL_CAP_FLAG_NATIVE_FILES | H5VL_CAP_FLAG_ATTR_BASIC | H5VL_CAP_FLAG_ATTR_MORE |                       \
      H5VL_CAP_FLAG_DATASET_BASIC | H5VL_CAP_FLAG_DATASET_MORE | H5VL_CAP_FLAG_FILE_BASIC |                   \
@@ -55,7 +62,7 @@ H5VL_connector_t *H5VL_NATIVE_conn_g = NULL;
      H5VL_CAP_FLAG_BY_IDX | H5VL_CAP_FLAG_GET_PLIST | H5VL_CAP_FLAG_FLUSH_REFRESH |                          \
      H5VL_CAP_FLAG_EXTERNAL_LINKS | H5VL_CAP_FLAG_HARD_LINKS | H5VL_CAP_FLAG_SOFT_LINKS |                    \
      H5VL_CAP_FLAG_UD_LINKS | H5VL_CAP_FLAG_TRACK_TIMES | H5VL_CAP_FLAG_MOUNT | H5VL_CAP_FLAG_FILTERS |      \
-     H5VL_CAP_FLAG_FILL_VALUES)
+     H5VL_CAP_FLAG_FILL_VALUES | H5VL_NATIVE_MAP_CAP_FLAGS)
 
 /* Native VOL connector class struct */
 static const H5VL_class_t H5VL_native_cls_g = {

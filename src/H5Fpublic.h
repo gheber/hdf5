@@ -63,8 +63,16 @@
 #define H5F_OBJ_GROUP    (0x0004u) /**< Group objects \since 1.6.0 */
 #define H5F_OBJ_DATATYPE (0x0008u) /**< Datatype objects \since 1.6.0 */
 #define H5F_OBJ_ATTR     (0x0010u) /**< Attribute objects \since 1.6.0 */
+#ifdef H5_HAVE_MAP_API
+/** Map objects; only defined when the map API is enabled */
+#define H5F_OBJ_MAP (0x0040u)
+/** All objects, including maps */
+#define H5F_OBJ_ALL                                                                                          \
+    (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE | H5F_OBJ_ATTR | H5F_OBJ_MAP)
+#else
 /** All objects \since 1.6.0 */
 #define H5F_OBJ_ALL (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE | H5F_OBJ_ATTR)
+#endif
 
 /**
  * Restrict search to objects opened through current file ID (as opposed to

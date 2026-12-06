@@ -273,6 +273,11 @@ H5Fget_obj_count(hid_t file_id, unsigned types)
         if (types & H5F_OBJ_ATTR)
             if (H5I_iterate(H5I_ATTR, H5F__get_all_count_cb, &udata, true) < 0)
                 HGOTO_ERROR(H5E_FILE, H5E_BADITER, (-1), "iteration over attribute IDs failed");
+#ifdef H5_HAVE_MAP_API
+        if (types & H5F_OBJ_MAP)
+            if (H5I_iterate(H5I_MAP, H5F__get_all_count_cb, &udata, true) < 0)
+                HGOTO_ERROR(H5E_FILE, H5E_BADITER, (-1), "iteration over map IDs failed");
+#endif
 
         /* Set return value */
         ret_value = (ssize_t)udata.obj_count;
@@ -399,6 +404,11 @@ H5Fget_obj_ids(hid_t file_id, unsigned types, size_t max_objs, hid_t *oid_list /
         if (types & H5F_OBJ_ATTR)
             if (H5I_iterate(H5I_ATTR, H5F__get_all_ids_cb, &udata, true) < 0)
                 HGOTO_ERROR(H5E_FILE, H5E_BADITER, (-1), "iteration over attribute IDs failed");
+#ifdef H5_HAVE_MAP_API
+        if (types & H5F_OBJ_MAP)
+            if (H5I_iterate(H5I_MAP, H5F__get_all_ids_cb, &udata, true) < 0)
+                HGOTO_ERROR(H5E_FILE, H5E_BADITER, (-1), "iteration over map IDs failed");
+#endif
 
         /* Set return value */
         ret_value = (ssize_t)udata.obj_count;

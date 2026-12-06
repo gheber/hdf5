@@ -652,6 +652,16 @@ H5F__get_objects(const H5F_t *f, unsigned types, size_t max_nobjs, hid_t *obj_id
         } /* end if */
     }
 
+#ifdef H5_HAVE_MAP_API
+    if (!olist.max_nobjs || (olist.max_nobjs && olist.list_index < olist.max_nobjs)) {
+        if (types & H5F_OBJ_MAP) {
+            olist.obj_type = H5I_MAP;
+            if (H5I_iterate(H5I_MAP, H5F__get_objects_cb, &olist, app_ref) < 0)
+                HGOTO_ERROR(H5E_FILE, H5E_BADITER, FAIL, "iteration failed(6)");
+        }
+    }
+#endif
+
     /* Set the number of objects currently open */
     *obj_id_count_ptr = obj_id_count;
 
@@ -2658,6 +2668,21 @@ H5F_try_close(H5F_t *f, bool *was_closed /*out*/)
             }
             if (result < 0)
                 HGOTO_ERROR(H5E_INTERNAL, H5E_BADITER, FAIL, "H5F_get_obj_ids failed(2)");
+
+#ifdef H5_HAVE_MAP_API
+            /* Maps hold their own object header reference; close every map ID (named, anonymous or
+             * unlinked) so the file's open object count reaches zero */
+            while ((result = H5F_get_obj_ids(f, H5F_OBJ_LOCAL | H5F_OBJ_MAP,
+                                             (int)(sizeof(objs) / sizeof(objs[0])), objs, false,
+                                             &obj_count)) <= 0 &&
+                   obj_count != 0) {
+                for (u = 0; u < obj_count; u++)
+                    if (H5I_dec_ref(objs[u]) < 0)
+                        HGOTO_ERROR(H5E_ID, H5E_CLOSEERROR, FAIL, "can't close object");
+            }
+            if (result < 0)
+                HGOTO_ERROR(H5E_FILE, H5E_BADITER, FAIL, "H5F_get_obj_ids failed(3)");
+#endif
         } /* end if */
     }     /* end if */
 
