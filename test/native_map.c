@@ -883,7 +883,7 @@ test_modes(hid_t input_fapl)
     TESTING("SWMR rejected; exists propagates conversion errors");
     if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_WEAK) < 0)
         TEST_ERROR;
-    file = H5I_INVALID_HID;
+    h5_fixname(FILENAME[0], fapl, name, sizeof(name));
     if ((file = H5Fcreate(name, H5F_ACC_TRUNC | H5F_ACC_SWMR_WRITE, H5P_DEFAULT, fapl)) < 0)
         TEST_ERROR;
     H5E_BEGIN_TRY

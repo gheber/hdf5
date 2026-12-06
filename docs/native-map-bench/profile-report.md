@@ -4,6 +4,17 @@ Follow-ups: [Smaller heap direct blocks with checksums enabled](heap-block-repor
 and [a datatype conversion no-op fast path](conversion-fastpath-report.md) measure two of
 the candidates below. The observations in this original report describe the earlier baseline.
 
+> **Historical method correction.** The measurements below were taken with an earlier
+> version of the harness and were not rerun; the numbers are unchanged. In that version
+> `GET` saved the returned bytes and verified them after the timed loop. `EXISTS` instead
+> overwrote a single timed Boolean and then reissued an untimed lookup for every key. Those
+> extra lookups gave later `EXISTS` passes additional metadata cache warming, and the
+> reported hit statistics included both the timed and the untimed calls. The current harness
+> saves and verifies every timed Boolean, and it snapshots the metadata cache statistics
+> before verification, with no verification lookups between passes. The numbers in this
+> report do not come from that method. Commands for the fixes and regression checks are in
+> [test-fixes-report.md](test-fixes-report.md).
+
 Branch `default-map`, base commit `0b341420908`. No library source in the worktree was
 changed for this profile. The lookup harness `map_lookup_profile.c` and this report are
 archived in the repository. All binaries, data files and raw profiler output live outside
@@ -21,8 +32,11 @@ keys, file reopened first). Where does the native time go?
 - Library: `build/hdf5/profile/rwdi`, RelWithDebInfo (`-O2 -g -DNDEBUG`), shared,
   `HDF5_ENABLE_MAP_API=ON`.
 - Harness: `docs/native-map-bench/map_lookup_profile.c`. `build` writes a map; `lookup`
-  reopens the file read-only and times only the `H5Mget` / `H5Mexists` calls. Every result is
-  verified after the timed loop. Same key sequence as `map_gdbm_bench`.
+  reopens the file read-only and times only the `H5Mget` / `H5Mexists` calls. Same key
+  sequence as `map_gdbm_bench`. Verification as run for the original measurements: `GET`
+  saved the returned bytes and compared them after the timed loop. `EXISTS` overwrote a
+  single timed Boolean, then reissued an untimed lookup for every key (see the historical
+  method correction above).
 - `perf` is blocked on this host. Callgrind (instruction counts, `Ir` only) works.
   Callgrind wall times in its logs are meaningless and are not used.
 - Instrumented copy: `build/hdf5/profile/instr-src` (external copy of the source tree) and

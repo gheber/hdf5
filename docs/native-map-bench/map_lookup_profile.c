@@ -8,9 +8,11 @@
  * "build" writes a map and exits, so a profiler attached to "lookup" never sees
  * insert or close work. "lookup" reopens the file read-only and runs PASSES
  * timed passes of NLOOK operations on one open map handle. Only the H5M call is
- * inside the timed loop: keys are generated beforehand and every result is
- * compared after the loop. OP is get | exists. PATTERN is random | same (the
- * same key every time, which removes tree depth and cache-miss effects).
+ * inside the timed loop: keys are generated beforehand and every saved result is
+ * compared after the loop. Cache statistics are read before verification, and
+ * no verification lookups run between passes. OP is get | exists. PATTERN is
+ * random | same (the same key every time, which removes tree depth and
+ * cache-miss effects).
  * MDC_MB > 0 replaces the default metadata cache with a fixed cache of that
  * size; 0 keeps the library default.
  */
@@ -118,12 +120,23 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
 {
     int            is_get = strcmp(op, "get") == 0;
     int            same   = strcmp(pattern, "same") == 0;
-    unsigned char *exp = malloc(val_len), *got = malloc(nlook * val_len);
+    unsigned char *exp = NULL, *got = NULL;
+    hbool_t       *exs  = NULL;
     uint64_t      *keys = malloc(nlook * sizeof *keys);
     hid_t          fapl = make_fapl(mdc_mb), kt = H5T_STD_B64LE, vt = H5Tcopy(H5T_C_S1);
     CHECK(H5Tset_size(vt, val_len) >= 0 && H5Tset_strpad(vt, H5T_STR_NULLPAD) >= 0);
     CHECK(is_get || strcmp(op, "exists") == 0);
     CHECK(same || strcmp(pattern, "random") == 0);
+    CHECK(keys != NULL);
+    if (is_get) {
+        exp = malloc(val_len);
+        got = malloc(nlook * val_len);
+        CHECK(exp != NULL && got != NULL);
+    }
+    else {
+        exs = malloc(nlook * sizeof *exs);
+        CHECK(exs != NULL);
+    }
 
     /* same key sequence as map_gdbm_bench.c */
     for (size_t i = 0; i < nlook; i++)
@@ -136,7 +149,6 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
     printf("open file+map: %.1f us\n", (now() - t0) * 1e6);
 
     for (int p = 0; p < passes; p++) {
-        hbool_t ex;
         CHECK(H5Freset_mdc_hit_rate_stats(f) >= 0);
         if (h5m_prof_t) {
             memset(h5m_prof_t, 0, 16 * sizeof(uint64_t));
@@ -148,8 +160,13 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
                 CHECK(H5Mget(m, kt, &keys[i], vt, got + i * val_len, H5P_DEFAULT) >= 0);
         else
             for (size_t i = 0; i < nlook; i++)
-                CHECK(H5Mexists(m, kt, &keys[i], &ex, H5P_DEFAULT) >= 0);
+                CHECK(H5Mexists(m, kt, &keys[i], &exs[i], H5P_DEFAULT) >= 0);
         double dt = now() - t0;
+        double hit;
+        size_t mx, minclean, cur;
+        int    nent;
+        CHECK(H5Fget_mdc_hit_rate(f, &hit) >= 0);
+        CHECK(H5Fget_mdc_size(f, &mx, &minclean, &cur, &nent) >= 0);
         if (is_get) {
             for (size_t i = 0; i < nlook; i++) {
                 make_val(keys[i], exp);
@@ -157,15 +174,9 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
             }
         }
         else {
-            for (size_t i = 0; i < nlook; i++) {
-                CHECK(H5Mexists(m, kt, &keys[i], &ex, H5P_DEFAULT) >= 0 && ex);
-            }
+            for (size_t i = 0; i < nlook; i++)
+                CHECK(exs[i]);
         }
-        double hit;
-        size_t mx, minclean, cur;
-        int    nent;
-        CHECK(H5Fget_mdc_hit_rate(f, &hit) >= 0);
-        CHECK(H5Fget_mdc_size(f, &mx, &minclean, &cur, &nent) >= 0);
         printf("op=%s pattern=%s pass=%d lookups=%zu total=%.4f s per_op=%.3f us mdc_hit_rate=%.4f "
                "mdc_max=%zu mdc_cur=%zu mdc_entries=%d verified=yes\n",
                op, pattern, p + 1, nlook, dt, dt * 1e6 / (double)nlook, hit, mx, cur, nent);
@@ -182,6 +193,7 @@ do_lookup(const char *path, size_t n, size_t nlook, int passes, const char *op, 
     H5Pclose(fapl);
     free(exp);
     free(got);
+    free(exs);
     free(keys);
     return 0;
 }
