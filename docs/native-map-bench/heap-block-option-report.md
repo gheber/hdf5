@@ -9,9 +9,9 @@ by 64%.
 
 **Recommendation:** retain the 64 KiB creation default. Pursue a separately
 selected maximum direct-block size on a map creation property list, but do not
-ship the prototype as written. The [adoption review](heap-block-option-review.md)
-identifies two compatibility issues for callers who did not select a smaller
-cap. The 8 KiB cap is useful for the measured cache-constrained workload, not
+ship the measured prototype. The [adoption review](heap-block-option-review.md)
+records the two compatibility issues and their subsequent fixes in the isolated
+prototype. The 8 KiB cap is useful for the measured cache-constrained workload, not
 a universal recommendation. The experimental API name is provisional.
 
 This work supplies an isolated prototype, measurements, checks, and reproduction
@@ -40,8 +40,8 @@ optimized library uses GCC 15.2.0 with `-O2 -g -DNDEBUG`. The map API is enabled
 The build disables the high-level, C++, Fortran, Java, example, and tool targets,
 and the zlib and SZIP options. This is not an all-features build.
 
-The isolated prototype recompiles only `H5Mnative.c`, `H5Pmcpl.c`, and `H5HF.c`.
-It relinks the other baseline objects without changing them. The extra property
+The measured prototype recompiled only `H5Mnative.c`, `H5Pmcpl.c`, and `H5HF.c`.
+It relinked the other baseline objects without changing them. The extra property
 is `map_heap_max_direct_size`. Its temporary accessors are:
 
 ```c
@@ -452,8 +452,8 @@ artifacts are separate under
 
 For a fresh experiment, run from the workspace root and use a new timestamped
 output directory outside the checkout. The current generator includes the
-getter repair. It therefore reproduces the corrected prototype, not the exact
-retained pre-repair library binary.
+getter repair and the [MCPL compatibility fixes](heap-block-option-review.md#compatibility-fixes).
+It also recompiles `H5Pencdec.c`. It does not reproduce the measured binary.
 
 ```sh
 DRIVER=worktrees/hdf5/default-map/docs/native-map-bench/heap_block_option.py

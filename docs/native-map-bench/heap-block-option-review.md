@@ -1,10 +1,10 @@
 # Should native maps expose the heap block cap at creation?
 
-**Keep 64 KiB as the default. Pursue a per-map opt-in, but do not ship the
-prototype as written.** A smaller cap helps a specific workload. The prototype
-also changes the behavior of callers who did not select a smaller cap. Two
-compatibility checks below explain why that matters. This is a design review,
-not a change to the library or an adopted public API.
+**Keep 64 KiB as the default.** The [repaired prototype](#compatibility-fixes)
+resolves both problems found in the original review: default creation lists
+travel back to the pre-option library, and the shared default cannot select a
+smaller cap. The setting is still experimental; there is no new installed API
+or performance guarantee for default users.
 
 ## Where the option pays
 
@@ -24,8 +24,7 @@ The managed-object case at 4,096 bytes is not the huge-object case at 4,097
 bytes. The tiny and huge controls do not justify changing the default. Nor is
 this a general write optimization: updates on the 100,000-entry fixture took
 52% less time with the adaptive cache, but 39% more time with a 64 MiB cache.
-These timings used the pre-repair prototype. The compatibility checks below
-used the corrected library.
+These timings predate both the getter cleanup repair and the compatibility fixes.
 
 ## Contract worth implementing
 
@@ -49,6 +48,10 @@ used the corrected library.
   map-enabled build; the experimental header is not the installed interface.
 
 ## Two blockers found on valid inputs
+
+These are the **original** results, obtained after the getter repair but before
+the encoding and default-isolation fixes. The baseline is the map-enabled
+library on this branch before the option, not every released HDF5 library.
 
 **1. An untouched list no longer travels back to the baseline library.**
 `H5Pencode2` encodes all properties with an encoder, not just changed values.
@@ -92,17 +95,59 @@ map-specific setting.
 smaller-cap fixtures. In a cross-file copy of a 10,000-entry map with an 8 KiB
 cap, the baseline's `H5Ocopy` created a 64 KiB heap. The corrected prototype
 preserved 8 KiB. The independent inspector saw 10,000 managed objects, direct
-block checksums, and the same managed limit in both destinations. The baseline
-here is this branch before the option, not every released HDF5 library.
+block checksums, and the same managed limit in both destinations.
+
+## Compatibility fixes
+
+**Encoding.** The new prototype filters only map creation lists. On both the
+size query and the write, it skips the cap *before* the ordinary encoder
+counts or writes its name when its value is 65,536. The property stays
+registered with its `size_t` encoder and decoder, so a smaller cap is not lost.
+A missing field on decode takes the registered 64 KiB default. Other list
+classes use the original encoder.
+
+| List encoded by the repaired prototype | Bytes in these builds | Pre-option decoder | Supporting decoder |
+|---|---:|---|---|
+| Untouched, explicitly 64 KiB, or reset from 8 to 64 KiB | 75 | Accepted; identical bytes to the baseline | 64 KiB |
+| Built-in default after attempted writes | 75 | Accepted; identical bytes to the baseline | 64 KiB |
+| Explicitly 8, 16, or 32 KiB | 103 each | Rejects the unknown property, as expected | The requested cap |
+
+The test compares the *whole buffer*, not just its length. It repeats the
+exchange with a non-default inherited attribute setting and checks that setting
+on decode. The baseline also writes lists for the new reader. In a separate
+exchange, the earlier and repaired option libraries read all four caps from
+each other. Rejection of an opt-in **property list** by the pre-option library
+is not rejection of the **map file**.
+
+**Default isolation.** The cap's set and delete callbacks reject changes on
+`H5P_MAP_CREATE_DEFAULT`. The delete check also prevents `H5Pcopy_prop` from
+replacing the cap there. These checks use the list ID, not the class: a caller
+can still change a private list, including a copy of the built-in one. No
+lookup code or heap format changed.
+
+In both Debug and RelWithDebInfo builds, typed and generic writes failed on
+the shared list. Named and anonymous maps created with either `H5P_DEFAULT`
+or the explicit built-in ID all stored **65,536 bytes**. A separate process
+using the pre-option library inspected the heap headers of all nine maps;
+it saw 8 KiB on a map created from a decoded list and the selected caps on
+private copies. A supporting reader reopened each map, encoded its creation
+list, and exchanged that buffer with both readers.
+
+All **48 expected decode outcomes per build** passed. So did the three native
+map test programs, 27 creation-option test groups, and six getter close-error
+controls in each build. The Debug generic property tests (`testhdf5 -o genprop`)
+also passed. The build records and focused test logs are under
+`build/hdf5/{debug,release}/heap-cap-compat-20261207T115003Z/`; the exchange
+and inspection records are in `heap-cap-compat-final-20261207T115839Z/` beside
+each build. The older libraries still reproduce both original failures.
 
 ## What still needs to pass
 
-The full serial Debug regression on the unchanged and corrected libraries
-passed all 2,640 enabled tests in **each** build (37 disabled in each). The
-corrected library also passed 27 option test groups and six getter close-error
-controls. Those tests did not cover the two compatibility contracts above.
-Add them to permanent tests alongside validation, reopen, and copy; also test
-the installed public API with map support enabled and a build with it off.
+The earlier full serial Debug regression passed all 2,640 enabled tests on
+both the baseline and the getter-corrected library (37 disabled in each).
+That was **not** a full suite run of this compatibility repair. For adoption,
+move these regression checks into the permanent suite and test the installed
+interface with map support on and the build with it off.
 
 Set a default-user slowdown budget **before** testing the final implementation.
 The [default-cap comparison](exists-parity-report.md) held the executable,
@@ -117,8 +162,22 @@ suite cannot substitute for that comparison.
 
 ## Evidence and replay
 
-The [C probe](map_heap_option_compat.c) builds against the unchanged map
-library and the corrected prototype from the [cap experiment](heap-block-option-report.md).
+**To test the fixes** on Linux from the workspace root, use a fresh external
+build directory. No historical fixture or performance run is required. Use
+`--mode Debug` on the `baseline` stage for the assertion-enabled variant.
+
+```sh
+BENCH=worktrees/hdf5/default-map/docs/native-map-bench
+OUT=build/hdf5/release/heap-cap-$(date -u +%Y%m%dT%H%M%SZ)
+for stage in baseline prototype tools; do
+    python3 "$BENCH/heap_block_option.py" "$stage" --output "$OUT" || exit 1
+done
+python3 "$BENCH/heap_option_compat.py" --candidate "$OUT" --output "${OUT}-checks"
+```
+
+**To reproduce the original findings**, use `--retained` instead. The
+[C probe](map_heap_option_compat.c) builds against the unchanged map library and
+the getter-corrected prototype from the [cap experiment](heap-block-option-report.md).
 It exchanges ordinary encoded lists, checks default isolation in a separate
 process, and copies the same read-only source map with each library. The
 retained run at `build/hdf5/release/heap-cap-review-20261207T111729Z/` contains

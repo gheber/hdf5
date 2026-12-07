@@ -23,17 +23,28 @@ import time
 
 CAPS = (64, 32, 16, 8)
 PROP = "map_heap_max_direct_size"
+# The original three-object experiment is also used by the historical parity and getter controls.
 CHANGED = ("H5Mnative.c", "H5Pmcpl.c", "H5HF.c")
 
-REGISTRATION = '''static herr_t
+REGISTRATION = '''/* H5Pset bypasses the typed setter; H5Pcopy_prop replaces a property by deleting it first.
+ * Protect this property on the built-in list, not the whole property class. */
+static herr_t
+H5P__mcrt_cap_writable(hid_t plist_id, const char H5_ATTR_UNUSED *name, size_t H5_ATTR_UNUSED size,
+                       void H5_ATTR_UNUSED *value)
+{
+    FUNC_ENTER_PACKAGE_NOERR
+    FUNC_LEAVE_NOAPI(plist_id == H5P_MAP_CREATE_DEFAULT ? FAIL : SUCCEED)
+}
+
+static herr_t
 H5P__mcrt_reg_prop(H5P_genclass_t *pclass)
 {
-    const size_t bytes = 65536;
+    const size_t bytes = MAP_HEAP_OPTION_DEFAULT;
     herr_t ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE
     if (H5P__register_real(pclass, MAP_HEAP_OPTION_NAME, sizeof(bytes), &bytes,
-                           NULL, NULL, NULL, H5P__encode_size_t, H5P__decode_size_t,
-                           NULL, NULL, NULL, NULL) < 0)
+                           NULL, H5P__mcrt_cap_writable, NULL, H5P__encode_size_t, H5P__decode_size_t,
+                           H5P__mcrt_cap_writable, NULL, NULL, NULL) < 0)
         HGOTO_ERROR(H5E_PLIST, H5E_CANTINSERT, FAIL, "can't register map heap block size");
 done:
     FUNC_LEAVE_NOAPI(ret_value)
@@ -98,11 +109,11 @@ int main(int argc, char **argv)
     H5O_loc_t *loc; H5O_map_t *info; H5HF_t *heap;
     haddr_t previous_tag;
     hid_t p, f, m;
-    REQUIRE(argc == 2 && H5open() >= 0);
+    REQUIRE((argc == 2 || argc == 3) && H5open() >= 0);
     REQUIRE((p = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
     REQUIRE(H5Pset_libver_bounds(p,H5F_LIBVER_LATEST,H5F_LIBVER_LATEST) >= 0);
     REQUIRE((f=H5Fopen(argv[1],H5F_ACC_RDONLY,p)) >= 0);
-    REQUIRE((m=H5Mopen(f,"m",H5P_DEFAULT)) >= 0);
+    REQUIRE((m=H5Mopen(f,argc == 3 ? argv[2] : "m",H5P_DEFAULT)) >= 0);
     REQUIRE(H5CX_push(&ctx) >= 0 && (loc=H5M_native_oloc(H5VL_object(m))) != NULL);
     H5AC_tag(loc->addr,&previous_tag);
     REQUIRE((info=H5O_msg_read(loc,H5O_MAP_ID,NULL)) != NULL);
@@ -197,6 +208,32 @@ def transform(src):
     text = text[:start] + REGISTRATION
     text = text.replace('#include "H5Ppkg.h"', '#include "map_heap_option.h"\n#include "H5Ppkg.h"', 1)
     result['H5Pmcpl.c'] = text
+
+    # Select the MCPL filter once per list. Both the size query and the write go through it,
+    # before H5P__encode_cb counts or writes even the property name. All other classes keep
+    # the original iterator. Do not change the size_t codec or the decoder.
+    text = (src/'src/H5Pencdec.c').read_text()
+    text = text.replace('#include "H5Ppkg.h"', '#include "map_heap_option.h"\n#include "H5Ppkg.h"', 1)
+    anchor = '} /* end H5P__encode_cb() */'
+    assert text.count(anchor) == 1
+    text = text.replace(anchor, anchor + '''
+
+static int
+H5P__encode_mcpl_cb(H5P_genprop_t *prop, void *udata)
+{
+    if (prop->encode == H5P__encode_size_t && strcmp(prop->name, MAP_HEAP_OPTION_NAME) == 0 &&
+        *(const size_t *)prop->value == MAP_HEAP_OPTION_DEFAULT)
+        return H5_ITER_CONT;
+    return H5P__encode_cb(prop, udata);
+}
+''')
+    anchor = '    if (H5P__iterate_plist(plist, enc_all_prop, &idx, H5P__encode_cb, &udata) < 0)'
+    assert text.count(anchor) == 1
+    text = text.replace(anchor, '''    H5P_iterate_int_t encode_prop =
+        plist->pclass->type == H5P_TYPE_MAP_CREATE ? H5P__encode_mcpl_cb : H5P__encode_cb;
+    if (H5P__iterate_plist(plist, enc_all_prop, &idx, encode_prop, &udata) < 0)''')
+    result['H5Pencdec.c'] = text
+
     text = result['H5Mnative.c']
     text = text.replace('#include "H5Pprivate.h"', '#include "H5Pprivate.h"\n#include "map_heap_option.h"\n#include "map_heap_option_internal.h"', 1)
     old = '    size_t          key_size, val_size;'
@@ -315,14 +352,14 @@ def commands(base, target):
     return subprocess.check_output(['ninja','-C',str(base),'-t','commands',target],text=True).splitlines()
 
 
-def prototype(repo, out):
+def prototype(repo, out, *, sources=None):
     base, src, option = out/'base', out/'source', out/'option'
     option.mkdir(exist_ok=True)
     docs = repo/'docs/native-map-bench'
     for name in ('map_heap_option.h',):
         (option/name).write_bytes((docs/name).read_bytes())
     (option/'map_heap_option_internal.h').write_text('#include "H5HFprivate.h"\nH5_DLL hsize_t H5HF_map_max_direct_size(const H5HF_t *heap);\n')
-    changed = transform(src)
+    changed = transform(src) if sources is None else sources
     objects = {}
     for name, text in changed.items():
         original = (src/'src'/name).read_text()
@@ -353,7 +390,7 @@ def prototype(repo, out):
     run(cmd,option/'link.txt',cwd=base)
     if not (option/'libhdf5.so').exists(): (option/'libhdf5.so').symlink_to(soname)
     save(out/'prototype.json',{'soname':soname,'library_sha256':sha(option/soname),
-        'baseline_library_sha256':sha(target),'changed_sources':{x:sha(option/x) for x in CHANGED},
+        'baseline_library_sha256':sha(target),'changed_sources':{x:sha(option/x) for x in changed},
         'caps_kib':list(CAPS),'default_bytes':65536,'managed_limit':4096,'checksums':True})
     print('Built explicit creation option; default remains 64 KiB.',flush=True)
 
@@ -617,7 +654,14 @@ def cleanup_check(repo, out):
         if not link.exists() and not link.is_symlink():
             link.symlink_to(out/name)
         assert link.resolve() == (out/name).resolve()
-    prototype(repo, newroot)
+    # This historical control must isolate the getter repair, not apply today's MCPL changes.
+    sources = {}
+    for name in CHANGED:
+        path = out/'option'/name
+        assert sha(path) == old_manifest['changed_sources'][name]
+        sources[name] = path.read_text()
+    sources['H5Mnative.c'] = transform(out/'source')['H5Mnative.c']
+    prototype(repo, newroot, sources=sources)
     old_getter = (out/'option/H5Mnative.c').read_text()
     new_getter = (newroot/'option/H5Mnative.c').read_text()
     getter = 'static herr_t\nH5M__get('

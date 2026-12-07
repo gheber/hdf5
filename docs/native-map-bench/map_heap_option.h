@@ -4,7 +4,8 @@
 #ifndef MAP_HEAP_OPTION_H
 #define MAP_HEAP_OPTION_H
 #include "hdf5.h"
-#define MAP_HEAP_OPTION_NAME "map_heap_max_direct_size"
+#define MAP_HEAP_OPTION_NAME    "map_heap_max_direct_size"
+#define MAP_HEAP_OPTION_DEFAULT ((size_t)65536)
 #ifdef __cplusplus
 extern "C" {
 #endif
