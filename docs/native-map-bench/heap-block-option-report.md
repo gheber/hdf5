@@ -19,10 +19,10 @@ the default in the isolated prototype both remain 64 KiB. Only the experiment
 tools and documentation are added to the checkout. All generated prototype
 changes remain outside the production source tree.
 
-There is also an unresolved performance warning for adoption: the default-cap
-library comparison measured a 13% increase for EXISTS with a 64 MiB cache.
-Unchanged file geometry does not establish unchanged execution time. Do not
-present this prototype as a regression-free production implementation.
+The original default-cap comparison measured a 13.4% increase for EXISTS with
+a 64 MiB cache. A [controlled follow-up](exists-parity-report.md) did not
+reproduce it. The earlier result is unexplained; neither unchanged file
+geometry nor the follow-up establishes zero cost for default users.
 
 ## Baseline and isolated setting
 
