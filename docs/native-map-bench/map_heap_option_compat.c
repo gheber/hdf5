@@ -11,12 +11,12 @@
 #include "map_heap_option.h"
 #endif
 
-#define CHECK(expr)                                        \
-    do {                                                   \
-        if (!(expr)) {                                     \
-            fprintf(stderr, "check failed: %s\n", #expr); \
-            exit(EXIT_FAILURE);                            \
-        }                                                  \
+#define CHECK(expr)                                                                                          \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            fprintf(stderr, "check failed: %s\n", #expr);                                                    \
+            exit(EXIT_FAILURE);                                                                              \
+        }                                                                                                    \
     } while (0)
 
 static void
@@ -49,10 +49,10 @@ encode(const char *path, const char *setting)
 static int
 decode(const char *path)
 {
-    FILE  *stream = fopen(path, "rb");
-    long   n;
-    void  *buf;
-    hid_t  p;
+    FILE *stream = fopen(path, "rb");
+    long  n;
+    void *buf;
+    hid_t p;
 
     CHECK(stream && fseek(stream, 0, SEEK_END) == 0 && (n = ftell(stream)) > 0);
     rewind(stream);
@@ -110,20 +110,24 @@ static void
 defaults(const char *path)
 {
     hid_t  p = latest_fapl(), f = H5Fcreate(path, H5F_ACC_EXCL, H5P_DEFAULT, p);
-    hid_t  own = H5Pcreate(H5P_MAP_CREATE);
+    hid_t  own   = H5Pcreate(H5P_MAP_CREATE);
     size_t small = 8192;
     herr_t typed, generic;
 
     CHECK(f >= 0 && own >= 0 && H5Pset_map_heap_block_size(own, small) >= 0);
     printf("explicit=%zu\n", create_and_read_cap(f, "own", own));
-    H5E_BEGIN_TRY {
+    H5E_BEGIN_TRY
+    {
         typed = H5Pset_map_heap_block_size(H5P_MAP_CREATE_DEFAULT, small);
-    } H5E_END_TRY
+    }
+    H5E_END_TRY
     printf("typed_default_rc=%d implicit_before_generic=%zu\n", (int)typed,
            create_and_read_cap(f, "before", H5P_DEFAULT));
-    H5E_BEGIN_TRY {
+    H5E_BEGIN_TRY
+    {
         generic = H5Pset(H5P_MAP_CREATE_DEFAULT, MAP_HEAP_OPTION_NAME, &small);
-    } H5E_END_TRY
+    }
+    H5E_END_TRY
     /* The independent inspector opens 'm' read-only in a fresh process. */
     printf("generic_default_rc=%d implicit_after_generic=%zu\n", (int)generic,
            create_and_read_cap(f, "m", H5P_DEFAULT));
