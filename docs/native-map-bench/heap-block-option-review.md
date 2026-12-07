@@ -3,8 +3,10 @@
 **Keep 64 KiB as the default.** The [repaired prototype](#compatibility-fixes)
 resolves both problems found in the original review: default creation lists
 travel back to the pre-option library, and the shared default cannot select a
-smaller cap. The setting is still experimental; there is no new installed API
-or performance guarantee for default users.
+smaller cap. The [next adoption step](#installed-interface) is to make the
+installed declarations and exported functions agree with the map build option.
+The setting is still experimental; no public API or performance guarantee for
+default users has been adopted.
 
 ## Where the option pays
 
@@ -141,13 +143,56 @@ also passed. The build records and focused test logs are under
 and inspection records are in `heap-cap-compat-final-20261207T115839Z/` beside
 each build. The older libraries still reproduce both original failures.
 
+## Full regression on the repaired prototype
+
+All **2,640 enabled tests passed** on the repaired prototype. The map-enabled,
+serial Debug build had assertions on. The JUnit results matched the configured
+inventory by test name: 37 tests disabled by configuration, no runtime skips,
+and no missing tests. The build used a fresh archive of `5c4ed68f9de`. All four
+generated sources and both experimental headers matched the inputs to the
+focused compatibility checks. The 27 creation-option groups and six getter
+cleanup controls also passed on this build. The baseline inventory was the same;
+the baseline itself was not rerun. This was not a performance test.
+
+## Installed interface
+
+A C client compiled with only the map-enabled installation's `hdf5.h` created
+and reopened a default map. Its creation list reported **65,536 bytes** through
+`H5Pget`. The shared library exported the experimental cap setter and getter,
+but neither function was declared by the installed headers. Compiling a client
+that took their addresses failed at those two names. A working prototype
+symbol is not yet a public interface.
+
+The **map-disabled** build and staged install also succeeded. An ordinary C
+client created a file. `H5Mcreate` was absent from the shared library, as
+expected, but the library still exported **both cap functions** and registered
+`map_heap_max_direct_size` on map creation lists. Registration and public
+function availability are separate decisions: the existing map iteration
+hints in `src/H5Pmapl.c` register properties even with maps disabled, but
+guard their typed functions with `H5_HAVE_MAP_API`.
+
+A client that used only the generic property-list API decoded and re-encoded a
+list in three processes: first with maps enabled, then disabled, then enabled
+again. All four caps survived. The 64 KiB buffer stayed byte-identical to the
+75-byte baseline. For 8, 16, and 32 KiB, the first re-encode moved the cap field
+to a different position. The field and all other data were unchanged. Relaying
+a list does not require the ability to open a map.
+
+The build, JUnit file and staged install checks are under
+`build/hdf5/debug/heap-cap-compat-full-20261207T121538Z/`. See
+`repaired-suite.json` for the suite counts, `map-on-observed.json` and
+`map-off-observed.json` for the installed interfaces, and `relay/verified.json`
+for the exchanged buffers. The map-disabled build had install and client
+checks, not a full test run.
+
 ## What still needs to pass
 
-The earlier full serial Debug regression passed all 2,640 enabled tests on
-both the baseline and the getter-corrected library (37 disabled in each).
-That was **not** a full suite run of this compatibility repair. For adoption,
-move these regression checks into the permanent suite and test the installed
-interface with map support on and the build with it off.
+For an adoption patch, follow that precedent. Declare and export the typed
+cap functions only when map support is enabled. Keep the list representation
+readable without map operations. Add permanent tests that compile a consumer
+against the installed header, check the disabled symbol table, and exercise
+the default encoding and shared-list isolation. Specify what a connector that
+does not support a smaller cap must do. No public API name is committed here.
 
 Set a default-user slowdown budget **before** testing the final implementation.
 The [default-cap comparison](exists-parity-report.md) held the executable,
