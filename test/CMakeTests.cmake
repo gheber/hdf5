@@ -1015,6 +1015,19 @@ if ("H5TEST-testlibinfo" MATCHES "${HDF5_DISABLE_TESTS_REGEX}")
   set_tests_properties (H5TEST-testlibinfo PROPERTIES DISABLED true)
 endif ()
 
+# A disabled header alone cannot catch functions leaking from the shared library.
+if (BUILD_SHARED_LIBS AND NOT HDF5_ENABLE_MAP_API AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
+  add_test (NAME H5TEST-map_heap_cap-no-exports
+      COMMAND "${CMAKE_NM}" -D --defined-only "$<TARGET_FILE:${HDF5_LIBSH_TARGET}>"
+  )
+  set_tests_properties (H5TEST-map_heap_cap-no-exports PROPERTIES
+      FAIL_REGULAR_EXPRESSION " H5P(get|set)_map_heap_block_size(@|[\r\n]|$)"
+  )
+  if ("H5TEST-map_heap_cap-no-exports" MATCHES "${HDF5_DISABLE_TESTS_REGEX}")
+    set_tests_properties (H5TEST-map_heap_cap-no-exports PROPERTIES DISABLED true)
+  endif ()
+endif ()
+
 ##############################################################################
 ###    F I L T E R  P L U G I N  T E S T S
 ##############################################################################

@@ -37,8 +37,8 @@ its mandatory-unknown flag prevents opening the map object.
 
 ## Minimal use
 
-The existing public API does not need a new entry point. After checking each
-returned identifier and status in application code, the core operations are:
+Creating a map with the default settings does not require a heap-cap call.
+After checking each returned identifier and status, the core operations are:
 
 ```c
 hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
@@ -56,6 +56,33 @@ H5Pclose(fapl);
 
 This abbreviated example omits error handling. The regression tests include
 checked calls and reopening the file before reading values.
+
+## Native map heap cap
+
+With `HDF5_ENABLE_MAP_API=ON`, `hdf5.h` declares `H5Pset_map_heap_block_size`
+and `H5Pget_map_heap_block_size`. They take a map creation property list and
+use bytes. The native connector accepts 8, 16, 32, or 64 KiB as the maximum
+size of a direct heap block. The default is still 64 KiB. The starting block
+size and managed object limit do not change. The setting does not resize an
+existing map. A different VOL connector can ignore this native storage setting.
+
+Pass a caller-owned list to the setter, then use it in `H5Mcreate` or
+`H5Mcreate_anon`. Read the stored cap from the list that `H5Mget_create_plist`
+returns, including after reopen or `H5Ocopy`. This uses the existing fractal
+heap header; it adds no field to the file format.
+
+With map support off, neither typed function is declared or exported. Both
+builds can copy, encode and decode the property list. At 64 KiB the encoding
+omits the cap, so older readers still accept the list. Smaller caps require
+a reader that knows the property.
+
+`H5TEST-map_heap_cap` tests both configurations. To check an installation on
+Linux, run the matching public client and export check (use `off` for a library
+built without maps):
+
+```sh
+python3 test/check_map_heap_cap_install.py on "$prefix/include" "$prefix/lib/libhdf5.so"
+```
 
 ## Storage design
 

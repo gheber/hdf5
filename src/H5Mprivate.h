@@ -37,7 +37,16 @@
 #undef H5M_DEBUG
 #endif
 
-/* ========  Map creation property names ======== */
+/* ========  Map creation properties ======== */
+#define H5M_CRT_HEAP_MAX_DIRECT_SIZE_NAME "map_heap_max_direct_size"
+#define H5M_CRT_HEAP_MAX_DIRECT_SIZE_DEF  ((size_t)65536)
+
+/* The smallest cap must fit a 4096-byte managed object plus direct block overhead. */
+static inline bool H5_ATTR_UNUSED
+H5M_valid_heap_block_size(size_t size)
+{
+    return size >= 8192 && size <= H5M_CRT_HEAP_MAX_DIRECT_SIZE_DEF && POWER_OF_TWO(size);
+}
 
 /* ========  Map access property names ======== */
 #define H5M_ACS_KEY_PREFETCH_SIZE_NAME                                                                       \

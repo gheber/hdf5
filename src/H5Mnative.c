@@ -167,7 +167,7 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     H5P_genplist_t *plist;
     H5O_pline_t     pline;
     bool            header = false, message = false, inserted = false, top = false;
-    size_t          key_size, val_size;
+    size_t          key_size, val_size, max_block_size;
     H5M_native_t   *ret_value = NULL;
     FUNC_ENTER_PACKAGE
     if (H5M__check_file(f, true) < 0)
@@ -184,6 +184,8 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     plist = H5I_object(crt->mcpl_id);
     if (!plist || H5P_peek(plist, H5O_CRT_PIPELINE_NAME, &pline) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADTYPE, NULL, "invalid map creation property list");
+    if (H5P_get_map_heap_block_size(plist, &max_block_size) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, NULL, "invalid map heap block size");
     if (pline.nused)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, NULL, "map heap filters are not supported");
     if (NULL == (map = H5MM_calloc(sizeof(*map))))
@@ -205,7 +207,7 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     memset(&hc, 0, sizeof(hc));
     hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
     hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
-    hc.managed.max_direct_size  = H5O_FHEAP_MAN_MAX_DIRECT_SIZE;
+    hc.managed.max_direct_size  = max_block_size;
     hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
     hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
     hc.checksum_dblocks         = true;
@@ -569,7 +571,9 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
     memset(&hc, 0, sizeof(hc));
     hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
     hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
-    hc.managed.max_direct_size  = H5O_FHEAP_MAN_MAX_DIRECT_SIZE;
+    hc.managed.max_direct_size  = H5HF_get_max_direct_size(src_heap);
+    if (!H5M_valid_heap_block_size(hc.managed.max_direct_size))
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid stored map heap block size");
     hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
     hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
     hc.checksum_dblocks         = true;
@@ -724,16 +728,22 @@ H5M__get(H5M_native_t *map, H5VL_map_args_t *args)
             else
                 args->get.args.get_val_type.type_id = result;
             break;
-        case H5VL_MAP_GET_MCPL:
+        case H5VL_MAP_GET_MCPL: {
+            size_t max_block_size;
+
+            if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
+            max_block_size = H5HF_get_max_direct_size(heap);
+            if (!H5M_valid_heap_block_size(max_block_size))
+                HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid stored map heap block size");
             if ((result = H5P_copy_plist(H5I_object(H5P_MAP_CREATE_DEFAULT), true)) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy map creation properties");
             plist = H5I_object(result);
-            if (H5O_get_create_plist(&map->oloc, plist) < 0) {
-                H5I_dec_app_ref(result);
+            if (H5O_get_create_plist(&map->oloc, plist) < 0 ||
+                H5P_set(plist, H5M_CRT_HEAP_MAX_DIRECT_SIZE_NAME, &max_block_size) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map creation properties");
-            }
-            args->get.args.get_mcpl.mcpl_id = result;
             break;
+        }
         case H5VL_MAP_GET_MAPL:
             if ((result = H5P_copy_plist(H5I_object(map->mapl_id), true)) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy map access properties");
@@ -747,6 +757,13 @@ done:
         HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map index");
     if (heap && H5HF_close(heap) < 0)
         HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map heap");
+    /* Do not give the caller an ID if either storage close failed. */
+    if (args->get.get_type == H5VL_MAP_GET_MCPL && result >= 0) {
+        if (ret_value >= 0)
+            args->get.args.get_mcpl.mcpl_id = result;
+        else if (H5I_dec_app_ref(result) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map creation properties");
+    }
     if (type)
         H5T_close_real(type);
     FUNC_LEAVE_NOAPI_TAG(ret_value)

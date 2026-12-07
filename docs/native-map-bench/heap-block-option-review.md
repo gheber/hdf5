@@ -156,6 +156,10 @@ the baseline itself was not rerun. This was not a performance test.
 
 ## Installed interface
 
+This section records the pre-API experiment. For the current installed functions
+and their regression test, see [Native map heap cap](../native-map-prototype.md#native-map-heap-cap).
+Use the pre-API revision `7686626e710` to replay the isolated experiment below.
+
 A C client compiled with only the map-enabled installation's `hdf5.h` created
 and reopened a default map. Its creation list reported **65,536 bytes** through
 `H5Pget`. The shared library exported the experimental cap setter and getter,

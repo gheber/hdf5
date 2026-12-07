@@ -9231,8 +9231,39 @@ H5_DLL herr_t H5Pset_link_phase_change(hid_t plist_id, unsigned max_compact, uns
  */
 H5_DLL herr_t H5Pset_local_heap_size_hint(hid_t plist_id, size_t size_hint);
 
-/* Map access property list (MAPL) routines */
 #ifdef H5_HAVE_MAP_API
+/* Map creation property list (MCPL) routines */
+/**
+ * \ingroup MCPL
+ * \brief Sets the maximum direct block size of a native map's fractal heap
+ *
+ * \param[in] mcpl_id Caller-owned map creation property list identifier
+ * \param[in] max_block_size Maximum direct block size in bytes: 8192, 16384,
+ *                           32768, or 65536 (the default)
+ * \return \herr_t
+ *
+ * \details H5Pset_map_heap_block_size() applies to maps subsequently created
+ *          with \p mcpl_id, including anonymous maps. It does not set the
+ *          initial allocation size or change an existing map. To change the
+ *          setting, create an #H5P_MAP_CREATE list or copy #H5P_MAP_CREATE_DEFAULT.
+ *          Other VOL connectors may ignore this native storage setting.
+ */
+H5_DLL herr_t H5Pset_map_heap_block_size(hid_t mcpl_id, size_t max_block_size);
+
+/**
+ * \ingroup MCPL
+ * \brief Returns the maximum direct block size from a map creation property list
+ *
+ * \param[in] mcpl_id Map creation property list identifier
+ * \param[out] max_block_size Receives the maximum direct block size in bytes; must not be NULL
+ * \return \herr_t
+ *
+ * \details An untouched list or #H5P_MAP_CREATE_DEFAULT reports 65536 bytes.
+ *          Use H5Mget_create_plist() to obtain the stored setting for a native map.
+ */
+H5_DLL herr_t H5Pget_map_heap_block_size(hid_t mcpl_id, size_t *max_block_size);
+
+/* Map access property list (MAPL) routines */
 /**
  * \ingroup MAPL
  *

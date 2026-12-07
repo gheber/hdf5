@@ -500,6 +500,7 @@ set (H5_TESTS
     ttsafe # multiple source
     enc_dec_plist
     enc_dec_plist_cross_platform
+    map_heap_cap
     getname
     vfd
     hdfs

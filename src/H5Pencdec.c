@@ -26,6 +26,7 @@
 #include "H5private.h"   /* Generic Functions			*/
 #include "H5Eprivate.h"  /* Error handling		  	*/
 #include "H5Iprivate.h"  /* IDs			  		*/
+#include "H5Mprivate.h"  /* Maps */
 #include "H5MMprivate.h" /* Memory management			*/
 #include "H5Ppkg.h"      /* Property lists		  	*/
 #include "H5VMprivate.h" /* Vector functions			*/
@@ -369,6 +370,18 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 } /* end H5P__encode_cb() */
 
+/* Older MCPL decoders reject unknown property names. Omit the entire cap
+ * entry at its default, both when sizing the buffer and when writing it. */
+static int
+H5P__encode_mcpl_cb(H5P_genprop_t *prop, void *udata)
+{
+    if (prop->encode == H5P__encode_size_t && strcmp(prop->name, H5M_CRT_HEAP_MAX_DIRECT_SIZE_NAME) == 0 &&
+        *(const size_t *)prop->value == H5M_CRT_HEAP_MAX_DIRECT_SIZE_DEF)
+        return H5_ITER_CONT;
+
+    return H5P__encode_cb(prop, udata);
+}
+
 /*-------------------------------------------------------------------------
  NAME
     H5P__encode
@@ -395,6 +408,7 @@ done:
 herr_t
 H5P__encode(const H5P_genplist_t *plist, bool enc_all_prop, void *buf, size_t *nalloc)
 {
+    H5P_iterate_int_t encode_prop;           /* Encoding callback for this list class */
     H5P_enc_iter_ud_t udata;                 /* User data for property iteration callback */
     uint8_t          *p = (uint8_t *)buf;    /* Temporary pointer to encoding buffer */
     int               idx;                   /* Index of property to start at */
@@ -430,8 +444,9 @@ H5P__encode(const H5P_genplist_t *plist, bool enc_all_prop, void *buf, size_t *n
     udata.pp           = (void **)&p;
 
     /* Iterate over all properties in property list, encoding them */
-    idx = 0;
-    if (H5P__iterate_plist(plist, enc_all_prop, &idx, H5P__encode_cb, &udata) < 0)
+    idx         = 0;
+    encode_prop = plist->pclass->type == H5P_TYPE_MAP_CREATE ? H5P__encode_mcpl_cb : H5P__encode_cb;
+    if (H5P__iterate_plist(plist, enc_all_prop, &idx, encode_prop, &udata) < 0)
         HGOTO_ERROR(H5E_PLIST, H5E_BADITER, FAIL, "can't iterate over properties");
 
     /* Encode a terminator for list of properties */

@@ -298,6 +298,15 @@ H5HF_get_heap_addr(const H5HF_t *fh, haddr_t *heap_addr_p)
     FUNC_LEAVE_NOAPI(SUCCEED)
 } /* end H5HF_get_heap_addr() */
 
+/* Return the immutable creation parameter, not the size of an allocated block. */
+size_t
+H5HF_get_max_direct_size(const H5HF_t *fh)
+{
+    FUNC_ENTER_NOAPI_NOINIT_NOERR
+    assert(fh);
+    FUNC_LEAVE_NOAPI(fh->hdr->man_dtable.cparam.max_direct_size)
+}
+
 /*-------------------------------------------------------------------------
  * Function:	H5HF_insert
  *
