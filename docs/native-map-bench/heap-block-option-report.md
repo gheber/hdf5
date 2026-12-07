@@ -7,10 +7,12 @@ On the current baseline, an explicit 8 KiB cap reduced random lookup time by abo
 this experiment. Near the managed-object size limit, it also increased file size
 by 64%.
 
-**Recommendation:** retain the 64 KiB creation default. Support a separately
-selected maximum direct-block size on a map creation property list. The 8 KiB
-cap is the leading choice for the measured cache-constrained workload, not a
-universal recommendation. The experimental API name is provisional.
+**Recommendation:** retain the 64 KiB creation default. Pursue a separately
+selected maximum direct-block size on a map creation property list, but do not
+ship the prototype as written. The [adoption review](heap-block-option-review.md)
+identifies two compatibility issues for callers who did not select a smaller
+cap. The 8 KiB cap is useful for the measured cache-constrained workload, not
+a universal recommendation. The experimental API name is provisional.
 
 This work supplies an isolated prototype, measurements, checks, and reproduction
 tools. It does **not** install a public API in the production library. No files
@@ -290,9 +292,9 @@ main cap matrix.
 The last row is slower in all eight pairs. The lookup implementation source is
 unchanged, but its object is recompiled and the library is relinked. This test
 does not distinguish code placement, host effects, or another cause. It does
-not establish performance parity. A production implementation needs to resolve
-or explicitly accept this warning before claiming no cost for default users.
-The comparison does not invalidate the within-option-library cap measurements.
+not establish performance parity. The [controlled follow-up](exists-parity-report.md)
+did not reproduce +13.4% and does not exclude a cost of a few percent. The
+comparison does not invalidate the within-option-library cap measurements.
 
 The separate 10,000-entry unchanged-library and explicit-64-KiB fixture files
 are byte-identical in the retained artifacts. Stored geometry is also checked
