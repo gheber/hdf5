@@ -13,10 +13,10 @@
 
 static size_t reset_requests, real_resets;
 static herr_t option_reset(hid_t file);
-static hid_t option_create(hid_t loc, const char *name, hid_t key, hid_t value,
-                           hid_t lcpl, hid_t mcpl, hid_t mapl);
-#define main profile_main
-#define H5Mcreate option_create
+static hid_t  option_create(hid_t loc, const char *name, hid_t key, hid_t value, hid_t lcpl, hid_t mcpl,
+                            hid_t mapl);
+#define main                        profile_main
+#define H5Mcreate                   option_create
 #define H5Freset_mdc_hit_rate_stats option_reset
 #include "map_lookup_profile.c"
 #undef main
@@ -36,12 +36,11 @@ option_reset(hid_t file)
 }
 
 static hid_t
-option_create(hid_t loc, const char *name, hid_t key, hid_t value,
-              hid_t lcpl, hid_t mcpl, hid_t mapl)
+option_create(hid_t loc, const char *name, hid_t key, hid_t value, hid_t lcpl, hid_t mcpl, hid_t mapl)
 {
     const char *text = getenv("MAP_HEAP_CAP_KIB");
-    size_t cap = text ? (size_t)strtoul(text, NULL, 10) : 0;
-    hid_t result, explicit_mcpl;
+    size_t      cap  = text ? (size_t)strtoul(text, NULL, 10) : 0;
+    hid_t       result, explicit_mcpl;
     if (cap == 0)
         return H5Mcreate(loc, name, key, value, lcpl, mcpl, mapl);
     CHECK(mcpl == H5P_DEFAULT);

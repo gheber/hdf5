@@ -33,17 +33,17 @@ file_bytes(const char *path)
 static int
 do_update(const char *path, size_t n, size_t nupd, int mdc_mb)
 {
-    unsigned char *selected    = calloc(n, 1);
-    unsigned char *replacement = malloc(nupd * val_len);
-    unsigned char *original    = malloc(val_len);
-    unsigned char *got         = malloc(val_len);
-    uint64_t      *keys        = malloc(nupd * sizeof *keys);
-    hid_t          kt = H5T_STD_B64LE, vt = H5Tcopy(H5T_C_S1), fapl, f, m;
-    size_t         distinct = 0, changed = 0, mx, minclean, cur;
-    int            nent;
-    double         t0, open_s, put_s, flush_s, close_s, hit;
+    unsigned char     *selected    = calloc(n, 1);
+    unsigned char     *replacement = malloc(nupd * val_len);
+    unsigned char     *original    = malloc(val_len);
+    unsigned char     *got         = malloc(val_len);
+    uint64_t          *keys        = malloc(nupd * sizeof *keys);
+    hid_t              kt = H5T_STD_B64LE, vt = H5Tcopy(H5T_C_S1), fapl, f, m;
+    size_t             distinct = 0, changed = 0, mx, minclean, cur;
+    int                nent;
+    double             t0, open_s, put_s, flush_s, close_s, hit;
     unsigned long long before, after;
-    hsize_t        count = 0;
+    hsize_t            count = 0;
 
     CHECK(selected && replacement && original && got && keys);
     CHECK(vt >= 0 && H5Tset_size(vt, val_len) >= 0 && H5Tset_strpad(vt, H5T_STR_NULLPAD) >= 0);
