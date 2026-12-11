@@ -590,7 +590,7 @@ static herr_t
 H5M__key_read(H5HF_t *heap, const H5M_native_rec_t *rec, size_t key_size, size_t expected_pair_size,
               void *key_buf)
 {
-    H5M_key_read_t kr        = {key_size, expected_pair_size, key_buf};
+    H5M_key_read_t kr = {key_size, expected_pair_size, key_buf};
     size_t         len;
     herr_t         ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE
@@ -1086,7 +1086,8 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
             args->specific.args.iterate.idx++;
             H5_BEFORE_USER_CB(FAIL)
                 {
-                    ret_value = args->specific.args.iterate.op(id, key_mem, args->specific.args.iterate.op_data);
+                    ret_value =
+                        args->specific.args.iterate.op(id, key_mem, args->specific.args.iterate.op_data);
                 }
             H5_AFTER_USER_CB(FAIL)
             if (ret_value != 0)

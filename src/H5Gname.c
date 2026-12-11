@@ -695,7 +695,8 @@ H5G__name_replace_cb(void *obj_ptr, hid_t obj_id, void *key)
             if (NULL == (vol_obj = H5VL_vol_object(obj_id)))
                 HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, FAIL, "invalid map identifier");
             if (H5VL_object_is_native(vol_obj, &is_native) < 0)
-                HGOTO_ERROR(H5E_SYM, H5E_CANTGET, FAIL, "can't determine if map is a native connector object");
+                HGOTO_ERROR(H5E_SYM, H5E_CANTGET, FAIL,
+                            "can't determine if map is a native connector object");
             if (!is_native)
                 HGOTO_DONE(SUCCEED);
             oloc     = H5M_native_oloc(obj_ptr);

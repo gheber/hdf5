@@ -2286,12 +2286,12 @@ fake_map_optional(void H5_ATTR_UNUSED *obj, H5VL_optional_args_t *args, hid_t H5
 }
 
 static const H5VL_class_t fake_map_vol_g = {
-    .version      = H5VL_VERSION,
-    .value        = (H5VL_class_value_t)571,
-    .name         = "fake_map_vol",
-    .file_cls     = {.create = fake_file_create, .close = fake_file_close},
+    .version        = H5VL_VERSION,
+    .value          = (H5VL_class_value_t)571,
+    .name           = "fake_map_vol",
+    .file_cls       = {.create = fake_file_create, .close = fake_file_close},
     .introspect_cls = {.get_conn_cls = fake_get_conn_cls, .opt_query = fake_opt_query},
-    .optional     = fake_map_optional,
+    .optional       = fake_map_optional,
 };
 
 static herr_t
@@ -2305,11 +2305,11 @@ fake_get_conn_cls(void H5_ATTR_UNUSED *obj, H5VL_get_conn_lvl_t H5_ATTR_UNUSED l
 static int
 test_foreign_maps(hid_t input_fapl)
 {
-    char    name[1024], path[64];
-    hid_t   fapl = H5I_INVALID_HID, fake_fapl = H5I_INVALID_HID, vol_id = H5I_INVALID_HID;
-    hid_t   file = H5I_INVALID_HID, map = H5I_INVALID_HID;
-    hid_t   fake_file = H5I_INVALID_HID, fake_map = H5I_INVALID_HID;
-    hid_t   ids[4] = {H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID};
+    char          name[1024], path[64];
+    hid_t         fapl = H5I_INVALID_HID, fake_fapl = H5I_INVALID_HID, vol_id = H5I_INVALID_HID;
+    hid_t         file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t         fake_file = H5I_INVALID_HID, fake_map = H5I_INVALID_HID;
+    hid_t         ids[4] = {H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID};
     unsigned char expected[sizeof(fake_obj_g)];
 
     TESTING("maps of a non-native VOL connector are ignored by native enumeration, rename and close");
@@ -2557,15 +2557,15 @@ batch_reset(batch_it_t *b)
 static int
 test_iterate_batches(hid_t fapl)
 {
-    batch_it_t          base, it;
+    batch_it_t            base, it;
     static const unsigned strides[] = {127, 128, 129, 73, 255, 256, 257};
     static const unsigned fails[]   = {1, 100, 128, 129, 256, 257, 300};
-    static char         seen[N_BATCH];
-    char                name[1024];
-    hid_t               file = H5I_INVALID_HID, m = H5I_INVALID_HID;
-    hsize_t             idx;
-    herr_t              ret;
-    int                 i, rounds;
+    static char           seen[N_BATCH];
+    char                  name[1024];
+    hid_t                 file = H5I_INVALID_HID, m = H5I_INVALID_HID;
+    hsize_t               idx;
+    herr_t                ret;
+    int                   i, rounds;
 
     memset(&base, 0, sizeof(base));
     memset(&it, 0, sizeof(it));
@@ -2605,7 +2605,8 @@ test_iterate_batches(hid_t fapl)
                 TEST_ERROR;
             rounds++;
         } while (ret > 0 && rounds < 1000);
-        if (idx != N_BATCH || it.n != N_BATCH || rounds != (N_BATCH + (int)strides[s] - 1) / (int)strides[s] ||
+        if (idx != N_BATCH || it.n != N_BATCH ||
+            rounds != (N_BATCH + (int)strides[s] - 1) / (int)strides[s] ||
             memcmp(it.keys, base.keys, N_BATCH * sizeof(int)))
             TEST_ERROR;
     }
@@ -2615,7 +2616,8 @@ test_iterate_batches(hid_t fapl)
         batch_reset(&it);
         idx = start;
         if (H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT) < 0 || idx != N_BATCH ||
-            it.n != N_BATCH - start || memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
+            it.n != N_BATCH - start ||
+            memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
             TEST_ERROR;
     }
     /* Start at batch boundaries in the middle. */
@@ -2625,7 +2627,8 @@ test_iterate_batches(hid_t fapl)
         batch_reset(&it);
         idx = start;
         if (H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT) < 0 || idx != N_BATCH ||
-            it.n != N_BATCH - start || memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
+            it.n != N_BATCH - start ||
+            memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
             TEST_ERROR;
     }
     idx = N_BATCH + 1;
@@ -2684,11 +2687,11 @@ keys_cb(hid_t H5_ATTR_UNUSED map_id, const void *key, void *op_data)
 static int
 iterate_keys_map(hid_t file, const char *mname, hid_t vt, size_t vs, int n)
 {
-    hid_t   m   = H5I_INVALID_HID;
+    hid_t          m   = H5I_INVALID_HID;
     unsigned char *val = NULL, *out = NULL;
-    int     seen[400];
-    hsize_t idx = 0;
-    int     i;
+    int            seen[400];
+    hsize_t        idx = 0;
+    int            i;
 
     if (NULL == (val = malloc(vs)) || NULL == (out = malloc(vs)))
         goto error;
@@ -2817,7 +2820,8 @@ test_put_update(hid_t fapl)
         TEST_ERROR;
     if (update_map(file, "tiny", H5T_NATIVE_UINT8, 1, 1500))
         TEST_ERROR;
-    if ((mid = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(mid, 100) < 0 || update_map(file, "managed", mid, 100, 700))
+    if ((mid = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(mid, 100) < 0 ||
+        update_map(file, "managed", mid, 100, 700))
         TEST_ERROR;
     if ((vt = huge_str_type()) < 0 || update_map(file, "huge", vt, HUGE_LEN, 150))
         TEST_ERROR;
@@ -2959,8 +2963,8 @@ delete_collapse(hid_t fapl, const char *name, int n, bool reverse)
         if (ret >= 0)
             goto error;
         k = cur * 2;
-        if (H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT) < 0 ||
-            H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)(n - i - 1))
+        if (H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT) < 0 || H5Mget_count(m, &count, H5P_DEFAULT) < 0 ||
+            count != (hsize_t)(n - i - 1))
             goto error;
         /* Spot check survivors, and a missing delete after the removal. */
         j = reverse ? 0 : n - 1;
@@ -3083,11 +3087,11 @@ ow_cb(hid_t map_id, const void *key, void *op_data)
 static int
 overwrite_map(hid_t file, const char *mname, hid_t vt, int vs, int n)
 {
-    hid_t   m = H5I_INVALID_HID;
-    ow_t    o;
-    hsize_t idx = 0, count;
+    hid_t          m = H5I_INVALID_HID;
+    ow_t           o;
+    hsize_t        idx = 0, count;
     unsigned char *out = NULL;
-    int     i, j;
+    int            i, j;
 
     memset(&o, 0, sizeof(o));
     o.n  = n;

@@ -1726,8 +1726,8 @@ H5B2__iterate_node_range(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *curr_
     const H5AC_class_t *curr_node_class = NULL;
     void               *node            = NULL;
     uint8_t            *node_native;
-    uint8_t            *native      = NULL;
-    H5B2_node_ptr_t    *node_ptrs   = NULL;
+    uint8_t            *native         = NULL;
+    H5B2_node_ptr_t    *node_ptrs      = NULL;
     bool                node_pinned    = false;
     bool                node_protected = false;
     unsigned            u;
