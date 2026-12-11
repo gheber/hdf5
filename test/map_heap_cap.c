@@ -119,15 +119,16 @@ check_native_map(void)
     CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
     CHECK((file = H5Fcreate("map_heap_cap.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) >= 0);
     CHECK((mcpl = H5Pcreate(H5P_MAP_CREATE)) >= 0 && H5Pset_map_heap_block_size(mcpl, 16384) >= 0);
-    CHECK((map = H5Mcreate(file, names[0], H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl,
-                           H5P_DEFAULT)) >= 0);
+    CHECK((map = H5Mcreate(file, names[0], H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) >=
+          0);
     CHECK(H5Mclose(map) >= 0);
     CHECK((map = H5Mcreate_anon(file, H5T_NATIVE_INT, H5T_NATIVE_INT, mcpl, H5P_DEFAULT)) >= 0);
     CHECK(H5Olink(map, file, names[1], H5P_DEFAULT, H5P_DEFAULT) >= 0 && H5Mclose(map) >= 0);
     CHECK(H5Pclose(mcpl) >= 0);
     CHECK(H5Ocopy(file, names[0], file, names[2], H5P_DEFAULT, H5P_DEFAULT) >= 0);
     CHECK((map = H5Mcreate(file, names[3], H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
-                           H5P_DEFAULT)) >= 0 && H5Mclose(map) >= 0);
+                           H5P_DEFAULT)) >= 0 &&
+          H5Mclose(map) >= 0);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         CHECK((map = H5Mopen(file, names[i], H5P_DEFAULT)) >= 0);
         CHECK((mcpl = H5Mget_create_plist(map)) >= 0);

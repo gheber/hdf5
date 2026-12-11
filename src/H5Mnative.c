@@ -685,12 +685,12 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
     hc.managed.max_direct_size  = H5HF_get_max_direct_size(src_heap);
     if (!H5M_valid_heap_block_size(hc.managed.max_direct_size))
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid stored map heap block size");
-    hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
-    hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
-    hc.checksum_dblocks         = true;
-    hc.max_man_size             = H5O_FHEAP_MAX_MAN_SIZE;
-    hc.id_len                   = H5M_NATIVE_HEAP_ID_LEN;
-    hc.pline.version            = H5O_PLINE_VERSION_2;
+    hc.managed.max_index       = H5O_FHEAP_MAN_MAX_INDEX;
+    hc.managed.start_root_rows = H5O_FHEAP_MAN_START_ROOT_ROWS;
+    hc.checksum_dblocks        = true;
+    hc.max_man_size            = H5O_FHEAP_MAX_MAN_SIZE;
+    hc.id_len                  = H5M_NATIVE_HEAP_ID_LEN;
+    hc.pline.version           = H5O_PLINE_VERSION_2;
     if (NULL == (dst_heap = H5HF_create(dst, &hc)) || H5HF_get_heap_addr(dst_heap, &copy->heap_addr) < 0 ||
         NULL == (dst_tree = H5B2_create(dst, &bc, NULL)) || H5B2_get_addr(dst_tree, &copy->index_addr) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, FAIL, "can't create copied map storage");
