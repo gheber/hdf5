@@ -426,6 +426,46 @@ H5B2_iterate(H5B2_t *bt2, H5B2_operator_t op, void *op_data)
 } /* H5B2_iterate() */
 
 /*-------------------------------------------------------------------------
+ * Function:	H5B2_iterate_range
+ *
+ * Purpose:	Iterate over at most MAX_NREC records in order, starting at
+ *              the START_IDX'th record. Subtrees wholly before START_IDX are
+ *              skipped without being loaded. All nodes are released before
+ *              this routine returns.
+ *
+ * Return:	Zero when MAX_NREC records (or the end of the tree) were
+ *              reached; otherwise the non-zero value returned by the callback.
+ *
+ *-------------------------------------------------------------------------
+ */
+herr_t
+H5B2_iterate_range(H5B2_t *bt2, hsize_t start_idx, hsize_t max_nrec, H5B2_operator_t op, void *op_data)
+{
+    H5B2_hdr_t *hdr;
+    hsize_t     skip      = start_idx;
+    hsize_t     remaining = max_nrec;
+    herr_t      ret_value = SUCCEED;
+
+    FUNC_ENTER_NOAPI(FAIL)
+
+    assert(bt2);
+    assert(op);
+
+    bt2->hdr->f = bt2->f;
+    hdr         = bt2->hdr;
+
+    if (max_nrec == 0 || hdr->root.node_nrec == 0 || start_idx >= hdr->root.all_nrec)
+        HGOTO_DONE(SUCCEED);
+
+    if ((ret_value = H5B2__iterate_node_range(hdr, hdr->depth, &hdr->root, hdr, &skip, &remaining, op,
+                                              op_data)) < 0)
+        HGOTO_ERROR(H5E_BTREE, H5E_CANTLIST, FAIL, "node iteration failed");
+
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+} /* H5B2_iterate_range() */
+
+/*-------------------------------------------------------------------------
  * Function:	H5B2_find
  *
  * Purpose:	Locate the specified information in a B-tree and return

@@ -391,6 +391,9 @@ H5_DLL herr_t H5B2__update_leaf(H5B2_hdr_t *hdr, H5B2_node_ptr_t *curr_node_ptr,
 /* Routines for iterating over nodes/records */
 H5_DLL herr_t H5B2__iterate_node(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *curr_node, void *parent,
                                  H5B2_operator_t op, void *op_data);
+H5_DLL herr_t H5B2__iterate_node_range(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *curr_node,
+                                       void *parent, hsize_t *skip, hsize_t *remaining, H5B2_operator_t op,
+                                       void *op_data);
 H5_DLL herr_t H5B2__node_size(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *curr_node, void *parent,
                               hsize_t *op_data);
 

@@ -1840,6 +1840,653 @@ error:
     return 1;
 }
 
+/* ---- batched iteration: order, resume at batch boundaries, errors ---- */
+#define N_BATCH 700
+
+typedef struct {
+    int     *keys; /* N_BATCH + 8 entries, heap allocated */
+    unsigned n;
+    unsigned stride;  /* return positive on every stride'th cumulative visit */
+    unsigned fail_at; /* return negative on this cumulative visit */
+} batch_it_t;
+
+static herr_t
+batch_cb(hid_t H5_ATTR_UNUSED map_id, const void *key, void *op_data)
+{
+    batch_it_t *b = (batch_it_t *)op_data;
+
+    if (b->n < N_BATCH + 8)
+        b->keys[b->n] = *(const int *)key;
+    b->n++;
+    if (b->fail_at && b->n == b->fail_at)
+        return -1;
+    if (b->stride && b->n % b->stride == 0)
+        return 7;
+    return 0;
+}
+
+static void
+batch_reset(batch_it_t *b)
+{
+    memset(b->keys, 0, (N_BATCH + 8) * sizeof(int));
+    b->n = b->stride = b->fail_at = 0;
+}
+
+static int
+test_iterate_batches(hid_t fapl)
+{
+    batch_it_t          base, it;
+    static const unsigned strides[] = {127, 128, 129, 73, 255, 256, 257};
+    static const unsigned fails[]   = {1, 100, 128, 129, 256, 257, 300};
+    static char         seen[N_BATCH];
+    char                name[1024];
+    hid_t               file = H5I_INVALID_HID, m = H5I_INVALID_HID;
+    hsize_t             idx;
+    herr_t              ret;
+    int                 i, rounds;
+
+    memset(&base, 0, sizeof(base));
+    memset(&it, 0, sizeof(it));
+    TESTING("iterate: 700 keys across batches, resume offsets and mid-batch errors");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (m = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        TEST_ERROR;
+    if (NULL == (base.keys = calloc(N_BATCH + 8, sizeof(int))) ||
+        NULL == (it.keys = calloc(N_BATCH + 8, sizeof(int))))
+        TEST_ERROR;
+    for (i = 0; i < N_BATCH; i++) {
+        int k = i * 3 + 1;
+        if (H5Mput(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &i, H5P_DEFAULT) < 0)
+            TEST_ERROR;
+    }
+
+    /* Full pass: every key exactly once; this order is the reference. */
+    idx = 0;
+    if (H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &base, H5P_DEFAULT) < 0 || idx != N_BATCH ||
+        base.n != N_BATCH)
+        TEST_ERROR;
+    memset(seen, 0, sizeof(seen));
+    for (i = 0; i < N_BATCH; i++) {
+        int k = base.keys[i];
+        if (k < 1 || (k - 1) % 3 || (k - 1) / 3 >= N_BATCH || seen[(k - 1) / 3]++)
+            TEST_ERROR;
+    }
+
+    /* Stop and resume with strides that straddle the 128 and 256 record boundaries. */
+    for (size_t s = 0; s < sizeof(strides) / sizeof(strides[0]); s++) {
+        batch_reset(&it);
+        it.stride = strides[s];
+        idx       = 0;
+        rounds    = 0;
+        do {
+            if ((ret = H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT)) < 0)
+                TEST_ERROR;
+            rounds++;
+        } while (ret > 0 && rounds < 1000);
+        if (idx != N_BATCH || it.n != N_BATCH || rounds != (N_BATCH + (int)strides[s] - 1) / (int)strides[s] ||
+            memcmp(it.keys, base.keys, N_BATCH * sizeof(int)))
+            TEST_ERROR;
+    }
+
+    /* Start near and at the end. */
+    for (hsize_t start = N_BATCH - 3; start <= N_BATCH; start += 3) {
+        batch_reset(&it);
+        idx = start;
+        if (H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT) < 0 || idx != N_BATCH ||
+            it.n != N_BATCH - start || memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
+            TEST_ERROR;
+    }
+    /* Start at batch boundaries in the middle. */
+    for (hsize_t start = 127; start <= 257; start++) {
+        if (start == 130)
+            start = 255;
+        batch_reset(&it);
+        idx = start;
+        if (H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT) < 0 || idx != N_BATCH ||
+            it.n != N_BATCH - start || memcmp(it.keys, base.keys + start, (size_t)(N_BATCH - start) * sizeof(int)))
+            TEST_ERROR;
+    }
+    idx = N_BATCH + 1;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0)
+        TEST_ERROR;
+
+    /* A negative callback value stops the walk at that visit, mid-batch or not. */
+    for (size_t f = 0; f < sizeof(fails) / sizeof(fails[0]); f++) {
+        batch_reset(&it);
+        it.fail_at = fails[f];
+        idx        = 0;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Miterate(m, &idx, H5T_NATIVE_INT, batch_cb, &it, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || it.n != fails[f] || memcmp(it.keys, base.keys, fails[f] * sizeof(int)))
+            TEST_ERROR;
+    }
+    if (H5Mclose(m) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    free(base.keys);
+    free(it.keys);
+    PASSED();
+    return 0;
+error:
+    free(base.keys);
+    free(it.keys);
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- key-only heap reads for tiny, managed and huge pairs ---- */
+static herr_t
+keys_cb(hid_t H5_ATTR_UNUSED map_id, const void *key, void *op_data)
+{
+    int *seen = (int *)op_data;
+    int  k    = *(const int *)key;
+
+    if (k < 0 || k >= 400)
+        return -1;
+    seen[k]++;
+    return 0;
+}
+
+static int
+iterate_keys_map(hid_t file, const char *mname, hid_t vt, size_t vs, int n)
+{
+    hid_t   m   = H5I_INVALID_HID;
+    unsigned char *val = NULL, *out = NULL;
+    int     seen[400];
+    hsize_t idx = 0;
+    int     i;
+
+    if (NULL == (val = malloc(vs)) || NULL == (out = malloc(vs)))
+        goto error;
+    if ((m = H5Mcreate(file, mname, H5T_NATIVE_INT, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        memset(val, i % 251 + 1, vs);
+        if (H5Mput(m, H5T_NATIVE_INT, &i, vt, val, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    memset(seen, 0, sizeof(seen));
+    if (H5Miterate(m, &idx, H5T_NATIVE_INT, keys_cb, seen, H5P_DEFAULT) < 0 || idx != (hsize_t)n)
+        goto error;
+    for (i = 0; i < n; i++)
+        if (seen[i] != 1)
+            goto error;
+    /* Iteration must leave the values readable. */
+    for (i = 0; i < n; i++) {
+        memset(val, i % 251 + 1, vs);
+        if (H5Mget(m, H5T_NATIVE_INT, &i, vt, out, H5P_DEFAULT) < 0 || memcmp(val, out, vs))
+            goto error;
+    }
+    if (H5Mclose(m) < 0)
+        goto error;
+    free(val);
+    free(out);
+    return 0;
+error:
+    free(val);
+    free(out);
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_iterate_heap_classes(hid_t fapl)
+{
+    char  name[1024];
+    hid_t file = H5I_INVALID_HID, mid = H5I_INVALID_HID, vt = H5I_INVALID_HID;
+
+    TESTING("iterate keys of tiny, managed and huge heap objects");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0)
+        TEST_ERROR;
+    if (iterate_keys_map(file, "tiny", H5T_NATIVE_UINT8, 1, 300))
+        TEST_ERROR;
+    if ((mid = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(mid, 100) < 0 ||
+        iterate_keys_map(file, "managed", mid, 100, 300))
+        TEST_ERROR;
+    if ((vt = huge_str_type()) < 0 || iterate_keys_map(file, "huge", vt, HUGE_LEN, 300))
+        TEST_ERROR;
+    if (H5Tclose(mid) < 0 || H5Tclose(vt) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Tclose(mid);
+        H5Tclose(vt);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- single-descent put (update) and delete ---- */
+static int
+update_map(hid_t file, const char *mname, hid_t vt, size_t vs, int n)
+{
+    hid_t          m   = H5I_INVALID_HID;
+    unsigned char *val = NULL, *out = NULL;
+    hsize_t        count;
+    int            i;
+
+    if (NULL == (val = malloc(vs)) || NULL == (out = malloc(vs)))
+        goto error;
+    if ((m = H5Mcreate(file, mname, H5T_NATIVE_INT, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        memset(val, i % 251 + 1, vs);
+        if (H5Mput(m, H5T_NATIVE_INT, &i, vt, val, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    /* Replace every key in the (multi-leaf) tree, so records held in internal
+     * nodes as well as in leaves are rewritten in place. */
+    for (i = 0; i < n; i++) {
+        memset(val, (i * 7) % 251 + 1, vs);
+        if (H5Mput(m, H5T_NATIVE_INT, &i, vt, val, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    if (H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)n)
+        goto error;
+    for (i = 0; i < n; i++) {
+        memset(val, (i * 7) % 251 + 1, vs);
+        if (H5Mget(m, H5T_NATIVE_INT, &i, vt, out, H5P_DEFAULT) < 0 || memcmp(val, out, vs))
+            goto error;
+    }
+    if (H5Mclose(m) < 0)
+        goto error;
+    free(val);
+    free(out);
+    return 0;
+error:
+    free(val);
+    free(out);
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_put_update(hid_t fapl)
+{
+    char  name[1024];
+    hid_t file = H5I_INVALID_HID, mid = H5I_INVALID_HID, vt = H5I_INVALID_HID;
+
+    TESTING("put replaces existing keys in a multi-level tree (tiny, managed, huge)");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0)
+        TEST_ERROR;
+    if (update_map(file, "tiny", H5T_NATIVE_UINT8, 1, 1500))
+        TEST_ERROR;
+    if ((mid = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(mid, 100) < 0 || update_map(file, "managed", mid, 100, 700))
+        TEST_ERROR;
+    if ((vt = huge_str_type()) < 0 || update_map(file, "huge", vt, HUGE_LEN, 150))
+        TEST_ERROR;
+    if (H5Tclose(mid) < 0 || H5Tclose(vt) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Tclose(mid);
+        H5Tclose(vt);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* Delete missing keys and present keys; remaining keys must stay intact.
+ * With a huge value the pair is larger than 256 bytes while the key is not. */
+static int
+delete_map(hid_t file, const char *mname, hid_t vt, size_t vs, int n)
+{
+    hid_t          m   = H5I_INVALID_HID;
+    unsigned char *val = NULL, *out = NULL;
+    hsize_t        count;
+    herr_t         ret;
+    bool           ex;
+    int            i, k;
+
+    if (NULL == (val = malloc(vs)) || NULL == (out = malloc(vs)))
+        goto error;
+    if ((m = H5Mcreate(file, mname, H5T_NATIVE_INT, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        goto error;
+    /* Empty map. */
+    k = 12345;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0 || H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        memset(val, i % 251 + 1, vs);
+        k = i * 2;
+        if (H5Mput(m, H5T_NATIVE_INT, &k, vt, val, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    /* Odd keys are absent, as are keys far outside the stored range. */
+    for (i = 0; i < n; i += 3) {
+        k = i * 2 + 1;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            goto error;
+    }
+    k = -77;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (ret >= 0 || H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)n)
+        goto error;
+    /* Delete every third present key. */
+    for (i = 0; i < n; i += 3) {
+        k = i * 2;
+        if (H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT) < 0)
+            goto error;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            goto error;
+    }
+    if (H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)(n - (n + 2) / 3))
+        goto error;
+    for (i = 0; i < n; i++) {
+        k = i * 2;
+        if (H5Mexists(m, H5T_NATIVE_INT, &k, &ex, H5P_DEFAULT) < 0 || ex != (i % 3 != 0))
+            goto error;
+        if (i % 3) {
+            memset(val, i % 251 + 1, vs);
+            if (H5Mget(m, H5T_NATIVE_INT, &k, vt, out, H5P_DEFAULT) < 0 || memcmp(val, out, vs))
+                goto error;
+        }
+    }
+    if (H5Mclose(m) < 0)
+        goto error;
+    free(val);
+    free(out);
+    return 0;
+error:
+    free(val);
+    free(out);
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* Shrink a depth-1 tree to empty, failing a missing-key delete before every
+ * present-key delete. A missing-key delete must never disturb the tree shape. */
+static int
+delete_collapse(hid_t fapl, const char *name, int n, bool reverse)
+{
+    hid_t   file = H5I_INVALID_HID, m = H5I_INVALID_HID;
+    hsize_t count;
+    herr_t  ret;
+    bool    ex;
+    int     i, j, k, v, out;
+
+    if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+        (m = H5Mcreate(file, reverse ? "collapse_rev" : "collapse", H5T_NATIVE_INT, H5T_NATIVE_INT,
+                       H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        k = i * 2;
+        v = i + 1000;
+        if (H5Mput(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    for (i = 0; i < n; i++) {
+        int cur = reverse ? n - 1 - i : i;
+        k       = cur * 2 + 1; /* absent */
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            goto error;
+        k = cur * 2;
+        if (H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT) < 0 ||
+            H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)(n - i - 1))
+            goto error;
+        /* Spot check survivors, and a missing delete after the removal. */
+        j = reverse ? 0 : n - 1;
+        if (i < n - 1) {
+            k = j * 2;
+            if (H5Mget(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != j + 1000)
+                goto error;
+        }
+        k = cur * 2;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mdelete(m, H5T_NATIVE_INT, &k, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            goto error;
+    }
+    /* Reopen: the emptied tree must still accept inserts and verify. */
+    if (H5Mclose(m) < 0 || H5Fclose(file) < 0 || (file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+        (m = H5Mopen(file, reverse ? "collapse_rev" : "collapse", H5P_DEFAULT)) < 0 ||
+        H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        k = i * 2;
+        v = i + 7;
+        if (H5Mput(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    if (H5Mclose(m) < 0 || H5Fclose(file) < 0 || (file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 ||
+        (m = H5Mopen(file, reverse ? "collapse_rev" : "collapse", H5P_DEFAULT)) < 0 ||
+        H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)n)
+        goto error;
+    for (i = 0; i < n; i++) {
+        k = i * 2;
+        if (H5Mexists(m, H5T_NATIVE_INT, &k, &ex, H5P_DEFAULT) < 0 || !ex ||
+            H5Mget(m, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != i + 7)
+            goto error;
+    }
+    if (H5Mclose(m) < 0 || H5Fclose(file) < 0)
+        goto error;
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_delete_single_descent(hid_t fapl)
+{
+    char  name[1024];
+    hid_t file = H5I_INVALID_HID, vt = H5I_INVALID_HID;
+
+    TESTING("delete of missing and present keys, root collapse, multi-level maps, huge pairs");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0)
+        TEST_ERROR;
+    if (delete_map(file, "small", H5T_NATIVE_INT, sizeof(int), 900))
+        TEST_ERROR;
+    if ((vt = huge_str_type()) < 0 || delete_map(file, "huge", vt, HUGE_LEN, 90))
+        TEST_ERROR;
+    if (H5Tclose(vt) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    vt = H5I_INVALID_HID;
+    if (delete_collapse(fapl, name, 300, false) || delete_collapse(fapl, name, 300, true))
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Tclose(vt);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- callbacks overwrite other keys' values during iteration ---- */
+typedef struct {
+    int            n, vs, nvisits;
+    hid_t          vt;
+    unsigned char *val;
+    unsigned char *exp;  /* expected fill byte per key */
+    int           *seen; /* visit count per key */
+    bool           ok;
+} ow_t;
+
+static herr_t
+ow_cb(hid_t map_id, const void *key, void *op_data)
+{
+    ow_t *o = (ow_t *)op_data;
+    int   k = *(const int *)key, targets[3], t;
+
+    if (k < 0 || k >= o->n) {
+        o->ok = false;
+        return -1;
+    }
+    o->seen[k]++;
+    o->nvisits++;
+    /* Next key, a key far ahead and the previous key: visited or not yet visited. */
+    targets[0] = (k + 1) % o->n;
+    targets[1] = (k + o->n / 2) % o->n;
+    targets[2] = (k + o->n - 1) % o->n;
+    for (t = 0; t < 3; t++) {
+        unsigned char fill = (unsigned char)(1 + (o->nvisits * 3 + t) % 250);
+        memset(o->val, fill, (size_t)o->vs);
+        if (H5Mput(map_id, H5T_NATIVE_INT, &targets[t], o->vt, o->val, H5P_DEFAULT) < 0) {
+            o->ok = false;
+            return -1;
+        }
+        o->exp[targets[t]] = fill;
+    }
+    return 0;
+}
+
+static int
+overwrite_map(hid_t file, const char *mname, hid_t vt, int vs, int n)
+{
+    hid_t   m = H5I_INVALID_HID;
+    ow_t    o;
+    hsize_t idx = 0, count;
+    unsigned char *out = NULL;
+    int     i, j;
+
+    memset(&o, 0, sizeof(o));
+    o.n  = n;
+    o.vs = vs;
+    o.vt = vt;
+    o.ok = true;
+    if (NULL == (o.val = malloc((size_t)vs)) || NULL == (out = malloc((size_t)vs)) ||
+        NULL == (o.exp = malloc((size_t)n)) || NULL == (o.seen = calloc((size_t)n, sizeof(int))))
+        goto error;
+    if ((m = H5Mcreate(file, mname, H5T_NATIVE_INT, vt, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
+        goto error;
+    for (i = 0; i < n; i++) {
+        o.exp[i] = (unsigned char)(i % 251 + 1);
+        memset(o.val, o.exp[i], (size_t)vs);
+        if (H5Mput(m, H5T_NATIVE_INT, &i, vt, o.val, H5P_DEFAULT) < 0)
+            goto error;
+    }
+    if (H5Miterate(m, &idx, H5T_NATIVE_INT, ow_cb, &o, H5P_DEFAULT) < 0 || !o.ok || idx != (hsize_t)n ||
+        o.nvisits != n)
+        goto error;
+    for (i = 0; i < n; i++)
+        if (o.seen[i] != 1)
+            goto error;
+    if (H5Mget_count(m, &count, H5P_DEFAULT) < 0 || count != (hsize_t)n)
+        goto error;
+    for (i = 0; i < n; i++) {
+        if (H5Mget(m, H5T_NATIVE_INT, &i, vt, out, H5P_DEFAULT) < 0)
+            goto error;
+        for (j = 0; j < vs; j++)
+            if (out[j] != o.exp[i])
+                goto error;
+    }
+    if (H5Mclose(m) < 0)
+        goto error;
+    free(o.val);
+    free(out);
+    free(o.exp);
+    free(o.seen);
+    return 0;
+error:
+    free(o.val);
+    free(out);
+    free(o.exp);
+    free(o.seen);
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(m);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_iterate_overwrite_values(hid_t fapl)
+{
+    char  name[1024];
+    hid_t file = H5I_INVALID_HID, vt = H5I_INVALID_HID, mt = H5I_INVALID_HID;
+
+    TESTING("iterate: callbacks overwrite other keys' managed and huge values");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0)
+        TEST_ERROR;
+    if ((mt = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(mt, 100) < 0 ||
+        overwrite_map(file, "managed", mt, 100, 300))
+        TEST_ERROR;
+    if ((vt = huge_str_type()) < 0 || overwrite_map(file, "huge", vt, HUGE_LEN, 40))
+        TEST_ERROR;
+    if (H5Tclose(vt) < 0 || H5Tclose(mt) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Tclose(vt);
+        H5Tclose(mt);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
 int
 main(void)
 {
@@ -1857,6 +2504,11 @@ main(void)
     nerrors += test_upsert_opens(fapl);
     nerrors += test_delete_missing(fapl);
     nerrors += test_iterate(fapl);
+    nerrors += test_iterate_batches(fapl);
+    nerrors += test_iterate_heap_classes(fapl);
+    nerrors += test_put_update(fapl);
+    nerrors += test_delete_single_descent(fapl);
+    nerrors += test_iterate_overwrite_values(fapl);
     nerrors += test_anon_link(fapl);
     nerrors += test_tiny(fapl);
     nerrors += test_huge(fapl);

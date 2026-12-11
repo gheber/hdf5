@@ -45,21 +45,51 @@ static herr_t        H5M__obj_size(const H5O_loc_t *loc, H5O_t *oh, H5_ih_info_t
 const H5O_obj_class_t H5O_OBJ_MAP[1] = {{H5O_TYPE_MAP, "map", NULL, NULL, H5M__obj_isa, H5M__obj_open,
                                          H5M__obj_create, H5M__obj_oloc, H5M__obj_size, NULL}};
 
+static herr_t
+H5M__heap_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap)
+{
+    size_t id_len;
+    herr_t ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    *heap = NULL;
+    if (NULL == (*heap = H5HF_open(f, info->heap_addr)) || H5HF_get_id_len(*heap, &id_len) < 0 ||
+        id_len != H5M_NATIVE_HEAP_ID_LEN)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map heap identifier width");
+done:
+    if (ret_value < 0 && *heap) {
+        H5HF_close(*heap);
+        *heap = NULL;
+    }
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+static herr_t
+H5M__tree_open(H5F_t *f, const H5O_map_t *info, H5B2_t **tree)
+{
+    herr_t ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    *tree = NULL;
+    if (NULL == (*tree = H5B2_open_checked(f, info->index_addr, NULL, H5M_BT2)) ||
+        (*tree)->hdr->cls->id != H5B2_MAP_ID || (*tree)->hdr->rrec_size != H5M_NATIVE_RECORD_SIZE)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map index class or record width");
+done:
+    if (ret_value < 0 && *tree) {
+        H5B2_close(*tree);
+        *tree = NULL;
+    }
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
 /* Validate both storage headers before invoking any record callbacks. */
 herr_t
 H5M_native_storage_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap, H5B2_t **tree)
 {
-    size_t id_len;
     herr_t ret_value = SUCCEED;
     FUNC_ENTER_NOAPI(FAIL)
     *heap = NULL;
     *tree = NULL;
-    if (NULL == (*heap = H5HF_open(f, info->heap_addr)) || H5HF_get_id_len(*heap, &id_len) < 0 ||
-        id_len != H5M_NATIVE_HEAP_ID_LEN)
-        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map heap identifier width");
-    if (NULL == (*tree = H5B2_open_checked(f, info->index_addr, NULL, H5M_BT2)) ||
-        (*tree)->hdr->cls->id != H5B2_MAP_ID || (*tree)->hdr->rrec_size != H5M_NATIVE_RECORD_SIZE)
-        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map index class or record width");
+    if (H5M__heap_open(f, info, heap) < 0 || H5M__tree_open(f, info, tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid native map storage");
 done:
     if (ret_value < 0) {
         if (*tree)
@@ -116,6 +146,7 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
 {
     H5T_path_t *path;
     void       *buf = NULL, *bkg = NULL;
+    max_align_t stack_buf[256 / sizeof(max_align_t)], stack_bkg[256 / sizeof(max_align_t)];
     size_t      n;
     herr_t      ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE
@@ -129,15 +160,23 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
         HGOTO_DONE(SUCCEED);
     }
     n = MAX(H5T_get_size(src), H5T_get_size(dst));
-    if (NULL == (buf = H5MM_calloc(n)) || NULL == (bkg = H5MM_calloc(n)))
+    if (n <= sizeof(stack_buf)) {
+        buf = stack_buf;
+        bkg = stack_bkg;
+        memset(buf, 0, n);
+        memset(bkg, 0, n);
+    }
+    else if (NULL == (buf = H5MM_calloc(n)) || NULL == (bkg = H5MM_calloc(n)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate conversion buffers");
     H5MM_memcpy(buf, in, H5T_get_size(src));
     if (H5T_convert(path, src, dst, 1, 0, 0, buf, bkg) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't convert map element");
     H5MM_memcpy(out, buf, H5T_get_size(dst));
 done:
-    H5MM_xfree(buf);
-    H5MM_xfree(bkg);
+    if (buf != (void *)stack_buf)
+        H5MM_xfree(buf);
+    if (bkg != (void *)stack_bkg)
+        H5MM_xfree(bkg);
     FUNC_LEAVE_NOAPI(ret_value)
 }
 #endif /* H5_HAVE_MAP_API */
@@ -490,13 +529,79 @@ H5M__record_copy(const void *record, void *out)
     FUNC_LEAVE_NOAPI(SUCCEED)
 }
 
+typedef struct H5M_update_t {
+    H5M_native_rec_t replacement;
+    H5M_native_rec_t old;
+    bool             replaced;
+} H5M_update_t;
+
+/* Called for an existing record only; a fresh insert never reaches it. */
 static herr_t
-H5M__record_replace(void *record, void *in, bool *changed)
+H5M__record_update(void *record, void *op_data, bool *changed)
 {
+    H5M_update_t *upd = (H5M_update_t *)op_data;
     FUNC_ENTER_PACKAGE_NOERR
-    *(H5M_native_rec_t *)record = *(const H5M_native_rec_t *)in;
+    upd->old                    = *(const H5M_native_rec_t *)record;
+    *(H5M_native_rec_t *)record = upd->replacement;
+    upd->replaced               = true;
     *changed                    = true;
     FUNC_LEAVE_NOAPI(SUCCEED)
+}
+
+typedef struct H5M_key_read_t {
+    size_t key_size;
+    size_t expected;
+    void  *buf;
+} H5M_key_read_t;
+
+static herr_t
+H5M__key_read_cb(const void *obj, size_t obj_len, void *op_data)
+{
+    H5M_key_read_t *kr        = (H5M_key_read_t *)op_data;
+    herr_t          ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    if (obj_len != kr->expected || kr->key_size > obj_len)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map pair length");
+    H5MM_memcpy(kr->buf, obj, kr->key_size);
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+/* Read only the key prefix of a stored pair, checking the full pair length. */
+static herr_t
+H5M__key_read(H5HF_t *heap, const H5M_native_rec_t *rec, size_t key_size, size_t expected_pair_size,
+              void *key_buf)
+{
+    H5M_key_read_t kr        = {key_size, expected_pair_size, key_buf};
+    size_t         len;
+    herr_t         ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    /* Check the stored length first so a malformed huge object is never allocated. */
+    if (H5HF_get_obj_len(heap, rec->id, &len) < 0 || len != expected_pair_size || key_size > len)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map pair length");
+    if (H5HF_op(heap, rec->id, H5M__key_read_cb, &kr) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_READERROR, FAIL, "can't read map key");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+typedef struct H5M_batch_t {
+    H5M_native_rec_t *recs;
+    hsize_t           n;
+    hsize_t           cap;
+} H5M_batch_t;
+
+static int
+H5M__batch_collect(const void *record, void *op_data)
+{
+    H5M_batch_t *b         = (H5M_batch_t *)op_data;
+    int          ret_value = 0;
+    FUNC_ENTER_PACKAGE_NOERR
+    if (b->n >= b->cap)
+        ret_value = -1;
+    else
+        b->recs[b->n++] = *(const H5M_native_rec_t *)record;
+    FUNC_LEAVE_NOAPI(ret_value)
 }
 #endif /* H5_HAVE_MAP_API */
 
@@ -631,15 +736,19 @@ H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val
     H5HF_t          *heap = NULL;
     H5B2_t          *tree = NULL;
     uint8_t         *pair = NULL;
+    max_align_t      stack_pair[256 / sizeof(max_align_t)];
     H5T_t           *key_mem, *val_mem = NULL;
     H5M_native_ud_t  ud;
     H5M_native_rec_t old;
+    H5M_update_t     upd;
     bool             found = false, new_pair = false, published = false;
     size_t           key_size  = H5T_get_size(map->info->key_type);
     size_t           pair_size = key_size + H5T_get_size(map->info->val_type);
+    size_t           buf_size  = (op == H5VL_MAP_EXISTS || op == H5VL_MAP_SPECIFIC) ? key_size : pair_size;
     herr_t           ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE_TAG(map->oloc.addr)
     memset(&ud, 0, sizeof(ud));
+    memset(&upd, 0, sizeof(upd));
     if (H5M__check_file(map->oloc.file, op == H5VL_MAP_PUT || op == H5VL_MAP_SPECIFIC) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "unsupported map file access");
     if (NULL == (key_mem = H5I_object_verify(key_id, H5I_DATATYPE)))
@@ -647,10 +756,17 @@ H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val
     if (op == H5VL_MAP_PUT || op == H5VL_MAP_GET_VAL)
         if (NULL == (val_mem = H5I_object_verify(val_id, H5I_DATATYPE)))
             HGOTO_ERROR(H5E_MAP, H5E_BADTYPE, FAIL, "invalid value memory datatype");
-    if (NULL == (pair = H5MM_calloc(pair_size)))
+    if (buf_size <= sizeof(stack_pair)) {
+        pair = (uint8_t *)stack_pair;
+        memset(pair, 0, buf_size);
+    }
+    else if (NULL == (pair = H5MM_calloc(buf_size)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate map pair");
     if (H5M__convert(key_mem, map->info->key_type, key, pair) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't convert map key");
+    /* Convert before touching storage so a conversion failure has nothing to undo. */
+    if (op == H5VL_MAP_PUT && H5M__convert(val_mem, map->info->val_type, value_in, pair + key_size) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't convert map value");
     if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
     ud.heap      = heap;
@@ -658,50 +774,55 @@ H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val
     ud.key_size  = key_size;
     ud.pair_size = pair_size;
     ud.rec.hash  = H5_checksum_lookup3(pair, key_size, map->info->seed);
-    if (H5B2_find(tree, &ud, &found, H5M__record_copy, &old) < 0)
-        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "map lookup failed");
-    if (op == H5VL_MAP_EXISTS) {
-        *exists = found;
-        HGOTO_DONE(SUCCEED);
+    if (op == H5VL_MAP_PUT) {
+        if (H5HF_insert(heap, pair_size, pair, ud.rec.id) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't store map pair");
+        new_pair        = true;
+        upd.replacement = ud.rec;
+        /* Publish the new ID before freeing the old object. Tiny objects have
+         * their bytes inside this ID and cannot be rewritten with H5HF_write. */
+        if (H5B2_update(tree, &ud, H5M__record_update, &upd) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't publish map index record");
+        published = true;
+        if (upd.replaced && H5HF_remove(heap, upd.old.id) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't release replaced map pair");
     }
-    if (op != H5VL_MAP_PUT && !found)
-        HGOTO_ERROR(H5E_MAP, H5E_NOTFOUND, FAIL, "key is not in map");
-    if (op == H5VL_MAP_GET_VAL) {
+    else if (op == H5VL_MAP_SPECIFIC) {
+        /* Look up first: H5B2_remove can collapse the root before it finds the key
+         * missing, and then fails without fixing hdr->depth. */
+        if (H5B2_find(tree, &ud, &found, H5M__record_copy, &old) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "map lookup failed");
+        if (!found)
+            HGOTO_ERROR(H5E_MAP, H5E_NOTFOUND, FAIL, "key is not in map");
+        if (H5B2_remove(tree, &ud, NULL, NULL) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't delete map index record");
+        if (H5HF_remove(heap, old.id) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't delete map pair");
+    }
+    else {
+        if (H5B2_find(tree, &ud, &found, H5M__record_copy, &old) < 0)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "map lookup failed");
+        if (op == H5VL_MAP_EXISTS) {
+            *exists = found;
+            HGOTO_DONE(SUCCEED);
+        }
+        if (!found)
+            HGOTO_ERROR(H5E_MAP, H5E_NOTFOUND, FAIL, "key is not in map");
         if (H5M__pair_read(heap, &old, pair_size, pair) < 0 ||
             H5M__convert(map->info->val_type, val_mem, pair + key_size, value_out) < 0)
             HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map value");
     }
-    else if (op == H5VL_MAP_PUT) {
-        if (H5M__convert(val_mem, map->info->val_type, value_in, pair + key_size) < 0 ||
-            H5HF_insert(heap, pair_size, pair, ud.rec.id) < 0)
-            HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't store map pair");
-        new_pair = true;
-        /* Publish the new ID before freeing the old object. Tiny objects have
-         * their bytes inside this ID and cannot be rewritten with H5HF_write. */
-        if (found) {
-            if (H5B2_modify(tree, &ud, false, H5M__record_replace, &ud.rec) < 0)
-                HGOTO_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't replace map index record");
-        }
-        else if (H5B2_insert(tree, &ud) < 0)
-            HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't insert map index record");
-        published = true;
-        if (found && H5HF_remove(heap, old.id) < 0)
-            HGOTO_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't release replaced map pair");
-    }
-    else {
-        if (H5B2_remove(tree, &ud, NULL, NULL) < 0 || H5HF_remove(heap, old.id) < 0)
-            HGOTO_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't delete map pair");
-    }
     if ((op == H5VL_MAP_PUT || op == H5VL_MAP_SPECIFIC) && H5O_touch(&map->oloc, false) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't update map modification time");
 done:
-    if (new_pair && !published && heap)
+    if (new_pair && !published && !upd.replaced && heap)
         H5HF_remove(heap, ud.rec.id);
     if (tree && H5B2_close(tree) < 0)
         HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map index");
     if (heap && H5HF_close(heap) < 0)
         HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map heap");
-    H5MM_xfree(pair);
+    if (pair && pair != (uint8_t *)stack_pair)
+        H5MM_xfree(pair);
     FUNC_LEAVE_NOAPI_TAG(ret_value)
 }
 
@@ -717,7 +838,7 @@ H5M__get(H5M_native_t *map, H5VL_map_args_t *args)
     FUNC_ENTER_PACKAGE_TAG(map->oloc.addr)
     switch (args->get.get_type) {
         case H5VL_MAP_GET_COUNT:
-            if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0 ||
+            if (H5M__tree_open(map->oloc.file, map->info, &tree) < 0 ||
                 H5B2_get_nrec(tree, &args->get.args.get_count.count) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map count");
             break;
@@ -738,7 +859,7 @@ H5M__get(H5M_native_t *map, H5VL_map_args_t *args)
         case H5VL_MAP_GET_MCPL: {
             size_t max_block_size;
 
-            if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0)
+            if (H5M__heap_open(map->oloc.file, map->info, &heap) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
             max_block_size = H5HF_get_max_direct_size(heap);
             if (!H5M_valid_heap_block_size(max_block_size))
@@ -786,12 +907,15 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
     H5B2_t          *tree = NULL;
     H5HF_t          *heap = NULL;
     H5T_t           *mem_type;
-    H5M_native_rec_t rec;
-    uint8_t         *pair = NULL;
-    void            *key  = NULL;
-    hsize_t          count;
+    H5M_native_rec_t batch[128];
+    H5M_batch_t      batch_ud;
+    uint8_t         *key_batch = NULL;
+    void            *key_mem   = NULL;
+    hsize_t          count, batch_cap = (hsize_t)NELMTS(batch);
     hid_t            id        = H5I_INVALID_HID;
-    size_t           pair_size = H5T_get_size(map->info->key_type) + H5T_get_size(map->info->val_type);
+    size_t           key_size  = H5T_get_size(map->info->key_type);
+    size_t           pair_size = key_size + H5T_get_size(map->info->val_type);
+    size_t           mem_size;
     bool             copied    = false;
     herr_t           ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE_TAG(map->oloc.addr)
@@ -799,7 +923,17 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
     if (NULL == (mem_type = H5I_object_verify(args->specific.args.iterate.key_mem_type_id, H5I_DATATYPE)) ||
         H5M__check_type(mem_type) < 0 || !args->specific.args.iterate.op)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map iteration arguments");
-    if (NULL == (pair = H5MM_malloc(pair_size)) || NULL == (key = H5MM_malloc(H5T_get_size(mem_type))))
+    mem_size = H5T_get_size(mem_type);
+    /* Keys are prefetched for a whole batch before any callback runs, because a
+     * callback may overwrite a later key and free the heap object its ID names. */
+    if (key_size > 4096)
+        batch_cap = 1;
+    else if (batch_cap > 4096 / key_size)
+        batch_cap = 4096 / key_size;
+    if (pair_size > H5O_FHEAP_MAX_MAN_SIZE && batch_cap > 16)
+        batch_cap = 16;
+    if (NULL == (key_batch = H5MM_malloc((size_t)batch_cap * key_size)) ||
+        NULL == (key_mem = H5MM_malloc(mem_size)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate iteration buffers");
     if (H5G_loc_copy(&dst, &src, H5_COPY_DEEP) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy iteration location");
@@ -815,17 +949,32 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
     if (args->specific.args.iterate.idx > count)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "iteration index exceeds map count");
     while (args->specific.args.iterate.idx < count) {
-        if (H5B2_index(tree, H5_ITER_INC, args->specific.args.iterate.idx, H5M__record_copy, &rec) < 0 ||
-            H5M__pair_read(heap, &rec, pair_size, pair) < 0 ||
-            H5M__convert(map->info->key_type, mem_type, pair, key) < 0)
-            HGOTO_ERROR(H5E_MAP, H5E_CANTNEXT, FAIL, "can't get iteration key");
-        args->specific.args.iterate.idx++;
-        /* The B-tree node is unprotected before an application callback. */
-        H5_BEFORE_USER_CB(FAIL)
-            {
-                ret_value = args->specific.args.iterate.op(id, key, args->specific.args.iterate.op_data);
-            }
-        H5_AFTER_USER_CB(FAIL)
+        hsize_t want = MIN(batch_cap, count - args->specific.args.iterate.idx);
+        hsize_t i;
+
+        batch_ud.recs = batch;
+        batch_ud.n    = 0;
+        batch_ud.cap  = want;
+        /* All B-tree nodes are released when this returns, before any callback. */
+        if (H5B2_iterate_range(tree, args->specific.args.iterate.idx, want, H5M__batch_collect, &batch_ud) <
+                0 ||
+            batch_ud.n != want)
+            HGOTO_ERROR(H5E_MAP, H5E_CANTNEXT, FAIL, "can't read iteration records");
+        for (i = 0; i < want; i++)
+            if (H5M__key_read(heap, &batch[i], key_size, pair_size, key_batch + (size_t)i * key_size) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTNEXT, FAIL, "can't get iteration key");
+        for (i = 0; i < want; i++) {
+            if (H5M__convert(map->info->key_type, mem_type, key_batch + (size_t)i * key_size, key_mem) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTNEXT, FAIL, "can't get iteration key");
+            args->specific.args.iterate.idx++;
+            H5_BEFORE_USER_CB(FAIL)
+                {
+                    ret_value = args->specific.args.iterate.op(id, key_mem, args->specific.args.iterate.op_data);
+                }
+            H5_AFTER_USER_CB(FAIL)
+            if (ret_value != 0)
+                break;
+        }
         if (ret_value != 0)
             break;
     }
@@ -842,8 +991,8 @@ done:
         H5M_native_close(iter_map);
     if (copied)
         H5G_loc_free(&dst);
-    H5MM_xfree(key);
-    H5MM_xfree(pair);
+    H5MM_xfree(key_mem);
+    H5MM_xfree(key_batch);
     FUNC_LEAVE_NOAPI_TAG(ret_value)
 }
 

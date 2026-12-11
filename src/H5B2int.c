@@ -1700,6 +1700,147 @@ done:
 } /* H5B2__iterate_node() */
 
 /*-------------------------------------------------------------------------
+ * Function:	H5B2__iterate_node_range
+ *
+ * Purpose:	Like H5B2__iterate_node, but first skips *SKIP records and
+ *              then visits at most *REMAINING records. Subtrees entirely
+ *              inside the skipped prefix are not protected.
+ *
+ * Return:	Non-zero callback value, negative on error, zero otherwise
+ *
+ *-------------------------------------------------------------------------
+ */
+herr_t
+H5B2__iterate_node_range(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *curr_node, void *parent,
+                         hsize_t *skip, hsize_t *remaining, H5B2_operator_t op, void *op_data)
+{
+    const H5AC_class_t *curr_node_class = NULL;
+    void               *node            = NULL;
+    uint8_t            *node_native;
+    uint8_t            *native      = NULL;
+    H5B2_node_ptr_t    *node_ptrs   = NULL;
+    bool                node_pinned    = false;
+    bool                node_protected = false;
+    unsigned            u;
+    herr_t              ret_value = H5_ITER_CONT;
+
+    FUNC_ENTER_PACKAGE
+
+    assert(hdr);
+    assert(curr_node);
+    assert(skip);
+    assert(remaining);
+    assert(op);
+
+    if (*remaining == 0)
+        HGOTO_DONE(H5_ITER_STOP);
+    if (*skip >= curr_node->all_nrec) {
+        *skip -= curr_node->all_nrec;
+        HGOTO_DONE(H5_ITER_CONT);
+    }
+
+    if (depth > 0) {
+        H5B2_internal_t *internal;
+
+        if (NULL ==
+            (internal = H5B2__protect_internal(hdr, parent, curr_node, depth, false, H5AC__READ_ONLY_FLAG)))
+            HGOTO_ERROR(H5E_BTREE, H5E_CANTPROTECT, FAIL, "unable to protect B-tree internal node");
+
+        curr_node_class = H5AC_BT2_INT;
+        node            = internal;
+        node_native     = internal->int_native;
+        node_protected  = true;
+
+        if (NULL == (node_ptrs = (H5B2_node_ptr_t *)H5FL_FAC_MALLOC(hdr->node_info[depth].node_ptr_fac)))
+            HGOTO_ERROR(H5E_RESOURCE, H5E_NOSPACE, FAIL,
+                        "memory allocation failed for B-tree internal node pointers");
+
+        H5MM_memcpy(node_ptrs, internal->node_ptrs,
+                    (sizeof(H5B2_node_ptr_t) * (size_t)(curr_node->node_nrec + 1)));
+    }
+    else {
+        H5B2_leaf_t *leaf;
+
+        if (NULL == (leaf = H5B2__protect_leaf(hdr, parent, (H5B2_node_ptr_t *)curr_node, false,
+                                               H5AC__READ_ONLY_FLAG)))
+            HGOTO_ERROR(H5E_BTREE, H5E_CANTPROTECT, FAIL, "unable to protect B-tree leaf node");
+
+        curr_node_class = H5AC_BT2_LEAF;
+        node            = leaf;
+        node_native     = leaf->leaf_native;
+        node_protected  = true;
+    }
+
+    if (NULL == (native = (uint8_t *)H5FL_FAC_MALLOC(hdr->node_info[depth].nat_rec_fac)))
+        HGOTO_ERROR(H5E_RESOURCE, H5E_NOSPACE, FAIL,
+                    "memory allocation failed for B-tree internal native keys");
+
+    H5MM_memcpy(native, node_native, (hdr->cls->nrec_size * curr_node->node_nrec));
+
+    /* Cleared first: a failed unprotect must not be retried in done. */
+    node_protected = false;
+    if (H5AC_unprotect(hdr->f, curr_node_class, curr_node->addr, node,
+                       (unsigned)(hdr->swmr_write ? H5AC__PIN_ENTRY_FLAG : H5AC__NO_FLAGS_SET)) < 0)
+        HGOTO_ERROR(H5E_BTREE, H5E_CANTUNPROTECT, FAIL, "unable to release B-tree node");
+    if (hdr->swmr_write)
+        node_pinned = true;
+    else
+        node = NULL;
+
+    if (depth == 0) {
+        u     = (unsigned)*skip;
+        *skip = 0;
+        for (; u < curr_node->node_nrec && !ret_value && *remaining > 0; u++) {
+            if ((ret_value = (op)(H5B2_NAT_NREC(native, hdr, u), op_data)) < 0)
+                HERROR(H5E_BTREE, H5E_CANTLIST, "iterator function failed");
+            (*remaining)--;
+        }
+    }
+    else {
+        for (u = 0; u < curr_node->node_nrec && !ret_value && *remaining > 0; u++) {
+            if (*skip >= node_ptrs[u].all_nrec)
+                *skip -= node_ptrs[u].all_nrec;
+            else if ((ret_value = H5B2__iterate_node_range(hdr, (uint16_t)(depth - 1), &(node_ptrs[u]), node,
+                                                           skip, remaining, op, op_data)) < 0)
+                HERROR(H5E_BTREE, H5E_CANTLIST, "node iteration failed");
+
+            if (!ret_value && *remaining > 0) {
+                if (*skip > 0)
+                    (*skip)--;
+                else {
+                    if ((ret_value = (op)(H5B2_NAT_NREC(native, hdr, u), op_data)) < 0)
+                        HERROR(H5E_BTREE, H5E_CANTLIST, "iterator function failed");
+                    (*remaining)--;
+                }
+            }
+        }
+
+        if (!ret_value && *remaining > 0) {
+            if (*skip >= node_ptrs[curr_node->node_nrec].all_nrec)
+                *skip -= node_ptrs[curr_node->node_nrec].all_nrec;
+            else if ((ret_value = H5B2__iterate_node_range(hdr, (uint16_t)(depth - 1),
+                                                           &(node_ptrs[curr_node->node_nrec]), node, skip,
+                                                           remaining, op, op_data)) < 0)
+                HERROR(H5E_BTREE, H5E_CANTLIST, "node iteration failed");
+        }
+    }
+
+done:
+    if (node_protected &&
+        H5AC_unprotect(hdr->f, curr_node_class, curr_node->addr, node, H5AC__NO_FLAGS_SET) < 0)
+        HDONE_ERROR(H5E_BTREE, H5E_CANTUNPROTECT, FAIL, "unable to release B-tree node");
+    if (node_pinned && H5AC_unpin_entry(node) < 0)
+        HDONE_ERROR(H5E_BTREE, H5E_CANTUNPIN, FAIL, "can't unpin node");
+
+    if (node_ptrs)
+        node_ptrs = (H5B2_node_ptr_t *)H5FL_FAC_FREE(hdr->node_info[depth].node_ptr_fac, node_ptrs);
+    if (native)
+        native = (uint8_t *)H5FL_FAC_FREE(hdr->node_info[depth].nat_rec_fac, native);
+
+    FUNC_LEAVE_NOAPI(ret_value)
+} /* H5B2__iterate_node_range() */
+
+/*-------------------------------------------------------------------------
  * Function:	H5B2__delete_node
  *
  * Purpose:	Iterate over all the nodes in a B-tree node deleting them
