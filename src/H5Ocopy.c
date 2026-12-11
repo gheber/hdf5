@@ -198,14 +198,14 @@ H5O__copy_header_real(const H5O_loc_t *oloc_src, H5O_loc_t *oloc_dst /*out*/, H5
     unsigned        mesgno   = 0;
     haddr_t         addr_new = HADDR_UNDEF;
     bool           *deleted  = NULL; /* Array of flags indicating whether messages should be copied */
-    bool        inserted = false; /* Whether the destination object header has been inserted into the cache */
+    bool inserted = false; /* Whether the destination object header has been inserted into the cache */
 #ifdef H5_HAVE_MAP_API
-    bool        retagged = false; /* Whether copied metadata has been retagged to the destination address */
+    bool retagged = false; /* Whether copied metadata has been retagged to the destination address */
 #endif
-    size_t      null_msgs;        /* Number of NULL messages found in each loop */
-    size_t      orig_dst_msgs;    /* Original # of messages in dest. object */
-    H5O_mesg_t *mesg_src;         /* Message in source object header */
-    H5O_mesg_t *mesg_dst;         /* Message in destination object header */
+    size_t                 null_msgs;        /* Number of NULL messages found in each loop */
+    size_t                 orig_dst_msgs;    /* Original # of messages in dest. object */
+    H5O_mesg_t            *mesg_src;         /* Message in source object header */
+    H5O_mesg_t            *mesg_dst;         /* Message in destination object header */
     const H5O_msg_class_t *copy_type;        /* Type of message to use for copying */
     const H5O_obj_class_t *obj_class = NULL; /* Type of object we are copying */
     void                  *cpy_udata = NULL; /* User data for passing to message callbacks */

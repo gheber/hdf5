@@ -38,8 +38,7 @@
 
 /* Pre-map value of H5F_OBJ_ALL; binaries built against older headers pass it
  * as the "all open files" sentinel. */
-#define H5F_OBJ_ALL_LEGACY                                                                                   \
-    (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE | H5F_OBJ_ATTR)
+#define H5F_OBJ_ALL_LEGACY (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE | H5F_OBJ_ATTR)
 
 /******************/
 /* Local Typedefs */

@@ -457,8 +457,8 @@ H5B2_iterate_range(H5B2_t *bt2, hsize_t start_idx, hsize_t max_nrec, H5B2_operat
     if (max_nrec == 0 || hdr->root.node_nrec == 0 || start_idx >= hdr->root.all_nrec)
         HGOTO_DONE(SUCCEED);
 
-    if ((ret_value = H5B2__iterate_node_range(hdr, hdr->depth, &hdr->root, hdr, &skip, &remaining, op,
-                                              op_data)) < 0)
+    if ((ret_value =
+             H5B2__iterate_node_range(hdr, hdr->depth, &hdr->root, hdr, &skip, &remaining, op, op_data)) < 0)
         HGOTO_ERROR(H5E_BTREE, H5E_CANTLIST, FAIL, "node iteration failed");
 
 done:
