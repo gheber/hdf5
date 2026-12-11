@@ -132,8 +132,8 @@ done:
 static herr_t
 H5M__storage_create(H5F_t *f, H5O_map_t *info, H5HF_t **heap, H5B2_t **tree)
 {
-    H5HF_create_t hc = {0};
-    H5B2_create_t bc = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
+    H5HF_create_t hc        = {0};
+    H5B2_create_t bc        = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
     herr_t        ret_value = SUCCEED;
 
     FUNC_ENTER_PACKAGE
@@ -174,15 +174,17 @@ H5M_native_check_type(const H5T_t *type, size_t *size)
     if (cls != H5T_STRING) {
         /* The datatype message encodes numeric precision in 16 bits. */
         if (type_size > UINT16_MAX / 8)
-            HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "numeric map datatype precision exceeds encoding limit");
+            HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL,
+                        "numeric map datatype precision exceeds encoding limit");
         if (H5T_get_offset(type) != 0 || H5T_get_precision(type) != 8 * type_size)
             HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "padded numeric map datatypes are not supported");
         if (cls == H5T_FLOAT) {
             const H5T_atomic_t *atomic = &type->shared->u.atomic;
 
             /* Float field positions and widths use bytes; the bias uses 32 bits. */
-            if (atomic->u.f.sign > UINT8_MAX || atomic->u.f.epos > UINT8_MAX || atomic->u.f.esize > UINT8_MAX ||
-                atomic->u.f.mpos > UINT8_MAX || atomic->u.f.msize > UINT8_MAX || atomic->u.f.ebias > UINT32_MAX)
+            if (atomic->u.f.sign > UINT8_MAX || atomic->u.f.epos > UINT8_MAX ||
+                atomic->u.f.esize > UINT8_MAX || atomic->u.f.mpos > UINT8_MAX ||
+                atomic->u.f.msize > UINT8_MAX || atomic->u.f.ebias > UINT32_MAX)
                 HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL,
                             "floating-point map datatype fields exceed encoding limits");
         }
@@ -284,10 +286,10 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     if (NULL == (map->shared = H5MM_calloc(sizeof(*map->shared))))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, NULL, "can't allocate map state");
     memset(&initial, 0, sizeof(initial));
-    initial.key_type        = key;
-    initial.val_type        = val;
-    initial.heap_addr       = initial.index_addr = HADDR_UNDEF;
-    initial.heap_block_size = max_block_size;
+    initial.key_type  = key;
+    initial.val_type  = val;
+    initial.heap_addr = initial.index_addr = HADDR_UNDEF;
+    initial.heap_block_size                = max_block_size;
     if (NULL == (map->info = H5O_msg_copy(H5O_MAP_ID, &initial, NULL)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, NULL, "can't copy map datatypes");
     if (H5T_set_version(f, map->info->key_type) < 0 || H5T_set_version(f, map->info->val_type) < 0)
@@ -739,9 +741,9 @@ done:
 static herr_t
 H5M__refresh_storage(H5M_native_t *map)
 {
-    H5O_map_t *live = NULL;
-    H5HF_t    *heap = NULL;
-    H5B2_t    *tree = NULL;
+    H5O_map_t *live      = NULL;
+    H5HF_t    *heap      = NULL;
+    H5B2_t    *tree      = NULL;
     herr_t     ret_value = SUCCEED;
 
     FUNC_ENTER_PACKAGE
@@ -771,10 +773,10 @@ done:
 static herr_t
 H5M__first_put(H5M_native_t *map, H5M_native_ud_t *ud, const void *pair)
 {
-    H5F_t    *f = map->oloc.file;
-    H5O_map_t updated = *map->info;
-    H5HF_t   *heap = NULL;
-    H5B2_t   *tree = NULL;
+    H5F_t    *f         = map->oloc.file;
+    H5O_map_t updated   = *map->info;
+    H5HF_t   *heap      = NULL;
+    H5B2_t   *tree      = NULL;
     bool      published = false;
     herr_t    ret_value = SUCCEED;
 
@@ -791,7 +793,8 @@ H5M__first_put(H5M_native_t *map, H5M_native_ud_t *ud, const void *pair)
         /* A write can fail after copying the native message (e.g. updating
          * timestamps). Restore the old message before freeing its new storage. */
         if (!live || live->heap_addr == updated.heap_addr) {
-            if (H5O_msg_write(&map->oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, map->info) < 0) {
+            if (H5O_msg_write(&map->oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, map->info) <
+                0) {
                 /* If rollback also fails, don't free potentially referenced blocks. */
                 published = true;
                 HDONE_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't restore empty map message");
@@ -803,7 +806,7 @@ H5M__first_put(H5M_native_t *map, H5M_native_ud_t *ud, const void *pair)
     }
     map->info->heap_addr  = updated.heap_addr;
     map->info->index_addr = updated.index_addr;
-    published = true;
+    published             = true;
 
 done:
     if (tree && H5B2_close(tree) < 0)

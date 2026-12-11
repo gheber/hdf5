@@ -337,7 +337,7 @@ H5_DLL herr_t H5B2__merge3(H5B2_hdr_t *hdr, uint16_t depth, H5B2_node_ptr_t *cur
                            unsigned *internal_flags_ptr, unsigned idx);
 
 /* Routines for managing B-tree header info */
-H5_DLL bool         H5B2__valid_map_layout(const H5B2_hdr_t *hdr, const H5B2_create_t *cparam, uint16_t depth);
+H5_DLL bool        H5B2__valid_map_layout(const H5B2_hdr_t *hdr, const H5B2_create_t *cparam, uint16_t depth);
 H5_DLL H5B2_hdr_t *H5B2__hdr_alloc(H5F_t *f);
 H5_DLL haddr_t     H5B2__hdr_create(H5F_t *f, const H5B2_create_t *cparam, void *ctx_udata);
 H5_DLL herr_t H5B2__hdr_init(H5B2_hdr_t *hdr, const H5B2_create_t *cparam, void *ctx_udata, uint16_t depth);

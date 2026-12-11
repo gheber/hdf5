@@ -211,8 +211,14 @@ test_chksum_large(void)
 } /* test_chksum_large() */
 
 /* The final lookup3 words (b, c) are both zero for these distinct keys. */
-#define COLLISION_KEY_0 {0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21}
-#define COLLISION_KEY_1 {0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73}
+#define COLLISION_KEY_0                                                                                      \
+    {                                                                                                        \
+        0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21                               \
+    }
+#define COLLISION_KEY_1                                                                                      \
+    {                                                                                                        \
+        0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73                               \
+    }
 
 static void
 test_lookup3_64(void)

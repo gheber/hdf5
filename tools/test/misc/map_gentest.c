@@ -28,16 +28,16 @@ main(void)
     const unsigned char collision_keys[2][12] = {
         {0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21},
         {0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73}};
-    const char          tail_keys[2][8]      = {{'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
-    const char          escaped[8]           = "a\"b\\\n";
-    hid_t               fapl, file, map, space, dataset, attr, text, big_text, group;
-    int                 values[2] = {42, 99};
-    long long           key = 7, value = 49;
-    char               *large;
-    trav_info_t        *info  = NULL;
-    trav_table_t       *table = NULL;
-    ssize_t             index;
-    int                 table_index;
+    const char    tail_keys[2][8] = {{'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
+    const char    escaped[8]      = "a\"b\\\n";
+    hid_t         fapl, file, map, space, dataset, attr, text, big_text, group;
+    int           values[2] = {42, 99};
+    long long     key = 7, value = 49;
+    char         *large;
+    trav_info_t  *info  = NULL;
+    trav_table_t *table = NULL;
+    ssize_t       index;
+    int           table_index;
 
     if (h5trav_type_from_h5o(H5O_TYPE_MAP) != H5TRAV_TYPE_MAP ||
         h5trav_type_from_h5o(H5O_TYPE_UNKNOWN) != H5TRAV_TYPE_UNKNOWN ||

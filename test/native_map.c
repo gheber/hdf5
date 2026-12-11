@@ -532,7 +532,8 @@ test_reject(hid_t fapl)
         TEST_ERROR;
     if ((cmp = H5Tcreate(H5T_COMPOUND, 8)) < 0 || H5Tinsert(cmp, "a", 0, H5T_NATIVE_INT) < 0)
         TEST_ERROR;
-    if ((wide = H5Tcopy(H5T_STD_U8LE)) < 0 || H5Tset_size(wide, 8192) < 0 || H5Tset_precision(wide, 65536) < 0)
+    if ((wide = H5Tcopy(H5T_STD_U8LE)) < 0 || H5Tset_size(wide, 8192) < 0 ||
+        H5Tset_precision(wide, 65536) < 0)
         TEST_ERROR;
 
 #define EXPECT_CREATE_FAIL(KT, VT)                                                                           \
@@ -691,8 +692,14 @@ error:
 
 /* Invert lookup3's final mix from (a, b, c) = (0, 0, 0) and (1, 0, 0)
  * and subtract 0xdeadbeef + 12 from each word to obtain these keys. */
-#define COLLISION_KEY_0 {0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21}
-#define COLLISION_KEY_1 {0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73}
+#define COLLISION_KEY_0                                                                                      \
+    {                                                                                                        \
+        0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21                               \
+    }
+#define COLLISION_KEY_1                                                                                      \
+    {                                                                                                        \
+        0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73                               \
+    }
 
 static int
 test_collision(hid_t fapl)
@@ -872,12 +879,14 @@ test_lazy_lifecycle(hid_t fapl)
         TEST_ERROR;
     for (size_t i = 0; i < NELMTS(caps); i++) {
         herr_t   ret, walk;
-        hsize_t  idx = 1;
-        unsigned seen = 0;
+        hsize_t  idx    = 1;
+        unsigned seen   = 0;
         bool     exists = true, notfound = false;
 
-        if (H5Pset_map_heap_block_size(mcpl, caps[i]) < 0 || (file = make_file(fapl, name, sizeof(name))) < 0 ||
-            (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) < 0 ||
+        if (H5Pset_map_heap_block_size(mcpl, caps[i]) < 0 ||
+            (file = make_file(fapl, name, sizeof(name))) < 0 ||
+            (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) <
+                0 ||
             !map_has_cap(map, caps[i]) || !map_has_storage(map, false) || !map_has_entries(map, 0) ||
             H5Mexists(map, H5T_NATIVE_INT, &key, &exists, H5P_DEFAULT) < 0 || exists)
             TEST_ERROR;
@@ -938,7 +947,8 @@ test_lazy_lifecycle(hid_t fapl)
 
         if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
             H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 ||
-            !map_has_storage(map, true) || !map_has_cap(map, caps[i]) || H5Mclose(map) < 0 || H5Fclose(file) < 0)
+            !map_has_storage(map, true) || !map_has_cap(map, caps[i]) || H5Mclose(map) < 0 ||
+            H5Fclose(file) < 0)
             TEST_ERROR;
         map = file = H5I_INVALID_HID;
         if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
@@ -1084,10 +1094,10 @@ test_map_decode(hid_t fapl)
     uint8_t     raw[128], bad[128], *p;
     hid_t       file = H5I_INVALID_HID, key = H5I_INVALID_HID, val = H5I_INVALID_HID;
     H5F_t      *native_file;
-    H5O_map_t   input = {.heap_addr = HADDR_UNDEF, .index_addr = HADDR_UNDEF, .heap_block_size = 8192};
+    H5O_map_t   input   = {.heap_addr = HADDR_UNDEF, .index_addr = HADDR_UNDEF, .heap_block_size = 8192};
     H5O_map_t  *decoded = NULL;
     H5O_t       v1 = {.version = H5O_VERSION_1}, v2 = {.version = H5O_VERSION_2};
-    H5CX_node_t ctx = {{0}, NULL};
+    H5CX_node_t ctx    = {{0}, NULL};
     bool        pushed = false;
     size_t      size, aligned;
 
@@ -1124,8 +1134,8 @@ test_map_decode(hid_t fapl)
         memcpy(bad, raw, size);
         bad[bad_bytes[i].offset] = bad_bytes[i].byte;
         if (!map_decode_rejected(native_file, NULL, size, bad)) {
-            printf("    Accepted map message byte 0x%02x at offset %zu\n",
-                   (unsigned)bad_bytes[i].byte, bad_bytes[i].offset);
+            printf("    Accepted map message byte 0x%02x at offset %zu\n", (unsigned)bad_bytes[i].byte,
+                   bad_bytes[i].offset);
             TEST_ERROR;
         }
     }
@@ -1181,8 +1191,8 @@ test_heap_cap_mismatch(hid_t fapl)
     char        name[1024];
     hid_t       file = H5I_INVALID_HID, map = H5I_INVALID_HID, mcpl = H5I_INVALID_HID;
     H5O_loc_t  *loc;
-    H5O_map_t  *info = NULL;
-    H5CX_node_t ctx = {{0}, NULL};
+    H5O_map_t  *info   = NULL;
+    H5CX_node_t ctx    = {{0}, NULL};
     bool        pushed = false;
     int         key = 0, val = 10;
 
@@ -1249,12 +1259,12 @@ test_alternate_index(hid_t fapl, unsigned depth, bool leaf_boundary)
      * The 5% merge threshold is one record at depth 0, but zero at depth 1.
      * With 80/38 at depth 1 or 85/40 at depth 0, split_nrec == 2 * merge_nrec + 1. */
     const H5B2_create_t layouts[] = {{H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 90, 5},
-                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 90, 30},
-                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 80, 38},
-                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 85, 40}};
-    const int           counts[] = {18, 40, 250, 18};
-    const unsigned      layout   = leaf_boundary ? 3 : depth;
-    const int           nentries = counts[layout];
+                                     {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 90, 30},
+                                     {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 80, 38},
+                                     {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 85, 40}};
+    const int           counts[]  = {18, 40, 250, 18};
+    const unsigned      layout    = leaf_boundary ? 3 : depth;
+    const int           nentries  = counts[layout];
     char                name[1024];
     hid_t               file = H5I_INVALID_HID, map = H5I_INVALID_HID;
     H5O_loc_t          *loc;
@@ -1263,7 +1273,7 @@ test_alternate_index(hid_t fapl, unsigned depth, bool leaf_boundary)
     haddr_t             old_addr, index_addr;
     hsize_t             count;
     H5B2_stat_t         stats;
-    H5CX_node_t         ctx = {{0}, NULL};
+    H5CX_node_t         ctx    = {{0}, NULL};
     bool                pushed = false;
     int                 key = 0, val = 10, out;
     herr_t              ret;
@@ -1352,8 +1362,9 @@ test_alternate_index(hid_t fapl, unsigned depth, bool leaf_boundary)
             if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
                 TEST_ERROR;
             map = file = H5I_INVALID_HID;
-            if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
-                H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != (hsize_t)(nentries - key - 1))
+            if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 ||
+                (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 || H5Mget_count(map, &count, H5P_DEFAULT) < 0 ||
+                count != (hsize_t)(nentries - key - 1))
                 TEST_ERROR;
         }
     }
@@ -1429,27 +1440,27 @@ done:
 static int
 test_bad_storage(void)
 {
-    char           name[1024];
-    hid_t          fapl = H5I_INVALID_HID, file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    char  name[1024];
+    hid_t fapl = H5I_INVALID_HID, file = H5I_INVALID_HID, map = H5I_INVALID_HID;
     const struct {
         const char *field, *magic;
         size_t      length, offset;
         unsigned    byte;
         int         entries;
-    } cases[] = {{"old 20-byte record", "BTHD", 38, 10, 20, 1},
-                 {"wrong index class", "BTHD", 38, 5, 0, 1},
-                 {"256-byte node", "BTHD", 38, 7, 1, 1}, /* Replaces byte 1 of the 4096-byte node size. */
-                 {"depth 17", "BTHD", 38, 12, 17, 1},
-                 {"zero split percentage", "BTHD", 38, 14, 0, 1},
-                 {"merge at half the split percentage", "BTHD", 38, 15, 50, 1},
-                 {"root collapse needs an extra slot", "BTHD", 38, 15, 49, 1},
-                 {"root above split threshold", "BTHD", 38, 14, 90, 154},
-                 {"defined leaf root with zero total", "BTHD", 38, 26, 0, 1},
-                 /* 171 entries give a depth-1 root with one separator. */
-                 {"internal root total equal to separator count", "BTHD", 38, 26, 1, 171},
-                 /* Six prefix bytes, one 24-byte record, two nine-byte child pointers, checksum. */
-                 {"right child above leaf split threshold", "BTIN", 52, 47, 169, 171},
-                 {"long heap ID", "FRHP", 146, 5, 32, 1}};
+    } cases[]  = {{"old 20-byte record", "BTHD", 38, 10, 20, 1},
+                  {"wrong index class", "BTHD", 38, 5, 0, 1},
+                  {"256-byte node", "BTHD", 38, 7, 1, 1}, /* Replaces byte 1 of the 4096-byte node size. */
+                  {"depth 17", "BTHD", 38, 12, 17, 1},
+                  {"zero split percentage", "BTHD", 38, 14, 0, 1},
+                  {"merge at half the split percentage", "BTHD", 38, 15, 50, 1},
+                  {"root collapse needs an extra slot", "BTHD", 38, 15, 49, 1},
+                  {"root above split threshold", "BTHD", 38, 14, 90, 154},
+                  {"defined leaf root with zero total", "BTHD", 38, 26, 0, 1},
+                  /* 171 entries give a depth-1 root with one separator. */
+                  {"internal root total equal to separator count", "BTHD", 38, 26, 1, 171},
+                  /* Six prefix bytes, one 24-byte record, two nine-byte child pointers, checksum. */
+                  {"right child above leaf split threshold", "BTIN", 52, 47, 169, 171},
+                  {"long heap ID", "FRHP", 146, 5, 32, 1}};
     int    val = 2;
     herr_t ret;
 
@@ -1488,8 +1499,8 @@ test_bad_storage(void)
         map = file = H5I_INVALID_HID;
         /* 520-byte nodes at 100/49 have split_nrec == max_nrec == 21,
          * and merge_nrec == 10. Only the temporary capacity check fails. */
-        if (cases[i].byte == 49 && (patch_storage(name, "BTHD", 38, 6, 8) < 0 ||
-                                     patch_storage(name, "BTHD", 38, 7, 2) < 0))
+        if (cases[i].byte == 49 &&
+            (patch_storage(name, "BTHD", 38, 6, 8) < 0 || patch_storage(name, "BTHD", 38, 7, 2) < 0))
             TEST_ERROR;
         /* At 99%, a 4096-byte leaf splits at 168 records. The invalid child
          * count is above that threshold but still within physical capacity (170). */
@@ -1803,11 +1814,12 @@ error:
 static void
 copy_key(unsigned which, unsigned index, unsigned char *key, size_t size)
 {
-    static const unsigned char strings[4][12] = {COLLISION_KEY_0, COLLISION_KEY_1, {'a', 0, 'x'}, {'a', 0, 'y'}};
-    static const unsigned char floats[4][8]  = {{0, 0, 0, 0, 0, 0, 0, 0},
-                                                {0x80, 0, 0, 0, 0, 0, 0, 0},
-                                                {0x7f, 0xf8, 0, 0, 0, 0, 0, 1},
-                                                {0x7f, 0xf8, 0, 0, 0, 0, 0, 2}};
+    static const unsigned char strings[4][12] = {
+        COLLISION_KEY_0, COLLISION_KEY_1, {'a', 0, 'x'}, {'a', 0, 'y'}};
+    static const unsigned char floats[4][8] = {{0, 0, 0, 0, 0, 0, 0, 0},
+                                               {0x80, 0, 0, 0, 0, 0, 0, 0},
+                                               {0x7f, 0xf8, 0, 0, 0, 0, 0, 1},
+                                               {0x7f, 0xf8, 0, 0, 0, 0, 0, 2}};
     memset(key, 0, size);
     if (which == 4)
         memcpy(key, strings[index], size);
@@ -1836,11 +1848,11 @@ test_copy_storage(hid_t fapl)
     const unsigned counts[6] = {0, 5, N_BIG, 20, 4, 4};
 
     TESTING("H5Ocopy: independent storage, exact bytes, heap classes and address widths");
-    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, sizeof(key)) < 0 || (huge = huge_str_type()) < 0 ||
-        (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 || H5Pset_sizes(fcpl, 4, 8) < 0 ||
-        (space = H5Screate(H5S_SCALAR)) < 0 || (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
-        H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 || NULL == (value = malloc(HUGE_LEN)) ||
-        NULL == (out = malloc(HUGE_LEN)))
+    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, sizeof(key)) < 0 ||
+        (huge = huge_str_type()) < 0 || (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 ||
+        H5Pset_sizes(fcpl, 4, 8) < 0 || (space = H5Screate(H5S_SCALAR)) < 0 ||
+        (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 || H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 ||
+        NULL == (value = malloc(HUGE_LEN)) || NULL == (out = malloc(HUGE_LEN)))
         TEST_ERROR;
     key_types[0] = key_types[2] = key_types[3] = H5T_STD_I64BE;
     key_types[1]                               = H5T_STD_U8LE;

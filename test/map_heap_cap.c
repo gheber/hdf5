@@ -219,13 +219,13 @@ check_map_optional_disabled(void)
     CHECK((file = H5Fcreate("map_heap_cap_disabled.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) >= 0);
     CHECK((obj = H5VLobject(file)) != NULL);
 
-    payload = (H5VL_map_args_t){.create = {.loc_params = {.obj_type = H5I_FILE, .type = H5VL_OBJECT_BY_SELF},
-                                          .name        = "disabled",
-                                          .lcpl_id     = H5P_LINK_CREATE_DEFAULT,
-                                          .key_type_id = H5T_NATIVE_INT,
-                                          .val_type_id = H5T_NATIVE_INT,
-                                          .mcpl_id     = H5P_MAP_CREATE_DEFAULT,
-                                          .mapl_id     = H5P_MAP_ACCESS_DEFAULT}};
+    payload = (H5VL_map_args_t){.create = {.loc_params  = {.obj_type = H5I_FILE, .type = H5VL_OBJECT_BY_SELF},
+                                           .name        = "disabled",
+                                           .lcpl_id     = H5P_LINK_CREATE_DEFAULT,
+                                           .key_type_id = H5T_NATIVE_INT,
+                                           .val_type_id = H5T_NATIVE_INT,
+                                           .mcpl_id     = H5P_MAP_CREATE_DEFAULT,
+                                           .mapl_id     = H5P_MAP_ACCESS_DEFAULT}};
     H5E_BEGIN_TRY
     {
         CHECK(H5VLoptional(obj, H5VL_NATIVE, &args, H5P_DATASET_XFER_DEFAULT, NULL) < 0);

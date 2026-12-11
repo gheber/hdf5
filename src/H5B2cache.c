@@ -217,7 +217,7 @@ bool
 H5B2__valid_map_layout(const H5B2_hdr_t *hdr, const H5B2_create_t *cparam, uint16_t depth)
 {
     unsigned max_nrec, nrec_size, cum_size = 0;
-    hsize_t  cum_nrec = 0;
+    hsize_t  cum_nrec  = 0;
     bool     ret_value = false;
 
     FUNC_ENTER_PACKAGE_NOERR
@@ -642,8 +642,7 @@ H5B2__cache_int_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, voi
      * otherwise read past the node image.
      */
     if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec ||
-        (udata->hdr->cls->id == H5B2_MAP_ID &&
-         udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
+        (udata->hdr->cls->id == H5B2_MAP_ID && udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "number of records is greater than maximum");
 
     /* Internal node prefix header + records + child pointer triplets: size with checksum at the end */
@@ -722,8 +721,7 @@ H5B2__cache_int_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
      * and node_ptrs arrays sized for node_info[depth].max_nrec.
      */
     if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec ||
-        (udata->hdr->cls->id == H5B2_MAP_ID &&
-         udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
+        (udata->hdr->cls->id == H5B2_MAP_ID && udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "number of records is greater than maximum");
 
     /* Allocate space for the native keys in memory */
@@ -768,8 +766,8 @@ H5B2__cache_int_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
             int_node_ptr->all_nrec = int_node_ptr->node_nrec;
 
         if (udata->hdr->cls->id == H5B2_MAP_ID) {
-            uint16_t               child_depth = (uint16_t)(udata->depth - 1);
-            const H5B2_node_info_t *child_info = &udata->hdr->node_info[child_depth];
+            uint16_t                child_depth = (uint16_t)(udata->depth - 1);
+            const H5B2_node_info_t *child_info  = &udata->hdr->node_info[child_depth];
 
             if (!H5_addr_defined(int_node_ptr->addr) || int_node_ptr->node_nrec == 0 ||
                 int_node_ptr->node_nrec > child_info->split_nrec ||
