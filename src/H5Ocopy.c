@@ -199,6 +199,9 @@ H5O__copy_header_real(const H5O_loc_t *oloc_src, H5O_loc_t *oloc_dst /*out*/, H5
     haddr_t         addr_new = HADDR_UNDEF;
     bool           *deleted  = NULL; /* Array of flags indicating whether messages should be copied */
     bool        inserted = false; /* Whether the destination object header has been inserted into the cache */
+#ifdef H5_HAVE_MAP_API
+    bool        retagged = false; /* Whether copied metadata has been retagged to the destination address */
+#endif
     size_t      null_msgs;        /* Number of NULL messages found in each loop */
     size_t      orig_dst_msgs;    /* Original # of messages in dest. object */
     H5O_mesg_t *mesg_src;         /* Message in source object header */
@@ -742,6 +745,9 @@ H5O__copy_header_real(const H5O_loc_t *oloc_src, H5O_loc_t *oloc_dst /*out*/, H5
     /* Retag all copied metadata to apply the destination object's tag */
     if (H5AC_retag_copied_metadata(oloc_dst->file, oloc_dst->addr) < 0)
         HGOTO_ERROR(H5E_CACHE, H5E_CANTTAG, FAIL, "unable to re-tag metadata entries");
+#ifdef H5_HAVE_MAP_API
+    retagged = true;
+#endif
 
     /* Set metadata tag for destination object's object header */
     H5_BEGIN_TAG(oloc_dst->addr)
@@ -778,7 +784,7 @@ done:
             /* Native map messages own newly allocated storage once their copy
              * callback succeeds. H5O__free releases only the in-memory message. */
             if (oh_dst->mesg) {
-                H5_BEGIN_TAG(H5AC__COPIED_TAG)
+                H5_BEGIN_TAG(retagged ? oloc_dst->addr : H5AC__COPIED_TAG)
                 for (unsigned u = 0; u < oh_dst->nmesgs; u++) {
                     H5O_mesg_t *mesg = &oh_dst->mesg[u];
                     if (mesg->type == H5O_MSG_MAP && mesg->native)

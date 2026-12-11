@@ -36,6 +36,11 @@
 /* Local Macros */
 /****************/
 
+/* Pre-map value of H5F_OBJ_ALL; binaries built against older headers pass it
+ * as the "all open files" sentinel. */
+#define H5F_OBJ_ALL_LEGACY                                                                                   \
+    (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE | H5F_OBJ_ATTR)
+
 /******************/
 /* Local Typedefs */
 /******************/
@@ -227,7 +232,7 @@ H5Fget_obj_count(hid_t file_id, unsigned types)
     /* If the 'special' ID wasn't passed in, just make a normal call to
      * count the IDs in the file.
      */
-    if (file_id != (hid_t)H5F_OBJ_ALL) {
+    if (file_id != (hid_t)H5F_OBJ_ALL && file_id != (hid_t)H5F_OBJ_ALL_LEGACY) {
         H5VL_object_t       *vol_obj;     /* File for file_id */
         size_t               count = 0;   /* Object count */
         H5VL_file_get_args_t vol_cb_args; /* Arguments to VOL callback */
@@ -351,7 +356,7 @@ H5Fget_obj_ids(hid_t file_id, unsigned types, size_t max_objs, hid_t *oid_list /
     /* If the 'special' ID wasn't passed in, just make a normal VOL call to
      * get the IDs from the file.
      */
-    if (file_id != (hid_t)H5F_OBJ_ALL) {
+    if (file_id != (hid_t)H5F_OBJ_ALL && file_id != (hid_t)H5F_OBJ_ALL_LEGACY) {
         H5VL_object_t       *vol_obj;     /* File for file_id */
         size_t               count = 0;   /* Object count */
         H5VL_file_get_args_t vol_cb_args; /* Arguments to VOL callback */

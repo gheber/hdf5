@@ -109,6 +109,7 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
+#ifdef H5_HAVE_MAP_API
 /* Nontrivial conversions use a separate aligned buffer, never the caller's storage. */
 static herr_t
 H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
@@ -139,6 +140,7 @@ done:
     H5MM_xfree(bkg);
     FUNC_LEAVE_NOAPI(ret_value)
 }
+#endif /* H5_HAVE_MAP_API */
 
 H5O_loc_t *
 H5M_native_oloc(void *obj)
@@ -387,6 +389,7 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
+#ifdef H5_HAVE_MAP_API
 static H5M_native_t *
 H5M__open_name(const H5G_loc_t *loc, const char *name, hid_t mapl_id)
 {
@@ -407,6 +410,7 @@ done:
         H5G_loc_free(&target);
     FUNC_LEAVE_NOAPI(ret_value)
 }
+#endif /* H5_HAVE_MAP_API */
 
 static htri_t
 H5M__obj_isa(const H5O_t *oh)
@@ -477,6 +481,7 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
+#ifdef H5_HAVE_MAP_API
 static herr_t
 H5M__record_copy(const void *record, void *out)
 {
@@ -493,6 +498,7 @@ H5M__record_replace(void *record, void *in, bool *changed)
     *changed                    = true;
     FUNC_LEAVE_NOAPI(SUCCEED)
 }
+#endif /* H5_HAVE_MAP_API */
 
 /* All heap reads check the stored length before copying to a fixed buffer. */
 static herr_t
@@ -616,6 +622,7 @@ done:
     FUNC_LEAVE_NOAPI_TAG(ret_value)
 }
 
+#ifdef H5_HAVE_MAP_API
 /* PUT/GET/EXISTS/DELETE share the same canonical key lookup. */
 static herr_t
 H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val_id, const void *value_in,
@@ -935,3 +942,15 @@ done:
         HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close temporary map");
     FUNC_LEAVE_NOAPI(ret_value)
 }
+#else  /* H5_HAVE_MAP_API */
+herr_t
+H5VL__native_map_optional(void H5_ATTR_UNUSED *obj, H5VL_optional_args_t H5_ATTR_UNUSED *cb,
+                          hid_t H5_ATTR_UNUSED dxpl_id, void H5_ATTR_UNUSED **req)
+{
+    herr_t ret_value = SUCCEED;
+    FUNC_ENTER_PACKAGE
+    HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "map API is not enabled");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+#endif /* H5_HAVE_MAP_API */

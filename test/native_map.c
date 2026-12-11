@@ -1480,12 +1480,14 @@ test_enumerate(hid_t fapl)
     if (H5Fget_obj_count(file, H5F_OBJ_MAP) != 2 ||
         H5Fget_obj_count(file, H5F_OBJ_MAP | H5F_OBJ_LOCAL) != 2 ||
         H5Fget_obj_count(file, H5F_OBJ_ALL) != 3 || H5Fget_obj_count(file, H5F_OBJ_ALL & ~H5F_OBJ_MAP) != 1 ||
-        H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP) != 2)
+        H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP) != 2 ||
+        H5Fget_obj_count((hid_t)0x001fu, H5F_OBJ_MAP) != 2) /* pre-map H5F_OBJ_ALL sentinel */
         TEST_ERROR;
     if ((n = H5Fget_obj_ids(file, H5F_OBJ_MAP, 4, ids)) != 2 || H5Iget_type(ids[0]) != H5I_MAP ||
         H5Iget_type(ids[1]) != H5I_MAP || ids[0] == ids[1])
         TEST_ERROR;
     if (H5Fget_obj_ids((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP, 4, ids) != 2 ||
+        H5Fget_obj_ids((hid_t)0x001fu, H5F_OBJ_MAP, 4, ids) != 2 ||
         H5Fget_obj_ids(file, H5F_OBJ_MAP, 1, ids) != 1)
         TEST_ERROR;
     if (H5Mclose(map2) < 0 || H5Fget_obj_count(file, H5F_OBJ_MAP) != 1 || H5Mclose(map) < 0 ||
@@ -1499,6 +1501,190 @@ error:
         H5Mclose(map2);
         H5Mclose(map);
         H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- SWMR is refused while a map is open ---- */
+static int
+test_swmr_open_map(hid_t input_fapl)
+{
+    char     name[1024];
+    hid_t    fapl = H5I_INVALID_HID, file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    unsigned intent = 0;
+    herr_t   ret;
+    hsize_t  count;
+    int      k = 1, v = 2, out = 0;
+
+    TESTING("H5Fstart_swmr_write fails cleanly with an open map");
+    if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI) < 0 ||
+        (file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
+        H5Mput(map, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &v, H5P_DEFAULT) < 0)
+        TEST_ERROR;
+    H5E_BEGIN_TRY
+    {
+        ret = H5Fstart_swmr_write(file);
+    }
+    H5E_END_TRY
+    if (ret >= 0)
+        TEST_ERROR;
+    /* The failure must not enable SWMR or disturb the open map. */
+    if (H5Fget_intent(file, &intent) < 0 || (intent & H5F_ACC_SWMR_WRITE) || H5Iis_valid(map) <= 0 ||
+        H5Fget_obj_count(file, H5F_OBJ_MAP) != 1 ||
+        H5Mget(map, H5T_NATIVE_INT, &k, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != v ||
+        H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != 1)
+        TEST_ERROR;
+    if (H5Mclose(map) < 0)
+        TEST_ERROR;
+    map = H5I_INVALID_HID;
+    if (H5Fstart_swmr_write(file) < 0 || H5Fget_intent(file, &intent) < 0 || !(intent & H5F_ACC_SWMR_WRITE))
+        TEST_ERROR;
+    if (H5Fclose(file) < 0 || H5Pclose(fapl) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Pclose(fapl);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* ---- a non-native connector's maps are never treated as native maps ---- */
+
+/* Deliberately not an H5M_native_t: native code that dereferences it crashes. */
+static unsigned char fake_obj_g[256];
+static unsigned      fake_map_created_g, fake_map_closed_g, fake_file_closed_g;
+
+static void *
+fake_file_create(const char H5_ATTR_UNUSED *name, unsigned H5_ATTR_UNUSED flags, hid_t H5_ATTR_UNUSED fcpl,
+                 hid_t H5_ATTR_UNUSED fapl, hid_t H5_ATTR_UNUSED dxpl, void H5_ATTR_UNUSED **req)
+{
+    return fake_obj_g;
+}
+
+static herr_t
+fake_file_close(void H5_ATTR_UNUSED *file, hid_t H5_ATTR_UNUSED dxpl, void H5_ATTR_UNUSED **req)
+{
+    fake_file_closed_g++;
+    return 0;
+}
+
+static herr_t fake_get_conn_cls(void *obj, H5VL_get_conn_lvl_t lvl, const H5VL_class_t **conn_cls);
+
+static herr_t
+fake_opt_query(void H5_ATTR_UNUSED *obj, H5VL_subclass_t H5_ATTR_UNUSED subcls, int H5_ATTR_UNUSED opt_type,
+               uint64_t *flags)
+{
+    *flags = 0;
+    return 0;
+}
+
+static herr_t
+fake_map_optional(void H5_ATTR_UNUSED *obj, H5VL_optional_args_t *args, hid_t H5_ATTR_UNUSED dxpl,
+                  void H5_ATTR_UNUSED **req)
+{
+    if (args->op_type == H5VL_MAP_CREATE) {
+        ((H5VL_map_args_t *)args->args)->create.map = fake_obj_g;
+        fake_map_created_g++;
+        return 0;
+    }
+    if (args->op_type == H5VL_MAP_CLOSE) {
+        fake_map_closed_g++;
+        return 0;
+    }
+    return -1;
+}
+
+static const H5VL_class_t fake_map_vol_g = {
+    .version      = H5VL_VERSION,
+    .value        = (H5VL_class_value_t)571,
+    .name         = "fake_map_vol",
+    .file_cls     = {.create = fake_file_create, .close = fake_file_close},
+    .introspect_cls = {.get_conn_cls = fake_get_conn_cls, .opt_query = fake_opt_query},
+    .optional     = fake_map_optional,
+};
+
+static herr_t
+fake_get_conn_cls(void H5_ATTR_UNUSED *obj, H5VL_get_conn_lvl_t H5_ATTR_UNUSED lvl,
+                  const H5VL_class_t **conn_cls)
+{
+    *conn_cls = &fake_map_vol_g;
+    return 0;
+}
+
+static int
+test_foreign_maps(hid_t input_fapl)
+{
+    char    name[1024], path[64];
+    hid_t   fapl = H5I_INVALID_HID, fake_fapl = H5I_INVALID_HID, vol_id = H5I_INVALID_HID;
+    hid_t   file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    hid_t   fake_file = H5I_INVALID_HID, fake_map = H5I_INVALID_HID;
+    hid_t   ids[4] = {H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID};
+    unsigned char expected[sizeof(fake_obj_g)];
+
+    TESTING("maps of a non-native VOL connector are ignored by native enumeration, rename and close");
+    memset(fake_obj_g, 0xA5, sizeof(fake_obj_g));
+    memset(expected, 0xA5, sizeof(expected));
+    fake_map_created_g = fake_map_closed_g = fake_file_closed_g = 0;
+
+    if ((fapl = H5Pcopy(input_fapl)) < 0 || H5Pset_fclose_degree(fapl, H5F_CLOSE_STRONG) < 0 ||
+        (vol_id = H5VLregister_connector(&fake_map_vol_g, H5P_DEFAULT)) < 0 ||
+        (fake_fapl = H5Pcreate(H5P_FILE_ACCESS)) < 0 || H5Pset_vol(fake_fapl, vol_id, NULL) < 0)
+        TEST_ERROR;
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
+        (fake_file = H5Fcreate("fake_map_file", H5F_ACC_TRUNC, H5P_DEFAULT, fake_fapl)) < 0 ||
+        (fake_map = H5Mcreate(fake_file, "fm", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
+                              H5P_DEFAULT)) < 0 ||
+        fake_map_created_g != 1 || H5Iget_type(fake_map) != H5I_MAP)
+        TEST_ERROR;
+
+    /* Only the native map is attributed to the native file. */
+    if (H5Fget_obj_count(file, H5F_OBJ_MAP) != 1 || H5Fget_obj_count(file, H5F_OBJ_ALL) != 2 ||
+        H5Fget_obj_ids(file, H5F_OBJ_MAP, 4, ids) != 1 || ids[0] != map)
+        TEST_ERROR;
+
+    /* Renaming a link walks every map ID; it must skip the foreign one. */
+    if (H5Lmove(file, "m", file, "renamed", H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        H5Iget_name(map, path, sizeof(path)) < 0 || strcmp(path, "/renamed") ||
+        memcmp(fake_obj_g, expected, sizeof(expected)))
+        TEST_ERROR;
+
+    /* Strong close takes the native map with it and leaves the foreign one alone. */
+    if (H5Fclose(file) < 0)
+        TEST_ERROR;
+    file = H5I_INVALID_HID;
+    if (H5Iis_valid(map) != 0 || H5Iis_valid(fake_map) <= 0 || fake_map_closed_g != 0 ||
+        memcmp(fake_obj_g, expected, sizeof(expected)))
+        TEST_ERROR;
+    map = H5I_INVALID_HID;
+    if (H5Mclose(fake_map) < 0 || fake_map_closed_g != 1 || H5Fclose(fake_file) < 0 ||
+        fake_file_closed_g != 1)
+        TEST_ERROR;
+    fake_map = fake_file = H5I_INVALID_HID;
+    if (H5Pclose(fake_fapl) < 0 || H5VLunregister_connector(vol_id) < 0 || H5Pclose(fapl) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(fake_map);
+        H5Fclose(fake_file);
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Pclose(fake_fapl);
+        H5VLunregister_connector(vol_id);
+        H5Pclose(fapl);
     }
     H5E_END_TRY
     return 1;
@@ -1689,6 +1875,8 @@ main(void)
     nerrors += test_enumerate(fapl);
     nerrors += test_strong_close(fapl);
     nerrors += test_capabilities(fapl);
+    nerrors += test_swmr_open_map(fapl);
+    nerrors += test_foreign_maps(fapl);
 
     h5_cleanup(FILENAME, fapl);
     if (nerrors) {

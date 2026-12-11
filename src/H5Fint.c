@@ -726,9 +726,21 @@ H5F__get_objects_cb(void *obj_ptr, hid_t obj_id, void *key)
                     oloc = NULL;
                 break;
 
-            case H5I_MAP:
+            case H5I_MAP: {
+                H5VL_object_t *vol_obj;
+                bool           is_native = false;
+
+                /* Only native map objects are H5M_native_t */
+                if (NULL == (vol_obj = H5VL_vol_object(obj_id)))
+                    HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, H5_ITER_ERROR, "invalid map identifier");
+                if (H5VL_object_is_native(vol_obj, &is_native) < 0)
+                    HGOTO_ERROR(H5E_FILE, H5E_CANTGET, H5_ITER_ERROR,
+                                "can't determine if map is a native connector object");
+                if (!is_native)
+                    HGOTO_DONE(H5_ITER_CONT);
                 oloc = H5M_native_oloc(obj_ptr);
                 break;
+            }
 
             case H5I_UNINIT:
             case H5I_BADID:
@@ -3869,6 +3881,17 @@ H5F__start_swmr_write(H5F_t *f)
     if (nt_attr_count > 0)
         HGOTO_ERROR(H5E_FILE, H5E_BADVALUE, FAIL, "named datatypes and/or attributes opened in the file");
 
+#ifdef H5_HAVE_MAP_API
+    {
+        size_t map_count = 0;
+
+        /* Maps are not supported with SWMR */
+        if (H5F_get_obj_count(f, H5F_OBJ_MAP, false, &map_count) < 0)
+            HGOTO_ERROR(H5E_FILE, H5E_BADITER, FAIL, "H5F_get_obj_count failed");
+        if (map_count > 0)
+            HGOTO_ERROR(H5E_FILE, H5E_UNSUPPORTED, FAIL, "native map prototype does not support SWMR");
+    }
+#endif
     /* Get the # of opened datasets and groups */
     if (H5F_get_obj_count(f, H5F_OBJ_GROUP | H5F_OBJ_DATASET, false, &grp_dset_count) < 0)
         HGOTO_ERROR(H5E_FILE, H5E_BADITER, FAIL, "H5F_get_obj_count failed");
@@ -3963,7 +3986,7 @@ H5F__start_swmr_write(H5F_t *f)
                     break;
 
                 case H5I_MAP:
-                    HGOTO_ERROR(H5E_FILE, H5E_BADTYPE, FAIL, "maps not supported in native VOL connector");
+                    HGOTO_ERROR(H5E_FILE, H5E_BADTYPE, FAIL, "native map prototype does not support SWMR");
 
                 case H5I_UNINIT:
                 case H5I_BADID:

@@ -138,10 +138,69 @@ check_native_map(void)
 }
 #endif
 
+/* H5F_OBJ_ALL must not depend on the map configuration: binaries built against
+ * either header configuration pass it to the same library. */
+_Static_assert(H5F_OBJ_ALL == (H5F_OBJ_FILE | H5F_OBJ_DATASET | H5F_OBJ_GROUP | H5F_OBJ_DATATYPE |
+                               H5F_OBJ_ATTR | H5F_OBJ_MAP),
+               "H5F_OBJ_ALL must include H5F_OBJ_MAP in every configuration");
+_Static_assert(H5F_OBJ_ALL == 0x005fu && H5F_OBJ_MAP == 0x0040u, "H5F_OBJ_ALL ABI value changed");
+
+/* Value of H5F_OBJ_ALL before maps existed; older binaries still pass it. */
+#define LEGACY_OBJ_ALL 0x001fu
+
+static void
+check_obj_queries(void)
+{
+    hid_t fapl, file, ids[2] = {H5I_INVALID_HID, H5I_INVALID_HID};
+
+    CHECK((fapl = H5Pcreate(H5P_FILE_ACCESS)) >= 0 && H5Pset_fapl_core(fapl, 65536, false) >= 0);
+    CHECK((file = H5Fcreate("map_heap_cap_obj.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) >= 0);
+
+    /* Querying maps is valid, and empty, whether or not maps are enabled. */
+    CHECK(H5Fget_obj_count(file, H5F_OBJ_MAP) == 0);
+    CHECK(H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_MAP) == 0);
+    CHECK(H5Fget_obj_count(file, H5F_OBJ_ALL) == 1);
+
+    /* The pre-map sentinel still means "all open files". */
+    CHECK(H5Fget_obj_count((hid_t)LEGACY_OBJ_ALL, H5F_OBJ_FILE) == 1);
+    CHECK(H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_FILE) == 1);
+    CHECK(H5Fget_obj_ids((hid_t)LEGACY_OBJ_ALL, H5F_OBJ_FILE, 2, ids) == 1 && ids[0] == file);
+    ids[0] = H5I_INVALID_HID;
+    CHECK(H5Fget_obj_ids((hid_t)H5F_OBJ_ALL, H5F_OBJ_FILE, 2, ids) == 1 && ids[0] == file);
+    CHECK(H5Fget_obj_ids(file, H5F_OBJ_MAP, 2, ids) == 0);
+
+    CHECK(H5Fclose(file) >= 0 && H5Pclose(fapl) >= 0);
+}
+
+#ifndef H5_HAVE_MAP_API
+/* Without maps the native connector must not execute map operations, even when
+ * a client calls its optional callback directly. */
+static void
+check_map_optional_disabled(void)
+{
+    int                  dummy = 0;
+    H5VL_optional_args_t args;
+    herr_t               ret;
+
+    args.op_type = 1; /* The map create operation number; H5VL_MAP_CREATE is not declared here. */
+    args.args    = NULL;
+    H5E_BEGIN_TRY
+    {
+        ret = H5VLoptional(&dummy, H5VL_NATIVE, &args, H5P_DEFAULT, NULL);
+    }
+    H5E_END_TRY
+    CHECK(ret < 0);
+}
+#endif
+
 int
 main(void)
 {
     check_plists();
+    check_obj_queries();
+#ifndef H5_HAVE_MAP_API
+    check_map_optional_disabled();
+#endif
 #ifdef H5_HAVE_MAP_API
     check_native_map();
 #endif

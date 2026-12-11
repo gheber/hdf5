@@ -398,7 +398,7 @@ H5O_refresh_metadata_reopen(hid_t oid, hid_t apl_id, H5G_loc_t *obj_loc, H5VL_co
             break;
 
         case H5I_MAP:
-            HGOTO_ERROR(H5E_OHDR, H5E_BADTYPE, FAIL, "maps not supported in native VOL connector");
+            HGOTO_ERROR(H5E_OHDR, H5E_BADTYPE, FAIL, "native map refresh is not supported");
 
         case H5I_UNINIT:
         case H5I_BADID:

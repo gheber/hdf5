@@ -184,7 +184,11 @@ static const H5VL_class_t H5VL_native_cls_g = {
         H5VL__native_token_to_str, /* to_str         */
         H5VL__native_str_to_token  /* from_str       */
     },
+#ifdef H5_HAVE_MAP_API
     H5VL__native_map_optional /* optional (map operations; experimental prototype) */
+#else
+    NULL /* optional (map API disabled) */
+#endif
 };
 
 /*-------------------------------------------------------------------------

@@ -37,6 +37,7 @@
 #include "H5Lprivate.h"       /* Links                                */
 #include "H5MMprivate.h"      /* Memory wrappers			*/
 #include "H5Mnativeprivate.h" /* Native map prototype		*/
+#include "H5VLprivate.h"      /* Virtual Object Layer                 */
 
 #include "H5VLnative_private.h" /* Native VOL connector                     */
 
@@ -686,10 +687,21 @@ H5G__name_replace_cb(void *obj_ptr, hid_t obj_id, void *key)
             obj_path = H5T_nameof((H5T_t *)obj_ptr);
             break;
 
-        case H5I_MAP:
+        case H5I_MAP: {
+            H5VL_object_t *vol_obj;
+            bool           is_native = false;
+
+            /* Only native map objects are H5M_native_t */
+            if (NULL == (vol_obj = H5VL_vol_object(obj_id)))
+                HGOTO_ERROR(H5E_ARGS, H5E_BADTYPE, FAIL, "invalid map identifier");
+            if (H5VL_object_is_native(vol_obj, &is_native) < 0)
+                HGOTO_ERROR(H5E_SYM, H5E_CANTGET, FAIL, "can't determine if map is a native connector object");
+            if (!is_native)
+                HGOTO_DONE(SUCCEED);
             oloc     = H5M_native_oloc(obj_ptr);
             obj_path = H5M_native_nameof(obj_ptr);
             break;
+        }
 
         case H5I_UNINIT:
         case H5I_BADID:
