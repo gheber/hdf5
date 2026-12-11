@@ -36,10 +36,19 @@ elseif (CASE STREQUAL "noattrs")
 elseif (CASE STREQUAL "empty")
   set (args -N /empty maps.h5)
   set (required "MAP \"/empty\"" "COUNT 0;" "DATA {")
-  set (forbidden "KEY 7 VALUE")
+  # A map with no materialized storage still has a data section, with no pairs.
+  set (forbidden " VALUE ")
 elseif (CASE STREQUAL "collision" OR CASE STREQUAL "tails")
   set (args -e -N /${CASE} maps.h5)
-  set (required "\n   KEY_DATATYPE H5T_STRING {" "COUNT 2;" "VALUE 42;" "VALUE 99;")
+  set (required "\n   KEY_DATATYPE H5T_STRING {" "COUNT 2;")
+  if (CASE STREQUAL "collision")
+    # Match each complete escaped key and its value independently of iteration order.
+    list (APPEND required "STRSIZE 12;"
+        [=[KEY "\005AR!\005AR!\005AR!" VALUE 42\;]=]
+        [=[KEY "\005\213Sk\005\201R#\206ASs" VALUE 99\;]=])
+  else ()
+    list (APPEND required "VALUE 42;" "VALUE 99;")
+  endif ()
 elseif (CASE STREQUAL "escaped")
   set (args -e -N /escaped maps.h5)
   set (required "COUNT 1;" [=[KEY "a\"b\\\n" VALUE "a\"b\\\n";]=])

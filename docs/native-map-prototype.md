@@ -23,12 +23,19 @@ The test is registered only when the map API is enabled. Its cases cover tree
 growth and removal of 2,000 entries, datatype conversion, replacement without
 duplicates, multiple handles, reopen, read-only refusal, missing keys, iteration
 stop/resume and callback errors, anonymous maps, hard links, live unlinks,
-all three heap storage classes, getters, an actual lookup3 collision, generic
-object open/close, link rename, weak file close, refresh refusal, unsupported
-file modes and types, capability flags and optional-operation queries,
-file-wide enumeration of open maps, strong file close, identifier-registration failure cleanup through both H5M
-and generic object-open APIs, failed link insertion cleanup, object copying
-with independent storage, and checksum-valid malformed storage.
+all three heap storage classes, getters, a 64-bit lookup3 collision, lazy empty
+map storage across all four heap block caps (including `H5Freopen`, multi-handle
+materialization, and empty or emptied copies), direct `H5O_msg_decode`
+validation, alternate B-tree layouts with root growth and boundary root
+collapse, generic object open/close, link rename, weak file close, refresh
+refusal, unsupported file modes and types, capability flags and
+optional-operation queries, file-wide enumeration of open maps, strong file
+close, identifier-registration failure cleanup through both H5M and generic
+object-open APIs, failed link insertion cleanup, object copying with independent
+storage, and checksum-valid malformed storage. `testhdf5 -o checksum` checks
+`H5_checksum_lookup3_64` against independent reference vectors, and
+`H5TEST-map_heap_cap` checks serialized file reopen and the map-disabled
+`H5E_UNSUPPORTED` optional-operation refusal.
 
 Use `H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST)` for
 experiments. Creation and map access require a latest-format high bound.
@@ -59,6 +66,9 @@ checked calls and reopening the file before reading values.
 
 ## Native map heap cap
 
+The [draft heap cap RFC](native-map-heap-cap-rfc.md) explains why the choice is
+per map and asks for review of the connector contract and the release criteria.
+
 With `HDF5_ENABLE_MAP_API=ON`, `hdf5.h` declares `H5Pset_map_heap_block_size`
 and `H5Pget_map_heap_block_size`. They take a map creation property list and
 use bytes. The native connector accepts 8, 16, 32, or 64 KiB as the maximum
@@ -68,8 +78,11 @@ existing map. A different VOL connector can ignore this native storage setting.
 
 Pass a caller-owned list to the setter, then use it in `H5Mcreate` or
 `H5Mcreate_anon`. Read the stored cap from the list that `H5Mget_create_plist`
-returns, including after reopen or `H5Ocopy`. This uses the existing fractal
-heap header; it adds no field to the file format.
+returns, including for unmaterialized empty maps and after reopen or `H5Ocopy`.
+Bits 0 and 1 of the map message's layout flags byte record the cap so empty maps
+preserve it before a fractal heap exists; once storage is materialized on the
+first successful `H5Mput`, the fractal heap header stores the same
+`max_direct_size` and map open verifies that they match.
 
 With map support off, neither typed function is declared or exported. Both
 builds can copy, encode and decode the property list. At 64 KiB the encoding
@@ -86,15 +99,21 @@ python3 test/check_map_heap_cap_install.py on "$prefix/include" "$prefix/lib/lib
 
 ## Storage design
 
-A native map has an object header, one version 2 B-tree, and one fractal heap.
-Its key and value datatypes are embedded in the map message. Separate datatype
-messages would interfere with the existing detection of named datatypes and
-datasets.
+A newly created native map writes only its object header and embedded map
+message, with both storage addresses set to `HADDR_UNDEF`. Its key and value
+datatypes are embedded in the map message; separate datatype messages would
+interfere with the existing detection of named datatypes and datasets. The
+version 2 B-tree and fractal heap are created lazily on the first successful
+`H5Mput`, which inserts the first pair and publishes both storage addresses in
+the map message.
 
-Each index record contains a 32-bit lookup3 hash and a 16-byte heap identifier.
+Each index record is 24 bytes: a 64-bit `lookup3` hash
+(`H5_checksum_lookup3_64`, Bob Jenkins' `hashlittle2` with a zero secondary
+seed, storing `((uint64_t)b << 32) | c`) and a 16-byte heap identifier.
 The heap object contains the converted key bytes followed by the converted
-value bytes. The comparator first compares the hashes, then compares all key
-bytes when the hashes match. Distinct keys with the same hash remain distinct.
+value bytes. The comparator first compares the 64-bit hashes, then compares all
+key bytes when the hashes match. Distinct keys with the same hash remain
+distinct.
 
 The heap's existing tiny-object encoding stores sufficiently small pairs inside
 the identifier itself. This gives an inline small-pair case without another
@@ -106,18 +125,22 @@ objects, which `H5HF_write` does not support rewriting. It is not a transaction:
 a failure after publication can leave an update applied or old space unreclaimed.
 
 Mutable tree and heap handles are opened for each operation. Separate map
-handles share storage through the metadata cache. The map object does not need
-to retain or synchronize these storage handles. The existing open-object tracking delays deletion of
-an unlinked map until its final handle closes.
+handles share storage through the metadata cache. Whenever a handle still sees
+`HADDR_UNDEF` storage addresses, it refreshes them from the live object header
+so materialization through another handle or `H5Freopen` becomes visible
+immediately. Once materialized, the heap and index header addresses do not move.
+The existing open-object tracking delays deletion of an unlinked map until its
+final handle closes.
 
-`H5Mget_count` uses the B-tree's stored total record count. Iteration uses
-`H5B2_index` to retrieve each key by its ordinal in the index. It does not hold
-a protected node across an application callback. This prototype therefore
-costs O(n log n) for a full traversal; a bulk iterator is a future optimization.
-The order is hash order with a bytewise key tie break, not numeric key order or
-insertion order. Restart positions assume that the map has not been modified.
-Do not modify the map, or close participating identifiers, in an iteration
-callback.
+`H5Mget_count` returns zero without opening a B-tree for an unmaterialized map,
+and otherwise uses the B-tree's stored total record count. Iteration uses
+`H5B2_iterate_range` to collect records in bounded batches (up to 96 records,
+capped by key and pair size), releasing all protected B-tree nodes and
+prefetching each batch's keys before invoking an application callback.
+The order is 64-bit hash order with a bytewise key tie break, not numeric key
+order or insertion order. Restart positions assume that the map has not been
+modified. Do not modify the map, or close participating identifiers, in an
+iteration callback.
 
 ## Experimental format
 
@@ -135,31 +158,56 @@ encoding, and addresses use the containing file's address width.
 | Field | Bytes |
 |---|---:|
 | Message version, currently 0 | 1 |
-| Hash algorithm, currently 0 for lookup3 | 1 |
+| Hash algorithm, currently 1 for 64-bit `lookup3` (`H5_checksum_lookup3_64`) | 1 |
 | Heap identifier length, currently 16 | 1 |
-| Reserved, zero | 1 |
+| Layout flags: bits 0–1 encode heap block cap (`0` = 64 KiB, `1` = 8 KiB, `2` = 16 KiB, `3` = 32 KiB); bits 2–7 reserved zero | 1 |
 | Hash seed, currently written as zero | 4 |
 | Encoded key datatype length | 4 |
 | Encoded value datatype length | 4 |
-| Fractal heap header address | File address width |
-| B-tree header address | File address width |
+| Fractal heap header address (`HADDR_UNDEF` when unmaterialized) | File address width |
+| B-tree header address (`HADDR_UNDEF` when unmaterialized) | File address width |
 | Key datatype encoding | Key datatype length |
 | Value datatype encoding | Value datatype length |
 
-The map B-tree uses 4,096-byte nodes, 20-byte records, a split threshold of 100
-percent, and a merge threshold of 40 percent. The decoder accepts depths up to
-8 for this prototype. Map open validates the actual heap identifier width and
-the index class. The new checked B-tree open rejects an unexpected class before
-constructing that class's callback context. Record widths are validated before
-node decoding. These checks are not a complete audit of the reused decoders.
+Both storage addresses must be defined or both must be `HADDR_UNDEF`; a
+half-defined pair is rejected on decode, encode, storage open, and delete.
+`H5O__map_decode` enforces exact payload consumption (rejecting trailing bytes
+in version 2 object headers and allowing only zero-filled `H5O_ALIGN_OLD`
+alignment padding in version 1 object headers), rejects committed datatypes and
+nonzero reserved layout flag bits, verifies that each embedded datatype's
+declared byte length matches its re-encoded `H5O_msg_raw_size`, and applies the
+same datatype validator (`H5M_native_check_type`) used at creation, open, and
+copy.
+
+New map B-trees are created with 4,096-byte nodes, 24-byte records, a split
+threshold of 100 percent, and a merge threshold of 40 percent. On open and root
+growth (`H5B2__split_root`), `H5B2__valid_map_layout` validates structural
+capacity rather than requiring those fixed creation defaults: 24-byte records,
+node sizes from 512 bytes to 1 MiB, depths up to 16, valid split and merge
+percentages (`1 <= split_percent <= 100`,
+`1 <= merge_percent < split_percent / 2`), and per-level capacity satisfying
+`merge_nrec >= 1`, `split_nrec >= 2 * merge_nrec + 1`, and
+`max_nrec >= 2 * merge_nrec + 2` without cumulative record overflow. Header,
+internal node, and leaf node decoding enforce `node_nrec <= split_nrec`, root
+consistency (including `all_nrec >= 2 * node_nrec + 1` for defined internal
+roots), and per-child pointer bounds during internal node decode. Both removal
+paths defer root collapse whenever merging would exceed the child level's
+`split_nrec`. Map open validates the actual heap identifier width, verifies that
+the heap header's `max_direct_size` matches the map message's layout flags, and
+uses `H5B2_open_checked` to reject an unexpected class before constructing that
+class's callback context. These checks are not a complete audit of the reused
+decoders.
 
 ## Supported datatype contract
 
 Keys and values can be fixed-length integers, floating-point numbers,
-bitfields, or strings. Numeric datatypes must use their full storage precision
-and have a zero bit offset. The combined stored key and value size is limited
-to one MiB. Memory and file datatypes may differ; conversion uses separate
-buffers and never modifies the caller's buffer.
+bitfields, or strings. Numeric datatypes must use their full storage precision,
+have a zero bit offset, and fit within HDF5 datatype message encoding limits
+(at most `UINT16_MAX / 8` bytes for numeric precision, and byte-sized field
+positions and widths plus a 32-bit exponent bias for floating-point types).
+Fixed-length strings bypass those numeric encoding limits; the combined stored
+key and value size is limited to one MiB. Memory and file datatypes may differ;
+conversion uses separate buffers and never modifies the caller's buffer.
 
 Key equality is equality of all bytes after conversion to the map's stored
 key datatype. It is deliberately not language-level numeric or string equality.
@@ -251,10 +299,12 @@ object-class callback sums these parts for each unique map:
 
 - object header size and unused header space, shown as `Maps` beside the other
   object header lines and in the map metadata section;
-- the map's version 2 B-tree, as `B-tree`;
-- the fractal heap, as `Heap`. This is the library's own heap size, which
-  includes the heap header, direct blocks, indirect blocks, huge object
-  storage and the huge object index, and the heap's free space manager.
+- the map's version 2 B-tree, as `B-tree` (0 bytes for an unmaterialized empty
+  map);
+- the fractal heap, as `Heap` (0 bytes for an unmaterialized empty map). For
+  materialized maps, this is the library's own heap size, which includes the
+  heap header, direct blocks, indirect blocks, huge object storage and the huge
+  object index, and the heap's free space manager.
 
 Map attributes are included in the existing attribute statistics. Their B-tree
 and heap are counted once per unique map, with the attributes of other objects.
@@ -286,9 +336,11 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
   -R 'H5TOOLS-map-stat' --output-on-failure
 ```
 
-The cases cover a mixed file, empty maps, hard-link aliases against an
-alias-free copy of the same maps, tiny, managed and huge storage, the default
-report, the storage summary, `h5repack` round trips, and files without maps.
+The cases cover a mixed file, empty maps (verifying identical B-tree and heap
+totals between fixtures that differ only by an unmaterialized empty map),
+hard-link aliases against an alias-free copy of the same maps, tiny, managed and
+huge storage, the default report, the storage summary, `h5repack` round trips,
+and files without maps.
 They compare numbers with each other rather than with fixed byte sizes, so
 they do not depend on the heap and header layout.
 
@@ -340,12 +392,14 @@ ctest --test-dir build/hdf5/debug/default-map-inspection \
 
 ## Map copying
 
-`H5Ocopy` copies native maps within one file or between files. It creates a
-new fractal heap and B-tree, reads each stored pair without datatype conversion,
-and inserts it with a new destination heap identifier. The stored key and value
-bytes, datatype definitions, and hash seed are preserved. The map message is
+`H5Ocopy` copies native maps within one file or between files. For an
+unmaterialized or zero-entry source map, it preserves the datatypes, hash seed,
+and heap block cap without allocating a destination fractal heap or B-tree. For
+a populated map, it creates a new fractal heap (preserving the heap block cap)
+and B-tree, reads each stored pair without datatype conversion, and inserts it
+with a new destination heap identifier. The stored key and value bytes, datatype
+definitions, heap block cap, and hash seed are preserved. The map message is
 encoded using the destination file's address width and datatype versions.
-This does not change the experimental format.
 
 Source storage headers and pair lengths are validated before copying their
 contents. Each record's hash must match its stored key. Copying keeps a single
@@ -539,8 +593,11 @@ Limitations of these results:
 - Strong file close closes any open map identifiers, as it does for other
   objects. Weak close keeps the file open until map handles close.
   File-wide object enumeration (`H5Fget_obj_count`, `H5Fget_obj_ids`) reports
-  open maps through `H5F_OBJ_MAP`. That flag exists only when the map API is
-  enabled, and it is part of `H5F_OBJ_ALL` in that case.
+  open maps through `H5F_OBJ_MAP` (`0x0040u`), which is part of `H5F_OBJ_ALL`
+  (`0x005fu`) in both map-enabled and map-disabled builds (the legacy `0x001fu`
+  all-files sentinel is still accepted). With map support disabled,
+  `H5F_OBJ_MAP` queries return zero and the native connector rejects
+  `H5VL_MAP_*` optional operations with `H5E_UNSUPPORTED`.
 - Variable-length types, references, compound types, arrays, enums and opaque
   datatypes are not supported as keys or values.
 - The native connector advertises `H5VL_CAP_FLAG_MAP_BASIC` and

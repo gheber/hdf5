@@ -4,6 +4,7 @@
  * See LICENSE in the source root for licensing information.
  */
 
+#include "H5private.h"
 #include "hdf5.h"
 #include "h5tools.h"
 #include "h5trav.h"
@@ -23,8 +24,10 @@
 int
 main(void)
 {
-    const unsigned char collision_keys[2][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0},
-                                                {0xc7, 0xcf, 1, 0, 0, 0, 0, 0}};
+    /* Invert lookup3's final mix for (a, b, c) = (0, 0, 0) and (1, 0, 0). */
+    const unsigned char collision_keys[2][12] = {
+        {0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21},
+        {0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73}};
     const char          tail_keys[2][8]      = {{'a', 0, 'x', 0, 0, 0, 0, 0}, {'a', 0, 'y', 0, 0, 0, 0, 0}};
     const char          escaped[8]           = "a\"b\\\n";
     hid_t               fapl, file, map, space, dataset, attr, text, big_text, group;
@@ -44,6 +47,8 @@ main(void)
         h5trav_type_from_h5o(H5O_TYPE_NAMED_DATATYPE) != H5TRAV_TYPE_NAMED_DATATYPE)
         return EXIT_FAILURE;
 
+    /* H5private.h suppresses implicit initialization in predefined IDs. */
+    CHECK(H5open());
     CHECK(fapl = H5Pcreate(H5P_FILE_ACCESS));
     CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST));
     CHECK(space = H5Screate(H5S_SCALAR));
@@ -79,11 +84,17 @@ main(void)
     CHECK(H5Lcreate_soft("/squares", file, "soft", H5P_DEFAULT, H5P_DEFAULT));
 
     CHECK(text = H5Tcopy(H5T_C_S1));
-    CHECK(H5Tset_size(text, 8));
+    CHECK(H5Tset_size(text, sizeof(collision_keys[0])));
     CHECK(map = H5Mcreate(file, "collision", text, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 2; i++) {
+        if (H5_checksum_lookup3_64(collision_keys[i], sizeof(collision_keys[i]), 0) != 0) {
+            fprintf(stderr, "map fixture: collision key %d does not hash to zero\n", i);
+            return EXIT_FAILURE;
+        }
         CHECK(H5Mput(map, text, collision_keys[i], H5T_NATIVE_INT, &values[i], H5P_DEFAULT));
+    }
     CHECK(H5Mclose(map));
+    CHECK(H5Tset_size(text, sizeof(tail_keys[0])));
     CHECK(map = H5Mcreate(file, "tails", text, H5T_STD_I32BE, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
     for (int i = 0; i < 2; i++)
         CHECK(H5Mput(map, text, tail_keys[i], H5T_NATIVE_INT, &values[i], H5P_DEFAULT));
@@ -210,14 +221,15 @@ main(void)
     /* h5stat fixtures.  stat_alias.h5 holds four distinct maps (tiny, managed, huge and
      * empty pairs) with hard-link aliases; stat_noalias.h5 holds the same maps without
      * aliases, so equal map statistics show that aliases are not counted twice.
+     * stat_noempty.h5 differs from stat_alias.h5 only by omitting /empty.
      * stat_tiny_1.h5 and stat_tiny_500.h5 hold one map whose pairs all fit in a heap
      * identifier, to show that tiny pairs add no heap space. */
-    for (int variant = 0; variant < 2; variant++) {
+    const char *stat_names[] = {"stat_alias.h5", "stat_noalias.h5", "stat_noempty.h5"};
+    for (size_t variant = 0; variant < NELMTS(stat_names); variant++) {
         hid_t stext, ltext, ptype;
         char *managed, *huge;
 
-        CHECK(file =
-                  H5Fcreate(variant ? "stat_noalias.h5" : "stat_alias.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
+        CHECK(file = H5Fcreate(stat_names[variant], H5F_ACC_TRUNC, H5P_DEFAULT, fapl));
         CHECK(dataset =
                   H5Dcreate2(file, "ordinary", H5T_STD_I32BE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
         CHECK(H5Dclose(dataset));
@@ -265,11 +277,13 @@ main(void)
         free(huge);
         CHECK(H5Tclose(ltext));
 
-        CHECK(map = H5Mcreate(file, "empty", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
-                              H5P_DEFAULT));
-        CHECK(H5Mclose(map));
+        if (variant != 2) {
+            CHECK(map = H5Mcreate(file, "empty", H5T_STD_I32LE, H5T_STD_I32LE, H5P_DEFAULT, H5P_DEFAULT,
+                                  H5P_DEFAULT));
+            CHECK(H5Mclose(map));
+        }
 
-        if (!variant) {
+        if (variant != 1) {
             CHECK(H5Lcreate_hard(file, "tiny", file, "tiny_alias", H5P_DEFAULT, H5P_DEFAULT));
             CHECK(H5Lcreate_hard(file, "managed", file, "g/managed_alias", H5P_DEFAULT, H5P_DEFAULT));
             CHECK(H5Lcreate_hard(file, "huge", file, "huge_alias", H5P_DEFAULT, H5P_DEFAULT));

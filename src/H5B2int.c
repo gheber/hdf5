@@ -342,6 +342,15 @@ H5B2__split_root(H5B2_hdr_t *hdr)
     /* Check arguments. */
     assert(hdr);
 
+    /* Validate the next level before changing the header or moving records. */
+    if (hdr->cls->id == H5B2_MAP_ID) {
+        const H5B2_create_t cparam = {hdr->cls, hdr->node_size, hdr->rrec_size, hdr->split_percent,
+                                     hdr->merge_percent};
+
+        if (!H5B2__valid_map_layout(hdr, &cparam, (uint16_t)(hdr->depth + 1)))
+            HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "invalid native map B-tree layout at next depth");
+    }
+
     /* Update depth of B-tree */
     hdr->depth++;
 

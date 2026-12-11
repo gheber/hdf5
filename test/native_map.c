@@ -13,6 +13,8 @@
 #include "H5VLpkg.h"
 
 #ifdef H5_HAVE_MAP_API
+#define H5O_FRIEND
+#include "H5Opkg.h"
 #include "H5Mnativeprivate.h"
 
 #define FILENAME_BASE "native_map"
@@ -519,6 +521,7 @@ test_reject(hid_t fapl)
     char  name[1024];
     hid_t file = H5I_INVALID_HID, m = H5I_INVALID_HID, vl = H5I_INVALID_HID, cmp = H5I_INVALID_HID;
     hid_t g = H5I_INVALID_HID, d = H5I_INVALID_HID, sp = H5I_INVALID_HID, bad_fapl = H5I_INVALID_HID;
+    hid_t wide = H5I_INVALID_HID;
     hid_t x;
     int   nerr = 0;
 
@@ -528,6 +531,8 @@ test_reject(hid_t fapl)
     if ((vl = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(vl, H5T_VARIABLE) < 0)
         TEST_ERROR;
     if ((cmp = H5Tcreate(H5T_COMPOUND, 8)) < 0 || H5Tinsert(cmp, "a", 0, H5T_NATIVE_INT) < 0)
+        TEST_ERROR;
+    if ((wide = H5Tcopy(H5T_STD_U8LE)) < 0 || H5Tset_size(wide, 8192) < 0 || H5Tset_precision(wide, 65536) < 0)
         TEST_ERROR;
 
 #define EXPECT_CREATE_FAIL(KT, VT)                                                                           \
@@ -548,6 +553,7 @@ test_reject(hid_t fapl)
     EXPECT_CREATE_FAIL(H5T_NATIVE_INT, H5T_STD_REF_OBJ);
     EXPECT_CREATE_FAIL(cmp, H5T_NATIVE_INT);
     EXPECT_CREATE_FAIL(H5T_NATIVE_INT, cmp);
+    EXPECT_CREATE_FAIL(H5T_NATIVE_INT, wide);
     if (nerr)
         TEST_ERROR;
 
@@ -623,7 +629,8 @@ test_reject(hid_t fapl)
         H5Mclose(x);
         TEST_ERROR;
     }
-    if (H5Fclose(file) < 0 || H5Pclose(bad_fapl) < 0 || H5Tclose(vl) < 0 || H5Tclose(cmp) < 0)
+    if (H5Fclose(file) < 0 || H5Pclose(bad_fapl) < 0 || H5Tclose(vl) < 0 || H5Tclose(cmp) < 0 ||
+        H5Tclose(wide) < 0)
         TEST_ERROR;
     PASSED();
     return 0;
@@ -638,6 +645,7 @@ error:
         H5Pclose(bad_fapl);
         H5Tclose(vl);
         H5Tclose(cmp);
+        H5Tclose(wide);
     }
     H5E_END_TRY
     return 1;
@@ -681,11 +689,15 @@ error:
     return 1;
 }
 
-/* Two distinct eight-byte keys with the same lookup3 hash at seed zero. */
+/* Invert lookup3's final mix from (a, b, c) = (0, 0, 0) and (1, 0, 0)
+ * and subtract 0xdeadbeef + 12 from each word to obtain these keys. */
+#define COLLISION_KEY_0 {0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21, 0x05, 0x41, 0x52, 0x21}
+#define COLLISION_KEY_1 {0x05, 0x8b, 0x53, 0x6b, 0x05, 0x81, 0x52, 0x23, 0x86, 0x41, 0x53, 0x73}
+
 static int
 test_collision(hid_t fapl)
 {
-    const unsigned char keys[2][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0}, {0xc7, 0xcf, 1, 0, 0, 0, 0, 0}};
+    const unsigned char keys[2][12] = {COLLISION_KEY_0, COLLISION_KEY_1};
     char                name[1024];
     hid_t               file = H5I_INVALID_HID, map = H5I_INVALID_HID, kt = H5I_INVALID_HID;
     int                 values[2] = {42, 99}, out = 0;
@@ -693,9 +705,10 @@ test_collision(hid_t fapl)
     bool                exists;
 
     TESTING("full-key collision tie break, replacement and deletion");
-    if (H5_checksum_lookup3(keys[0], 8, 0) != H5_checksum_lookup3(keys[1], 8, 0))
+    if (H5_checksum_lookup3_64(keys[0], sizeof(keys[0]), 0) != 0 ||
+        H5_checksum_lookup3_64(keys[1], sizeof(keys[1]), 0) != 0)
         TEST_ERROR;
-    if ((kt = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(kt, 8) < 0 ||
+    if ((kt = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(kt, sizeof(keys[0])) < 0 ||
         (file = make_file(fapl, name, sizeof(name))) < 0 ||
         (map = H5Mcreate(file, "m", kt, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) < 0)
         TEST_ERROR;
@@ -780,6 +793,597 @@ error:
     return 1;
 }
 
+/* Check both metadata sizes independently: a partially allocated map is not lazy. */
+static bool
+map_has_storage(hid_t map, bool materialized)
+{
+    H5O_native_info_t info;
+
+    return H5Oget_native_info(map, &info, H5O_NATIVE_INFO_META_SIZE) >= 0 &&
+           (info.meta_size.obj.index_size > 0) == materialized &&
+           (info.meta_size.obj.heap_size > 0) == materialized;
+}
+
+static bool
+map_has_cap(hid_t map, size_t expected)
+{
+    hid_t  mcpl = H5Mget_create_plist(map);
+    size_t cap;
+    bool   matches;
+
+    if (mcpl < 0)
+        return false;
+    matches = H5Pget_map_heap_block_size(mcpl, &cap) >= 0 && cap == expected;
+    return H5Pclose(mcpl) >= 0 && matches;
+}
+
+static herr_t
+find_notfound(unsigned H5_ATTR_UNUSED n, const H5E_error2_t *err, void *data)
+{
+    if (err->min_num == H5E_NOTFOUND)
+        *(bool *)data = true;
+    return 0;
+}
+
+/* Keys 0..2, in any order. Reject duplicates and unexpected keys. */
+static herr_t
+small_map_iter(hid_t H5_ATTR_UNUSED map, const void *key, void *data)
+{
+    unsigned *seen = data;
+    int       k    = *(const int *)key;
+
+    if (k < 0 || k > 2 || (*seen & (1u << k)))
+        return -1;
+    *seen |= 1u << k;
+    return 0;
+}
+
+static bool
+map_has_entries(hid_t map, unsigned n)
+{
+    hsize_t  count, idx = 0;
+    unsigned seen = 0;
+
+    if (H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != n ||
+        H5Miterate(map, &idx, H5T_NATIVE_INT, small_map_iter, &seen, H5P_DEFAULT) != 0 || idx != n ||
+        seen != (1u << n) - 1)
+        return false;
+    for (unsigned i = 0; i < n; i++) {
+        int  key = (int)i, out = 0;
+        bool exists = false;
+
+        if (H5Mexists(map, H5T_NATIVE_INT, &key, &exists, H5P_DEFAULT) < 0 || !exists ||
+            H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != key + 10)
+            return false;
+    }
+    return true;
+}
+
+static int
+test_lazy_lifecycle(hid_t fapl)
+{
+    const size_t caps[] = {8192, 16384, 32768, 65536};
+    char         name[1024];
+    hid_t        file = H5I_INVALID_HID, map = H5I_INVALID_HID, mcpl = H5I_INVALID_HID;
+    int          key = 0, val = 10, out;
+
+    TESTING("lazy maps: empty operations, failed puts, heap caps and persistence");
+    if ((mcpl = H5Pcreate(H5P_MAP_CREATE)) < 0)
+        TEST_ERROR;
+    for (size_t i = 0; i < NELMTS(caps); i++) {
+        herr_t   ret, walk;
+        hsize_t  idx = 1;
+        unsigned seen = 0;
+        bool     exists = true, notfound = false;
+
+        if (H5Pset_map_heap_block_size(mcpl, caps[i]) < 0 || (file = make_file(fapl, name, sizeof(name))) < 0 ||
+            (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) < 0 ||
+            !map_has_cap(map, caps[i]) || !map_has_storage(map, false) || !map_has_entries(map, 0) ||
+            H5Mexists(map, H5T_NATIVE_INT, &key, &exists, H5P_DEFAULT) < 0 || exists)
+            TEST_ERROR;
+        H5E_BEGIN_TRY
+        {
+            ret  = H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &out, H5P_DEFAULT);
+            walk = H5Ewalk2(H5E_DEFAULT, H5E_WALK_DOWNWARD, find_notfound, &notfound);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || walk < 0 || !notfound)
+            TEST_ERROR;
+        notfound = false;
+        H5E_BEGIN_TRY
+        {
+            ret  = H5Mdelete(map, H5T_NATIVE_INT, &key, H5P_DEFAULT);
+            walk = H5Ewalk2(H5E_DEFAULT, H5E_WALK_DOWNWARD, find_notfound, &notfound);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || walk < 0 || !notfound)
+            TEST_ERROR;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Miterate(map, &idx, H5T_NATIVE_INT, small_map_iter, &seen, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || seen || !map_has_storage(map, false))
+            TEST_ERROR;
+
+        /* Fail conversion and argument validation before first insertion. */
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mput(map, H5T_NATIVE_INT, &key, H5T_STD_REF_OBJ, &val, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || !map_has_storage(map, false) || !map_has_entries(map, 0))
+            TEST_ERROR;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, NULL, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || !map_has_storage(map, false) || H5Mclose(map) < 0 || H5Fclose(file) < 0)
+            TEST_ERROR;
+        map = file = H5I_INVALID_HID;
+
+        if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+            !map_has_cap(map, caps[i]) || !map_has_storage(map, false) || !map_has_entries(map, 0))
+            TEST_ERROR;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0 || !map_has_storage(map, false) || !map_has_entries(map, 0) || H5Mclose(map) < 0 ||
+            H5Fclose(file) < 0)
+            TEST_ERROR;
+        map = file = H5I_INVALID_HID;
+
+        if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+            H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 ||
+            !map_has_storage(map, true) || !map_has_cap(map, caps[i]) || H5Mclose(map) < 0 || H5Fclose(file) < 0)
+            TEST_ERROR;
+        map = file = H5I_INVALID_HID;
+        if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+            !map_has_storage(map, true) || !map_has_cap(map, caps[i]) || !map_has_entries(map, 1) ||
+            H5Mclose(map) < 0 || H5Fclose(file) < 0)
+            TEST_ERROR;
+        map = file = H5I_INVALID_HID;
+    }
+    if (H5Pclose(mcpl) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Pclose(mcpl);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_lazy_handles(hid_t fapl)
+{
+    char  name[1024];
+    hid_t file = H5I_INVALID_HID, reopened = H5I_INVALID_HID;
+    hid_t maps[3] = {H5I_INVALID_HID, H5I_INVALID_HID, H5I_INVALID_HID};
+    int   key = 0, val = 10;
+
+    TESTING("lazy materialization across handles on the same and reopened files");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (maps[0] = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
+                             H5P_DEFAULT)) < 0 ||
+        (maps[1] = H5Mopen(file, "m", H5P_DEFAULT)) < 0 || (reopened = H5Freopen(file)) < 0 ||
+        (maps[2] = H5Mopen(reopened, "m", H5P_DEFAULT)) < 0 || !map_has_storage(maps[0], false))
+        TEST_ERROR;
+    if (H5Mput(maps[0], H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 ||
+        !map_has_entries(maps[1], 1) || !map_has_entries(maps[2], 1))
+        TEST_ERROR;
+    for (key = 1; key < 3; key++) {
+        val = key + 10;
+        if (H5Mput(maps[key], H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0)
+            TEST_ERROR;
+        for (size_t i = 0; i < NELMTS(maps); i++)
+            if (!map_has_entries(maps[i], (unsigned)key + 1))
+                TEST_ERROR;
+    }
+    for (size_t i = 0; i < NELMTS(maps); i++) {
+        if (H5Mclose(maps[i]) < 0)
+            TEST_ERROR;
+        maps[i] = H5I_INVALID_HID;
+    }
+    if (H5Fclose(reopened) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        for (size_t i = 0; i < NELMTS(maps); i++)
+            H5Mclose(maps[i]);
+        H5Fclose(reopened);
+        H5Fclose(file);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_lazy_copy(hid_t fapl)
+{
+    const char *copies[] = {"never_materialized", "materialized_then_emptied"};
+    char        name[1024];
+    hid_t       file = H5I_INVALID_HID, map = H5I_INVALID_HID, copy = H5I_INVALID_HID, mcpl = H5I_INVALID_HID;
+    int         key = 0, val = 10;
+
+    TESTING("copying never-materialized and materialized-but-empty maps");
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 || (mcpl = H5Pcreate(H5P_MAP_CREATE)) < 0 ||
+        H5Pset_map_heap_block_size(mcpl, 8192) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) < 0 ||
+        !map_has_storage(map, false) || H5Ocopy(file, "m", file, copies[0], H5P_DEFAULT, H5P_DEFAULT) < 0)
+        TEST_ERROR;
+    if (H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 ||
+        H5Mdelete(map, H5T_NATIVE_INT, &key, H5P_DEFAULT) < 0 || !map_has_entries(map, 0) ||
+        !map_has_storage(map, true) || H5Ocopy(file, "m", file, copies[1], H5P_DEFAULT, H5P_DEFAULT) < 0 ||
+        H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    map = file = H5I_INVALID_HID;
+
+    if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0)
+        TEST_ERROR;
+    for (size_t i = 0; i < NELMTS(copies); i++) {
+        if ((copy = H5Mopen(file, copies[i], H5P_DEFAULT)) < 0 || !map_has_entries(copy, 0) ||
+            !map_has_storage(copy, false) || !map_has_cap(copy, 8192) || H5Mclose(copy) < 0)
+            TEST_ERROR;
+        copy = H5I_INVALID_HID;
+        if (H5Ldelete(file, copies[i], H5P_DEFAULT) < 0 || H5Lexists(file, copies[i], H5P_DEFAULT) != 0)
+            TEST_ERROR;
+    }
+    if (H5Fclose(file) < 0 || H5Pclose(mcpl) < 0)
+        TEST_ERROR;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        H5Mclose(copy);
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Pclose(mcpl);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static bool
+map_decode_rejected(H5F_t *file, H5O_t *oh, size_t size, const uint8_t *buf)
+{
+    H5O_map_t *decoded;
+
+    H5E_BEGIN_TRY
+    {
+        decoded = H5O_msg_decode(file, oh, H5O_MAP_ID, size, buf);
+    }
+    H5E_END_TRY
+    if (!decoded)
+        return true;
+    H5O_msg_free(H5O_MAP_ID, decoded);
+    return false;
+}
+
+static int
+test_map_decode(hid_t fapl)
+{
+    enum { HASH_OFFSET = 1, FLAGS_OFFSET = 3, VALUE_SIZE_OFFSET = 12, HEAP_OFFSET = 16 };
+    const struct {
+        size_t  offset;
+        uint8_t byte;
+    } bad_bytes[] = {{FLAGS_OFFSET, 0x04}, {FLAGS_OFFSET, 0x80}, {HASH_OFFSET, 0}, {HASH_OFFSET, 2}};
+    char        name[1024];
+    uint8_t     raw[128], bad[128], *p;
+    hid_t       file = H5I_INVALID_HID, key = H5I_INVALID_HID, val = H5I_INVALID_HID;
+    H5F_t      *native_file;
+    H5O_map_t   input = {.heap_addr = HADDR_UNDEF, .index_addr = HADDR_UNDEF, .heap_block_size = 8192};
+    H5O_map_t  *decoded = NULL;
+    H5O_t       v1 = {.version = H5O_VERSION_1}, v2 = {.version = H5O_VERSION_2};
+    H5CX_node_t ctx = {{0}, NULL};
+    bool        pushed = false;
+    size_t      size, aligned;
+
+    TESTING("strict map message decoding: flags, hash, addresses, padding and types");
+    if (H5CX_push(&ctx) < 0)
+        TEST_ERROR;
+    pushed = true;
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 || NULL == (native_file = H5VL_object(file)) ||
+        (key = H5Tcopy(H5T_STD_I32LE)) < 0 || (val = H5Tcopy(H5T_C_S1)) < 0 ||
+        NULL == (input.key_type = H5I_object_verify(key, H5I_DATATYPE)) ||
+        NULL == (input.val_type = H5I_object_verify(val, H5I_DATATYPE)))
+        TEST_ERROR;
+    size    = H5O_msg_raw_size(native_file, H5O_MAP_ID, true, &input);
+    aligned = H5O_ALIGN_OLD(size);
+    if (!size || aligned <= size || aligned + 8 > sizeof(raw))
+        TEST_ERROR;
+    memset(raw, 0, sizeof(raw));
+    if (H5O_msg_encode(native_file, H5O_MAP_ID, true, raw, &input) < 0)
+        TEST_ERROR;
+    /* Positive controls for unaligned v2 messages and zero-padded v1 messages. */
+    if (NULL == (decoded = H5O_msg_decode(native_file, &v2, H5O_MAP_ID, size, raw)) ||
+        decoded->heap_block_size != 8192 || H5_addr_defined(decoded->heap_addr) ||
+        H5_addr_defined(decoded->index_addr))
+        TEST_ERROR;
+    decoded = H5O_msg_free(H5O_MAP_ID, decoded);
+    if (NULL == (decoded = H5O_msg_decode(native_file, &v1, H5O_MAP_ID, aligned, raw)))
+        TEST_ERROR;
+    decoded = H5O_msg_free(H5O_MAP_ID, decoded);
+    if (NULL == (decoded = H5O_msg_decode(native_file, NULL, H5O_MAP_ID, size, raw)))
+        TEST_ERROR;
+    decoded = H5O_msg_free(H5O_MAP_ID, decoded);
+
+    for (size_t i = 0; i < NELMTS(bad_bytes); i++) {
+        memcpy(bad, raw, size);
+        bad[bad_bytes[i].offset] = bad_bytes[i].byte;
+        if (!map_decode_rejected(native_file, NULL, size, bad)) {
+            printf("    Accepted map message byte 0x%02x at offset %zu\n",
+                   (unsigned)bad_bytes[i].byte, bad_bytes[i].offset);
+            TEST_ERROR;
+        }
+    }
+    for (size_t i = 0; i < 2; i++) {
+        memcpy(bad, raw, size);
+        p = bad + HEAP_OFFSET + i * H5F_SIZEOF_ADDR(native_file);
+        H5F_addr_encode(native_file, &p, 0);
+        if (!map_decode_rejected(native_file, NULL, size, bad))
+            TEST_ERROR;
+    }
+    memcpy(bad, raw, sizeof(raw));
+    bad[size] = 0xa5;
+    if (!map_decode_rejected(native_file, NULL, size + 1, bad) ||
+        !map_decode_rejected(native_file, &v2, size + 1, bad) ||
+        !map_decode_rejected(native_file, &v1, aligned, bad) ||
+        !map_decode_rejected(native_file, &v1, aligned + 8, raw) ||
+        !map_decode_rejected(native_file, &v2, aligned, raw))
+        TEST_ERROR;
+
+    /* Fold an extra zero byte into the declared value datatype size instead
+     * of leaving it after the two datatypes. The outer length is now valid. */
+    memcpy(bad, raw, sizeof(raw));
+    p = bad + VALUE_SIZE_OFFSET;
+    UINT32ENCODE(p, (uint32_t)H5O_msg_raw_size(native_file, H5O_DTYPE_ID, true, input.val_type) + 1);
+    if (!map_decode_rejected(native_file, NULL, size + 1, bad))
+        TEST_ERROR;
+    if (H5Tset_precision(key, 24) < 0 || H5O_msg_encode(native_file, H5O_MAP_ID, true, bad, &input) < 0 ||
+        !map_decode_rejected(native_file, NULL, size, bad))
+        TEST_ERROR;
+    if (H5Tclose(key) < 0 || H5Tclose(val) < 0 || H5Fclose(file) < 0 || H5CX_pop(false) < 0)
+        TEST_ERROR;
+    pushed = false;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        if (decoded)
+            H5O_msg_free(H5O_MAP_ID, decoded);
+        H5Tclose(key);
+        H5Tclose(val);
+        H5Fclose(file);
+        if (pushed)
+            H5CX_pop(false);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+static int
+test_heap_cap_mismatch(hid_t fapl)
+{
+    char        name[1024];
+    hid_t       file = H5I_INVALID_HID, map = H5I_INVALID_HID, mcpl = H5I_INVALID_HID;
+    H5O_loc_t  *loc;
+    H5O_map_t  *info = NULL;
+    H5CX_node_t ctx = {{0}, NULL};
+    bool        pushed = false;
+    int         key = 0, val = 10;
+
+    TESTING("reject a materialized map whose heap cap disagrees with its flags");
+    if (H5CX_push(&ctx) < 0)
+        TEST_ERROR;
+    pushed = true;
+    if ((mcpl = H5Pcreate(H5P_MAP_CREATE)) < 0 || H5Pset_map_heap_block_size(mcpl, 8192) < 0 ||
+        (file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, mcpl, H5P_DEFAULT)) < 0 ||
+        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 || !map_has_cap(map, 8192) ||
+        NULL == (loc = H5O_get_loc(map)) || H5AC_ignore_tags(loc->file) < 0 ||
+        NULL == (info = H5O_msg_read(loc, H5O_MAP_ID, NULL)))
+        TEST_ERROR;
+    /* Change only the cap in the map message; leave the 8 KiB heap intact. */
+    info->heap_block_size = 65536;
+    if (H5O_msg_write(loc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, info) < 0)
+        TEST_ERROR;
+    info = H5O_msg_free(H5O_MAP_ID, info);
+    if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    map = file = H5I_INVALID_HID;
+    if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0)
+        TEST_ERROR;
+    H5E_BEGIN_TRY
+    {
+        map = H5Mopen(file, "m", H5P_DEFAULT);
+    }
+    H5E_END_TRY
+    if (map >= 0 || H5Fclose(file) < 0 || H5Pclose(mcpl) < 0 || H5CX_pop(false) < 0)
+        TEST_ERROR;
+    pushed = false;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        if (info)
+            H5O_msg_free(H5O_MAP_ID, info);
+        H5Mclose(map);
+        H5Fclose(file);
+        H5Pclose(mcpl);
+        if (pushed)
+            H5CX_pop(false);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
+/* The replacement index refers to the same heap and preserves its record. */
+static int
+insert_replacement_record(const void *record, void *tree)
+{
+    H5M_native_ud_t ud = {0};
+
+    ud.rec = *(const H5M_native_rec_t *)record;
+    return H5B2_insert(tree, &ud);
+}
+
+static int
+test_alternate_index(hid_t fapl, unsigned depth, bool leaf_boundary)
+{
+    /* At 512 bytes, depth 0 fits 20 records and depth 1 fits fewer than 20.
+     * The 5% merge threshold is one record at depth 0, but zero at depth 1.
+     * With 80/38 at depth 1 or 85/40 at depth 0, split_nrec == 2 * merge_nrec + 1. */
+    const H5B2_create_t layouts[] = {{H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 90, 5},
+                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 90, 30},
+                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 80, 38},
+                                    {H5M_BT2, 512, H5M_NATIVE_RECORD_SIZE, 85, 40}};
+    const int           counts[] = {18, 40, 250, 18};
+    const unsigned      layout   = leaf_boundary ? 3 : depth;
+    const int           nentries = counts[layout];
+    char                name[1024];
+    hid_t               file = H5I_INVALID_HID, map = H5I_INVALID_HID;
+    H5O_loc_t          *loc;
+    H5O_map_t          *info = NULL;
+    H5B2_t             *old = NULL, *tree = NULL;
+    haddr_t             old_addr, index_addr;
+    hsize_t             count;
+    H5B2_stat_t         stats;
+    H5CX_node_t         ctx = {{0}, NULL};
+    bool                pushed = false;
+    int                 key = 0, val = 10, out;
+    herr_t              ret;
+
+    if (leaf_boundary)
+        TESTING("alternate map layout: defer leaf root collapse at the split threshold");
+    else
+        TESTING(depth ? "alternate map layout: grow root, reopen, merge and delete"
+                      : "alternate map layout: reject growth to a zero merge threshold");
+    if (H5CX_push(&ctx) < 0)
+        TEST_ERROR;
+    pushed = true;
+    if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
+        (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)) <
+            0 ||
+        H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 ||
+        NULL == (loc = H5O_get_loc(map)) || H5AC_ignore_tags(loc->file) < 0 ||
+        NULL == (info = H5O_msg_read(loc, H5O_MAP_ID, NULL)))
+        TEST_ERROR;
+    old_addr = info->index_addr;
+    if (NULL == (old = H5B2_open(loc->file, old_addr, NULL)) ||
+        NULL == (tree = H5B2_create(loc->file, &layouts[layout], NULL)) ||
+        H5B2_iterate(old, insert_replacement_record, tree) < 0 || H5B2_get_nrec(tree, &count) < 0 ||
+        count != 1 || H5B2_get_addr(tree, &info->index_addr) < 0 || H5B2_close(tree) < 0)
+        TEST_ERROR;
+    tree = NULL;
+    if (H5B2_close(old) < 0)
+        TEST_ERROR;
+    old = NULL;
+    if (H5O_msg_write(loc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, info) < 0 ||
+        H5B2_delete(loc->file, old_addr, NULL, NULL, NULL) < 0)
+        TEST_ERROR;
+    info = H5O_msg_free(H5O_MAP_ID, info);
+    if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    map = file = H5I_INVALID_HID;
+
+    if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+        !map_has_entries(map, 1))
+        TEST_ERROR;
+    for (key = 1; key < nentries; key++) {
+        val = key + 10;
+        if (H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0)
+            TEST_ERROR;
+    }
+    if (depth == 0) {
+        val = key + 10;
+        H5E_BEGIN_TRY
+        {
+            ret = H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT);
+        }
+        H5E_END_TRY
+        if (ret >= 0)
+            TEST_ERROR;
+    }
+    if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    map = file = H5I_INVALID_HID;
+
+    if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+        NULL == (loc = H5O_get_loc(map)) || H5AC_ignore_tags(loc->file) < 0 ||
+        NULL == (info = H5O_msg_read(loc, H5O_MAP_ID, NULL)) ||
+        NULL == (tree = H5B2_open(loc->file, info->index_addr, NULL)) || H5B2_stat_info(tree, &stats) < 0 ||
+        stats.depth != depth || stats.nrecords != (hsize_t)nentries || H5B2_close(tree) < 0)
+        TEST_ERROR;
+    tree       = NULL;
+    index_addr = info->index_addr;
+    info       = H5O_msg_free(H5O_MAP_ID, info);
+    for (key = 0; key < nentries; key++)
+        if (H5Mget(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &out, H5P_DEFAULT) < 0 || out != key + 10)
+            TEST_ERROR;
+    for (key = 0; key < nentries; key++) {
+        if (H5Mdelete(map, H5T_NATIVE_INT, &key, H5P_DEFAULT) < 0)
+            TEST_ERROR;
+        /* The first deletion leaves 17 records under an internal root; the
+         * second can collapse it without ever forming an oversized leaf. */
+        if (leaf_boundary && key < 2) {
+            if (NULL == (tree = H5B2_open(loc->file, index_addr, NULL)) || H5B2_stat_info(tree, &stats) < 0 ||
+                stats.depth != (key == 0 ? 1 : 0) || stats.nrecords != (hsize_t)(nentries - key - 1) ||
+                H5B2_close(tree) < 0)
+                TEST_ERROR;
+            tree = NULL;
+        }
+        /* Check every intermediate root while shrinking the two-level tree. */
+        if (depth == 2) {
+            if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+                TEST_ERROR;
+            map = file = H5I_INVALID_HID;
+            if ((file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+                H5Mget_count(map, &count, H5P_DEFAULT) < 0 || count != (hsize_t)(nentries - key - 1))
+                TEST_ERROR;
+        }
+    }
+    if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
+        TEST_ERROR;
+    map = file = H5I_INVALID_HID;
+    if ((file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0 || (map = H5Mopen(file, "m", H5P_DEFAULT)) < 0 ||
+        !map_has_entries(map, 0) || H5Mclose(map) < 0 || H5Fclose(file) < 0 || H5CX_pop(false) < 0)
+        TEST_ERROR;
+    pushed = false;
+    PASSED();
+    return 0;
+error:
+    H5E_BEGIN_TRY
+    {
+        if (tree)
+            H5B2_close(tree);
+        if (old)
+            H5B2_close(old);
+        if (info)
+            H5O_msg_free(H5O_MAP_ID, info);
+        H5Mclose(map);
+        H5Fclose(file);
+        if (pushed)
+            H5CX_pop(false);
+    }
+    H5E_END_TRY
+    return 1;
+}
+
 /* Patch a checksum-valid header in a small sec2 file. The fixed lengths below
  * are for the prototype's default eight-byte addresses and lengths, no filters. */
 static int
@@ -827,32 +1431,113 @@ test_bad_storage(void)
 {
     char           name[1024];
     hid_t          fapl = H5I_INVALID_HID, file = H5I_INVALID_HID, map = H5I_INVALID_HID;
-    const char    *magic[]   = {"BTHD", "BTHD", "FRHP"};
-    const size_t   lengths[] = {38, 38, 146}, offsets[] = {10, 5, 5};
-    const unsigned values[] = {1, 0, 32}; /* Short record, wrong class, long heap ID */
-    int            key = 1, val = 2;
+    const struct {
+        const char *field, *magic;
+        size_t      length, offset;
+        unsigned    byte;
+        int         entries;
+    } cases[] = {{"old 20-byte record", "BTHD", 38, 10, 20, 1},
+                 {"wrong index class", "BTHD", 38, 5, 0, 1},
+                 {"256-byte node", "BTHD", 38, 7, 1, 1}, /* Replaces byte 1 of the 4096-byte node size. */
+                 {"depth 17", "BTHD", 38, 12, 17, 1},
+                 {"zero split percentage", "BTHD", 38, 14, 0, 1},
+                 {"merge at half the split percentage", "BTHD", 38, 15, 50, 1},
+                 {"root collapse needs an extra slot", "BTHD", 38, 15, 49, 1},
+                 {"root above split threshold", "BTHD", 38, 14, 90, 154},
+                 {"defined leaf root with zero total", "BTHD", 38, 26, 0, 1},
+                 /* 171 entries give a depth-1 root with one separator. */
+                 {"internal root total equal to separator count", "BTHD", 38, 26, 1, 171},
+                 /* Six prefix bytes, one 24-byte record, two nine-byte child pointers, checksum. */
+                 {"right child above leaf split threshold", "BTIN", 52, 47, 169, 171},
+                 {"long heap ID", "FRHP", 146, 5, 32, 1}};
+    int    val = 2;
+    herr_t ret;
 
-    TESTING("reject checksum-valid wrong index widths/classes and heap ID width");
+    TESTING("reject checksum-valid invalid B-tree layouts and heap ID width");
     if ((fapl = H5Pcreate(H5P_FILE_ACCESS)) < 0 || H5Pset_fapl_sec2(fapl) < 0 ||
         H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) < 0)
         TEST_ERROR;
-    for (unsigned i = 0; i < 3; i++) {
+    for (size_t i = 0; i < NELMTS(cases); i++) {
+        bool bad_child = !strcmp(cases[i].magic, "BTIN");
+        int  first_key = -1;
+
+        /* A first put must materialize the index and heap before patching. */
         if ((file = make_file(fapl, name, sizeof(name))) < 0 ||
             (map = H5Mcreate(file, "m", H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
-                             H5P_DEFAULT)) < 0 ||
-            H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0 || H5Mclose(map) < 0 ||
-            H5Fclose(file) < 0)
+                             H5P_DEFAULT)) < 0)
+            TEST_ERROR;
+        for (int key = 0; key < cases[i].entries; key++)
+            if (H5Mput(map, H5T_NATIVE_INT, &key, H5T_NATIVE_INT, &val, H5P_DEFAULT) < 0)
+                TEST_ERROR;
+        if (bad_child) {
+            iter_t  it  = {.stop_after = 1};
+            hsize_t idx = 0;
+
+            if (H5Miterate(map, &idx, H5T_NATIVE_INT, iter_cb, &it, H5P_DEFAULT) != 5 || it.nvisits != 1)
+                TEST_ERROR;
+            for (int key = 0; key < cases[i].entries; key++)
+                if (it.seen[key]) {
+                    first_key = key;
+                    break;
+                }
+            if (first_key < 0)
+                TEST_ERROR;
+        }
+        if (H5Mclose(map) < 0 || H5Fclose(file) < 0)
             TEST_ERROR;
         map = file = H5I_INVALID_HID;
-        if (patch_storage(name, magic[i], lengths[i], offsets[i], values[i]) < 0 ||
-            (file = H5Fopen(name, H5F_ACC_RDONLY, fapl)) < 0)
+        /* 520-byte nodes at 100/49 have split_nrec == max_nrec == 21,
+         * and merge_nrec == 10. Only the temporary capacity check fails. */
+        if (cases[i].byte == 49 && (patch_storage(name, "BTHD", 38, 6, 8) < 0 ||
+                                     patch_storage(name, "BTHD", 38, 7, 2) < 0))
+            TEST_ERROR;
+        /* At 99%, a 4096-byte leaf splits at 168 records. The invalid child
+         * count is above that threshold but still within physical capacity (170). */
+        if (bad_child && patch_storage(name, "BTHD", 38, 14, 99) < 0)
+            TEST_ERROR;
+        /* The 4096-byte layout has max_nrec 170 and split_nrec 153 at 90%. */
+        if (patch_storage(name, cases[i].magic, cases[i].length, cases[i].offset, cases[i].byte) < 0 ||
+            (file = H5Fopen(name, H5F_ACC_RDWR, fapl)) < 0)
             TEST_ERROR;
         H5E_BEGIN_TRY
         {
             map = H5Mopen(file, "m", H5P_DEFAULT);
         }
         H5E_END_TRY
-        if (map >= 0 || H5Fclose(file) < 0)
+        if (bad_child) {
+            iter_t  it  = {.stop_after = 1};
+            hsize_t idx = 0;
+            herr_t  get_ret;
+            int     out;
+
+            /* Open validates the headers. Traversal must reject the root
+             * before reading even the unmodified left child. */
+            if (map < 0)
+                TEST_ERROR;
+            H5E_BEGIN_TRY
+            {
+                ret     = H5Miterate(map, &idx, H5T_NATIVE_INT, iter_cb, &it, H5P_DEFAULT);
+                get_ret = H5Mget(map, H5T_NATIVE_INT, &first_key, H5T_NATIVE_INT, &out, H5P_DEFAULT);
+            }
+            H5E_END_TRY
+            if (ret >= 0 || it.nvisits != 0 || get_ret >= 0 || H5Mclose(map) < 0)
+                TEST_ERROR;
+            map = H5I_INVALID_HID;
+        }
+        else if (map >= 0) {
+            printf("    Accepted %s\n", cases[i].field);
+            TEST_ERROR;
+        }
+        if (cases[i].offset == 26) {
+            H5E_BEGIN_TRY
+            {
+                ret = H5Ocopy(file, "m", file, "bad_copy", H5P_DEFAULT, H5P_DEFAULT);
+            }
+            H5E_END_TRY
+            if (ret >= 0 || H5Lexists(file, "bad_copy", H5P_DEFAULT) != 0)
+                TEST_ERROR;
+        }
+        if (H5Fclose(file) < 0)
             TEST_ERROR;
         file = H5I_INVALID_HID;
     }
@@ -1118,10 +1803,7 @@ error:
 static void
 copy_key(unsigned which, unsigned index, unsigned char *key, size_t size)
 {
-    static const unsigned char strings[4][8] = {{0xcc, 0x27, 0, 0, 0, 0, 0, 0},
-                                                {0xc7, 0xcf, 1, 0, 0, 0, 0, 0},
-                                                {'a', 0, 'x', 0, 0, 0, 0, 0},
-                                                {'a', 0, 'y', 0, 0, 0, 0, 0}};
+    static const unsigned char strings[4][12] = {COLLISION_KEY_0, COLLISION_KEY_1, {'a', 0, 'x'}, {'a', 0, 'y'}};
     static const unsigned char floats[4][8]  = {{0, 0, 0, 0, 0, 0, 0, 0},
                                                 {0x80, 0, 0, 0, 0, 0, 0, 0},
                                                 {0x7f, 0xf8, 0, 0, 0, 0, 0, 1},
@@ -1146,7 +1828,7 @@ test_copy_storage(hid_t fapl)
     hid_t local = H5I_INVALID_HID, copied = H5I_INVALID_HID, kt = H5I_INVALID_HID, vt = H5I_INVALID_HID;
     hid_t text = H5I_INVALID_HID, huge = H5I_INVALID_HID, fcpl = H5I_INVALID_HID;
     hid_t space = H5I_INVALID_HID, attr = H5I_INVALID_HID, ocpl = H5I_INVALID_HID;
-    unsigned char  key[8], *value = NULL, *out = NULL;
+    unsigned char  key[12], *value = NULL, *out = NULL;
     hsize_t        count;
     herr_t         ret;
     int            nattrs, av, read_av;
@@ -1154,7 +1836,7 @@ test_copy_storage(hid_t fapl)
     const unsigned counts[6] = {0, 5, N_BIG, 20, 4, 4};
 
     TESTING("H5Ocopy: independent storage, exact bytes, heap classes and address widths");
-    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, 8) < 0 || (huge = huge_str_type()) < 0 ||
+    if ((text = H5Tcopy(H5T_C_S1)) < 0 || H5Tset_size(text, sizeof(key)) < 0 || (huge = huge_str_type()) < 0 ||
         (fcpl = H5Pcreate(H5P_FILE_CREATE)) < 0 || H5Pset_sizes(fcpl, 4, 8) < 0 ||
         (space = H5Screate(H5S_SCALAR)) < 0 || (ocpl = H5Pcreate(H5P_OBJECT_COPY)) < 0 ||
         H5Pset_copy_object(ocpl, H5O_COPY_WITHOUT_ATTR_FLAG) < 0 || NULL == (value = malloc(HUGE_LEN)) ||
@@ -2520,6 +3202,15 @@ main(void)
     nerrors += test_register_failure(fapl);
     nerrors += test_generic_register_failure(fapl);
     nerrors += test_link_failure(fapl);
+    nerrors += test_lazy_lifecycle(fapl);
+    nerrors += test_lazy_handles(fapl);
+    nerrors += test_lazy_copy(fapl);
+    nerrors += test_map_decode(fapl);
+    nerrors += test_heap_cap_mismatch(fapl);
+    nerrors += test_alternate_index(fapl, 1, false);
+    nerrors += test_alternate_index(fapl, 2, false);
+    nerrors += test_alternate_index(fapl, 0, false);
+    nerrors += test_alternate_index(fapl, 1, true);
     nerrors += test_bad_storage();
     nerrors += test_copy_storage(fapl);
     nerrors += test_copy_groups(fapl);

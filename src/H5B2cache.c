@@ -36,6 +36,7 @@
 #include "H5FLprivate.h"      /* Free Lists                               */
 #include "H5MMprivate.h"      /* Memory Management                        */
 #include "H5Mnativeprivate.h" /* Experimental map record width             */
+#include "H5VMprivate.h"      /* Encoded integer widths                    */
 
 /****************/
 /* Local Macros */
@@ -211,6 +212,56 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 } /* end H5B2__cache_hdr_verify_chksum() */
 
+/* Mirror the capacity arithmetic in H5B2__hdr_init before allocating. */
+bool
+H5B2__valid_map_layout(const H5B2_hdr_t *hdr, const H5B2_create_t *cparam, uint16_t depth)
+{
+    unsigned max_nrec, nrec_size, cum_size = 0;
+    hsize_t  cum_nrec = 0;
+    bool     ret_value = false;
+
+    FUNC_ENTER_PACKAGE_NOERR
+
+    if (cparam->rrec_size != H5M_NATIVE_RECORD_SIZE || cparam->node_size < 512 ||
+        cparam->node_size > 1024 * 1024 || depth > 16 || cparam->split_percent == 0 ||
+        cparam->split_percent > 100 || cparam->merge_percent == 0 ||
+        cparam->merge_percent >= cparam->split_percent / 2)
+        goto done;
+
+    max_nrec  = (cparam->node_size - H5B2_LEAF_PREFIX_SIZE) / cparam->rrec_size;
+    nrec_size = H5VM_limit_enc_size((uint64_t)max_nrec);
+    if (nrec_size > H5B2_SIZEOF_RECORDS_PER_NODE)
+        goto done;
+    for (unsigned level = 0; level <= depth; level++) {
+        unsigned merge_nrec, split_nrec;
+
+        if (level) {
+            /* H5B2_NUM_INT_REC: reserve one extra child pointer in the prefix. */
+            unsigned ptr_size = hdr->sizeof_addr + nrec_size + cum_size;
+            unsigned prefix   = H5B2_INT_PREFIX_SIZE + ptr_size;
+
+            if (cparam->node_size <= prefix)
+                goto done;
+            max_nrec = (cparam->node_size - prefix) / (cparam->rrec_size + ptr_size);
+        }
+        /* Root collapse can temporarily need one more slot than the split
+         * threshold requires after deletion. */
+        merge_nrec = (max_nrec * cparam->merge_percent) / 100;
+        split_nrec = (max_nrec * cparam->split_percent) / 100;
+        if (merge_nrec == 0 || split_nrec < 2 * merge_nrec + 1 || max_nrec < 2 * merge_nrec + 2)
+            goto done;
+
+        if (cum_nrec > (HSIZET_MAX - max_nrec) / (max_nrec + 1))
+            goto done;
+        cum_nrec = (max_nrec + 1) * cum_nrec + max_nrec;
+        if (level)
+            cum_size = H5VM_limit_enc_size((uint64_t)cum_nrec);
+    }
+    ret_value = true;
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
 /*-------------------------------------------------------------------------
  * Function:	H5B2__cache_hdr_deserialize
  *
@@ -271,10 +322,7 @@ H5B2__cache_hdr_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
     cparam.split_percent = *image++;
     cparam.merge_percent = *image++;
 
-    /* The prototype has one fixed layout. Validate before header allocation
-     * arithmetic or a node decoder can trust file-supplied record widths. */
-    if (id == H5B2_MAP_ID && (cparam.rrec_size != H5M_NATIVE_RECORD_SIZE || cparam.node_size != 4096 ||
-                              cparam.split_percent != 100 || cparam.merge_percent != 40 || depth > 8))
+    if (id == H5B2_MAP_ID && !H5B2__valid_map_layout(hdr, &cparam, depth))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map B-tree layout");
 
     /* Root node pointer */
@@ -295,8 +343,19 @@ H5B2__cache_hdr_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
     if (H5B2__hdr_init(hdr, &cparam, udata->ctx_udata, depth) < 0)
         HGOTO_ERROR(H5E_BTREE, H5E_CANTINIT, NULL, "can't initialize B-tree header info");
 
-    if (id == H5B2_MAP_ID && hdr->root.node_nrec > hdr->node_info[depth].max_nrec)
-        HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map root record count");
+    if (id == H5B2_MAP_ID) {
+        const H5B2_node_info_t *root_info = &hdr->node_info[depth];
+
+        if (!H5_addr_defined(hdr->root.addr)) {
+            if (depth != 0 || hdr->root.node_nrec != 0 || hdr->root.all_nrec != 0)
+                HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid empty native map root");
+        }
+        else if (hdr->root.node_nrec == 0 || hdr->root.node_nrec > root_info->split_nrec ||
+                 (depth == 0 && hdr->root.all_nrec != hdr->root.node_nrec) ||
+                 (depth > 0 && (hdr->root.all_nrec < 2 * (hsize_t)hdr->root.node_nrec + 1 ||
+                                hdr->root.all_nrec > root_info->cum_max_nrec)))
+            HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map root record count");
+    }
 
     /* Set the B-tree header's address */
     hdr->addr = udata->addr;
@@ -582,7 +641,9 @@ H5B2__cache_int_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, voi
      * corrupted count before it sizes the checksummed region, which would
      * otherwise read past the node image.
      */
-    if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec)
+    if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec ||
+        (udata->hdr->cls->id == H5B2_MAP_ID &&
+         udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "number of records is greater than maximum");
 
     /* Internal node prefix header + records + child pointer triplets: size with checksum at the end */
@@ -660,7 +721,9 @@ H5B2__cache_int_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
      * before it drives the decode loops below, which write into the int_native
      * and node_ptrs arrays sized for node_info[depth].max_nrec.
      */
-    if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec)
+    if (udata->nrec > udata->hdr->node_info[udata->depth].max_nrec ||
+        (udata->hdr->cls->id == H5B2_MAP_ID &&
+         udata->nrec > udata->hdr->node_info[udata->depth].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "number of records is greater than maximum");
 
     /* Allocate space for the native keys in memory */
@@ -703,6 +766,17 @@ H5B2__cache_int_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void 
                              udata->hdr->node_info[udata->depth - 1].cum_max_nrec_size);
         else
             int_node_ptr->all_nrec = int_node_ptr->node_nrec;
+
+        if (udata->hdr->cls->id == H5B2_MAP_ID) {
+            uint16_t               child_depth = (uint16_t)(udata->depth - 1);
+            const H5B2_node_info_t *child_info = &udata->hdr->node_info[child_depth];
+
+            if (!H5_addr_defined(int_node_ptr->addr) || int_node_ptr->node_nrec == 0 ||
+                int_node_ptr->node_nrec > child_info->split_nrec ||
+                (child_depth > 0 && (int_node_ptr->all_nrec < 2 * (hsize_t)int_node_ptr->node_nrec + 1 ||
+                                     int_node_ptr->all_nrec > child_info->cum_max_nrec)))
+                HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "invalid native map child pointer");
+        }
 
         /* Move to next node pointer */
         int_node_ptr++;
@@ -980,12 +1054,12 @@ H5B2__cache_leaf_get_initial_load_size(void *_udata, size_t *image_len)
 static htri_t
 H5B2__cache_leaf_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, void *_udata)
 {
-    const uint8_t            *image = (const uint8_t *)_image;            /* Pointer into raw data buffer */
-    H5B2_internal_cache_ud_t *udata = (H5B2_internal_cache_ud_t *)_udata; /* Pointer to user data */
-    size_t                    chk_size;         /* Exact size of the node with checksum at the end */
-    uint32_t                  stored_chksum;    /* Stored metadata checksum value */
-    uint32_t                  computed_chksum;  /* Computed metadata checksum value */
-    htri_t                    ret_value = true; /* Return value */
+    const uint8_t        *image = (const uint8_t *)_image;        /* Pointer into raw data buffer */
+    H5B2_leaf_cache_ud_t *udata = (H5B2_leaf_cache_ud_t *)_udata; /* Pointer to user data */
+    size_t                chk_size;         /* Exact size of the node with checksum at the end */
+    uint32_t              stored_chksum;    /* Stored metadata checksum value */
+    uint32_t              computed_chksum;  /* Computed metadata checksum value */
+    htri_t                ret_value = true; /* Return value */
 
     FUNC_ENTER_PACKAGE
 
@@ -997,7 +1071,8 @@ H5B2__cache_leaf_verify_chksum(const void *_image, size_t H5_ATTR_UNUSED len, vo
      * corrupted count before it sizes the checksummed region, which would
      * otherwise read past the node image.
      */
-    if (udata->nrec > udata->hdr->node_info[0].max_nrec)
+    if (udata->nrec > udata->hdr->node_info[0].max_nrec ||
+        (udata->hdr->cls->id == H5B2_MAP_ID && udata->nrec > udata->hdr->node_info[0].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, FAIL, "number of records is greater than maximum");
 
     /* Leaf node prefix header + records: size with checksum at the end */
@@ -1072,7 +1147,8 @@ H5B2__cache_leaf_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void
      * drives the decode loop below, which writes into the leaf_native array
      * sized for node_info[0].max_nrec.
      */
-    if (udata->nrec > udata->hdr->node_info[0].max_nrec)
+    if (udata->nrec > udata->hdr->node_info[0].max_nrec ||
+        (udata->hdr->cls->id == H5B2_MAP_ID && udata->nrec > udata->hdr->node_info[0].split_nrec))
         HGOTO_ERROR(H5E_BTREE, H5E_BADVALUE, NULL, "number of records is greater than maximum");
 
     /* Allocate space for the native keys in memory */

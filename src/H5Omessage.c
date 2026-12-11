@@ -1809,12 +1809,24 @@ H5O__copy_mesg(H5F_t *f, H5O_t *oh, size_t idx, const H5O_msg_class_t *type, con
     if (NULL == (chk_proxy = H5O__chunk_protect(f, oh, idx_msg->chunkno)))
         HGOTO_ERROR(H5E_OHDR, H5E_CANTPROTECT, FAIL, "unable to protect object header chunk");
 
-    /* Reset existing native information for the header's message */
-    H5O__msg_reset_real(type, idx_msg->native);
+    if (type == H5O_MSG_MAP && idx_msg->native) {
+        void *new_native;
 
-    /* Copy the native object for the message */
-    if (NULL == (idx_msg->native = (type->copy)(mesg, idx_msg->native)))
-        HGOTO_ERROR(H5E_OHDR, H5E_CANTINIT, FAIL, "unable to copy message to object header");
+        /* A failed deep copy must not discard the old map storage addresses. */
+        if (NULL == (new_native = (type->copy)(mesg, NULL)))
+            HGOTO_ERROR(H5E_OHDR, H5E_CANTINIT, FAIL, "unable to copy message to object header");
+
+        H5O_msg_free_real(type, idx_msg->native);
+        idx_msg->native = new_native;
+    }
+    else {
+        /* Reset existing native information for the header's message */
+        H5O__msg_reset_real(type, idx_msg->native);
+
+        /* Copy the native object for the message */
+        if (NULL == (idx_msg->native = (type->copy)(mesg, idx_msg->native)))
+            HGOTO_ERROR(H5E_OHDR, H5E_CANTINIT, FAIL, "unable to copy message to object header");
+    }
 
     /* Update the message flags */
     idx_msg->flags = (uint8_t)mesg_flags;

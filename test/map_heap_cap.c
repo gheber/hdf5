@@ -113,6 +113,9 @@ check_native_map(void)
     const char *names[] = {"named", "anonymous", "copy", "default"};
     hid_t       fapl, file, mcpl, map;
     size_t      got;
+    ssize_t     image_size;
+    void       *image;
+    hsize_t     count;
 
     /* Use the core driver without a backing file: this test needs no fixtures. */
     CHECK((fapl = H5Pcreate(H5P_FILE_ACCESS)) >= 0 && H5Pset_fapl_core(fapl, 65536, false) >= 0);
@@ -129,8 +132,18 @@ check_native_map(void)
     CHECK((map = H5Mcreate(file, names[3], H5T_NATIVE_INT, H5T_NATIVE_INT, H5P_DEFAULT, H5P_DEFAULT,
                            H5P_DEFAULT)) >= 0 &&
           H5Mclose(map) >= 0);
+    /* Reopen the serialized file, not just the map objects in the same file. */
+    CHECK(H5Fflush(file, H5F_SCOPE_LOCAL) >= 0);
+    CHECK((image_size = H5Fget_file_image(file, NULL, 0)) > 0);
+    CHECK((image = malloc((size_t)image_size)) != NULL);
+    CHECK(H5Fget_file_image(file, image, (size_t)image_size) == image_size);
+    CHECK(H5Fclose(file) >= 0);
+    CHECK(H5Pset_file_image(fapl, image, (size_t)image_size) >= 0);
+    free(image);
+    CHECK((file = H5Fopen("map_heap_cap.h5", H5F_ACC_RDONLY, fapl)) >= 0);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         CHECK((map = H5Mopen(file, names[i], H5P_DEFAULT)) >= 0);
+        CHECK(H5Mget_count(map, &count, H5P_DEFAULT) >= 0 && count == 0);
         CHECK((mcpl = H5Mget_create_plist(map)) >= 0);
         CHECK(H5Pget_map_heap_block_size(mcpl, &got) >= 0 && got == (i == 3 ? 65536 : 16384));
         CHECK(H5Pclose(mcpl) >= 0 && H5Mclose(map) >= 0);
@@ -174,23 +187,54 @@ check_obj_queries(void)
 }
 
 #ifndef H5_HAVE_MAP_API
-/* Without maps the native connector must not execute map operations, even when
- * a client calls its optional callback directly. */
+struct error_match {
+    hid_t minor;
+    bool  found;
+};
+
+static herr_t
+find_minor(unsigned n, const H5E_error2_t *error, void *data)
+{
+    struct error_match *match = data;
+
+    (void)n;
+    if (error->min_num == match->minor)
+        match->found = true;
+    return 0;
+}
+
+/* Without maps the native connector must refuse a well-formed optional create. */
 static void
 check_map_optional_disabled(void)
 {
-    int                  dummy = 0;
-    H5VL_optional_args_t args;
-    herr_t               ret;
+    struct error_match   match = {H5E_UNSUPPORTED, false};
+    H5VL_map_args_t      payload;
+    H5VL_optional_args_t args = {H5VL_MAP_CREATE, &payload};
+    hid_t                fapl, file;
+    void                *obj;
 
-    args.op_type = 1; /* The map create operation number; H5VL_MAP_CREATE is not declared here. */
-    args.args    = NULL;
+    CHECK((fapl = H5Pcreate(H5P_FILE_ACCESS)) >= 0 && H5Pset_fapl_core(fapl, 65536, false) >= 0);
+    CHECK(H5Pset_vol(fapl, H5VL_NATIVE, NULL) >= 0);
+    CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
+    CHECK((file = H5Fcreate("map_heap_cap_disabled.h5", H5F_ACC_TRUNC, H5P_DEFAULT, fapl)) >= 0);
+    CHECK((obj = H5VLobject(file)) != NULL);
+
+    payload = (H5VL_map_args_t){.create = {.loc_params = {.obj_type = H5I_FILE, .type = H5VL_OBJECT_BY_SELF},
+                                          .name        = "disabled",
+                                          .lcpl_id     = H5P_LINK_CREATE_DEFAULT,
+                                          .key_type_id = H5T_NATIVE_INT,
+                                          .val_type_id = H5T_NATIVE_INT,
+                                          .mcpl_id     = H5P_MAP_CREATE_DEFAULT,
+                                          .mapl_id     = H5P_MAP_ACCESS_DEFAULT}};
     H5E_BEGIN_TRY
     {
-        ret = H5VLoptional(&dummy, H5VL_NATIVE, &args, H5P_DEFAULT, NULL);
+        CHECK(H5VLoptional(obj, H5VL_NATIVE, &args, H5P_DATASET_XFER_DEFAULT, NULL) < 0);
+        CHECK(H5Ewalk2(H5E_DEFAULT, H5E_WALK_DOWNWARD, find_minor, &match) >= 0 && match.found);
+        CHECK(H5Eclear2(H5E_DEFAULT) >= 0);
     }
     H5E_END_TRY
-    CHECK(ret < 0);
+    CHECK(payload.create.map == NULL);
+    CHECK(H5Fclose(file) >= 0 && H5Pclose(fapl) >= 0);
 }
 #endif
 

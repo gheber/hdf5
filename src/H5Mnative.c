@@ -8,6 +8,7 @@
 #include "H5Mmodule.h"
 #define H5O_FRIEND
 #define H5B2_FRIEND
+#define H5T_FRIEND
 
 #include "H5private.h"
 #include "H5B2pkg.h"
@@ -20,8 +21,7 @@
 #include "H5Mnativeprivate.h"
 #include "H5Opkg.h"
 #include "H5Pprivate.h"
-
-#define H5M_NATIVE_MAX_PAIR ((size_t)1024 * 1024)
+#include "H5Tpkg.h"
 
 typedef struct H5M_native_shared_t {
     size_t count;
@@ -55,6 +55,8 @@ H5M__heap_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap)
     if (NULL == (*heap = H5HF_open(f, info->heap_addr)) || H5HF_get_id_len(*heap, &id_len) < 0 ||
         id_len != H5M_NATIVE_HEAP_ID_LEN)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map heap identifier width");
+    if (H5HF_get_max_direct_size(*heap) != info->heap_block_size)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "map heap block size does not match its layout");
 done:
     if (ret_value < 0 && *heap) {
         H5HF_close(*heap);
@@ -80,7 +82,8 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
-/* Validate both storage headers before invoking any record callbacks. */
+/* Validate both storage headers before invoking any record callbacks.
+ * An unmaterialized map succeeds with both handles set to NULL. */
 herr_t
 H5M_native_storage_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap, H5B2_t **tree)
 {
@@ -88,6 +91,12 @@ H5M_native_storage_open(H5F_t *f, const H5O_map_t *info, H5HF_t **heap, H5B2_t *
     FUNC_ENTER_NOAPI(FAIL)
     *heap = NULL;
     *tree = NULL;
+    if (H5_addr_defined(info->heap_addr) != H5_addr_defined(info->index_addr))
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "inconsistent map storage addresses");
+    if (!H5M_valid_heap_block_size(info->heap_block_size))
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map heap block size");
+    if (!H5_addr_defined(info->heap_addr))
+        HGOTO_DONE(SUCCEED);
     if (H5M__heap_open(f, info, heap) < 0 || H5M__tree_open(f, info, tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid native map storage");
 done:
@@ -119,22 +128,67 @@ done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
 
+/* The caller owns any handles and addresses returned, even on failure. */
 static herr_t
-H5M__check_type(const H5T_t *type)
+H5M__storage_create(H5F_t *f, H5O_map_t *info, H5HF_t **heap, H5B2_t **tree)
+{
+    H5HF_create_t hc = {0};
+    H5B2_create_t bc = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
+    herr_t        ret_value = SUCCEED;
+
+    FUNC_ENTER_PACKAGE
+    assert(!H5_addr_defined(info->heap_addr) && !H5_addr_defined(info->index_addr));
+    hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
+    hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
+    hc.managed.max_direct_size  = info->heap_block_size;
+    hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
+    hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
+    hc.checksum_dblocks         = true;
+    hc.max_man_size             = H5O_FHEAP_MAX_MAN_SIZE;
+    hc.id_len                   = H5M_NATIVE_HEAP_ID_LEN;
+    hc.pline.version            = H5O_PLINE_VERSION_2;
+    if (NULL == (*heap = H5HF_create(f, &hc)) || H5HF_get_heap_addr(*heap, &info->heap_addr) < 0 ||
+        NULL == (*tree = H5B2_create(f, &bc, NULL)) || H5B2_get_addr(*tree, &info->index_addr) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, FAIL, "can't create map storage");
+done:
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+/* Return the size on success if requested. Committed input types are allowed;
+ * the map message stores a transient copy, never a committed reference. */
+herr_t
+H5M_native_check_type(const H5T_t *type, size_t *size)
 {
     H5T_class_t cls;
+    size_t      type_size;
     herr_t      ret_value = SUCCEED;
-    FUNC_ENTER_PACKAGE
+    FUNC_ENTER_NOAPI(FAIL)
     cls = H5T_get_class(type, false);
     if (cls != H5T_INTEGER && cls != H5T_FLOAT && cls != H5T_BITFIELD && cls != H5T_STRING)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "native maps require fixed atomic datatypes");
-    if (H5T_is_variable_str(type) != false || H5T_get_size(type) == 0 ||
-        H5T_get_size(type) > H5M_NATIVE_MAX_PAIR)
+    type_size = H5T_get_size(type);
+    if (H5T_is_variable_str(type) != false || type_size == 0 || type_size > H5M_NATIVE_MAX_PAIR)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "invalid or oversized map datatype");
     /* A no-op conversion preserves padding, so reject padded numeric types
      * rather than giving the padding accidental key identity semantics. */
-    if (cls != H5T_STRING && (H5T_get_offset(type) != 0 || H5T_get_precision(type) != 8 * H5T_get_size(type)))
-        HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "padded numeric map datatypes are not supported");
+    if (cls != H5T_STRING) {
+        /* The datatype message encodes numeric precision in 16 bits. */
+        if (type_size > UINT16_MAX / 8)
+            HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "numeric map datatype precision exceeds encoding limit");
+        if (H5T_get_offset(type) != 0 || H5T_get_precision(type) != 8 * type_size)
+            HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "padded numeric map datatypes are not supported");
+        if (cls == H5T_FLOAT) {
+            const H5T_atomic_t *atomic = &type->shared->u.atomic;
+
+            /* Float field positions and widths use bytes; the bias uses 32 bits. */
+            if (atomic->u.f.sign > UINT8_MAX || atomic->u.f.epos > UINT8_MAX || atomic->u.f.esize > UINT8_MAX ||
+                atomic->u.f.mpos > UINT8_MAX || atomic->u.f.msize > UINT8_MAX || atomic->u.f.ebias > UINT32_MAX)
+                HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL,
+                            "floating-point map datatype fields exceed encoding limits");
+        }
+    }
+    if (size)
+        *size = type_size;
 done:
     FUNC_LEAVE_NOAPI(ret_value)
 }
@@ -150,7 +204,7 @@ H5M__convert(const H5T_t *src, const H5T_t *dst, const void *in, void *out)
     size_t      n;
     herr_t      ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE
-    if (!in || !out || H5M__check_type(src) < 0 || H5M__check_type(dst) < 0)
+    if (!in || !out || H5M_native_check_type(src, NULL) < 0 || H5M_native_check_type(dst, NULL) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "unsupported datatype or null map buffer");
     /* Use the datatype layer's no-op policy, including forced conversions. */
     if (NULL == (path = H5T_path_find(src, dst)))
@@ -200,14 +254,10 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
 {
     H5M_native_t   *map = NULL;
     H5T_t          *key, *val;
-    H5HF_t         *heap = NULL;
-    H5B2_t         *tree = NULL;
-    H5HF_create_t   hc;
-    H5B2_create_t   bc = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
     H5O_map_t       initial;
     H5P_genplist_t *plist;
     H5O_pline_t     pline;
-    bool            header = false, message = false, inserted = false, top = false;
+    bool            header = false, inserted = false, top = false;
     size_t          key_size, val_size, max_block_size;
     H5M_native_t   *ret_value = NULL;
     FUNC_ENTER_PACKAGE
@@ -216,10 +266,8 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     if (NULL == (key = H5I_object_verify(crt->key_type_id, H5I_DATATYPE)) ||
         NULL == (val = H5I_object_verify(crt->val_type_id, H5I_DATATYPE)))
         HGOTO_ERROR(H5E_MAP, H5E_BADTYPE, NULL, "invalid map datatype ID");
-    if (H5M__check_type(key) < 0 || H5M__check_type(val) < 0)
+    if (H5M_native_check_type(key, &key_size) < 0 || H5M_native_check_type(val, &val_size) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, NULL, "unsupported map datatype");
-    key_size = H5T_get_size(key);
-    val_size = H5T_get_size(val);
     if (val_size > H5M_NATIVE_MAX_PAIR - key_size)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, NULL, "map pair exceeds one MiB");
     plist = H5I_object(crt->mcpl_id);
@@ -236,44 +284,21 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     if (NULL == (map->shared = H5MM_calloc(sizeof(*map->shared))))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, NULL, "can't allocate map state");
     memset(&initial, 0, sizeof(initial));
-    initial.key_type  = key;
-    initial.val_type  = val;
-    initial.heap_addr = initial.index_addr = HADDR_UNDEF;
+    initial.key_type        = key;
+    initial.val_type        = val;
+    initial.heap_addr       = initial.index_addr = HADDR_UNDEF;
+    initial.heap_block_size = max_block_size;
     if (NULL == (map->info = H5O_msg_copy(H5O_MAP_ID, &initial, NULL)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, NULL, "can't copy map datatypes");
     if (H5T_set_version(f, map->info->key_type) < 0 || H5T_set_version(f, map->info->val_type) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTSET, NULL, "can't set datatype encoding version");
     if ((map->mapl_id = H5P_copy_plist(H5I_object(crt->mapl_id), false)) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, NULL, "can't copy map access properties");
-    memset(&hc, 0, sizeof(hc));
-    hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
-    hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
-    hc.managed.max_direct_size  = max_block_size;
-    hc.managed.max_index        = H5O_FHEAP_MAN_MAX_INDEX;
-    hc.managed.start_root_rows  = H5O_FHEAP_MAN_START_ROOT_ROWS;
-    hc.checksum_dblocks         = true;
-    hc.max_man_size             = H5O_FHEAP_MAX_MAN_SIZE;
-    hc.id_len                   = H5M_NATIVE_HEAP_ID_LEN;
-    hc.pline.version            = H5O_PLINE_VERSION_2;
-    /* Set an object tag before allocating its index/heap metadata. */
     if (H5O_create(f, 256, 1, crt->mcpl_id, &map->oloc) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, NULL, "can't create map header");
     header = true;
-    H5_BEGIN_TAG(map->oloc.addr)
-    if (NULL == (heap = H5HF_create(f, &hc)) || H5HF_get_heap_addr(heap, &map->info->heap_addr) < 0 ||
-        NULL == (tree = H5B2_create(f, &bc, NULL)) || H5B2_get_addr(tree, &map->info->index_addr) < 0)
-        HGOTO_ERROR_TAG(H5E_MAP, H5E_CANTCREATE, NULL, "can't create map storage");
-    H5_END_TAG
     if (H5O_msg_create(&map->oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, map->info) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, NULL, "can't create map message");
-    message = true;
-    /* Finish fallible storage cleanup before publishing the new handle. */
-    if (H5B2_close(tree) < 0)
-        HGOTO_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map index");
-    tree = NULL;
-    if (H5HF_close(heap) < 0)
-        HGOTO_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map heap");
-    heap = NULL;
     if (H5FO_top_incr(f, map->oloc.addr) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTINC, NULL, "can't count open map");
     top = true;
@@ -283,10 +308,6 @@ H5M__native_create(H5F_t *f, const H5M_native_create_t *crt)
     map->shared->count = 1;
     ret_value          = map;
 done:
-    if (tree && H5B2_close(tree) < 0)
-        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map index");
-    if (heap && H5HF_close(heap) < 0)
-        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map heap");
     if (!ret_value && map) {
         if (header) {
             H5O_dec_rc_by_loc(&map->oloc);
@@ -294,15 +315,8 @@ done:
                 H5FO_top_decr(f, map->oloc.addr);
             if (inserted)
                 H5FO_delete(f, map->oloc.addr);
-            else {
-                if (!message && map->info) {
-                    if (H5_addr_defined(map->info->index_addr))
-                        H5B2_delete(f, map->info->index_addr, NULL, NULL, NULL);
-                    if (H5_addr_defined(map->info->heap_addr))
-                        H5HF_delete(f, map->info->heap_addr);
-                }
+            else
                 H5O_delete(f, map->oloc.addr);
-            }
             H5O_close(&map->oloc, NULL);
         }
         if (map->mapl_id >= 0)
@@ -333,15 +347,16 @@ H5M_native_open(const H5G_loc_t *loc, hid_t mapl_id)
     map->mapl_id = H5I_INVALID_HID;
     if (NULL == (map->info = H5O_msg_read(loc->oloc, H5O_MAP_ID, NULL)))
         HGOTO_ERROR(H5E_MAP, H5E_BADTYPE, NULL, "object is not a native map");
-    if (H5M__check_type(map->info->key_type) < 0 || H5M__check_type(map->info->val_type) < 0)
+    if (H5M_native_check_type(map->info->key_type, NULL) < 0 ||
+        H5M_native_check_type(map->info->val_type, NULL) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, NULL, "unsupported stored map datatype");
     if (H5M_native_storage_open(loc->oloc->file, map->info, &heap, &tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, NULL, "invalid native map storage");
     /* The caller still owns loc until all fallible storage cleanup is done. */
-    if (H5B2_close(tree) < 0)
+    if (tree && H5B2_close(tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map index");
     tree = NULL;
-    if (H5HF_close(heap) < 0)
+    if (heap && H5HF_close(heap) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CLOSEERROR, NULL, "can't close map heap");
     heap = NULL;
     if (mapl_id == H5P_DEFAULT)
@@ -507,8 +522,11 @@ H5M__obj_size(const H5O_loc_t *loc, H5O_t *oh, H5_ih_info_t *size)
     herr_t     ret_value = SUCCEED;
     FUNC_ENTER_PACKAGE
     if (NULL == (info = H5O_msg_read_oh(loc->file, oh, H5O_MAP_ID, NULL)) ||
-        H5M_native_storage_open(loc->file, info, &heap, &tree) < 0 || H5HF_size(heap, &size->heap_size) < 0 ||
-        H5B2_size(tree, &size->index_size) < 0)
+        H5M_native_storage_open(loc->file, info, &heap, &tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't open map storage for sizing");
+    if (!heap)
+        size->heap_size = size->index_size = 0;
+    else if (H5HF_size(heap, &size->heap_size) < 0 || H5B2_size(tree, &size->index_size) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map storage sizes");
 done:
     if (tree && H5B2_close(tree) < 0)
@@ -639,7 +657,7 @@ H5M__copy_record(const void *record, void *op_data)
 
     if (H5M__pair_read(ud->src_heap, rec, ud->dst.pair_size, ud->pair) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_READERROR, FAIL, "can't read copied map pair");
-    ud->dst.rec.hash = H5_checksum_lookup3(ud->pair, ud->dst.key_size, ud->seed);
+    ud->dst.rec.hash = H5_checksum_lookup3_64(ud->pair, ud->dst.key_size, ud->seed);
     if (ud->dst.rec.hash != rec->hash)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "map record hash does not match stored key");
     if (H5HF_insert(ud->dst.heap, ud->dst.pair_size, ud->pair, ud->dst.rec.id) < 0 ||
@@ -657,8 +675,6 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
 {
     H5HF_t       *src_heap = NULL, *dst_heap = NULL;
     H5B2_t       *src_tree = NULL, *dst_tree = NULL;
-    H5HF_create_t hc;
-    H5B2_create_t bc = {H5M_BT2, 4096, H5M_NATIVE_RECORD_SIZE, 100, 40};
     H5M_copy_ud_t ud = {0};
     size_t        key_size, val_size;
     hsize_t       src_count, dst_count;
@@ -669,30 +685,20 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
     assert(!H5_addr_defined(copy->heap_addr) && !H5_addr_defined(copy->index_addr));
     if (H5M__check_file(src, false) < 0 || H5M__check_file(dst, true) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "unsupported file for native map copy");
-    if (H5M__check_type(info->key_type) < 0 || H5M__check_type(info->val_type) < 0)
+    if (H5M_native_check_type(info->key_type, &key_size) < 0 ||
+        H5M_native_check_type(info->val_type, &val_size) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_UNSUPPORTED, FAIL, "unsupported copied map datatypes");
-    key_size = H5T_get_size(info->key_type);
-    val_size = H5T_get_size(info->val_type);
     if (val_size > H5M_NATIVE_MAX_PAIR - key_size)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "copied map pair exceeds one MiB");
     if (H5M_native_storage_open(src, info, &src_heap, &src_tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open source map storage");
-
-    /* Use the same unfiltered storage parameters as native map creation. */
-    memset(&hc, 0, sizeof(hc));
-    hc.managed.width            = H5O_FHEAP_MAN_WIDTH;
-    hc.managed.start_block_size = H5O_FHEAP_MAN_START_BLOCK_SIZE;
-    hc.managed.max_direct_size  = H5HF_get_max_direct_size(src_heap);
-    if (!H5M_valid_heap_block_size(hc.managed.max_direct_size))
-        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid stored map heap block size");
-    hc.managed.max_index       = H5O_FHEAP_MAN_MAX_INDEX;
-    hc.managed.start_root_rows = H5O_FHEAP_MAN_START_ROOT_ROWS;
-    hc.checksum_dblocks        = true;
-    hc.max_man_size            = H5O_FHEAP_MAX_MAN_SIZE;
-    hc.id_len                  = H5M_NATIVE_HEAP_ID_LEN;
-    hc.pline.version           = H5O_PLINE_VERSION_2;
-    if (NULL == (dst_heap = H5HF_create(dst, &hc)) || H5HF_get_heap_addr(dst_heap, &copy->heap_addr) < 0 ||
-        NULL == (dst_tree = H5B2_create(dst, &bc, NULL)) || H5B2_get_addr(dst_tree, &copy->index_addr) < 0)
+    if (!src_tree)
+        HGOTO_DONE(SUCCEED);
+    if (H5B2_get_nrec(src_tree, &src_count) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't count source map entries");
+    if (src_count == 0)
+        HGOTO_DONE(SUCCEED);
+    if (H5M__storage_create(dst, copy, &dst_heap, &dst_tree) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, FAIL, "can't create copied map storage");
     if (NULL == (ud.pair = H5MM_malloc(key_size + val_size)))
         HGOTO_ERROR(H5E_MAP, H5E_CANTALLOC, FAIL, "can't allocate map copy buffer");
@@ -703,8 +709,8 @@ H5M_native_storage_copy(H5F_t *src, const H5O_map_t *info, H5F_t *dst, H5O_map_t
     ud.dst.key_size  = key_size;
     ud.dst.pair_size = key_size + val_size;
     ud.seed          = info->seed;
-    if (H5B2_iterate(src_tree, H5M__copy_record, &ud) < 0 || H5B2_get_nrec(src_tree, &src_count) < 0 ||
-        H5B2_get_nrec(dst_tree, &dst_count) < 0 || src_count != dst_count)
+    if (H5B2_iterate(src_tree, H5M__copy_record, &ud) < 0 || H5B2_get_nrec(dst_tree, &dst_count) < 0 ||
+        src_count != dst_count)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy all map index records");
 
 done:
@@ -728,6 +734,91 @@ done:
 }
 
 #ifdef H5_HAVE_MAP_API
+/* H5Freopen and other map handles share the object header cache, not this
+ * handle's copy of the message. Materialized addresses never move. */
+static herr_t
+H5M__refresh_storage(H5M_native_t *map)
+{
+    H5O_map_t *live = NULL;
+    H5HF_t    *heap = NULL;
+    H5B2_t    *tree = NULL;
+    herr_t     ret_value = SUCCEED;
+
+    FUNC_ENTER_PACKAGE
+    if (H5_addr_defined(map->info->heap_addr))
+        HGOTO_DONE(SUCCEED);
+    if (NULL == (live = H5O_msg_read(&map->oloc, H5O_MAP_ID, NULL)))
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't read live map storage addresses");
+    if (live->heap_block_size != map->info->heap_block_size ||
+        H5M_native_storage_open(map->oloc.file, live, &heap, &tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid live map storage");
+done:
+    if (tree && H5B2_close(tree) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close live map index");
+    if (heap && H5HF_close(heap) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close live map heap");
+    if (live) {
+        if (ret_value >= 0) {
+            map->info->heap_addr  = live->heap_addr;
+            map->info->index_addr = live->index_addr;
+        }
+        H5O_msg_free(H5O_MAP_ID, live);
+    }
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
+/* The caller has validated and converted the pair and set the object tag. */
+static herr_t
+H5M__first_put(H5M_native_t *map, H5M_native_ud_t *ud, const void *pair)
+{
+    H5F_t    *f = map->oloc.file;
+    H5O_map_t updated = *map->info;
+    H5HF_t   *heap = NULL;
+    H5B2_t   *tree = NULL;
+    bool      published = false;
+    herr_t    ret_value = SUCCEED;
+
+    FUNC_ENTER_PACKAGE
+    if (H5M__storage_create(f, &updated, &heap, &tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTCREATE, FAIL, "can't create first map storage");
+    ud->heap = heap;
+    if (H5HF_insert(heap, ud->pair_size, pair, ud->rec.id) < 0 || H5B2_insert(tree, ud) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't store first map pair");
+    if (H5O_msg_write(&map->oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, H5O_UPDATE_TIME,
+                      &updated) < 0) {
+        H5O_map_t *live = H5O_msg_read(&map->oloc, H5O_MAP_ID, NULL);
+
+        /* A write can fail after copying the native message (e.g. updating
+         * timestamps). Restore the old message before freeing its new storage. */
+        if (!live || live->heap_addr == updated.heap_addr) {
+            if (H5O_msg_write(&map->oloc, H5O_MAP_ID, H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, 0, map->info) < 0) {
+                /* If rollback also fails, don't free potentially referenced blocks. */
+                published = true;
+                HDONE_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't restore empty map message");
+            }
+        }
+        if (live)
+            H5O_msg_free(H5O_MAP_ID, live);
+        HGOTO_ERROR(H5E_MAP, H5E_CANTUPDATE, FAIL, "can't publish map storage");
+    }
+    map->info->heap_addr  = updated.heap_addr;
+    map->info->index_addr = updated.index_addr;
+    published = true;
+
+done:
+    if (tree && H5B2_close(tree) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map index");
+    if (heap && H5HF_close(heap) < 0)
+        HDONE_ERROR(H5E_MAP, H5E_CLOSEERROR, FAIL, "can't close map heap");
+    if (!published) {
+        if (H5_addr_defined(updated.index_addr) && H5B2_delete(f, updated.index_addr, NULL, NULL, NULL) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't discard unpublished map index");
+        if (H5_addr_defined(updated.heap_addr) && H5HF_delete(f, updated.heap_addr) < 0)
+            HDONE_ERROR(H5E_MAP, H5E_CANTDELETE, FAIL, "can't discard unpublished map heap");
+    }
+    FUNC_LEAVE_NOAPI(ret_value)
+}
+
 /* PUT/GET/EXISTS/DELETE share the same canonical key lookup. */
 static herr_t
 H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val_id, const void *value_in,
@@ -756,6 +847,10 @@ H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val
     if (op == H5VL_MAP_PUT || op == H5VL_MAP_GET_VAL)
         if (NULL == (val_mem = H5I_object_verify(val_id, H5I_DATATYPE)))
             HGOTO_ERROR(H5E_MAP, H5E_BADTYPE, FAIL, "invalid value memory datatype");
+    if (op == H5VL_MAP_GET_VAL && (!value_out || H5M_native_check_type(val_mem, NULL) < 0))
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map output buffer or datatype");
+    if (op == H5VL_MAP_EXISTS && !exists)
+        HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map existence output buffer");
     if (buf_size <= sizeof(stack_pair)) {
         pair = (uint8_t *)stack_pair;
         memset(pair, 0, buf_size);
@@ -767,13 +862,27 @@ H5M__operate(H5M_native_t *map, int op, hid_t key_id, const void *key, hid_t val
     /* Convert before touching storage so a conversion failure has nothing to undo. */
     if (op == H5VL_MAP_PUT && H5M__convert(val_mem, map->info->val_type, value_in, pair + key_size) < 0)
         HGOTO_ERROR(H5E_MAP, H5E_CANTCONVERT, FAIL, "can't convert map value");
-    if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0)
-        HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
-    ud.heap      = heap;
+    if (H5M__refresh_storage(map) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't refresh map storage");
     ud.key       = pair;
     ud.key_size  = key_size;
     ud.pair_size = pair_size;
-    ud.rec.hash  = H5_checksum_lookup3(pair, key_size, map->info->seed);
+    ud.rec.hash  = H5_checksum_lookup3_64(pair, key_size, map->info->seed);
+    if (!H5_addr_defined(map->info->heap_addr)) {
+        if (op == H5VL_MAP_PUT) {
+            if (H5M__first_put(map, &ud, pair) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't insert first map pair");
+            HGOTO_DONE(SUCCEED);
+        }
+        if (op == H5VL_MAP_EXISTS) {
+            *exists = false;
+            HGOTO_DONE(SUCCEED);
+        }
+        HGOTO_ERROR(H5E_MAP, H5E_NOTFOUND, FAIL, "key is not in map");
+    }
+    if (H5M_native_storage_open(map->oloc.file, map->info, &heap, &tree) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
+    ud.heap = heap;
     if (op == H5VL_MAP_PUT) {
         if (H5HF_insert(heap, pair_size, pair, ud.rec.id) < 0)
             HGOTO_ERROR(H5E_MAP, H5E_CANTINSERT, FAIL, "can't store map pair");
@@ -838,6 +947,12 @@ H5M__get(H5M_native_t *map, H5VL_map_args_t *args)
     FUNC_ENTER_PACKAGE_TAG(map->oloc.addr)
     switch (args->get.get_type) {
         case H5VL_MAP_GET_COUNT:
+            if (H5M__refresh_storage(map) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't refresh map storage");
+            if (!H5_addr_defined(map->info->index_addr)) {
+                args->get.args.get_count.count = 0;
+                break;
+            }
             if (H5M__tree_open(map->oloc.file, map->info, &tree) < 0 ||
                 H5B2_get_nrec(tree, &args->get.args.get_count.count) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map count");
@@ -856,22 +971,18 @@ H5M__get(H5M_native_t *map, H5VL_map_args_t *args)
             else
                 args->get.args.get_val_type.type_id = result;
             break;
-        case H5VL_MAP_GET_MCPL: {
-            size_t max_block_size;
-
-            if (H5M__heap_open(map->oloc.file, map->info, &heap) < 0)
-                HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map storage");
-            max_block_size = H5HF_get_max_direct_size(heap);
-            if (!H5M_valid_heap_block_size(max_block_size))
-                HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid stored map heap block size");
+        case H5VL_MAP_GET_MCPL:
+            if (H5M__refresh_storage(map) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't refresh map storage");
+            if (H5_addr_defined(map->info->heap_addr) && H5M__heap_open(map->oloc.file, map->info, &heap) < 0)
+                HGOTO_ERROR(H5E_MAP, H5E_CANTOPENOBJ, FAIL, "can't open map heap");
             if ((result = H5P_copy_plist(H5I_object(H5P_MAP_CREATE_DEFAULT), true)) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy map creation properties");
             plist = H5I_object(result);
             if (H5O_get_create_plist(&map->oloc, plist) < 0 ||
-                H5P_set(plist, H5M_CRT_HEAP_MAX_DIRECT_SIZE_NAME, &max_block_size) < 0)
+                H5P_set(plist, H5M_CRT_HEAP_MAX_DIRECT_SIZE_NAME, &map->info->heap_block_size) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't get map creation properties");
             break;
-        }
         case H5VL_MAP_GET_MAPL:
             if ((result = H5P_copy_plist(H5I_object(map->mapl_id), true)) < 0)
                 HGOTO_ERROR(H5E_MAP, H5E_CANTCOPY, FAIL, "can't copy map access properties");
@@ -907,7 +1018,7 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
     H5B2_t          *tree = NULL;
     H5HF_t          *heap = NULL;
     H5T_t           *mem_type;
-    H5M_native_rec_t batch[128];
+    H5M_native_rec_t batch[96];
     H5M_batch_t      batch_ud;
     uint8_t         *key_batch = NULL;
     void            *key_mem   = NULL;
@@ -921,9 +1032,15 @@ H5M__iterate(H5M_native_t *map, H5VL_map_args_t *args)
     FUNC_ENTER_PACKAGE_TAG(map->oloc.addr)
     H5G_loc_reset(&dst);
     if (NULL == (mem_type = H5I_object_verify(args->specific.args.iterate.key_mem_type_id, H5I_DATATYPE)) ||
-        H5M__check_type(mem_type) < 0 || !args->specific.args.iterate.op)
+        H5M_native_check_type(mem_type, &mem_size) < 0 || !args->specific.args.iterate.op)
         HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "invalid map iteration arguments");
-    mem_size = H5T_get_size(mem_type);
+    if (H5M__refresh_storage(map) < 0)
+        HGOTO_ERROR(H5E_MAP, H5E_CANTGET, FAIL, "can't refresh map storage");
+    if (!H5_addr_defined(map->info->heap_addr)) {
+        if (args->specific.args.iterate.idx > 0)
+            HGOTO_ERROR(H5E_MAP, H5E_BADVALUE, FAIL, "iteration index exceeds map count");
+        HGOTO_DONE(SUCCEED);
+    }
     /* Keys are prefetched for a whole batch before any callback runs, because a
      * callback may overwrite a later key and free the heap object its ID names. */
     if (key_size > 4096)

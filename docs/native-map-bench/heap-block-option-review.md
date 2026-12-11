@@ -3,10 +3,12 @@
 **Keep 64 KiB as the default.** The [repaired prototype](#compatibility-fixes)
 resolves both problems found in the original review: default creation lists
 travel back to the pre-option library, and the shared default cannot select a
-smaller cap. The [next adoption step](#installed-interface) is to make the
-installed declarations and exported functions agree with the map build option.
-The setting is still experimental; no public API or performance guarantee for
-default users has been adopted.
+smaller cap. The [installation checks](#installed-interface) found that the
+experimental declarations and exports did not agree with the map build option.
+The public API on the discovery branch now fixes that mismatch. For the
+proposed contract and the remaining release decisions, see the
+[draft heap cap RFC](../native-map-heap-cap-rfc.md). The measurements below
+are from the prototype, not the public API commit.
 
 ## Where the option pays
 

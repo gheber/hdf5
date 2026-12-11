@@ -5,7 +5,7 @@
 /*
  * Purpose: v2 B-tree class for the native map index.
  *
- * Records are {32-bit hash, 16-byte fractal heap ID}.  The heap object holds
+ * Records are {64-bit hash, 16-byte fractal heap ID}.  The heap object holds
  * the encoded key bytes followed by the encoded value bytes.  Order is by hash
  * first, then (on equal hash) by the first key_size bytes of the heap object,
  * compared lexicographically.
@@ -112,7 +112,7 @@ H5M__bt2_encode(uint8_t *raw, const void *nrecord, void H5_ATTR_UNUSED *ctx)
 
     FUNC_ENTER_PACKAGE_NOERR
 
-    UINT32ENCODE(raw, rec->hash);
+    UINT64ENCODE(raw, rec->hash);
     H5MM_memcpy(raw, rec->id, H5M_NATIVE_HEAP_ID_LEN);
 
     FUNC_LEAVE_NOAPI(SUCCEED)
@@ -125,7 +125,7 @@ H5M__bt2_decode(const uint8_t *raw, void *nrecord, void H5_ATTR_UNUSED *ctx)
 
     FUNC_ENTER_PACKAGE_NOERR
 
-    UINT32DECODE(raw, rec->hash);
+    UINT64DECODE(raw, rec->hash);
     H5MM_memcpy(rec->id, raw, H5M_NATIVE_HEAP_ID_LEN);
 
     FUNC_LEAVE_NOAPI(SUCCEED)
@@ -139,7 +139,7 @@ H5M__bt2_debug(FILE *stream, int indent, int fwidth, const void *record, const v
 
     FUNC_ENTER_PACKAGE_NOERR
 
-    fprintf(stream, "%*s%-*s 0x%08" PRIx32 "\n", indent, "", fwidth, "Hash:", rec->hash);
+    fprintf(stream, "%*s%-*s 0x%016" PRIx64 "\n", indent, "", fwidth, "Hash:", rec->hash);
     fprintf(stream, "%*s%-*s ", indent, "", fwidth, "Heap ID:");
     for (u = 0; u < H5M_NATIVE_HEAP_ID_LEN; u++)
         fprintf(stream, "%02x", (unsigned)rec->id[u]);

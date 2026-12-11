@@ -812,10 +812,15 @@ H5B2__remove_internal(H5B2_hdr_t *hdr, bool *depth_decreased, void *swap_loc, vo
     /* Determine the correct number of records to merge at */
     merge_nrec = hdr->node_info[depth - 1].merge_nrec;
 
-    /* Check for needing to collapse the root node */
-    /* (The root node is the only internal node allowed to have 1 record) */
+    /* The root is the only internal node that can have one record. For maps,
+     * the merged node must fit the split threshold before deletion, even if
+     * it is a leaf. If deferring collapse, the split threshold is at least
+     * 2 * merge_nrec + 1, so a child at merge_nrec has a sibling that can lend. */
     if (internal->nrec == 1 &&
-        ((internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec) <= ((merge_nrec * 2) + 1))) {
+        ((internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec) <= ((merge_nrec * 2) + 1)) &&
+        (hdr->cls->id != H5B2_MAP_ID ||
+         (unsigned)internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec + 1 <=
+             hdr->node_info[depth - 1].split_nrec)) {
 
         /* Merge children of root node */
         if (H5B2__merge2(hdr, depth, curr_node_ptr, parent_cache_info_flags_ptr, internal, &internal_flags,
@@ -1055,10 +1060,15 @@ H5B2__remove_internal_by_idx(H5B2_hdr_t *hdr, bool *depth_decreased, void *swap_
     /* Determine the correct number of records to merge at */
     merge_nrec = hdr->node_info[depth - 1].merge_nrec;
 
-    /* Check for needing to collapse the root node */
-    /* (The root node is the only internal node allowed to have 1 record) */
+    /* The root is the only internal node that can have one record. For maps,
+     * the merged node must fit the split threshold before deletion, even if
+     * it is a leaf. If deferring collapse, the split threshold is at least
+     * 2 * merge_nrec + 1, so a child at merge_nrec has a sibling that can lend. */
     if (internal->nrec == 1 &&
-        ((internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec) <= ((merge_nrec * 2) + 1))) {
+        ((internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec) <= ((merge_nrec * 2) + 1)) &&
+        (hdr->cls->id != H5B2_MAP_ID ||
+         (unsigned)internal->node_ptrs[0].node_nrec + internal->node_ptrs[1].node_nrec + 1 <=
+             hdr->node_info[depth - 1].split_nrec)) {
         assert(depth == hdr->depth);
 
         /* Merge children of root node */

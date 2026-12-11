@@ -363,20 +363,21 @@ acceptable.  Do NOT use for cryptographic purposes.
 -------------------------------------------------------------------------------
 */
 
-uint32_t
-H5_checksum_lookup3(const void *key, size_t length, uint32_t initval)
+/* Bob Jenkins' hashlittle2 with a zero secondary seed. The low word is
+ * the original lookup3 result; the high word is the final b state. */
+uint64_t
+H5_checksum_lookup3_64(const void *key, size_t length, uint32_t initval)
 {
     const uint8_t *k = (const uint8_t *)key;
-    uint32_t       a, b, c = 0; /* internal state */
+    uint32_t       a, b = 0, c = 0; /* internal state */
 
     FUNC_ENTER_NOAPI_NOINIT_NOERR
 
     /* Sanity check */
-    assert(key);
-    assert(length > 0);
+    assert(key || length == 0);
 
     /* Set up the internal state */
-    a = b = c = 0xdeadbeef + ((uint32_t)length) + initval;
+    a = b = c = 0xdeadbeef + (uint32_t)length + initval;
 
     /*--------------- all but the last block: affect some 32 bits of (a,b,c) */
     while (length > 12) {
@@ -456,7 +457,18 @@ H5_checksum_lookup3(const void *key, size_t length, uint32_t initval)
     H5_lookup3_final(a, b, c);
 
 done:
-    FUNC_LEAVE_NOAPI(c)
+    FUNC_LEAVE_NOAPI(((uint64_t)b << 32) | (uint64_t)c)
+} /* end H5_checksum_lookup3_64() */
+
+uint32_t
+H5_checksum_lookup3(const void *key, size_t length, uint32_t initval)
+{
+    FUNC_ENTER_NOAPI_NOINIT_NOERR
+
+    assert(key);
+    assert(length > 0);
+
+    FUNC_LEAVE_NOAPI((uint32_t)H5_checksum_lookup3_64(key, length, initval))
 } /* end H5_checksum_lookup3() */
 
 /*-------------------------------------------------------------------------
