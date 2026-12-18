@@ -1,0 +1,87 @@
+name: Windows Java FFM H5R comparison
+on:
+  push:
+    branches: [test/h5r-windows-151737]
+permissions:
+  contents: read
+jobs:
+  h5r:
+    name: ${{ matrix.label }} (Windows Java FFM)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: develop with test fix
+            repository: HDFGroup/hdf5
+            ref: eafe22ba4018b09f4c553512584c6e7bebd6238a
+            overlay: true
+          - label: PR 7003 with test fix
+            repository: gheber/hdf5
+            ref: 9767afe75b81a20d09ef672fc53371b3bd792fd1
+            overlay: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Apply the identical TestH5R fix to the base
+        if: matrix.overlay
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/gheber/hdf5.git 9767afe75b81a20d09ef672fc53371b3bd792fd1
+          git checkout FETCH_HEAD -- java/test/TestH5R.java
+          git diff --cached --check
+          git diff --cached --stat
+      - name: Record the revision and TestH5R blob
+        run: |
+          git rev-parse HEAD
+          git rev-parse :java/test/TestH5R.java
+      - uses: ./.github/actions/setup-doxygen
+      - uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4 # v4.5.1
+        with:
+          cmakeVersion: latest
+          ninjaVersion: latest
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: oracle
+          java-version: '25'
+      - uses: ./.github/actions/setup-jextract
+        with:
+          java-version: '25'
+      - name: Configure Windows Release with Java FFM
+        shell: bash
+        env:
+          CC: cl.exe
+          CXX: cl.exe
+          BUILD_DIR: ${{ runner.workspace }}/build
+        run: |
+          cmake -S . -B "$BUILD_DIR" -C config/cmake/cacheinit.cmake \
+            -G 'Visual Studio 18 2026' -A x64 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS:BOOL=ON \
+            -DHDF5_ENABLE_ALL_WARNINGS:BOOL=ON -DHDF5_ENABLE_DOXY_WARNINGS:BOOL=ON \
+            -DHDF5_ENABLE_PARALLEL:BOOL=OFF -DHDF5_BUILD_CPP_LIB:BOOL=ON \
+            -DHDF5_BUILD_FORTRAN:BOOL=OFF -DHDF5_BUILD_JAVA:BOOL=ON -DHDF5_BUILD_DOC:BOOL=ON \
+            -DHDF5_ENABLE_ZLIB_SUPPORT:BOOL=ON -DHDF5_ENABLE_SZIP_SUPPORT:BOOL=ON \
+            -DLIBAEC_USE_LOCALCONTENT:BOOL=OFF -DZLIB_USE_LOCALCONTENT:BOOL=OFF \
+            -DHDF5_TEST_API:BOOL=ON -DHDF5_TEST_SHELL_SCRIPTS:BOOL=ON -DENABLE_EXTENDED_TESTS:BOOL=OFF \
+            -DHDF5_ENABLE_MIRROR_VFD:BOOL=OFF -DHDF5_ENABLE_DIRECT_VFD:BOOL=OFF \
+            -DHDF5_PACK_EXAMPLES:BOOL=ON -DHDF5_PACKAGE_EXTLIBS:BOOL=ON \
+            -DHDF5_PACK_MACOSX_DMG:BOOL=OFF -DHDF5_ENABLE_JNI:BOOL=OFF
+      - name: Build TestH5R and the shared library
+        working-directory: ${{ runner.workspace }}/build
+        run: cmake --build . --config Release --parallel 3 --target hdf5-shared jartest5_TestH5R jartest5_files
+      - name: Run JUnit-TestH5R on Windows
+        working-directory: ${{ runner.workspace }}/build
+        run: ctest -C Release -R '^JUnit-TestH5R$' --no-tests=error --output-on-failure --repeat until-fail:10
+      - name: Save test logs and JVM crash report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: h5r-${{ matrix.ref }}-logs
+          path: |
+            ${{ runner.workspace }}/build/Testing/Temporary/LastTest.log
+            ${{ runner.workspace }}/build/java/test/JUnit-TestH5R.out*
+            ${{ runner.workspace }}/build/**/hs_err_pid*.log
