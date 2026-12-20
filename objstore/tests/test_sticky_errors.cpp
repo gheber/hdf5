@@ -1,5 +1,6 @@
 #include <sys/wait.h>
 
+#include "H5FDdevelop.h"
 #include "common.hpp"
 
 // Each case runs in a forked child: a failed write/flush/truncate during close can leave HDF5
@@ -77,8 +78,20 @@ int case_write_then_flush()
     const rec_t *r  = rec_by_seq(t1, st1.seq);
     CHECK(r && std::string(r->callback) == "write" && r->status == -1);
 
+    objstore_probe_trace_clear();
     herr_t fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
     sticky_t st2 = sticky(s.txn);
+    CHECK(fl2 >= 0); // the sticky error is a record, it does not poison later flushes
+    {
+        // Retention is not vacuous: later operations on the same transaction succeeded.
+        const auto t2 = trace();
+        int        ok_after = 0;
+        for (const auto &r : t2)
+            if ((std::string(r.callback) == "write" || std::string(r.callback) == "flush") && r.status == 0 &&
+                r.seq > st1.seq)
+                ++ok_after;
+        CHECK(ok_after >= 1);
+    }
     say_sticky("after second flush", st2);
     std::fprintf(stderr, "OBSERVATION: write fault: H5Dwrite ok, H5Fflush #1 -> %d, H5Fflush #2 -> %d\n",
                  (int)fl1, (int)fl2);
@@ -90,6 +103,15 @@ int case_write_then_flush()
     objstore_probe_fault_clear();
     sticky_t st3 = sticky(s.txn);
     say_sticky("after injected flush", st3);
+    {
+        // The injected flush really failed and was recorded, yet the first error is kept.
+        const auto t3 = trace();
+        bool       flush_failed = false;
+        for (const auto &r : t3)
+            if (std::string(r.callback) == "flush" && r.status == -1 && r.seq > st1.seq)
+                flush_failed = true;
+        CHECK(flush_failed);
+    }
     CHECK(st3.set == 1 && st3.cb == "write" && st3.seq == st1.seq);
     dump_trace();
     return 0;
@@ -129,10 +151,118 @@ int case_close_fault(const char *cb)
     std::fprintf(stderr, "OBSERVATION: second H5Fclose -> %d, file id valid=%d\n", (int)rc2, (int)H5Iis_valid(s.f));
     CHECK(count_cb(trace(), "close") == 1); // the VFD is not closed twice
     CHECK(rc2 >= 0 && H5Iis_valid(s.f) <= 0);
+    sticky_t st_after = sticky(s.txn);
+    say_sticky("after second close", st_after);
+    CHECK(st_after.set == 1 && st_after.cb == cb && st_after.seq == st.seq);
     H5Pclose(s.fapl);
     CHECK(objstore_probe_txn_free(s.txn) == OBJSTORE_PROBE_OK);
     ::unlink(s.path.c_str());
     dump_trace();
+    return 0;
+}
+
+// First failure is a non-closing flush, then a write fails: the flush stays.
+int case_flush_first()
+{
+    session_t s;
+    s.write_data();
+    objstore_probe_trace_clear();
+    CHECK(objstore_probe_fault_set_closing("flush", 1, 0) == 0);
+    herr_t fl = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    objstore_probe_fault_clear();
+    sticky_t st1 = sticky(s.txn);
+    say_sticky("flush first", st1);
+    std::fprintf(stderr, "OBSERVATION: injected non-closing flush: H5Fflush -> %d\n", (int)fl);
+    CHECK(st1.set == 1 && st1.cb == "flush");
+    const auto   tr = trace();
+    const rec_t *r  = rec_by_seq(tr, st1.seq);
+    CHECK(r && std::string(r->callback) == "flush" && r->status == -1 && r->closing == 0);
+
+    // A different, later failure: the next write that reaches the VFD fails.
+    CHECK(objstore_probe_fault_set("write", 1) == 0);
+    int buf[64] = {};
+    (void)H5Dwrite(s.ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf);
+    (void)H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    objstore_probe_fault_clear();
+    bool write_failed = false;
+    for (const auto &x : trace())
+        if (std::string(x.callback) == "write" && x.status == -1 && x.seq > st1.seq)
+            write_failed = true;
+    CHECK(write_failed);
+    sticky_t st2 = sticky(s.txn);
+    say_sticky("flush first, after write failure", st2);
+    CHECK(st2.set == 1 && st2.cb == "flush" && st2.seq == st1.seq);
+    dump_trace();
+    return 0;
+}
+
+// First failure is a non-closing truncate reached through H5Fflush (OBSERVATION: H5Fflush calls
+// truncate with closing=0), then a write fails: the truncate stays.
+int case_truncate_via_flush()
+{
+    session_t s;
+    s.write_data();
+    objstore_probe_trace_clear();
+    CHECK(objstore_probe_fault_set_closing("truncate", 1, 0) == 0);
+    herr_t fl = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    objstore_probe_fault_clear();
+    sticky_t st1 = sticky(s.txn);
+    say_sticky("truncate via flush", st1);
+    std::fprintf(stderr, "OBSERVATION: injected non-closing truncate: H5Fflush -> %d\n", (int)fl);
+    CHECK(st1.set == 1 && st1.cb == "truncate");
+    const auto   tr = trace();
+    const rec_t *r  = rec_by_seq(tr, st1.seq);
+    CHECK(r && std::string(r->callback) == "truncate" && r->status == -1 && r->closing == 0);
+    CHECK(objstore_probe_fault_set("write", 1) == 0);
+    int buf[64] = {};
+    (void)H5Dwrite(s.ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf);
+    (void)H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    objstore_probe_fault_clear();
+    bool write_failed = false;
+    for (const auto &x : trace())
+        if (std::string(x.callback) == "write" && x.status == -1 && x.seq > st1.seq)
+            write_failed = true;
+    CHECK(write_failed);
+    sticky_t st2 = sticky(s.txn);
+    CHECK(st2.set == 1 && st2.cb == "truncate" && st2.seq == st1.seq);
+    return 0;
+}
+
+// Same through the public VFD API, without HDF5 above the driver.
+int case_truncate_first()
+{
+    auto  path = tmp_path("sticky_trunc");
+    auto *txn  = objstore_probe_txn_create();
+    hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
+    CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
+    H5FD_t *vf = H5FDopen(path.c_str(), H5F_ACC_RDWR | H5F_ACC_CREAT | H5F_ACC_TRUNC, fapl, HADDR_MAX);
+    CHECK(vf);
+    CHECK(H5FDset_eoa(vf, H5FD_MEM_DRAW, 1024) >= 0);
+    objstore_probe_trace_clear();
+    CHECK(objstore_probe_fault_set("truncate", 1) == 0);
+    CHECK(H5FDtruncate(vf, H5P_DEFAULT, false) < 0);
+    objstore_probe_fault_clear();
+    H5Eclear2(H5E_DEFAULT);
+    sticky_t st1 = sticky(txn);
+    say_sticky("truncate first", st1);
+    CHECK(st1.set == 1 && st1.cb == "truncate");
+    const auto   tr = trace();
+    const rec_t *r  = rec_by_seq(tr, st1.seq);
+    CHECK(r && std::string(r->callback) == "truncate" && r->status == -1 && r->closing == 0);
+
+    CHECK(objstore_probe_fault_set("write", 1) == 0);
+    char b[16] = {1};
+    CHECK(H5FDwrite(vf, H5FD_MEM_DRAW, H5P_DEFAULT, 0, sizeof b, b) < 0);
+    objstore_probe_fault_clear();
+    H5Eclear2(H5E_DEFAULT);
+    sticky_t st2 = sticky(txn);
+    say_sticky("truncate first, after write failure", st2);
+    CHECK(st2.set == 1 && st2.cb == "truncate" && st2.seq == st1.seq);
+    CHECK(H5FDwrite(vf, H5FD_MEM_DRAW, H5P_DEFAULT, 0, sizeof b, b) >= 0); // not poisoned
+    CHECK(H5FDclose(vf) >= 0);
+    H5Pclose(fapl);
+    CHECK(objstore_probe_txn_free(txn) == OBJSTORE_PROBE_OK);
+    ::unlink(path.c_str());
     return 0;
 }
 
@@ -162,6 +292,9 @@ int main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     run_child("write_then_flush", case_write_then_flush);
+    run_child("flush_first", case_flush_first);
+    run_child("truncate_via_flush", case_truncate_via_flush);
+    run_child("truncate_first", case_truncate_first);
     run_child("flush_closing", [] { return case_close_fault("flush"); });
     run_child("truncate_closing", [] { return case_close_fault("truncate"); });
     return 0;

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 #include "H5FDdevelop.h"
 #include "objstore_probe.h"
@@ -19,7 +20,7 @@
 #endif
 
 #define OBJSTORE__ERR(minor, msg)                                                                            \
-    H5Epush2(H5E_DEFAULT, __FILE__, __func__, __LINE__, H5E_ERR_CLS, H5E_VFL, minor, msg)
+    H5Epush2(H5E_DEFAULT, __FILE__, __func__, __LINE__, H5E_ERR_CLS, H5E_VFL, minor, "%s", msg)
 
 namespace objstore::probe {
 namespace {
@@ -40,6 +41,15 @@ struct file_t {
     objstore_probe_features_t features{1, 1, 1, 1};
     bool     bound_here  = false;
     std::string name;
+
+    file_t()                          = default;
+    file_t(const file_t &)            = delete;
+    file_t &operator=(const file_t &) = delete;
+    ~file_t()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
 };
 
 std::atomic<int> g_enforce{1};
@@ -72,16 +82,22 @@ public:
             rec_.eof_before  = f_->eof;
         }
     }
-    ~call_t()
+    ~call_t() noexcept
     {
         if (f_) {
             rec_.eoa_after = f_->eoa;
             rec_.eof_after = f_->eof;
         }
         rec_.status = status_;
-        const uint64_t seq = trace_append(rec_);
-        if (status_ != 0 && f_ && f_->txn && is_sticky_cb(rec_.callback))
-            record_sticky(f_->txn, rec_.callback, seq);
+        // A record that cannot be appended is dropped; a destructor must not throw.
+        const uint64_t seq = trace_append_noexcept(rec_);
+        if (status_ != 0 && f_ && f_->txn && is_sticky_cb(rec_.callback)) {
+            try {
+                record_sticky(f_->txn, rec_.callback, seq);
+            }
+            catch (...) {
+            }
+        }
     }
     call_t(const call_t &)            = delete;
     call_t &operator=(const call_t &) = delete;
@@ -149,12 +165,13 @@ fapl_copy_impl(const void *p)
     }
     auto dst = std::make_unique<fapl_info_t>(*src);
     if (dst->txn) {
-        c.rec().txn_serial = dst->txn->serial;
-        if (!txn_is_live(dst->txn)) {
+        uint64_t serial = 0;
+        if (!txn_live_serial(dst->txn, serial)) {
             c.fail(H5E_CANTCOPY, "transaction handle already freed");
             return nullptr;
         }
-        c.rec().aux = static_cast<uint64_t>(++dst->txn->fapl_borrows);
+        c.rec().txn_serial = serial;
+        c.rec().aux        = static_cast<uint64_t>(++dst->txn->fapl_borrows);
     }
     c.ok();
     return dst.release(); // owned by HDF5 until fapl_free
@@ -163,10 +180,11 @@ fapl_copy_impl(const void *p)
 herr_t
 fapl_free_impl(void *p)
 {
-    call_t                       c("fapl_free", nullptr);
     std::unique_ptr<fapl_info_t> info(static_cast<fapl_info_t *>(p));
-    if (info->txn && txn_is_live(info->txn)) {
-        c.rec().txn_serial = info->txn->serial;
+    call_t                       c("fapl_free", nullptr);
+    uint64_t                     serial = 0;
+    if (info->txn && txn_live_serial(info->txn, serial)) {
+        c.rec().txn_serial = serial;
         c.rec().aux        = static_cast<uint64_t>(--info->txn->fapl_borrows);
     }
     return c.ok();
@@ -178,7 +196,7 @@ fapl_get_impl(H5FD_t *f)
     auto *file = reinterpret_cast<file_t *>(f);
     call_t c("fapl_get", file);
     fapl_info_t tmp{file->txn, file->features};
-    if (tmp.txn)
+    if (tmp.txn && txn_is_live(tmp.txn))
         c.rec().aux = static_cast<uint64_t>(tmp.txn->fapl_borrows.load() + 1);
     // fapl_copy_impl logs its own record and does the increment.
     void *r = fapl_copy_impl(&tmp);
@@ -218,11 +236,36 @@ open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
     f->name         = name;
     f->txn          = info->txn;
     f->features     = info->features;
+
+    // Undoes the attachment count and the name binding on every early exit; the
+    // descriptor is closed by ~file_t.
+    struct rollback_t {
+        file_t *f;
+        bool    counted = false;
+        bool    armed   = true;
+        ~rollback_t() noexcept
+        {
+            if (!armed || !f->txn)
+                return;
+            try {
+                if (counted && txn_is_live(f->txn))
+                    txn_event(f->serial, "attach_dec", f->instance_id, --f->txn->attachments);
+                if (f->bound_here && txn_is_live(f->txn)) {
+                    std::lock_guard lk(f->txn->mu);
+                    f->txn->bound_name.clear();
+                }
+            }
+            catch (...) {
+            }
+        }
+    } rb{f.get()};
+
     if (f->txn) {
-        c.rec().txn_serial = f->txn->serial;
-        if (!txn_is_live(f->txn))
+        uint64_t serial = 0;
+        if (!txn_live_serial(f->txn, serial))
             return fail(H5E_BADVALUE, "transaction handle already freed");
-        f->serial = f->txn->serial;
+        c.rec().txn_serial = serial;
+        f->serial          = serial;
         std::lock_guard lk(f->txn->mu);
         if (!f->txn->bound_name.empty() && f->txn->bound_name != f->name)
             return fail(H5E_BADVALUE, "transaction is bound to a different file name");
@@ -247,31 +290,21 @@ open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
     if (flags & H5F_ACC_EXCL)
         oflags |= O_EXCL;
     f->fd = ::open(name, oflags, 0666);
-
-    auto unbind = [&] {
-        if (f->txn && f->bound_here) {
-            std::lock_guard lk(f->txn->mu);
-            f->txn->bound_name.clear();
-        }
-    };
-    if (f->fd < 0) {
-        unbind();
+    if (f->fd < 0)
         return fail(H5E_CANTOPENFILE, std::strerror(errno));
-    }
     struct stat sb;
-    if (::fstat(f->fd, &sb) < 0) {
-        ::close(f->fd);
-        unbind();
+    if (::fstat(f->fd, &sb) < 0)
         return fail(H5E_CANTOPENFILE, "fstat failed");
-    }
     f->eof = static_cast<haddr_t>(sb.st_size);
     f->eoa = 0;
     c.attach(f.get());
     if (f->txn) {
-        int n = ++f->txn->attachments;
-        txn_event(f->txn, "attach_inc", f->instance_id, n);
+        int n      = ++f->txn->attachments;
+        rb.counted = true;
+        txn_event(f->serial, "attach_inc", f->instance_id, n);
     }
     c.ok();
+    rb.armed = false;
     return reinterpret_cast<H5FD_t *>(f.release()); // freed in close_impl
 }
 
@@ -281,16 +314,21 @@ close_impl(H5FD_t *_f)
     std::unique_ptr<file_t> f(reinterpret_cast<file_t *>(_f));
     call_t                  c("close", f.get());
     herr_t                  rc = 0;
+    // The descriptor is released whether or not a fault is injected; the fault only changes the status.
+    const int cr = ::close(f->fd);
+    f->fd        = -1;
     if (c.injected())
-        rc = c.fail(H5E_CLOSEERROR, "injected close fault"); // resources are still released
-    else if (::close(f->fd) < 0)
+        rc = c.fail(H5E_CLOSEERROR, "injected close fault");
+    else if (cr < 0)
         rc = c.fail(H5E_CLOSEERROR, "close failed");
     else
         c.ok();
     c.detach_snapshot();
     if (f->txn && txn_is_live(f->txn)) {
-        int n = --f->txn->attachments;
-        txn_event(f->txn, "attach_dec", f->instance_id, n);
+        // Nothing of the transaction may be read once the count can reach zero.
+        const uint64_t serial = f->serial;
+        const int      n      = --f->txn->attachments;
+        txn_event(serial, "attach_dec", f->instance_id, n);
     }
     return rc;
 }
@@ -403,7 +441,8 @@ read_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, void *buf)
             break; // sparse tail not yet on disk
         done += static_cast<size_t>(n);
     }
-    std::memset(out + done, 0, size - done);
+    if (size > done)
+        std::memset(out + done, 0, size - done);
     return c.ok();
 }
 
@@ -484,6 +523,27 @@ unlock_impl(H5FD_t *f)
     return c.ok();
 }
 
+// No C++ exception may reach HDF5: every callback is installed through this wrapper.
+template <class F> struct sig_t;
+template <class R, class... A> struct sig_t<R (*)(A...)> {
+    template <auto Fn, auto Fail>
+    static R
+    call(A... a) noexcept
+    {
+        try {
+            return Fn(a...);
+        }
+        catch (...) {
+            OBJSTORE__ERR(H5E_CANTINIT, "C++ exception in probe callback");
+            if constexpr (std::is_pointer_v<R>)
+                return nullptr;
+            else
+                return static_cast<R>(Fail);
+        }
+    }
+};
+template <auto Fn, auto Fail> constexpr auto guarded = &sig_t<decltype(Fn)>::template call<Fn, Fail>;
+
 H5FD_class_t
 make_class(const char *name, H5FD_class_value_t value, bool single)
 {
@@ -495,23 +555,23 @@ make_class(const char *name, H5FD_class_value_t value, bool single)
     c.maxaddr    = static_cast<haddr_t>(INT64_MAX); // pread offsets are off_t
     c.fc_degree  = H5F_CLOSE_SEMI;
     c.fapl_size  = sizeof(fapl_info_t);
-    c.fapl_get   = fapl_get_impl;
-    c.fapl_copy  = fapl_copy_impl;
-    c.fapl_free  = fapl_free_impl;
-    c.open       = open_impl;
-    c.close      = close_impl;
-    c.cmp        = cmp_impl;
-    c.query      = query_impl;
-    c.get_eoa    = get_eoa_impl;
-    c.set_eoa    = set_eoa_impl;
-    c.get_eof    = get_eof_impl;
-    c.get_handle = get_handle_impl;
-    c.read       = read_impl;
-    c.write      = write_impl;
-    c.flush      = flush_impl;
-    c.truncate   = truncate_impl;
-    c.lock       = lock_impl;
-    c.unlock     = unlock_impl;
+    c.fapl_get   = guarded<fapl_get_impl, 0>;
+    c.fapl_copy  = guarded<fapl_copy_impl, 0>;
+    c.fapl_free  = guarded<fapl_free_impl, -1>;
+    c.open       = guarded<open_impl, 0>;
+    c.close      = guarded<close_impl, -1>;
+    c.cmp        = guarded<cmp_impl, -1>;
+    c.query      = guarded<query_impl, -1>;
+    c.get_eoa    = guarded<get_eoa_impl, HADDR_UNDEF>;
+    c.set_eoa    = guarded<set_eoa_impl, -1>;
+    c.get_eof    = guarded<get_eof_impl, HADDR_UNDEF>;
+    c.get_handle = guarded<get_handle_impl, -1>;
+    c.read       = guarded<read_impl, -1>;
+    c.write      = guarded<write_impl, -1>;
+    c.flush      = guarded<flush_impl, -1>;
+    c.truncate   = guarded<truncate_impl, -1>;
+    c.lock       = guarded<lock_impl, -1>;
+    c.unlock     = guarded<unlock_impl, -1>;
     // alloc and free stay NULL: HDF5 does its own free-space management.
     const H5FD_mem_t dich[H5FD_MEM_NTYPES]    = H5FD_FLMAP_DICHOTOMY;
     const H5FD_mem_t single_[H5FD_MEM_NTYPES] = H5FD_FLMAP_SINGLE;
@@ -532,35 +592,39 @@ extern "C" {
 hid_t
 objstore_probe_register(objstore_probe_flmap_t flmap)
 {
-    static std::mutex mu;
-    static hid_t      ids[2] = {H5I_INVALID_HID, H5I_INVALID_HID};
-    std::lock_guard   lk(mu);
-    const int         i = flmap == OBJSTORE_PROBE_FLMAP_SINGLE ? 1 : 0;
-    // The id goes stale if the application calls H5close; re-register then.
-    if (ids[i] != H5I_INVALID_HID && H5Iis_valid(ids[i]) > 0)
+    return c_guard<hid_t>(H5I_INVALID_HID, [flmap] {
+        static std::mutex mu;
+        static hid_t      ids[2] = {H5I_INVALID_HID, H5I_INVALID_HID};
+        std::lock_guard   lk(mu);
+        const int         i = flmap == OBJSTORE_PROBE_FLMAP_SINGLE ? 1 : 0;
+        // The id goes stale if the application calls H5close; re-register then.
+        if (ids[i] != H5I_INVALID_HID && H5Iis_valid(ids[i]) > 0)
+            return ids[i];
+        ids[i] = H5FDregister(i ? &g_class_single : &g_class_dich);
         return ids[i];
-    ids[i] = H5FDregister(i ? &g_class_single : &g_class_dich);
-    return ids[i];
+    });
 }
 
 void objstore_probe_features_default(objstore_probe_features_t *out)
 {
     if (out)
-        *out = objstore_probe_features_t{1, 1, 1, 1};
+        *out = objstore_probe_features_t{1, 1, 1, 1}; // cannot throw
 }
 
 herr_t H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap,
                                      const objstore_probe_features_t *features)
 {
-    hid_t id = objstore_probe_register(flmap);
-    if (id < 0)
-        return -1;
-    fapl_info_t info{txn};
-    if (features)
-        info.features = *features;
-    if (H5Pset_driver(fapl, id, &info) < 0) // copies info through fapl_copy
-        return -1;
-    return H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI);
+    return c_guard<herr_t>(-1, [&]() -> herr_t {
+        hid_t id = objstore_probe_register(flmap);
+        if (id < 0)
+            return -1;
+        fapl_info_t info{txn};
+        if (features)
+            info.features = *features;
+        if (H5Pset_driver(fapl, id, &info) < 0) // copies info through fapl_copy
+            return -1;
+        return H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI);
+    });
 }
 
 herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap)

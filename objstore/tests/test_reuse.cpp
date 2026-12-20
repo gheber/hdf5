@@ -140,6 +140,16 @@ overlap_t run_raw_to_meta(objstore_probe_flmap_t map, const char *stem)
     CHECK(H5Dset_extent(ds, nd) >= 0);
     hid_t g = H5Gcreate2(f, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     CHECK(g >= 0);
+    // An attribute written to the group whose header sits in the reused block.
+    {
+        hsize_t ad[1] = {1};
+        hid_t   asp   = H5Screate_simple(1, ad, nullptr);
+        hid_t   at    = H5Acreate2(g, "a", H5T_NATIVE_INT, asp, H5P_DEFAULT, H5P_DEFAULT);
+        int     av    = 4711;
+        CHECK(at >= 0 && H5Awrite(at, H5T_NATIVE_INT, &av) >= 0);
+        H5Aclose(at);
+        H5Sclose(asp);
+    }
     CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
     H5Gclose(g);
     H5Gclose(s);
@@ -159,6 +169,17 @@ overlap_t run_raw_to_meta(objstore_probe_flmap_t map, const char *stem)
     for (int i = 0; i < 64; ++i)
         CHECK(v[i] == i);
     CHECK(exists(ro, "g") && exists(ro, "sentinel"));
+    {
+        // The object header, not just the link, survived the reuse.
+        hid_t g = H5Gopen2(ro, "g", H5P_DEFAULT);
+        CHECK(g >= 0);
+        hid_t at = H5Aopen(g, "a", H5P_DEFAULT);
+        CHECK(at >= 0);
+        int av = 0;
+        CHECK(H5Aread(at, H5T_NATIVE_INT, &av) >= 0 && av == 4711);
+        H5Aclose(at);
+        H5Gclose(g);
+    }
     CHECK(H5Fclose(ro) >= 0);
     return find_overlap(t, true);
 }
@@ -193,6 +214,9 @@ overlap_t run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
     H5Pclose(dc);
     CHECK(H5Fclose(f) >= 0);
     auto t = trace();
+    for (const auto &r : t)
+        if (std::string(r.callback) == "write" && r.mem_type == H5FD_MEM_DEFAULT)
+            CHECK(!"accumulator is off, write must carry a specific type");
 
     hid_t ro = e.reopen_ro(map);
     CHECK(ro >= 0);
@@ -201,6 +225,11 @@ overlap_t run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
     for (int i = 0; i < 36; ++i)
         CHECK(v[i] == 1000 + i);
     CHECK(exists(ro, "sentinel") && !exists(ro, "g1"));
+    {
+        hid_t sg = H5Gopen2(ro, "sentinel", H5P_DEFAULT); // header placed next to the reused block
+        CHECK(sg >= 0);
+        H5Gclose(sg);
+    }
     CHECK(H5Fclose(ro) >= 0);
     return find_overlap(t, false);
 }

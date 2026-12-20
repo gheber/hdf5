@@ -35,7 +35,7 @@ if(OBJSTORE_PROBE_DEFAULT_FLMAP STREQUAL "SINGLE")
 endif()
 
 enable_testing()
-foreach(t lifecycle fapl_counts close_degree cmp_binding mem_types semi_close_release sticky_errors eof_eoa)
+foreach(t lifecycle fapl_counts close_degree cmp_binding mem_types semi_close_release sticky_errors eof_eoa bounds)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE objstore_probe)
   target_include_directories(test_${t} PRIVATE tests)

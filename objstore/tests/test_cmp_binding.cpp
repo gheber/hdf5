@@ -1,3 +1,4 @@
+#include "H5FDdevelop.h"
 #include "common.hpp"
 
 static hid_t
@@ -50,11 +51,41 @@ main()
     for (auto &r : t)
         if (std::string(r.callback) == "cmp")
             CHECK(r.status != 0); // never equal for two transactions
-    if (ncmp)
-        std::fprintf(stderr, "OBSERVATION: cmp was invoked; results are nonzero\n");
+    CHECK(ncmp >= 1); // OBSERVATION: HDF5 calls cmp once when the second open finds a candidate
     CHECK(objstore_probe_txn_attachments(t1) == 1 && objstore_probe_txn_attachments(t2) == 1);
     H5Fclose(fb);
     H5Fclose(fa);
+
+    // Class cmp called directly on three handles with distinct serials.
+    {
+        auto *t3 = objstore_probe_txn_create();
+        hid_t p3 = fapl_for(t3);
+        H5FD_t *a = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p1, HADDR_MAX);
+        H5FD_t *b = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p2, HADDR_MAX);
+        H5FD_t *c = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p3, HADDR_MAX);
+        CHECK(a && b && c);
+        const uint64_t sa = objstore_probe_txn_serial(t1), sb = objstore_probe_txn_serial(t2),
+                       sc = objstore_probe_txn_serial(t3);
+        CHECK(sa != sb && sb != sc && sa != sc);
+        auto sgn = [](int x) { return x < 0 ? -1 : (x > 0 ? 1 : 0); };
+        CHECK(H5FDcmp(a, a) == 0 && H5FDcmp(b, b) == 0 && H5FDcmp(c, c) == 0);
+        CHECK(H5FDcmp(a, b) != 0 && H5FDcmp(b, c) != 0 && H5FDcmp(a, c) != 0);
+        CHECK(sgn(H5FDcmp(a, b)) == -sgn(H5FDcmp(b, a)));
+        CHECK(sgn(H5FDcmp(b, c)) == -sgn(H5FDcmp(c, b)));
+        CHECK(sgn(H5FDcmp(a, c)) == -sgn(H5FDcmp(c, a)));
+        // Transitivity: sort the three by serial, then every ordered pair must agree.
+        H5FD_t *h[3]  = {a, b, c};
+        uint64_t sr[3] = {sa, sb, sc};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                CHECK(sgn(H5FDcmp(h[i], h[j])) == (sr[i] < sr[j] ? -1 : (sr[i] > sr[j] ? 1 : 0)));
+        // A same-transaction pair compares equal.
+        H5FD_t *a2 = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p1, HADDR_MAX);
+        CHECK(a2 && H5FDcmp(a, a2) == 0 && H5FDcmp(a2, a) == 0);
+        CHECK(H5FDclose(a2) >= 0 && H5FDclose(c) >= 0 && H5FDclose(b) >= 0 && H5FDclose(a) >= 0);
+        H5Pclose(p3);
+        CHECK(objstore_probe_txn_free(t3) == OBJSTORE_PROBE_OK);
+    }
 
     // Same transaction, different name: rejected at open.
     auto  other = tmp_path("cmp_binding_other");

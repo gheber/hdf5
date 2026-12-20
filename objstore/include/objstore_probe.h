@@ -85,6 +85,9 @@ void objstore_probe_set_enforce_close_degree(int enforce);
 objstore_probe_txn_t *objstore_probe_txn_create(void);
 /* Returns OBJSTORE_PROBE_BUSY while any FAPL borrow or attachment is held. */
 int      objstore_probe_txn_free(objstore_probe_txn_t *txn);
+/* The three accessors below accept any pointer value. For a handle that is
+ * NULL, never created or already freed they return a sentinel and touch
+ * nothing: OBJSTORE_PROBE_NA for the serial, -1 for the two counts. */
 uint64_t objstore_probe_txn_serial(const objstore_probe_txn_t *txn);
 int      objstore_probe_txn_fapl_borrows(const objstore_probe_txn_t *txn);
 int      objstore_probe_txn_attachments(const objstore_probe_txn_t *txn);
