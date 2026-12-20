@@ -56,7 +56,8 @@ make_record(const char *callback)
     return r;
 }
 
-uint64_t trace_append(record_t rec)
+uint64_t
+trace_append(record_t rec)
 {
     auto           &s = st();
     std::lock_guard lk(s.mu);
@@ -65,7 +66,8 @@ uint64_t trace_append(record_t rec)
     return rec.seq;
 }
 
-bool fault_hit(const char *callback, int closing)
+bool
+fault_hit(const char *callback, int closing)
 {
     auto           &s = st();
     std::lock_guard lk(s.mu);
@@ -209,7 +211,8 @@ objstore_probe_trace_write_jsonl(const char *path)
     return std::fclose(f) == 0 ? 0 : 1;
 }
 
-int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter)
+int
+objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter)
 {
     if (!callback || nth == 0 || closing_filter < -1 || closing_filter > 1)
         return 1;
@@ -221,17 +224,19 @@ int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int clo
     return 0;
 }
 
-int objstore_probe_fault_set(const char *callback, uint64_t nth)
+int
+objstore_probe_fault_set(const char *callback, uint64_t nth)
 {
     return objstore_probe_fault_set_closing(callback, nth, -1);
 }
 
-int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
-                                    uint64_t *seq)
+int
+objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
+                                uint64_t *seq)
 {
     if (!txn || !txn_is_live(txn))
         return -1;
-    auto *t = const_cast<objstore_probe_txn *>(txn); // only the mutex is taken
+    auto           *t = const_cast<objstore_probe_txn *>(txn); // only the mutex is taken
     std::lock_guard lk(t->mu);
     if (!t->sticky_set)
         return 0;
@@ -243,7 +248,8 @@ int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callb
     return 1;
 }
 
-void objstore_probe_fault_clear(void)
+void
+objstore_probe_fault_clear(void)
 {
     auto           &s = st();
     std::lock_guard lk(s.mu);

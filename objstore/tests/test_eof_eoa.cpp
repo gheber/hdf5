@@ -1,11 +1,13 @@
 #include "common.hpp"
 
-static void make_fapl_default(objstore_probe_txn_t *txn, hid_t fapl)
+static void
+make_fapl_default(objstore_probe_txn_t *txn, hid_t fapl)
 {
     CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
 }
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
 
@@ -29,24 +31,26 @@ int main()
         // forced through H5Fget_filesize, which asks the VFD for the logical EOF.
         hsize_t sz = 0;
         CHECK(H5Fget_filesize(f, &sz) >= 0);
-        auto t   = trace();
-        int  ig  = find_last_cb(t, "get_eof");
+        auto t  = trace();
+        int  ig = find_last_cb(t, "get_eof");
         CHECK(ig >= 0);
         const rec_t &ge = t[ig];
-        std::fprintf(stderr, "OBSERVATION: before close: H5Fget_filesize=%llu get_eof returned=%lld eoa=%lld\n",
+        std::fprintf(stderr,
+                     "OBSERVATION: before close: H5Fget_filesize=%llu get_eof returned=%lld eoa=%lld\n",
                      (unsigned long long)sz, (long long)ge.addr, (long long)ge.eoa_before);
-        CHECK(ge.eoa_before > ge.addr);            // EOA exceeds EOF
-        CHECK(ge.addr == ge.eof_before);           // get_eof returned the logical EOF
-        CHECK(ge.addr != ge.eoa_before);           // and not EOA
+        CHECK(ge.eoa_before > ge.addr);              // EOA exceeds EOF
+        CHECK(ge.addr == ge.eof_before);             // get_eof returned the logical EOF
+        CHECK(ge.addr != ge.eoa_before);             // and not EOA
         CHECK(sz == ge.eoa_before || sz == ge.addr); // whichever HDF5 reports is one of the two
-        std::fprintf(stderr, "OBSERVATION: H5Fget_filesize reports %s\n", sz == ge.eoa_before ? "EOA" : "EOF");
+        std::fprintf(stderr, "OBSERVATION: H5Fget_filesize reports %s\n",
+                     sz == ge.eoa_before ? "EOA" : "EOF");
 
         H5Dclose(ds);
         H5Sclose(sp);
         H5Pclose(dcpl);
         CHECK(H5Fclose(f) >= 0);
-        t        = trace();
-        int  lt  = find_last_cb(t, "truncate");
+        t      = trace();
+        int lt = find_last_cb(t, "truncate");
         CHECK(lt >= 0);
         std::fprintf(stderr, "OBSERVATION: last truncate: eoa=%lld eof_before=%lld eof_after=%lld\n",
                      (long long)t[lt].eoa_before, (long long)t[lt].eof_before, (long long)t[lt].eof_after);
@@ -72,7 +76,7 @@ int main()
         CHECK(f >= 0);
         hsize_t dims[1] = {16384}; // 64 KiB
         hid_t   sp      = H5Screate_simple(1, dims, nullptr);
-        hid_t   ds = H5Dcreate2(f, "big", H5T_NATIVE_INT, sp, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        hid_t   ds      = H5Dcreate2(f, "big", H5T_NATIVE_INT, sp, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         CHECK(ds >= 0);
         std::vector<int> buf(16384, 5);
         CHECK(H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf.data()) >= 0);
@@ -88,8 +92,9 @@ int main()
         int  lt = find_last_cb(t, "truncate");
         CHECK(lt >= 0);
         const rec_t &tr = t[lt];
-        std::fprintf(stderr, "OBSERVATION: shrink: last truncate eoa=%lld eof_before=%lld eof_after=%lld closing=%d\n",
-                     (long long)tr.eoa_before, (long long)tr.eof_before, (long long)tr.eof_after, tr.closing);
+        std::fprintf(
+            stderr, "OBSERVATION: shrink: last truncate eoa=%lld eof_before=%lld eof_after=%lld closing=%d\n",
+            (long long)tr.eoa_before, (long long)tr.eof_before, (long long)tr.eof_after, tr.closing);
         CHECK(tr.closing == 1);
         CHECK(tr.eof_after == tr.eoa_before); // final EOF equals final EOA
         // OBSERVATION: the first close-time truncate does the shrinking (EOF was the old high-water
@@ -107,7 +112,8 @@ int main()
                 ++n_get;
                 CHECK(r.addr == r.eof_before);
             }
-        std::fprintf(stderr, "OBSERVATION: %d get_eof calls in the shrink session, all returned logical EOF\n", n_get);
+        std::fprintf(
+            stderr, "OBSERVATION: %d get_eof calls in the shrink session, all returned logical EOF\n", n_get);
         CHECK(n_get > 0);
         H5Pclose(fapl);
         CHECK(objstore_probe_txn_free(txn) == OBJSTORE_PROBE_OK);

@@ -1,6 +1,7 @@
 #include "common.hpp"
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     auto  path = tmp_path("semi_close");
@@ -28,8 +29,8 @@ int main()
     CHECK(count_cb(trace(), "close") == 0); // closing the last child does not release the VFD
     CHECK(H5Iis_valid(f) > 0);
 
-    int attempts = 1;
-    herr_t rc    = -1;
+    int    attempts = 1;
+    herr_t rc       = -1;
     while (rc < 0 && attempts < 3) {
         ++attempts;
         rc = H5Fclose(f);

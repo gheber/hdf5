@@ -13,7 +13,8 @@ struct sticky_t {
     uint64_t    seq;
 };
 
-sticky_t sticky(const objstore_probe_txn_t *t)
+sticky_t
+sticky(const objstore_probe_txn_t *t)
 {
     char     cb[32] = "";
     uint64_t seq    = 0;
@@ -21,13 +22,15 @@ sticky_t sticky(const objstore_probe_txn_t *t)
     return {r, cb, seq};
 }
 
-void say_sticky(const char *tag, const sticky_t &s)
+void
+say_sticky(const char *tag, const sticky_t &s)
 {
     std::fprintf(stderr, "[%s] sticky set=%d callback=%s seq=%llu\n", tag, s.set, s.cb.c_str(),
                  (unsigned long long)s.seq);
 }
 
-const rec_t *rec_by_seq(const std::vector<rec_t> &t, uint64_t seq)
+const rec_t *
+rec_by_seq(const std::vector<rec_t> &t, uint64_t seq)
 {
     for (const auto &r : t)
         if (r.seq == seq)
@@ -36,11 +39,11 @@ const rec_t *rec_by_seq(const std::vector<rec_t> &t, uint64_t seq)
 }
 
 struct session_t {
-    std::string          path = tmp_path("sticky");
-    objstore_probe_txn_t *txn = objstore_probe_txn_create();
-    hid_t                fapl = H5Pcreate(H5P_FILE_ACCESS);
-    hid_t                f    = -1;
-    hid_t                ds   = -1;
+    std::string           path = tmp_path("sticky");
+    objstore_probe_txn_t *txn  = objstore_probe_txn_create();
+    hid_t                 fapl = H5Pcreate(H5P_FILE_ACCESS);
+    hid_t                 f    = -1;
+    hid_t                 ds   = -1;
     session_t()
     {
         CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
@@ -52,7 +55,8 @@ struct session_t {
         CHECK(ds >= 0);
         H5Sclose(sp);
     }
-    void write_data()
+    void
+    write_data()
     {
         int buf[64];
         for (int i = 0; i < 64; ++i)
@@ -61,7 +65,8 @@ struct session_t {
     }
 };
 
-int case_write_then_flush()
+int
+case_write_then_flush()
 {
     session_t s;
     CHECK(sticky(s.txn).set == 0);
@@ -77,7 +82,7 @@ int case_write_then_flush()
     const rec_t *r  = rec_by_seq(t1, st1.seq);
     CHECK(r && std::string(r->callback) == "write" && r->status == -1);
 
-    herr_t fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    herr_t   fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
     sticky_t st2 = sticky(s.txn);
     say_sticky("after second flush", st2);
     std::fprintf(stderr, "OBSERVATION: write fault: H5Dwrite ok, H5Fflush #1 -> %d, H5Fflush #2 -> %d\n",
@@ -95,7 +100,8 @@ int case_write_then_flush()
     return 0;
 }
 
-int case_close_fault(const char *cb)
+int
+case_close_fault(const char *cb)
 {
     session_t s;
     s.write_data();
@@ -110,10 +116,11 @@ int case_close_fault(const char *cb)
     const int vfd_closes  = count_cb(t, "close");
     sticky_t  st          = sticky(s.txn);
     say_sticky(cb, st);
-    std::fprintf(stderr,
-                 "OBSERVATION: %s fault with closing=1: H5Fclose -> %d, VFD close calls=%d, file id valid=%d, "
-                 "attachments=%d\n",
-                 cb, (int)rc1, vfd_closes, valid_after, att_after);
+    std::fprintf(
+        stderr,
+        "OBSERVATION: %s fault with closing=1: H5Fclose -> %d, VFD close calls=%d, file id valid=%d, "
+        "attachments=%d\n",
+        cb, (int)rc1, vfd_closes, valid_after, att_after);
     H5Eclear2(H5E_DEFAULT);
     CHECK(st.set == 1 && st.cb == cb);
     const rec_t *r = rec_by_seq(t, st.seq);
@@ -126,7 +133,8 @@ int case_close_fault(const char *cb)
     CHECK(att_after == 0);
     CHECK(valid_after > 0);
     herr_t rc2 = H5Fclose(s.f);
-    std::fprintf(stderr, "OBSERVATION: second H5Fclose -> %d, file id valid=%d\n", (int)rc2, (int)H5Iis_valid(s.f));
+    std::fprintf(stderr, "OBSERVATION: second H5Fclose -> %d, file id valid=%d\n", (int)rc2,
+                 (int)H5Iis_valid(s.f));
     CHECK(count_cb(trace(), "close") == 1); // the VFD is not closed twice
     CHECK(rc2 >= 0 && H5Iis_valid(s.f) <= 0);
     H5Pclose(s.fapl);
@@ -136,7 +144,8 @@ int case_close_fault(const char *cb)
     return 0;
 }
 
-int run_child(const char *name, int (*fn)())
+int
+run_child(const char *name, int (*fn)())
 {
     std::fflush(nullptr);
     pid_t pid = fork();
@@ -158,7 +167,8 @@ int run_child(const char *name, int (*fn)())
 
 } // namespace
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     run_child("write_then_flush", case_write_then_flush);

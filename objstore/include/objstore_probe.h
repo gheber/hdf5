@@ -109,11 +109,11 @@ int objstore_probe_trace_write_jsonl(const char *path);
 
 /* The nth (1-based) call of `callback` after this call fails once. Returns 0
  * on success. */
-int  objstore_probe_fault_set(const char *callback, uint64_t nth);
+int objstore_probe_fault_set(const char *callback, uint64_t nth);
 /* As fault_set, but only calls whose `closing` argument equals closing_filter
  * are counted (0 or 1; -1 counts every call). Only flush and truncate carry
  * a closing argument. */
-int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter);
+int  objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter);
 void objstore_probe_fault_clear(void);
 
 #ifdef __cplusplus
