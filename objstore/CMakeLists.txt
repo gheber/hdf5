@@ -71,6 +71,22 @@ endforeach()
 # Use an isolated OpenSSL context to exercise provider failures in the hash test.
 target_link_libraries(test_store_hash PRIVATE OpenSSL::Crypto)
 
+# M2: Keep both reference tests independent of the engine implementation.
+add_library(objstore_engine STATIC src/engine/address.cpp src/engine/error.cpp)
+target_link_libraries(objstore_engine PUBLIC objstore_store)
+target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
+
+foreach(t engine_address engine_model_t1 engine_replay)
+  add_executable(test_${t} tests/engine/test_${t}.cpp)
+  target_include_directories(test_${t} PRIVATE tests/store)
+  target_compile_definitions(test_${t} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(test_${t} PRIVATE -Wall -Wextra)
+  add_test(NAME ${t} COMMAND test_${t})
+endforeach()
+target_link_libraries(test_engine_address PRIVATE objstore_engine)
+target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
+target_link_libraries(test_engine_replay PRIVATE objstore_store)
+
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
 # ---------------------------------------------------------------------------

@@ -1,0 +1,194 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include "objstore/error.hpp"
+#include "objstore/format.hpp"
+#include "objstore/hash.hpp"
+#include "objstore/object_store.hpp"
+#include "objstore/store_io.hpp"
+
+// M2 storage engine interface (docs/storage-engine.md sections 2, 3, 5 and 6).
+// Only the checked address helpers are implemented so far; the session, genesis, fork and export
+// members are declared for the later M2 steps and have no definition yet.
+namespace objstore {
+
+enum class reason_t : std::uint8_t {
+    none,
+    overflow,
+    beyond_eoa,
+    bad_state,
+    read_only,
+    bad_config,
+    sticky_error,
+    eoa_ne_eof,
+    upload_failed,
+    conflict,
+    ref_pre_cas,
+    cas_lost,
+    cas_unknown
+};
+
+std::string_view to_string(reason_t reason) noexcept;
+
+struct engine_error_t {
+    errc_t      code   = errc_t::ok;
+    reason_t    reason = reason_t::none;
+    std::string message;
+};
+
+template <class T> using eresult_t = std::expected<T, engine_error_t>;
+
+struct engine_config_t {
+    std::uint64_t pack_target_bytes = k_default_pack_target;
+    base_verify_t base_verify       = base_verify_t::off;
+    std::size_t   node_cache_max    = 1024; // Decoded nodes; zero disables caching.
+};
+
+enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted };
+enum class publish_status_t : std::uint8_t { published, lost, unknown, refused };
+
+struct publish_result_t {
+    publish_status_t status = publish_status_t::refused;
+    sha256_t         commit_id = {};
+    ref_head_t       head      = {};
+    engine_error_t   error;
+};
+
+struct genesis_spec_t {
+    std::string                          branch;
+    std::uint8_t                         page_log2 = 12;
+    std::optional<commit_base_binding_t> base;
+    std::string                          provenance;
+};
+
+using sink_t = std::function<result_t<void>(std::span<const std::byte>)>;
+
+publish_result_t create_genesis(object_store_t &store, const genesis_spec_t &spec);
+publish_result_t fork_branch(object_store_t &store, const sha256_t &commit, std::string_view new_branch);
+eresult_t<void>  export_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config,
+                               const sink_t &sink);
+
+// All mutable state lives in session_impl_t, defined privately in src/engine/.
+struct session_impl_t;
+
+class session_t {
+    session_t();
+
+  public:
+    session_t(const session_t &)            = delete;
+    session_t &operator=(const session_t &) = delete;
+    ~session_t();
+
+    using opened_t = eresult_t<std::unique_ptr<session_t>>;
+    static opened_t open_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config);
+    static opened_t open_branch_read(object_store_t &store, std::string_view branch,
+                                     const engine_config_t &config);
+    static opened_t open_branch_write(object_store_t &store, std::string_view branch,
+                                      const engine_config_t &config);
+
+    eresult_t<void> set_eoa(std::uint64_t eoa);
+    eresult_t<void> read(std::uint64_t addr, std::span<std::byte> out);
+    eresult_t<void> write(std::uint64_t addr, std::span<const std::byte> in);
+    eresult_t<void> truncate();
+    eresult_t<void> flush();
+    publish_result_t publish();
+    eresult_t<void>  abort();
+
+    session_state_t              state() const noexcept;
+    std::optional<engine_error_t> sticky_error() const;
+    std::uint64_t                eoa() const noexcept;
+    std::uint64_t                eof() const noexcept;
+    std::uint64_t                base_limit() const noexcept;
+    const sha256_t              &pinned_commit() const noexcept;
+
+    struct stats_t {
+        std::size_t   dirty;
+        std::size_t   staged;
+        std::uint64_t mask_from;
+        std::size_t   packs_uploaded;
+    };
+    stats_t stats() const;
+
+  private:
+    std::unique_ptr<session_impl_t> impl_;
+};
+
+// ---------------------------------------------------------------------------
+// Checked address helpers (section 3). Pure functions: no I/O, no state.
+// ---------------------------------------------------------------------------
+
+// A page size with 5 <= log2 <= 16 (M1 limits). Cannot be constructed invalid, so the shifts below
+// never reach 64.
+class page_geometry_t {
+  public:
+    static constexpr std::optional<page_geometry_t>
+    make(std::uint8_t page_log2) noexcept
+    {
+        if (page_log2 < k_min_page_log2 || page_log2 > k_max_page_log2)
+            return std::nullopt;
+        return page_geometry_t(page_log2);
+    }
+
+    constexpr std::uint8_t  log2() const noexcept { return log2_; }
+    constexpr std::uint64_t size() const noexcept { return 1ULL << log2_; }
+    constexpr std::uint64_t page_of(std::uint64_t x) const noexcept { return x >> log2_; }
+    constexpr std::uint64_t offset_of(std::uint64_t x) const noexcept { return x & (size() - 1); }
+    // ceil(E / S) without forming E + S - 1.
+    constexpr std::uint64_t ceil_page(std::uint64_t e) const noexcept
+    {
+        return (e >> log2_) + ((e & (size() - 1)) != 0);
+    }
+    // Exclusive bound of the page index domain, 2^(64-L).
+    constexpr std::uint64_t page_limit() const noexcept { return 1ULL << (64 - log2_); }
+    // Bytes of one split piece starting at `offset_in_page` with `remaining` bytes left.
+    constexpr std::uint64_t piece_len(std::uint64_t offset_in_page, std::uint64_t remaining) const noexcept
+    {
+        return offset_in_page < size() ? std::min(size() - offset_in_page, remaining) : 0;
+    }
+    // First byte of page p, or nullopt when p is outside the index domain.
+    constexpr std::optional<std::uint64_t> page_start(std::uint64_t p) const noexcept
+    {
+        if (p >= page_limit())
+            return std::nullopt;
+        return p << log2_;
+    }
+
+  private:
+    explicit constexpr page_geometry_t(std::uint8_t l) noexcept : log2_(l) {}
+    std::uint8_t log2_;
+};
+
+struct checked_range_t {
+    std::uint64_t addr = 0;
+    std::uint64_t len  = 0;
+    std::uint64_t end  = 0; // addr + len, never wrapped.
+};
+
+// Length conversion: `overflow` when a size cannot be represented in 64 bits.
+std::expected<std::uint64_t, reason_t> checked_length(std::size_t n) noexcept;
+
+// Order matters: `overflow` is decided before `a + n` is formed, then `beyond_eoa`. A zero-length
+// range at addr <= eoa is valid; at addr > eoa it is beyond_eoa.
+std::expected<checked_range_t, reason_t> check_range(std::uint64_t addr, std::uint64_t len,
+                                                     std::uint64_t eoa) noexcept;
+
+// Pages per pack object for a target size: min(floor((T-64)/(S+4)), 2^(28-L)).
+// `bad_config` when L is outside 5..16 or T < 64 + S + 4.
+std::expected<std::uint64_t, reason_t> max_pages_per_pack(std::uint8_t page_log2,
+                                                          std::uint64_t target_bytes) noexcept;
+
+// Byte offset of zero-based page ordinal k inside a pack: 64 + k * S. `overflow` on wrap.
+std::expected<std::uint64_t, reason_t> pack_page_offset(const page_geometry_t &geometry,
+                                                        std::uint64_t          ordinal) noexcept;
+
+} // namespace objstore
