@@ -1,0 +1,224 @@
+#include "radix.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <utility>
+
+namespace objstore {
+namespace {
+
+bool
+valid_root(const radix_root_t &root)
+{
+    return root.height <= k_max_tree_height && (root.height == 0) == is_all_zero(root.root_node_id);
+}
+
+bool
+valid_page(const node_slot_t &slot, page_geometry_t geometry)
+{
+    return slot.kind == slot_kind_t::page && !is_all_zero(slot.object_id) &&
+           slot.byte_offset >= k_pack_header_bytes &&
+           slot.byte_offset <= k_pack_header_bytes + k_max_pack_payload_bytes - geometry.size() &&
+           (slot.byte_offset - k_pack_header_bytes) % geometry.size() == 0;
+}
+
+std::unexpected<engine_error_t>
+corrupt(const char *message)
+{
+    return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
+}
+
+std::unexpected<engine_error_t>
+invalid(const char *message)
+{
+    return std::unexpected(engine_error_t{errc_t::invalid_argument, reason_t::none, message});
+}
+
+} // namespace
+
+eresult_t<radix_t::node_ptr_t>
+radix_t::load(const sha256_t &id, std::uint8_t level)
+{
+    if (auto found = cache_.find(id); found != cache_.end()) {
+        if (found->second->level != level)
+            return corrupt("unexpected radix node level");
+        return found->second;
+    }
+
+    auto node = read_node(store_, format_hex64(id));
+    if (!node)
+        return std::unexpected(engine_error_t{node.error().code, reason_t::none, node.error().message});
+    if (node->level != level)
+        return corrupt("unexpected radix node level");
+
+    // The domain is a power of two. Ancestors have checked all higher digits, so this check is
+    // independent of the path and remains valid in the cache for this geometry.
+    for (std::uint64_t i = 0; i < node->slots.size(); ++i) {
+        const auto &slot = node->slots[i];
+        if (slot.kind == slot_kind_t::empty)
+            continue;
+        if ((i << (8 * level)) >= geometry_.page_limit())
+            return corrupt("radix prefix outside page domain");
+        if (level == 0 && !valid_page(slot, geometry_))
+            return corrupt("invalid radix page offset");
+    }
+
+    // Do not expose references into a cache that the next descent may evict.
+    auto ptr = std::make_shared<const node_t>(std::move(*node));
+    if (capacity_) {
+        if (cache_.size() == capacity_) {
+            cache_.erase(fifo_.front());
+            fifo_.pop_front();
+        }
+        cache_.emplace(id, ptr);
+        fifo_.push_back(id);
+    }
+    return ptr;
+}
+
+eresult_t<std::optional<node_slot_t>>
+radix_t::lookup(radix_root_t root, std::uint64_t page)
+{
+    if (!valid_root(root))
+        return corrupt("invalid radix root");
+    if (page >= geometry_.page_limit())
+        return invalid("page outside radix domain");
+    if (!root.height || (root.height < k_max_tree_height && (page >> (8 * root.height))))
+        return std::nullopt;
+
+    auto id    = root.root_node_id;
+    auto level = root.height;
+    for (;;) {
+        --level;
+        auto node = load(id, level);
+        if (!node)
+            return std::unexpected(node.error());
+        const auto &slot = (*node)->slots[(page >> (8 * level)) & 255];
+        if (slot.kind == slot_kind_t::empty)
+            return std::nullopt;
+        if (!level)
+            return slot;
+        id = slot.object_id;
+    }
+}
+
+eresult_t<radix_root_t>
+radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits)
+{
+    if (!valid_root(root))
+        return corrupt("invalid radix root");
+    if (mask_from > geometry_.page_limit())
+        return invalid("mask outside radix domain");
+    for (std::size_t i = 0; i < edits.size(); ++i) {
+        const auto &edit = edits[i];
+        if (edit.page >= geometry_.page_limit() || (i && edits[i - 1].page >= edit.page) ||
+            !valid_page(edit.slot, geometry_))
+            return invalid("expected sorted unique radix page slots");
+    }
+
+    auto height = root.height;
+    if (!edits.empty()) {
+        const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
+        height = std::max<std::uint8_t>(height, (bits + 7) / 8);
+    }
+    if (!height)
+        return radix_root_t{};
+    return copy_path(root, height, 0, mask_from, edits, true);
+}
+
+eresult_t<radix_root_t>
+radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
+                   std::span<const radix_edit_t> edits, bool at_root, bool hash_only)
+{
+    if (edits.empty() && (!old.height || base >= mask_from))
+        return radix_root_t{};
+
+    // A fully masked subtree can be reconstructed identically. Compare its M1 id without
+    // fetching discarded nodes or buffering a second tree. Only on a mismatch do we emit it.
+    if (base >= mask_from && old.height == height) {
+        auto candidate = copy_path({}, height, base, mask_from, edits, at_root, true);
+        if (!candidate || *candidate == old)
+            return candidate;
+        old = {};
+    }
+
+    // Only the boundary subtree straddles the cutoff. Equality at its exclusive end is a full
+    // keep, not a reason to descend. An interior root may still need to collapse.
+    if (edits.empty() && old.height == height && (!at_root || height == 1) &&
+        height < k_max_tree_height && mask_from - base >= (1ULL << (8 * height)))
+        return old;
+
+    node_t node;
+    node.level = height - 1;
+    const bool inherited = old.height == height;
+    if (inherited) {
+        auto loaded = load(old.root_node_id, node.level);
+        if (!loaded)
+            return std::unexpected(loaded.error());
+        node = **loaded;
+    }
+
+    // Visit high digits first. When zero is the only surviving root digit, its child becomes
+    // the root directly, before either a new wrapper or a soon-to-collapse node can be written.
+    const auto shift = 8 * node.level;
+    bool       changed = !inherited, occupied = false;
+    for (std::size_t i = node.slots.size(); i-- > 0;) {
+        const auto start = base | (std::uint64_t{i} << shift);
+        auto       split = edits.size();
+        while (split && edits[split - 1].page >= start)
+            --split;
+        const auto group = edits.subspan(split);
+        edits            = edits.first(split);
+
+        auto       &slot = node.slots[i];
+        node_slot_t next;
+        if (!node.level) {
+            if (!group.empty())
+                next = group.front().slot;
+            else if (start < mask_from)
+                next = slot;
+        }
+        else {
+            radix_root_t child;
+            if (slot.kind == slot_kind_t::child)
+                child = {slot.object_id, node.level};
+            else if (i == 0 && !inherited)
+                child = old; // Virtual growth: a shorter old tree lives under digit zero.
+            if (!child.height && group.empty())
+                continue;
+            const bool collapse = at_root && i == 0 && !occupied;
+            auto result = copy_path(child, node.level, start, mask_from, group, collapse, hash_only);
+            if (!result || collapse)
+                return result;
+            if (result->height)
+                next = {slot_kind_t::child, result->root_node_id, 0};
+        }
+        occupied |= next.kind != slot_kind_t::empty;
+        changed |= slot.kind != next.kind || slot.object_id != next.object_id ||
+                   slot.byte_offset != next.byte_offset;
+        slot = next;
+    }
+    if (!occupied)
+        return radix_root_t{};
+    if (!changed)
+        return old;
+
+    if (hash_only) {
+        auto bytes = encode_node(node);
+        if (!bytes)
+            return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
+        auto id = sha256(*bytes);
+        if (!id)
+            return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
+        return radix_root_t{*id, height};
+    }
+    auto written = write_node(store_, node);
+    if (!written) {
+        const auto &error = written.error();
+        const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
+        return std::unexpected(engine_error_t{error.code, reason, error.message});
+    }
+    return radix_root_t{written->id, height};
+}
+
+} // namespace objstore

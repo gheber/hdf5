@@ -1,0 +1,350 @@
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "radix.hpp"
+#include "store_test_common.hpp"
+
+using namespace objstore;
+
+namespace {
+
+// Count attempts, not just newly created objects. A redundant PUT is still a write.
+struct nodes_t final : object_store_t {
+    std::map<std::string, std::vector<std::byte>> objects;
+    std::vector<std::string>                      reads, writes;
+    errc_t                                        fail_put = errc_t::ok;
+
+    void reset_counts()
+    {
+        reads.clear();
+        writes.clear();
+    }
+
+    result_t<put_receipt_t> put_immutable(immutable_kind_t kind, std::string_view id,
+                                          std::span<const std::byte> bytes) override
+    {
+        CHECK(kind == immutable_kind_t::node);
+        writes.emplace_back(id);
+        if (fail_put != errc_t::ok)
+            return std::unexpected(objstore::error_t{fail_put, "injected PUT"});
+        auto [it, created] = objects.try_emplace(std::string(id), bytes.begin(), bytes.end());
+        CHECK(std::ranges::equal(it->second, bytes));
+        return put_receipt_t{"nodes/" + std::string(id), {}, bytes.size(), sha256(bytes).value(), created};
+    }
+
+    result_t<std::vector<std::byte>> get_immutable(immutable_kind_t kind, std::string_view id,
+                                                   std::uint64_t max_size) override
+    {
+        CHECK(kind == immutable_kind_t::node);
+        reads.emplace_back(id);
+        auto it = objects.find(std::string(id));
+        if (it == objects.end())
+            return std::unexpected(objstore::error_t{errc_t::not_found, "missing node"});
+        CHECK(it->second.size() <= max_size);
+        return it->second;
+    }
+
+    store_capabilities_t capabilities() const noexcept override { return {}; }
+    result_t<object_meta_t> stat_immutable(immutable_kind_t, std::string_view) override
+    {
+        throw std::logic_error("unexpected stat");
+    }
+    result_t<void> get_immutable_range(immutable_kind_t, std::string_view, std::uint64_t,
+                                       std::span<std::byte>) override
+    {
+        throw std::logic_error("unexpected range read");
+    }
+    result_t<object_meta_t> stat_external(const external_ref_t &) override
+    {
+        throw std::logic_error("unexpected base stat");
+    }
+    result_t<void> get_external_range(const external_ref_t &, std::uint64_t, std::span<std::byte>) override
+    {
+        throw std::logic_error("unexpected base read");
+    }
+    result_t<ref_object_t> get_ref(std::string_view) override { throw std::logic_error("unexpected ref"); }
+    put_ref_result_t put_ref(std::string_view, std::span<const std::byte>, const ref_condition_t &) override
+    {
+        throw std::logic_error("unexpected ref update");
+    }
+};
+
+node_slot_t
+page(std::uint8_t tag, std::uint64_t offset = 64)
+{
+    return {slot_kind_t::page, {tag}, offset};
+}
+
+radix_root_t
+apply(radix_t &tree, radix_root_t root, std::uint64_t mask, std::initializer_list<radix_edit_t> edits)
+{
+    return tree.rebuild(root, mask, edits).value();
+}
+
+using model_t = std::map<std::uint64_t, std::pair<sha256_t, std::uint64_t>>;
+
+// Enumerate the actual persisted slots independently of lookup, including unexpected mappings.
+void
+enumerate(nodes_t &store, radix_root_t root, std::uint64_t prefix, model_t &actual)
+{
+    const auto node = read_node(store, format_hex64(root.root_node_id)).value();
+    CHECK(node.level + 1 == root.height);
+    for (std::size_t i = 0; i < node.slots.size(); ++i) {
+        const auto &slot = node.slots[i];
+        const auto  key  = 256 * prefix + i;
+        if (slot.kind == slot_kind_t::child)
+            enumerate(store, {slot.object_id, node.level}, key, actual);
+        else if (slot.kind == slot_kind_t::page)
+            CHECK(actual.try_emplace(key, slot.object_id, slot.byte_offset).second);
+    }
+}
+
+void
+check_map(nodes_t &store, page_geometry_t g, radix_root_t root, const model_t &model,
+          const std::vector<std::uint64_t> &probes)
+{
+    model_t actual;
+    if (model.empty())
+        CHECK(root == radix_root_t{});
+    else {
+        unsigned height = 1;
+        for (auto n = model.rbegin()->first; n >= 256; n /= 256)
+            ++height;
+        CHECK(root.height == height);
+        enumerate(store, root, 0, actual);
+        CHECK(actual == model);
+    }
+    radix_t reader(store, g, 3);
+    for (auto p : probes) {
+        const auto slot = reader.lookup(root, p).value();
+        const auto it   = model.find(p);
+        CHECK(slot.has_value() == (it != model.end()));
+        if (slot) {
+            CHECK(slot->kind == slot_kind_t::page);
+            CHECK(slot->object_id == it->second.first && slot->byte_offset == it->second.second);
+        }
+    }
+}
+
+void
+test_model(std::uint8_t log2, std::uint8_t max_height)
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(log2).value();
+    radix_t    tree(store, g, 1);
+    const std::uint64_t limit = 1ULL << (64 - log2), wide = 1ULL << 32;
+    std::vector<std::uint64_t> probes{0, 1, 254, 255, 256, 257, 65534, 65535, 65536, 65537,
+                                      wide - 1, wide, wide + 1, limit - 2, limit - 1};
+    if (log2 == 5)
+        probes.insert(probes.end() - 2, {(1ULL << 56) - 1, 1ULL << 56});
+    std::vector<radix_edit_t> batch;
+    model_t                   model;
+    std::uint8_t              tag = 1;
+    for (auto p : probes) {
+        const auto slot = page(tag++, 64 + (p % 3) * (1ULL << log2));
+        model[p] = {slot.object_id, slot.byte_offset};
+        batch.push_back({p, slot});
+    }
+    const auto original = tree.rebuild({}, limit, batch).value();
+    CHECK(original.height == max_height);
+    check_map(store, g, original, model, probes);
+    const auto snapshot = model;
+
+    radix_root_t ascending, descending;
+    for (auto &edit : batch)
+        ascending = apply(tree, ascending, limit, {edit});
+    for (auto it = batch.rbegin(); it != batch.rend(); ++it)
+        descending = apply(tree, descending, limit, {*it});
+    CHECK(ascending == original && descending == original);
+    store.reset_counts();
+    CHECK(tree.rebuild(original, limit, batch).value() == original);
+    CHECK(store.writes.empty());
+    store.reset_counts();
+    CHECK(tree.rebuild(original, 0, batch).value() == original);
+    CHECK(store.reads.empty() && store.writes.empty());
+
+    auto root = original;
+    for (auto it = probes.rbegin(); it != probes.rend(); ++it) {
+        model.erase(model.lower_bound(*it), model.end());
+        root = apply(tree, root, *it, {});
+        check_map(store, g, root, model, probes);
+    }
+    // Replace a surviving offset and reintroduce two pages above the trim in the same batch.
+    root = apply(tree, original, 256, {{0, page(1, 64 + (1ULL << log2))}, {257, page(41)}, {wide, page(42)}});
+    model = snapshot;
+    model.erase(model.lower_bound(256), model.end());
+    model[0].second = 64 + (1ULL << log2);
+    model[257] = {{41}, 64};
+    model[wide] = {{42}, 64};
+    check_map(store, g, root, model, probes);
+    check_map(store, g, original, snapshot, probes);
+}
+
+void
+test_sharing()
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(12).value();
+    radix_t    tree(store, g, 0);
+    const auto end = g.page_limit();
+    const auto old = apply(tree, {}, end, {{0, page(1)}, {256, page(2)}, {65536, page(3)},
+                                           {1ULL << 24, page(4)}});
+    CHECK(old.height == 4);
+    store.reset_counts();
+    const auto updated = apply(tree, old, end, {{0, page(5)}});
+    CHECK(updated.height == 4 && store.writes.size() == 4 && store.reads.size() == 4);
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(decode_node(store.objects.at(store.writes[i])).value().level == i);
+    auto before = old.root_node_id;
+    auto after  = updated.root_node_id;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto a = read_node(store, format_hex64(before)).value();
+        auto b = read_node(store, format_hex64(after)).value();
+        CHECK(a.slots[1].kind == slot_kind_t::child && a.slots[1].object_id == b.slots[1].object_id);
+        before = a.slots[0].object_id;
+        after  = b.slots[0].object_id;
+        CHECK(before != after);
+    }
+    CHECK(tree.lookup(old, 0).value().value().object_id == page(1).object_id);
+    CHECK(tree.lookup(updated, 0).value().value().object_id == page(5).object_id);
+
+    store.reset_counts();
+    auto batch = apply(tree, old, end, {{0, page(6)}, {1, page(7)}, {2, page(8)}, {256, page(9)}});
+    CHECK(batch.height == 4 && store.writes.size() == 5);
+    store.reset_counts();
+    auto small = apply(tree, batch, 3, {{1, page(10)}});
+    CHECK(small.height == 1 && store.writes.size() == 1);
+    store.reset_counts();
+    auto grown = apply(tree, small, end, {{1ULL << 24, page(11)}});
+    CHECK(grown.height == 4 && store.writes.size() == 6 && store.reads.empty());
+    store.reset_counts();
+    CHECK(apply(tree, grown, 256, {}) == small);
+    CHECK(store.writes.empty() && store.reads.size() == 3);
+    store.reset_counts();
+    CHECK(apply(tree, grown, 0, {}) == radix_root_t{});
+    CHECK(store.reads.empty() && store.writes.empty());
+}
+
+void
+test_pruning()
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(5).value();
+    radix_t    tree(store, g, 0);
+    auto old = apply(tree, {}, 0, {{0, page(1)}, {511, page(2)}, {512, page(3)}, {519, page(4)}});
+    const auto id = format_hex64(old.root_node_id);
+    const auto parent = read_node(store, id).value();
+    store.reset_counts();
+    CHECK(apply(tree, old, 512, {{512, page(3)}, {519, page(4)}}) == old);
+    CHECK(store.reads == std::vector<std::string>{id} && store.writes.empty());
+    store.objects.erase(format_hex64(parent.slots[2].object_id));
+    store.reset_counts();
+    auto cut = apply(tree, old, 512, {});
+    CHECK(store.reads == std::vector<std::string>{id} && store.writes.size() == 1);
+    CHECK(tree.lookup(cut, 511).value().has_value() && !tree.lookup(cut, 512).value());
+    store.reset_counts();
+    auto replaced = apply(tree, old, 512, {{519, page(5)}});
+    CHECK(store.reads == std::vector<std::string>{id} && store.writes.size() == 2);
+    CHECK(!tree.lookup(replaced, 512).value());
+    CHECK(tree.lookup(replaced, 519).value().value().object_id == page(5).object_id);
+    auto missing = tree.lookup(old, 512);
+    CHECK(!missing && missing.error().code == errc_t::not_found && missing.error().reason == reason_t::none);
+    auto boundary = tree.rebuild(old, 513, {});
+    CHECK(!boundary && boundary.error().code == errc_t::not_found);
+}
+
+void
+test_cache_and_errors()
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(5).value();
+    radix_t    tree(store, g, 1);
+    auto a = apply(tree, {}, 0, {{0, page(1)}});
+    auto b = apply(tree, {}, 0, {{1, page(2)}});
+    CHECK(!tree.lookup({}, 0).value() && !tree.lookup(a, 299).value());
+    CHECK(store.reads.empty());
+    CHECK(tree.lookup(a, 0).value() && !tree.lookup(a, 1).value());
+    auto wrong = tree.lookup({a.root_node_id, 2}, 0);
+    CHECK(!wrong && wrong.error().code == errc_t::corrupt && store.reads.size() == 1);
+    CHECK(tree.lookup(b, 1).value() && tree.lookup(a, 0).value());
+    CHECK(store.reads.size() == 3);
+    radix_t cold(store, g, 0);
+    CHECK(cold.lookup(a, 0).value() && cold.lookup(a, 0).value());
+    CHECK(store.reads.size() == 5);
+    wrong = cold.lookup({a.root_node_id, 2}, 0);
+    CHECK(!wrong && wrong.error().code == errc_t::corrupt);
+
+    node_t parent;
+    parent.level    = 2;
+    parent.slots[1] = {slot_kind_t::child, a.root_node_id, 0}; // Leaf where level one is required.
+    radix_root_t malformed{write_node(store, parent).value().id, 3};
+    radix_t      warm(store, g, 2);
+    CHECK(warm.lookup(a, 0).value());
+    store.reset_counts();
+    auto descendant = warm.lookup(malformed, 65536);
+    CHECK(!descendant && descendant.error().code == errc_t::corrupt);
+    auto bad_trim = warm.rebuild(malformed, 65537, {});
+    CHECK(!bad_trim && bad_trim.error().code == errc_t::corrupt);
+    CHECK(store.reads.size() == 1 && store.writes.empty());
+
+    for (auto log2 : {5, 12}) {
+        const auto geometry = page_geometry_t::make(log2).value();
+        radix_t    reader(store, geometry, 1);
+        node_t     bad;
+        bad.level = log2 == 5 ? 7 : 6;
+        bad.slots[log2 == 5 ? 8 : 16] = {slot_kind_t::child, a.root_node_id, 0};
+        radix_root_t root{write_node(store, bad).value().id, static_cast<std::uint8_t>(bad.level + 1)};
+        auto hole = reader.lookup(root, 0);
+        CHECK(!hole && hole.error().code == errc_t::corrupt);
+        auto trim = reader.rebuild(root, 1, {});
+        CHECK(!trim && trim.error().code == errc_t::corrupt);
+    }
+    auto unaligned = apply(tree, {}, 0, {{0, page(3, 96)}});
+    radix_t large(store, page_geometry_t::make(12).value(), 0);
+    auto invalid = large.lookup(unaligned, 0);
+    CHECK(!invalid && invalid.error().code == errc_t::corrupt);
+    store.reset_counts();
+    CHECK(!tree.lookup({a.root_node_id, 0}, 0) && !tree.lookup({{}, 1}, 0));
+    CHECK(!tree.lookup({a.root_node_id, 9}, 0) && !tree.lookup(a, g.page_limit()));
+    CHECK(!tree.rebuild(a, g.page_limit() + 1, {}));
+    for (const auto &edits : std::vector<std::vector<radix_edit_t>>{
+             {{1, page(1)}, {1, page(2)}}, {{2, page(1)}, {0, page(2)}}, {{g.page_limit(), page(1)}},
+             {{0, page(0)}}, {{0, {}}}, {{0, page(1, 96)}}, {{0, page(1, 64 + (1ULL << 28))}}}) {
+        auto result = large.rebuild(a, 1, edits);
+        CHECK(!result && result.error().code == errc_t::invalid_argument);
+    }
+    CHECK(store.reads.empty() && store.writes.empty());
+    for (auto code : {errc_t::conflict, errc_t::io_error}) {
+        store.fail_put = code;
+        const radix_edit_t edit{0, page(9)};
+        auto result = tree.rebuild(a, 1, {&edit, 1});
+        CHECK(!result && result.error().code == code && result.error().message == "injected PUT");
+        const auto reason = code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
+        CHECK(result.error().reason == reason);
+    }
+    store.objects.at(format_hex64(a.root_node_id)).back() ^= std::byte{1};
+    auto damaged = cold.lookup(a, 0);
+    CHECK(!damaged && damaged.error().code == errc_t::corrupt);
+}
+
+} // namespace
+
+int
+main()
+{
+    return objstore_test::run_test_main([] {
+        test_model(5, 8);
+        test_model(12, 7);
+        test_model(16, 6);
+        test_sharing();
+        test_pruning();
+        test_cache_and_errors();
+    });
+}
