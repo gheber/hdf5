@@ -26,6 +26,7 @@ namespace {
 
 struct fapl_info_t {
     objstore_probe_txn *txn = nullptr;
+    objstore_probe_features_t features{1, 1, 1, 1};
 };
 
 struct file_t {
@@ -36,16 +37,33 @@ struct file_t {
     uint64_t instance_id = 0;
     uint64_t serial      = 0;
     objstore_probe_txn *txn = nullptr;
+    objstore_probe_features_t features{1, 1, 1, 1};
     bool     bound_here  = false;
     std::string name;
 };
 
 std::atomic<int> g_enforce{1};
 
+bool is_sticky_cb(const char *cb)
+{
+    return !std::strcmp(cb, "write") || !std::strcmp(cb, "flush") || !std::strcmp(cb, "truncate");
+}
+
+void record_sticky(objstore_probe_txn *txn, const char *cb, uint64_t seq)
+{
+    std::lock_guard lk(txn->mu);
+    if (txn->sticky_set)
+        return;
+    txn->sticky_set = true;
+    txn->sticky_cb  = cb;
+    txn->sticky_seq = seq;
+}
+
 // Appends one record when it goes out of scope, so every return path is traced.
 class call_t {
 public:
-    call_t(const char *cb, const file_t *f) : rec_(make_record(cb)), f_(f), fault_(fault_hit(cb))
+    call_t(const char *cb, const file_t *f, int closing = -1)
+        : rec_(make_record(cb)), f_(f), fault_(fault_hit(cb, closing))
     {
         if (f_) {
             rec_.instance_id = f_->instance_id;
@@ -61,7 +79,9 @@ public:
             rec_.eof_after = f_->eof;
         }
         rec_.status = status_;
-        trace_append(rec_);
+        const uint64_t seq = trace_append(rec_);
+        if (status_ != 0 && f_ && f_->txn && is_sticky_cb(rec_.callback))
+            record_sticky(f_->txn, rec_.callback, seq);
     }
     call_t(const call_t &)            = delete;
     call_t &operator=(const call_t &) = delete;
@@ -142,7 +162,7 @@ void *fapl_get_impl(H5FD_t *f)
 {
     auto *file = reinterpret_cast<file_t *>(f);
     call_t c("fapl_get", file);
-    fapl_info_t tmp{file->txn};
+    fapl_info_t tmp{file->txn, file->features};
     if (tmp.txn)
         c.rec().aux = static_cast<uint64_t>(tmp.txn->fapl_borrows.load() + 1);
     // fapl_copy_impl logs its own record and does the increment.
@@ -181,6 +201,7 @@ H5FD_t *open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
     auto       f    = std::make_unique<file_t>();
     f->name         = name;
     f->txn          = info->txn;
+    f->features     = info->features;
     if (f->txn) {
         c.rec().txn_serial = f->txn->serial;
         if (!txn_is_live(f->txn))
@@ -272,9 +293,18 @@ herr_t query_impl(const H5FD_t *f, unsigned long *flags)
 {
     call_t c("query", reinterpret_cast<const file_t *>(f));
     if (flags) {
-        *flags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_ACCUMULATE_METADATA | H5FD_FEAT_DATA_SIEVE |
-                 H5FD_FEAT_AGGREGATE_SMALLDATA | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE |
-                 H5FD_FEAT_READWRITE_NO_H5_CALLS;
+        // HDF5 also queries the class with f == NULL (H5FD_driver_query); report defaults then.
+        const objstore_probe_features_t defaults{1, 1, 1, 1};
+        const auto &ft = f ? reinterpret_cast<const file_t *>(f)->features : defaults;
+        *flags = H5FD_FEAT_DEFAULT_VFD_COMPATIBLE | H5FD_FEAT_READWRITE_NO_H5_CALLS;
+        if (ft.aggregate_metadata)
+            *flags |= H5FD_FEAT_AGGREGATE_METADATA;
+        if (ft.accumulate_metadata)
+            *flags |= H5FD_FEAT_ACCUMULATE_METADATA;
+        if (ft.data_sieve)
+            *flags |= H5FD_FEAT_DATA_SIEVE;
+        if (ft.aggregate_smalldata)
+            *flags |= H5FD_FEAT_AGGREGATE_SMALLDATA;
         c.rec().aux = *flags;
     }
     return c.ok();
@@ -381,7 +411,7 @@ herr_t write_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, con
 herr_t flush_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
     auto *file = reinterpret_cast<file_t *>(f);
-    call_t c("flush", file);
+    call_t c("flush", file, closing ? 1 : 0);
     c.rec().closing = closing ? 1 : 0;
     if (c.injected())
         return c.fail(H5E_WRITEERROR, "injected flush fault");
@@ -395,7 +425,7 @@ herr_t flush_impl(H5FD_t *f, hid_t, hbool_t closing)
 herr_t truncate_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
     auto *file = reinterpret_cast<file_t *>(f);
-    call_t c("truncate", file);
+    call_t c("truncate", file, closing ? 1 : 0);
     c.rec().closing = closing ? 1 : 0;
     if (c.injected())
         return c.fail(H5E_SEEKERROR, "injected truncate fault");
@@ -481,15 +511,29 @@ hid_t objstore_probe_register(objstore_probe_flmap_t flmap)
     return ids[i];
 }
 
-herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap)
+void objstore_probe_features_default(objstore_probe_features_t *out)
+{
+    if (out)
+        *out = objstore_probe_features_t{1, 1, 1, 1};
+}
+
+herr_t H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap,
+                                     const objstore_probe_features_t *features)
 {
     hid_t id = objstore_probe_register(flmap);
     if (id < 0)
         return -1;
     fapl_info_t info{txn};
+    if (features)
+        info.features = *features;
     if (H5Pset_driver(fapl, id, &info) < 0) // copies info through fapl_copy
         return -1;
     return H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI);
+}
+
+herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap)
+{
+    return H5Pset_fapl_objstore_probe_ex(fapl, txn, flmap, nullptr);
 }
 
 herr_t H5Pset_fapl_objstore_probe(hid_t fapl, objstore_probe_txn_t *txn)

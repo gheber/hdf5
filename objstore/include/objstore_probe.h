@@ -49,6 +49,17 @@ typedef struct {
     uint64_t aux;
 } objstore_probe_trace_record_t;
 
+/* Feature flags the driver reports from its `query` callback. Non-zero means
+ * the flag is reported. The defaults (all 1) are what the probe always did. */
+typedef struct {
+    int accumulate_metadata; /* H5FD_FEAT_ACCUMULATE_METADATA */
+    int aggregate_metadata;  /* H5FD_FEAT_AGGREGATE_METADATA */
+    int aggregate_smalldata; /* H5FD_FEAT_AGGREGATE_SMALLDATA */
+    int data_sieve;          /* H5FD_FEAT_DATA_SIEVE */
+} objstore_probe_features_t;
+
+void objstore_probe_features_default(objstore_probe_features_t *out);
+
 /* ---- driver ---- */
 
 /* Registers (once per free-list map) and returns the driver id. */
@@ -59,6 +70,11 @@ hid_t objstore_probe_register(objstore_probe_flmap_t flmap);
  * default free-list map (OBJSTORE_PROBE_DEFAULT_FLMAP). */
 herr_t H5Pset_fapl_objstore_probe(hid_t fapl, objstore_probe_txn_t *txn);
 herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap);
+
+/* As above, with explicit feature flags (NULL means defaults). The flags are
+ * stored in the FAPL, so two FAPLs may differ. */
+herr_t H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap,
+                                     const objstore_probe_features_t *features);
 
 /* Experiment knob, default 1: open rejects a FAPL whose close degree is not
  * H5F_CLOSE_SEMI. Set 0 to observe what HDF5 itself does with WEAK. */
@@ -72,6 +88,13 @@ int      objstore_probe_txn_free(objstore_probe_txn_t *txn);
 uint64_t objstore_probe_txn_serial(const objstore_probe_txn_t *txn);
 int      objstore_probe_txn_fapl_borrows(const objstore_probe_txn_t *txn);
 int      objstore_probe_txn_attachments(const objstore_probe_txn_t *txn);
+
+/* Sticky error: the first failed write, flush or truncate on any file of the
+ * transaction (real or injected). Never cleared. Returns 1 and fills the
+ * outputs (either may be NULL) when set, 0 when not set, -1 for a bad handle.
+ * seq is the trace sequence number of the failing callback record. */
+int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
+                                    uint64_t *seq);
 
 /* ---- trace ---- */
 
@@ -87,6 +110,10 @@ int objstore_probe_trace_write_jsonl(const char *path);
 /* The nth (1-based) call of `callback` after this call fails once. Returns 0
  * on success. */
 int  objstore_probe_fault_set(const char *callback, uint64_t nth);
+/* As fault_set, but only calls whose `closing` argument equals closing_filter
+ * are counted (0 or 1; -1 counts every call). Only flush and truncate carry
+ * a closing argument. */
+int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter);
 void objstore_probe_fault_clear(void);
 
 #ifdef __cplusplus

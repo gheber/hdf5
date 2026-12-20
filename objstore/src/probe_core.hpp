@@ -13,6 +13,9 @@ struct objstore_probe_txn {
     std::atomic<int> attachments{0};
     std::mutex       mu;         // guards bound_name
     std::string      bound_name; // set by the first successful open
+    bool             sticky_set = false; // guarded by mu
+    std::string      sticky_cb;
+    uint64_t         sticky_seq = 0;
 };
 
 namespace objstore::probe {
@@ -25,9 +28,9 @@ uint64_t next_serial();
 uint64_t next_instance_id();
 
 record_t make_record(const char *callback);
-void     trace_append(record_t rec); // assigns seq
+uint64_t trace_append(record_t rec); // assigns and returns seq
 // True exactly when the armed fault fires for this call of `callback`.
-bool fault_hit(const char *callback);
+bool fault_hit(const char *callback, int closing = -1);
 bool txn_is_live(const objstore_probe_txn *txn);
 
 // Counter-change events; callback is e.g. "fapl_borrow_inc".

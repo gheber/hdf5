@@ -15,6 +15,7 @@ struct state_t {
     uint64_t              seq = 0;
     std::string           fault_cb;
     uint64_t              fault_remaining = 0; // 0 = disarmed
+    int                   fault_closing   = -1;
     std::map<const objstore_probe_txn *, std::unique_ptr<objstore_probe_txn>> txns;
 };
 
@@ -45,19 +46,22 @@ record_t make_record(const char *callback)
     return r;
 }
 
-void trace_append(record_t rec)
+uint64_t trace_append(record_t rec)
 {
     auto &s = st();
     std::lock_guard lk(s.mu);
     rec.seq = ++s.seq;
     s.trace.push_back(rec);
+    return rec.seq;
 }
 
-bool fault_hit(const char *callback)
+bool fault_hit(const char *callback, int closing)
 {
     auto &s = st();
     std::lock_guard lk(s.mu);
     if (s.fault_remaining == 0 || s.fault_cb != callback)
+        return false;
+    if (s.fault_closing >= 0 && s.fault_closing != closing)
         return false;
     return --s.fault_remaining == 0;
 }
@@ -175,15 +179,38 @@ int objstore_probe_trace_write_jsonl(const char *path)
     return std::fclose(f) == 0 ? 0 : 1;
 }
 
-int objstore_probe_fault_set(const char *callback, uint64_t nth)
+int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter)
 {
-    if (!callback || nth == 0)
+    if (!callback || nth == 0 || closing_filter < -1 || closing_filter > 1)
         return 1;
     auto &s = st();
     std::lock_guard lk(s.mu);
     s.fault_cb        = callback;
     s.fault_remaining = nth;
+    s.fault_closing   = closing_filter;
     return 0;
+}
+
+int objstore_probe_fault_set(const char *callback, uint64_t nth)
+{
+    return objstore_probe_fault_set_closing(callback, nth, -1);
+}
+
+int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
+                                    uint64_t *seq)
+{
+    if (!txn || !txn_is_live(txn))
+        return -1;
+    auto *t = const_cast<objstore_probe_txn *>(txn); // only the mutex is taken
+    std::lock_guard lk(t->mu);
+    if (!t->sticky_set)
+        return 0;
+    if (callback && callback_cap) {
+        std::snprintf(callback, callback_cap, "%s", t->sticky_cb.c_str());
+    }
+    if (seq)
+        *seq = t->sticky_seq;
+    return 1;
 }
 
 void objstore_probe_fault_clear(void)
@@ -192,6 +219,7 @@ void objstore_probe_fault_clear(void)
     std::lock_guard lk(s.mu);
     s.fault_cb.clear();
     s.fault_remaining = 0;
+    s.fault_closing   = -1;
 }
 
 } // extern "C"
