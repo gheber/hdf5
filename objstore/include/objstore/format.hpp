@@ -21,10 +21,11 @@ inline constexpr std::uint16_t k_node_fanout_m1         = 256;
 inline constexpr std::uint64_t k_default_pack_target    = 16ULL << 20;
 inline constexpr std::uint64_t k_max_pack_payload_bytes = 256ULL << 20;
 
-inline constexpr std::size_t k_pack_header_bytes   = 64;
-inline constexpr std::size_t k_node_header_bytes   = 32;
-inline constexpr std::size_t k_node_slot_bytes     = 48;
-inline constexpr std::size_t k_node_total_bytes_m1 = k_node_header_bytes + k_node_fanout_m1 * k_node_slot_bytes;
+inline constexpr std::size_t k_pack_header_bytes = 64;
+inline constexpr std::size_t k_node_header_bytes = 32;
+inline constexpr std::size_t k_node_slot_bytes   = 48;
+inline constexpr std::size_t k_node_total_bytes_m1 =
+    k_node_header_bytes + k_node_fanout_m1 * k_node_slot_bytes;
 inline constexpr std::size_t k_commit_header_bytes = 176;
 inline constexpr std::size_t k_commit_crc_bytes    = 4;
 inline constexpr std::size_t k_ref_encoded_size    = 80;
@@ -33,10 +34,11 @@ inline constexpr std::uint32_t k_min_commit_var_bytes = 9;    // Four lengths an
 inline constexpr std::uint32_t k_max_commit_var_bytes = 9479; // 8 + 255 + 4096 + 1024 + 4096
 
 // Whole-object read ceilings, including checksums.
-inline constexpr std::size_t k_max_pack_bytes   = 301'989'952; // 64 + 8,388,608 * (32 + 4)
-inline constexpr std::size_t k_max_node_bytes   = k_node_total_bytes_m1;
-inline constexpr std::size_t k_max_commit_bytes = k_commit_header_bytes + k_max_commit_var_bytes + k_commit_crc_bytes;
-inline constexpr std::size_t k_max_ref_bytes    = k_ref_encoded_size;
+inline constexpr std::size_t k_max_pack_bytes = 301'989'952; // 64 + 8,388,608 * (32 + 4)
+inline constexpr std::size_t k_max_node_bytes = k_node_total_bytes_m1;
+inline constexpr std::size_t k_max_commit_bytes =
+    k_commit_header_bytes + k_max_commit_var_bytes + k_commit_crc_bytes;
+inline constexpr std::size_t k_max_ref_bytes = k_ref_encoded_size;
 
 struct pack_header_t {
     std::uint8_t  page_log2  = 12;
@@ -77,9 +79,9 @@ struct commit_t {
     std::optional<sha256_t>              parent_id;
     id128_t                              op_id = {};
     std::string                          branch;
-    std::uint8_t                         page_log2           = 12;
-    std::uint64_t                        eof                 = 0;
-    std::uint64_t                        base_limit          = 0;
+    std::uint8_t                         page_log2  = 12;
+    std::uint64_t                        eof        = 0;
+    std::uint64_t                        base_limit = 0;
     std::optional<commit_base_binding_t> base;
     std::uint32_t                        external_pack_count = 0;  // Reserved in M1.
     sha256_t                             root_node_id        = {}; // All zero iff height == 0.
@@ -97,7 +99,7 @@ struct ref_head_t {
 
 // Pure byte codecs. Invalid encoder inputs return invalid_argument. Decoders
 // distinguish truncated records (short_object) from malformed ones (corrupt).
-result_t<std::vector<std::byte>> encode_pack(std::uint8_t page_log2,
+result_t<std::vector<std::byte>> encode_pack(std::uint8_t               page_log2,
                                              std::span<const std::byte> contiguous_pages);
 // Only the first 64 bytes are inspected, not the payload or checksum table.
 result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noexcept;

@@ -28,7 +28,7 @@ bytes_t
 round_trip(std::uint8_t log2)
 {
     const auto stride = std::size_t{1} << log2;
-    bytes_t pages(3 * stride);
+    bytes_t    pages(3 * stride);
     for (unsigned i = 0; i < 3; ++i)
         std::fill_n(pages.begin() + i * stride, stride, std::byte(i + 1));
     const auto bytes = encode_pack(log2, pages).value();
@@ -74,13 +74,13 @@ test_headers()
     }
     for (auto log2 : {4, 17, 255}) {
         auto bad = header;
-        bad[10] = std::byte(log2);
+        bad[10]  = std::byte(log2);
         repair(bad);
         CHECK(corrupt(bad));
     }
     for (auto log2 : {5, 12, 16}) {
-        auto copy = header;
-        copy[10] = std::byte(log2);
+        auto copy        = header;
+        copy[10]         = std::byte(log2);
         const auto limit = 1u << (28 - log2);
         put32(copy, 12, limit);
         repair(copy);
@@ -105,8 +105,8 @@ test_inputs()
     CHECK(invalid(4, bytes_t(32)));
     CHECK(invalid(17, bytes_t(1 << 17)));
     // A real, aligned span without initializing 256 MiB that must never be read.
-    constexpr std::size_t size = (256u << 20) + 32;
-    const auto oversized = std::make_unique_for_overwrite<std::byte[]>(size);
+    constexpr std::size_t size      = (256u << 20) + 32;
+    const auto            oversized = std::make_unique_for_overwrite<std::byte[]>(size);
     CHECK(invalid(5, {oversized.get(), size}));
 }
 

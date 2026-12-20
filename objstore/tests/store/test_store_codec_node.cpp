@@ -84,7 +84,7 @@ test_leaf()
     }
     for (auto kind : {1, 3, 4, 255}) {
         auto bad = bytes;
-        bad[32] = std::byte(kind);
+        bad[32]  = std::byte(kind);
         put_le(bad, 72, 0, 8); // Otherwise valid child on a leaf.
         CHECK(reject_repaired(bad));
     }
@@ -97,7 +97,7 @@ test_leaf()
     std::fill(empty.begin() + 32, empty.end(), std::byte{});
     CHECK(reject_repaired(empty));
     auto interior = bytes;
-    interior[10] = std::byte{1}; // Page slots on an interior node.
+    interior[10]  = std::byte{1}; // Page slots on an interior node.
     CHECK(reject_repaired(interior));
     leaf.slots.back() = {slot_kind_t::page, sha256_t{1}, 64 + (1ULL << 28) - 32};
     round_trip(leaf);
@@ -112,7 +112,7 @@ test_interior()
         const auto bytes = round_trip(node);
         CHECK(bytes[12272] == std::byte{1});
         for (auto offset : {10, 12280, 12312}) {
-            auto bad = bytes;
+            auto bad    = bytes;
             bad[offset] = offset == 10 ? std::byte{8} : offset == 12280 ? std::byte{} : std::byte{1};
             CHECK(reject_repaired(bad));
         }
@@ -125,10 +125,10 @@ test_interior()
     CHECK(invalid(node_t{}));
     node.level = 0;
     CHECK(invalid(node));
-    node.level = 1;
+    node.level  = 1;
     node.fanout = 255;
     CHECK(invalid(node));
-    node.fanout = 256;
+    node.fanout            = 256;
     node.slots.back().kind = slot_kind_t::extent;
     CHECK(invalid(node));
 }

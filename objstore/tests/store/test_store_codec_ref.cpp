@@ -61,9 +61,9 @@ test_ref()
         auto bad = bytes;
         std::fill_n(bad.begin() + offset, 16, std::byte{});
         CHECK(reject_repaired(bad));
-        auto invalid = head;
+        auto invalid                                              = head;
         (offset == 44 ? invalid.generation : invalid.incarnation) = {};
-        const auto result = encode_ref(invalid);
+        const auto result                                         = encode_ref(invalid);
         CHECK(!result && result.error().code == errc_t::invalid_argument);
     }
 }

@@ -208,11 +208,11 @@ read_strings(bytes_t tail, strings_t &fields) noexcept
         if (tail.size() < 2)
             return false;
         const auto len = read_le<std::uint16_t>(tail, 0);
-        tail = tail.subspan(2);
+        tail           = tail.subspan(2);
         if (tail.size() < len)
             return false;
         field = std::string_view(reinterpret_cast<const char *>(tail.data()), len);
-        tail = tail.subspan(len);
+        tail  = tail.subspan(len);
     }
     return tail.empty();
 }
@@ -230,8 +230,8 @@ encode_pack(std::uint8_t page_log2, bytes_t contiguous_pages)
         return codec_error(errc_t::invalid_argument, "partial pack page");
 
     // The payload ceiling and minimum stride bound count to 2^23 before narrowing.
-    const auto count = static_cast<std::uint32_t>(contiguous_pages.size() / stride);
-    const auto table = k_pack_header_bytes + contiguous_pages.size();
+    const auto             count = static_cast<std::uint32_t>(contiguous_pages.size() / stride);
+    const auto             table = k_pack_header_bytes + contiguous_pages.size();
     std::vector<std::byte> bytes(table + 4 * count);
     write_prefix(bytes, pack_magic);
     bytes[10] = std::byte{page_log2};
@@ -292,7 +292,7 @@ decode_node(bytes_t bytes) noexcept
         return codec_error(errc_t::short_object, "short node body");
 
     node_t node;
-    node.level = read_le<std::uint8_t>(bytes, 10);
+    node.level         = read_le<std::uint8_t>(bytes, 10);
     std::size_t offset = k_node_header_bytes;
     for (auto &slot : node.slots) {
         if (!reserved_zero(bytes.subspan(offset + 1, 7)))
@@ -315,7 +315,7 @@ encode_commit(const commit_t &commit)
         !valid_base(commit))
         return codec_error(errc_t::invalid_argument, "invalid commit fields");
 
-    strings_t fields{commit.branch, {}, {}, commit.provenance};
+    strings_t     fields{commit.branch, {}, {}, commit.provenance};
     std::uint32_t flags = commit.parent_id ? k_commit_has_parent : 0;
     if (commit.base) {
         flags |= k_commit_has_base;
@@ -370,10 +370,10 @@ try {
         return codec_error(errc_t::corrupt, "invalid commit header or size");
 
     commit_t commit;
-    commit.page_log2 = read_le<std::uint8_t>(bytes, 10);
-    commit.height    = read_le<std::uint8_t>(bytes, 11);
-    const auto flags     = read_le<std::uint32_t>(bytes, 12);
-    const auto var_bytes = read_le<std::uint32_t>(bytes, 156);
+    commit.page_log2           = read_le<std::uint8_t>(bytes, 10);
+    commit.height              = read_le<std::uint8_t>(bytes, 11);
+    const auto     flags       = read_le<std::uint32_t>(bytes, 12);
+    const auto     var_bytes   = read_le<std::uint32_t>(bytes, 156);
     constexpr auto known_flags = k_commit_has_parent | k_commit_has_base | k_commit_has_base_digest;
     if (!valid_page_log2(commit.page_log2) || commit.height > k_max_tree_height || (flags & ~known_flags) ||
         !reserved_zero(bytes.subspan(160, 12)) || read_le<std::uint32_t>(bytes, 152) != 0 ||

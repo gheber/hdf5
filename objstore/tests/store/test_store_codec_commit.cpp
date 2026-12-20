@@ -70,7 +70,7 @@ bytes_t
 round_trip(const commit_t &c)
 {
     const auto bytes = encode_commit(c).value();
-    const auto d = decode_commit(bytes).value();
+    const auto d     = decode_commit(bytes).value();
     CHECK(d.op_id == c.op_id && d.parent_id == c.parent_id && d.branch == c.branch);
     CHECK(d.eof == c.eof && d.page_log2 == c.page_log2 && d.base_limit == c.base_limit);
     CHECK(d.height == c.height && d.root_node_id == c.root_node_id);
@@ -95,7 +95,10 @@ test_example()
     for (auto offset : {64, 72, 112})
         CHECK(std::memcmp(bytes.data() + offset, "\x00\xa0\x00\x00\x00\x00\x00\x00", 8) == 0);
     CHECK(std::memcmp(bytes.data() + 156, "\x17\x00\x00\x00", 4) == 0);
-    CHECK(std::memcmp(bytes.data() + 176, "\x04\x00main\x0b\x00" "data/big.h5\0\0\0\0", 23) == 0);
+    CHECK(std::memcmp(bytes.data() + 176,
+                      "\x04\x00main\x0b\x00"
+                      "data/big.h5\0\0\0\0",
+                      23) == 0);
     for (std::size_t size = 0; size < bytes.size(); ++size)
         CHECK(fails(std::span(bytes).first(size), errc_t::short_object));
     auto extra = bytes;
@@ -113,23 +116,23 @@ test_example()
     raw[178] ^= std::byte{1}; // Still a legal branch name, but the tail CRC is stale.
     CHECK(fails(raw));
 
-    CHECK(reject_field(bytes, 0, 0));   // Magic.
-    CHECK(reject_field(bytes, 9, 1));   // Version high byte.
+    CHECK(reject_field(bytes, 0, 0)); // Magic.
+    CHECK(reject_field(bytes, 9, 1)); // Version high byte.
     CHECK(reject_field(bytes, 10, 4));
     CHECK(reject_field(bytes, 10, 17));
     CHECK(reject_field(bytes, 12, 10)); // Reserved flag.
     CHECK(reject_field(bytes, 15, 128));
     CHECK(reject_field(bytes, 171, 1));
-    CHECK(reject_field(bytes, 152, 1)); // External packs are not allowed in M1.
-    CHECK(reject_field(bytes, 48, 0));  // Zero op_id.
-    CHECK(reject_field(bytes, 12, 3));  // Parent flag without ID.
-    CHECK(reject_field(bytes, 16, 1));  // ID without flag.
-    CHECK(reject_field(bytes, 11, 1));  // Nonempty map without root.
-    CHECK(reject_field(bytes, 80, 1));  // Empty map with root.
+    CHECK(reject_field(bytes, 152, 1));   // External packs are not allowed in M1.
+    CHECK(reject_field(bytes, 48, 0));    // Zero op_id.
+    CHECK(reject_field(bytes, 12, 3));    // Parent flag without ID.
+    CHECK(reject_field(bytes, 16, 1));    // ID without flag.
+    CHECK(reject_field(bytes, 11, 1));    // Nonempty map without root.
+    CHECK(reject_field(bytes, 80, 1));    // Empty map with root.
     CHECK(reject_field(bytes, 65, 159));  // eof < base_limit.
     CHECK(reject_field(bytes, 113, 159)); // base_size < base_limit.
-    CHECK(reject_field(bytes, 12, 6));  // Digest flag without digest.
-    CHECK(reject_field(bytes, 120, 1)); // Digest without flag.
+    CHECK(reject_field(bytes, 12, 6));    // Digest flag without digest.
+    CHECK(reject_field(bytes, 120, 1));   // Digest without flag.
     CHECK(reject_field(bytes, 178, '.'));
     CHECK(reject_field(bytes, 184, '/'));
     CHECK(reject_field(bytes, 197, 1)); // Final payload would enter the CRC.
@@ -148,7 +151,7 @@ test_example()
         CHECK(fails(std::span(bad).first(176)));
     }
     auto bad = bytes;
-    bad[48] = std::byte{};
+    bad[48]  = std::byte{};
     repair(bad);
     CHECK(fails(std::span(bad).first(176), errc_t::short_object));
     bad = bytes;
@@ -162,36 +165,36 @@ test_bindings()
 {
     auto c = example();
     c.base.reset();
-    c.base_limit = 0;
-    c.branch = "a";
-    c.page_log2 = 5;
+    c.base_limit       = 0;
+    c.branch           = "a";
+    c.page_log2        = 5;
     const auto minimal = round_trip(c);
     CHECK(minimal.size() == 189);
     CHECK(reject_field(minimal, 72, 1));
     CHECK(reject_field(minimal, 112, 1));
     CHECK(reject_field(minimal, 12, 2)); // Bound base with empty key.
     auto bad = minimal;
-    bad[12] = std::byte{4};
+    bad[12]  = std::byte{4};
     bad[120] = std::byte{1};
     CHECK(reject_repaired(bad)); // Nonzero digest but no base.
     for (auto prefix : {179, 181}) {
-        bad = minimal;
+        bad         = minimal;
         bad[prefix] = std::byte{1};
         bad.insert(bad.begin() + prefix + 2, std::byte{'v'});
         put32(bad, 156, 10);
         CHECK(reject_repaired(bad)); // Well-framed key or version without a base.
     }
-    c.parent_id = sha256_t{2};
+    c.parent_id    = sha256_t{2};
     c.root_node_id = {3};
-    c.height = 8;
-    c.eof = UINT64_MAX;
-    c.provenance = "試験 / Δ 🌐";
+    c.height       = 8;
+    c.eof          = UINT64_MAX;
+    c.provenance   = "試験 / Δ 🌐";
     c.branch.assign(255, 'b');
     const auto child = round_trip(c);
     CHECK(reject_field(child, 11, 9));
-    c.page_log2 = 16;
-    c.base = commit_base_binding_t{"a/b", "v.1/é", UINT64_MAX, sha256_t{4}};
-    c.base_limit = UINT64_MAX;
+    c.page_log2      = 16;
+    c.base           = commit_base_binding_t{"a/b", "v.1/é", UINT64_MAX, sha256_t{4}};
+    c.base_limit     = UINT64_MAX;
     const auto bound = round_trip(c);
     CHECK(bound[12] == std::byte{7});
     c.base->key.assign(4096, 'k');
@@ -207,9 +210,9 @@ test_bindings()
 void
 test_strings()
 {
-    auto c = example();
-    c.base->version = "v";
-    c.provenance = "p";
+    auto c           = example();
+    c.base->version  = "v";
+    c.provenance     = "p";
     const auto bytes = round_trip(c);
     for (auto offset : {197, 200}) {
         CHECK(reject_field(bytes, offset, 0));
@@ -217,24 +220,24 @@ test_strings()
         CHECK(reject_field(bytes, offset, 0xc2));
     }
     for (auto bad : {"\0"sv, "\xc0\xaf"sv, "\xed\xa0\x80"sv, "\xf4\x90\x80\x80"sv, "\xe0\xa0x"sv}) {
-        auto copy = c;
+        auto copy          = c;
         copy.base->version = bad;
         CHECK(invalid(copy));
-        copy = c;
+        copy            = c;
         copy.provenance = bad;
         CHECK(invalid(copy));
     }
     // Keep total length in range while exceeding one string limit at a time.
     auto check_limit = [&](std::string &field, std::size_t prefix, std::size_t limit) {
         const auto original = field;
-        auto bad = bytes;
+        auto       bad      = bytes;
         bad.insert(bad.begin() + prefix + 2, limit + 1 - field.size(), std::byte{'x'});
         bad[prefix]     = std::byte((limit + 1) & 255);
         bad[prefix + 1] = std::byte((limit + 1) >> 8);
         put32(bad, 156, static_cast<std::uint32_t>(bad.size() - 180));
         field.assign(limit + 1, 'x');
         const bool rejected = invalid(c) && reject_repaired(bad);
-        field = original;
+        field               = original;
         return rejected;
     };
     CHECK(check_limit(c.branch, 176, 255));
@@ -246,19 +249,19 @@ test_strings()
 void
 test_encoder()
 {
-    auto c = example();
+    auto c      = example();
     c.parent_id = sha256_t{};
     CHECK(invalid(c));
-    c = example();
+    c       = example();
     c.op_id = {};
     CHECK(invalid(c));
-    c = example();
+    c                     = example();
     c.external_pack_count = 1;
     CHECK(invalid(c));
-    c = example();
+    c        = example();
     c.height = 1;
     CHECK(invalid(c));
-    c = example();
+    c              = example();
     c.base->sha256 = sha256_t{};
     CHECK(invalid(c));
     c.base.reset();

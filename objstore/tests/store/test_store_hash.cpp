@@ -170,10 +170,10 @@ test_scratch_dir()
         fs::create_directory(root / "repos");
         fs::create_directory(root / "worktrees");
         fs::create_directory_symlink(root / "worktrees", root / "alias");
-        const char       *tmp     = std::getenv("TMPDIR");
-        const bool        was_set = tmp != nullptr;
-        const std::string saved   = tmp ? tmp : "";
-        const auto check_base = [](const fs::path &base, const fs::path &expected) {
+        const char       *tmp        = std::getenv("TMPDIR");
+        const bool        was_set    = tmp != nullptr;
+        const std::string saved      = tmp ? tmp : "";
+        const auto        check_base = [](const fs::path &base, const fs::path &expected) {
             CHECK(::setenv("TMPDIR", base.c_str(), 1) == 0);
             objstore_test::scratch_dir_t nested("store_hash");
             CHECK(nested.lineage_root().parent_path().parent_path() == expected);

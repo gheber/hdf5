@@ -91,9 +91,8 @@ class scratch_dir_t {
             const auto dir = std::filesystem::canonical(base, ec);
             if (ec)
                 continue;
-            if (std::ranges::any_of(dir, [](const auto &part) {
-                    return part == "repos" || part == "worktrees";
-                })) {
+            if (std::ranges::any_of(
+                    dir, [](const auto &part) { return part == "repos" || part == "worktrees"; })) {
                 ec = std::make_error_code(std::errc::permission_denied);
                 continue;
             }
