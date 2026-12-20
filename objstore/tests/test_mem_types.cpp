@@ -3,17 +3,19 @@
 
 #include "common.hpp"
 
-static const char *mt_name(int t)
+static const char *
+mt_name(int t)
 {
     static const char *n[] = {"DEFAULT", "SUPER", "BTREE", "DRAW", "GHEAP", "LHEAP", "OHDR"};
     return t >= 0 && t < 7 ? n[t] : "?";
 }
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
-    auto path = tmp_path("mem_types");
-    auto *txn = objstore_probe_txn_create();
+    auto  path = tmp_path("mem_types");
+    auto *txn  = objstore_probe_txn_create();
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
 
@@ -37,9 +39,9 @@ int main()
     // A variable-length string forces a global heap collection.
     hid_t st = H5Tcopy(H5T_C_S1);
     H5Tset_size(st, H5T_VARIABLE);
-    hid_t   ssp = H5Screate(H5S_SCALAR);
-    hid_t   sat = H5Acreate2(g, "vs", st, ssp, H5P_DEFAULT, H5P_DEFAULT);
-    const char *s = "hello";
+    hid_t       ssp = H5Screate(H5S_SCALAR);
+    hid_t       sat = H5Acreate2(g, "vs", st, ssp, H5P_DEFAULT, H5P_DEFAULT);
+    const char *s   = "hello";
     CHECK(H5Awrite(sat, st, &s) >= 0);
     // Many links in one group force a link-info/heap path.
     for (int i = 0; i < 40; ++i) {
@@ -47,13 +49,20 @@ int main()
         hid_t       x = H5Gcreate2(g, n.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         H5Gclose(x);
     }
-    H5Aclose(sat); H5Sclose(ssp); H5Tclose(st); H5Aclose(at); H5Sclose(asp);
-    H5Dclose(ds); H5Sclose(sp); H5Pclose(dcpl); H5Gclose(g);
+    H5Aclose(sat);
+    H5Sclose(ssp);
+    H5Tclose(st);
+    H5Aclose(at);
+    H5Sclose(asp);
+    H5Dclose(ds);
+    H5Sclose(sp);
+    H5Pclose(dcpl);
+    H5Gclose(g);
     CHECK(H5Fclose(f) >= 0);
 
-    auto t = trace();
+    auto                                 t = trace();
     std::map<std::string, std::set<int>> seen; // callback -> mem types
-    std::map<int, int> w, rd;
+    std::map<int, int>                   w, rd;
     for (auto &r : t) {
         std::string cb = r.callback;
         if (r.mem_type >= 0)
@@ -89,7 +98,7 @@ int main()
     objstore_probe_trace_clear();
     f = H5Fopen(path.c_str(), H5F_ACC_RDONLY, fapl);
     CHECK(f >= 0);
-    g = H5Gopen2(f, "grp", H5P_DEFAULT);
+    g  = H5Gopen2(f, "grp", H5P_DEFAULT);
     ds = H5Dopen2(g, "chunked", H5P_DEFAULT);
     CHECK(ds >= 0);
     CHECK(H5Dread(ds, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf.data()) >= 0);
@@ -98,8 +107,8 @@ int main()
     H5Dclose(ds);
     H5Gclose(g);
     CHECK(H5Fclose(f) >= 0);
-    t = trace();
-    int nr = 0;
+    t                = trace();
+    int           nr = 0;
     std::set<int> rt;
     for (auto &r : t)
         if (std::string(r.callback) == "read") {

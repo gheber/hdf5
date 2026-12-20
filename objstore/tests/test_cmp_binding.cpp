@@ -1,6 +1,7 @@
 #include "common.hpp"
 
-static hid_t fapl_for(objstore_probe_txn_t *txn)
+static hid_t
+fapl_for(objstore_probe_txn_t *txn)
 {
     hid_t p = H5Pcreate(H5P_FILE_ACCESS);
     if (H5Pset_fapl_objstore_probe(p, txn) < 0)
@@ -8,7 +9,8 @@ static hid_t fapl_for(objstore_probe_txn_t *txn)
     return p;
 }
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     auto path = tmp_path("cmp_binding");
@@ -28,14 +30,16 @@ int main()
     hid_t fa = H5Fopen(path.c_str(), H5F_ACC_RDONLY, p1);
     CHECK(fa >= 0);
     hid_t fb = H5Fopen(path.c_str(), H5F_ACC_RDONLY, p2);
-    std::fprintf(stderr, "OBSERVATION: second H5Fopen of same name with another txn -> %lld\n", (long long)fb);
+    std::fprintf(stderr, "OBSERVATION: second H5Fopen of same name with another txn -> %lld\n",
+                 (long long)fb);
     dump_trace();
-    auto t = trace();
+    auto t    = trace();
     int  ncmp = count_cb(t, "cmp");
     std::fprintf(stderr, "OBSERVATION: HDF5 called cmp %d time(s) during the two opens\n", ncmp);
     CHECK(fb >= 0);
-    int  opens = count_cb(t, "open");
-    std::fprintf(stderr, "OBSERVATION: open callbacks=%d (2 means no state sharing between the H5Fopen calls)\n",
+    int opens = count_cb(t, "open");
+    std::fprintf(stderr,
+                 "OBSERVATION: open callbacks=%d (2 means no state sharing between the H5Fopen calls)\n",
                  opens);
     CHECK(opens == 2);
     // Distinct instances and distinct serials.
@@ -53,8 +57,8 @@ int main()
     H5Fclose(fa);
 
     // Same transaction, different name: rejected at open.
-    auto other = tmp_path("cmp_binding_other");
-    hid_t f = H5Fopen(path.c_str(), H5F_ACC_RDONLY, p1);
+    auto  other = tmp_path("cmp_binding_other");
+    hid_t f     = H5Fopen(path.c_str(), H5F_ACC_RDONLY, p1);
     CHECK(f >= 0); // binds t1 to `path`
     // The binding is held while attached; once closed it is still the name seen first.
     hid_t g = H5Fcreate(other.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, p1);
@@ -80,7 +84,8 @@ int main()
     i1 = find_cb(t, "open");
     i2 = find_cb(t, "open", i1 + 1);
     CHECK(t[i1].txn_serial != t[i2].txn_serial);
-    CHECK(t[i1].txn_serial != objstore_probe_txn_serial(t1) && t[i1].txn_serial != objstore_probe_txn_serial(t2));
+    CHECK(t[i1].txn_serial != objstore_probe_txn_serial(t1) &&
+          t[i1].txn_serial != objstore_probe_txn_serial(t2));
     H5Fclose(r1);
     H5Fclose(r2);
     // A writable open without a transaction is rejected.

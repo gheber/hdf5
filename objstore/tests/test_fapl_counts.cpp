@@ -1,10 +1,11 @@
 #include "common.hpp"
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
-    auto path = tmp_path("fapl_counts");
-    auto *txn = objstore_probe_txn_create();
+    auto  path = tmp_path("fapl_counts");
+    auto *txn  = objstore_probe_txn_create();
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
     std::fprintf(stderr, "borrows after setter: %d\n", objstore_probe_txn_fapl_borrows(txn));
