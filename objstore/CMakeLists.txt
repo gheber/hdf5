@@ -19,6 +19,8 @@ option(OBJSTORE_ENABLE_TEST_HOOKS
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
   src/store/error.cpp
+  src/store/hash.cpp
+  src/store/object_store.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
@@ -27,15 +29,19 @@ target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
 target_compile_options(objstore_store PRIVATE -Wall -Wextra)
 
 # Grown step by step in section 8 (Step 1 starts with an empty list).
-set(OBJSTORE_STORE_TESTS)
+set(OBJSTORE_STORE_TESTS store_hash)
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   add_executable(test_${st} tests/store/test_${st}.cpp)
   target_link_libraries(test_${st} PRIVATE objstore_store)
   target_include_directories(test_${st} PRIVATE tests/store)
+  target_compile_definitions(test_${st} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_options(test_${st} PRIVATE -Wall -Wextra)
   add_test(NAME ${st} COMMAND test_${st})
 endforeach()
+
+# Use an isolated OpenSSL context to exercise provider failures in the hash test.
+target_link_libraries(test_store_hash PRIVATE OpenSSL::Crypto)
 
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
