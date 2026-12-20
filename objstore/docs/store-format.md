@@ -108,12 +108,13 @@ Each core M1 design decision and its single-sentence rationale:
    `local_store_t` per process and an `O_CLOEXEC` lock descriptor never used
    across `fork`) so tokens never repeat across updates, process restarts, or
    identical-body ABA writes.
-5. **Read-time integrity ordering:** Enforce per-class byte-size ceilings
-   (`corrupt`) before allocating full-object buffers, and check existence
-   (`not_found`) before authenticated byte-length bounds (`short_object`) and
-   before content digests or field invariants (`corrupt`) so oversized objects
-   cannot exhaust memory and truncated objects are never misclassified as hash
-   mismatches.
+5. **Read-time integrity ordering:** Enforce effective per-class byte-size
+   ceilings (`min(max_size, class_max(kind))` for immutable objects and `80`
+   bytes for refs, returning `corrupt`) before allocating full-object buffers,
+   and check existence (`not_found`) before authenticated byte-length bounds
+   (`short_object`) and before content digests or field invariants (`corrupt`)
+   so oversized objects cannot exhaust memory and truncated objects are never
+   misclassified as hash mismatches.
 6. **SHA-256 and checksum implementation:** Link system OpenSSL 3.5.5
    (`OpenSSL::Crypto`, verified present at `/usr/include/openssl/evp.h` and
    `/usr/lib/x86_64-linux-gnu/libcrypto.so.3`) privately for SHA-256 and CSPRNG
@@ -124,6 +125,34 @@ Each core M1 design decision and its single-sentence rationale:
    and gate `objstore_probe` behind `OBJSTORE_WITH_HDF5` (`AUTO`/`ON`/`OFF`) so
    M1 builds without HDF5 while existing M0 commands still run all 11 probe
    tests.
+8. **Atomic lineage creation and `.tmp/` retention:** Commit new lineage
+   creation without taking a lock by installing `<lineage_root>/.meta/token_seq`
+   via one no-replace `link(2)` after idempotently creating layout directories
+   (treating `EEXIST` on `link(2)` as another concurrent opener winning,
+   returning `not_found` only when neither `.meta/token_seq` nor data entries
+   exist with `create_if_missing == false`, and returning `corrupt` whenever
+   data entries exist without `.meta/token_seq`) while performing no automatic
+   `.tmp/` cleanup in M1 so concurrent openers and lock-free `put_immutable`
+   staging never race.
+9. **Durable immutable-object reads:** Call `fsync_dir` on an immutable object's
+   kind directory once per `local_store_t` instance and kind (cached via a
+   per-kind flag that is never reset, mapping sync failure to `io_error`) before
+   any successful `stat_immutable`, `get_immutable`, or `get_immutable_range`
+   returns so observed immutable objects have durable directory entries even if
+   a prior writer crashed before syncing the directory.
+10. **External root binding and ancestry check:** Open `external_root` once at
+    `local_store_t::open` with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` (following
+    symlinks only for the root itself), retain that descriptor for the store's
+    lifetime for `O_NOFOLLOW` component-by-component `openat` resolution, and
+    enforce disjointness from `lineage_root` by walking `openat("..")` ancestors
+    in both directions via `st_dev`/`st_ino` (`invalid_argument` on overlap,
+    without `weakly_canonical`) so external reads remain pinned to the opened
+    root directory across path renames or symlink swaps.
+11. **Ref body size bounds:** Reject any `put_ref` body larger than `80` bytes
+    with `invalid_argument` (`failed_pre_cas`) before staging, and report any
+    stored ref larger than `80` bytes as `corrupt` in the common ref barrier so
+    oversized ref payloads cannot be written through raw store calls or trigger
+    unbounded reads on recovery or inspection.
 
 ---
 
@@ -363,9 +392,10 @@ public:
                                                    std::string_view id) = 0;
 
     // Reads the entire immutable object <kind>/<id> after checking its stored
-    // size against max_size. Fails with not_found if absent, corrupt if stored
-    // size > max_size (before allocating or reading), short_object on concurrent
-    // truncation during read, or io_error.
+    // size against the effective limit min(max_size, class_max(kind)). Fails
+    // with not_found if absent, corrupt if stored size >
+    // min(max_size, class_max(kind)) (before allocating or reading),
+    // short_object on concurrent truncation during read, or io_error.
     virtual result_t<std::vector<std::byte>> get_immutable(immutable_kind_t kind,
                                                            std::string_view id,
                                                            std::uint64_t    max_size) = 0;
@@ -393,7 +423,12 @@ public:
     virtual result_t<ref_object_t> get_ref(std::string_view branch) = 0;
 
     // Conditionally creates (if_none_match_star_t) or replaces (if_match_t)
-    // refs/<branch>. Never retries automatically (`sections/publication.tex:156,203`).
+    // refs/<branch>. Rejects a malformed branch, an empty body, a body over
+    // 80 bytes, or an empty expected_token with
+    // {cas_outcome_t::failed_pre_cas, errc_t::invalid_argument} before staging,
+    // and fails with {cas_outcome_t::failed_pre_cas, errc_t::corrupt} if a
+    // stored ref exceeds 80 bytes. Never retries automatically
+    // (`sections/publication.tex:156,203`).
     virtual put_ref_result_t put_ref(std::string_view           branch,
                                      std::span<const std::byte> body,
                                      const ref_condition_t     &cond) = 0;
@@ -404,8 +439,8 @@ public:
 
 To prevent oversized or sparse corrupt files from triggering unbounded memory
 allocation, whole-object readers reject any stored object larger than its M1
-class maximum with `errc_t::corrupt` **before** allocating a buffer or reading
-payload bytes:
+class maximum (`class_max(kind)` for immutable objects; `80` B for refs) with
+`errc_t::corrupt` **before** allocating a buffer or reading payload bytes:
 
 - **Pack (`packs/<id>`):** `301,989,952` B (`64 + 8,388,608 * (32 + 4)`).
 - **Node (`nodes/<id>`):** `12,320` B (`32 + 256 * 48`).
@@ -413,11 +448,18 @@ payload bytes:
 - **Ref body (`refs/<branch>`):** `80` B.
 
 The backend exposes the raw stored byte length first through `stat_immutable`
-(without applying a ceiling) and enforces the caller-supplied `max_size` ceiling
-inside `get_immutable(kind, id, max_size)` before allocation. Because refs have
-a single fixed class maximum (`80` B) and no separate `stat_ref` call, `get_ref`
-(and pre-CAS ref inspection in `put_ref`) rejects any stored `refs/<branch>`
-larger than `80` B with `errc_t::corrupt` before allocating or reading it.
+(without applying a ceiling) and enforces the effective ceiling
+`min(max_size, class_max(kind))` inside `get_immutable(kind, id, max_size)`
+before allocation, rejecting any stored object above that effective limit with
+`errc_t::corrupt`. Because refs have a single fixed class maximum (`80` B) and
+no separate `stat_ref` call, `put_ref` rejects any caller-supplied `body` over
+`80` B with `{cas_outcome_t::failed_pre_cas, errc_t::invalid_argument}` before
+staging, and the common ref barrier shared by `get_ref` and `put_ref` reports
+any stored `refs/<branch>` larger than `80` B as `errc_t::corrupt`
+(`{cas_outcome_t::failed_pre_cas, errc_t::corrupt}` in `put_ref`) before
+allocating or reading it.
+
+---
 
 ---
 
@@ -444,7 +486,9 @@ Under `<lineage_root>/`, the backend maintains:
 ```text
 <lineage_root>/
   .lock                     # Empty regular file held open (O_CLOEXEC) for flock(2)
-  .tmp/                     # Same-filesystem staging files for atomic link/rename
+  .tmp/                     # Same-filesystem staging files for atomic link/rename; staged
+                            # files are unlinked on error paths, a crash can leave files
+                            # there, and M1 never cleans them up
     tmp.<pid>.<seq>         # Unlinked before return on all error paths
   .meta/                    # Backend-private conditional-token persistence
     token_seq               # 20-byte monotonic uint64_t token counter record
@@ -491,7 +535,7 @@ mode `0755` (masked by the process `umask`), and all regular files created by
 
 At `local_store_t::open(cfg)`:
 
-1. **Validate required, disjoint roots:**
+1. **Validate required, disjoint roots (and bind `external_root_fd_`):**
    - Require `!cfg.lineage_root.empty()` and `!cfg.external_root.empty()`; if
      either is empty, return `errc_t::invalid_argument` (there is no default for
      `external_root`).
@@ -499,116 +543,190 @@ At `local_store_t::open(cfg)`:
      directory (`!S_ISDIR(st.st_mode)`, including any symlink `S_ISLNK`), return
      `errc_t::io_error`; if `lstat` fails with an `errno` other than `ENOENT`,
      return `errc_t::io_error`.
-   - Resolve canonical paths (`std::filesystem::weakly_canonical`) for
-     `cfg.lineage_root` and `cfg.external_root` (returning `errc_t::io_error` on
-     OS resolution errors) and compare path components: if the two canonical
-     paths are equal, if `lineage_root` lies inside `external_root`, or if
-     `external_root` lies inside `lineage_root`, return
-     `errc_t::invalid_argument`.
-2. **Distinguish new lineage creation from existing lineage open:**
-   - If `<lineage_root>` does not exist (`ENOENT`) and `!cfg.create_if_missing`,
-     return `errc_t::not_found`.
-   - `<lineage_root>` is treated as a **new lineage** iff
-     `cfg.create_if_missing == true` and `<lineage_root>` either does not exist
-     (`ENOENT`) or is an existing empty real directory (containing no entries
-     other than `.` and `..`). Otherwise `<lineage_root>` is an **existing
-     lineage**.
-3. **New lineage initialization:**
-   - If `<lineage_root>` was absent, create it with `mkdir(..., 0755)`
-     (returning `errc_t::io_error` if its parent directory does not exist or
-     `mkdir` fails).
-   - Create subdirectories `packs`, `nodes`, `commits`, `refs`, `.tmp`, `.meta`,
-     and `.meta/tokens` with mode `0755` (verifying any pre-existing check fails
-     with `errc_t::io_error` if not a real directory).
-   - Open `<lineage_root>/.lock` with
-     `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (mode `0644`) and verify
-     `S_ISREG(st.st_mode)` via `fstat`. `<lineage_root>/.lock` is never unlinked
-     or replaced, guaranteeing that all processes lock the same inode.
-   - Durably write `<lineage_root>/.meta/token_seq` with `magic = "H5OSSEQ1"`,
-     `last_seq = 0`, and `crc32c` via `stage_temp_file` in `.tmp/` (`write` +
-     `fsync` + `close`) and `rename` into `<lineage_root>/.meta/token_seq`.
-   - Call `fsync_dir` on `<lineage_root>/.meta` (persisting both `.meta/tokens`
-     and `.meta/token_seq`), call `fsync_dir` on `<lineage_root>` (persisting
-     `.lock` and all top-level layout subdirectories), and call `fsync_dir` on
-     `<lineage_root>`'s parent directory before returning.
-4. **Existing lineage verification:**
-   - Check every layout directory entry (`<lineage_root>`, `.meta`,
-     `.meta/tokens`, `packs`, `nodes`, `commits`, `refs`, `.tmp`) without
-     following symlinks (`lstat` or `open` with
-     `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstat`):
-     - If `.meta` or `.meta/tokens` (or any other required layout directory) is
-       absent (`ENOENT`), return `errc_t::corrupt`.
-     - If any existing layout entry is a symlink (`S_ISLNK` / `ELOOP` /
-       `ENOTDIR`), is not a directory (`!S_ISDIR`), or resides on a different
-       filesystem device (`st_dev`) from `<lineage_root>`, return
-       `errc_t::io_error`.
-   - Open `<lineage_root>/.lock` with
-     `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (mode `0644`) and verify
-     `S_ISREG(st.st_mode)` via `fstat` (`errc_t::io_error` if symlink or
-     non-regular).
-   - Read and validate `<lineage_root>/.meta/token_seq` (opened with
-     `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`, verified `S_ISREG` via
-     `fstat`): if `.meta/token_seq` is absent (`ENOENT`), if its size is not
-     `20` bytes, or if its `"H5OSSEQ1"` magic or CRC-32C fails validation,
-     close `lock_fd_` and return `errc_t::corrupt` (if `.meta/token_seq` is a
-     symlink/non-regular file or an OS read error occurs, return
-     `errc_t::io_error`). The token counter is **never** re-initialized for an
-     existing lineage.
+   - Open `cfg.external_root` once with `O_RDONLY | O_DIRECTORY | O_CLOEXEC`
+     (following symlinks only for the root itself; returning `errc_t::io_error`
+     if `open` or `fstat` fails), and retain the descriptor as
+     `external_root_fd_` for the `local_store_t` instance's lifetime (closing it
+     on destruction, or before returning if any subsequent step of `open`
+     fails). Check disjointness between `cfg.lineage_root` and
+     `external_root_fd_` by comparing `(st_dev, st_ino)` identities while
+     walking up to the filesystem root (`parent.st_dev == cur.st_dev &&
+     parent.st_ino == cur.st_ino`) with
+     `openat(fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)` + `fstat` from each
+     root (`std::filesystem::weakly_canonical` is not used):
+     - Walk upward from `cfg.lineage_root` (opened with
+       `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` when `cfg.lineage_root`
+       exists, or — when `lstat(cfg.lineage_root)` failed with `ENOENT` — from
+       the deepest existing ancestor directory of `cfg.lineage_root`, starting
+       at its parent directory or `"."` for a single relative segment; returning
+       `errc_t::io_error` if opening or `fstat`ing an ancestor fails with a
+       non-`ENOENT` `errno` or encounters a missing prefix before a `".."`
+       segment): if `external_root_fd_`'s `(st_dev, st_ino)` equals the starting
+       directory or any visited ancestor, close temporary descriptors and
+       `external_root_fd_` and return `errc_t::invalid_argument`.
+     - Walk upward from `external_root_fd_` with
+       `openat(fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)` + `fstat`: if
+       `cfg.lineage_root` exists (and again if `mkdir` of `cfg.lineage_root` in
+       lineage-open step 3 encounters `EEXIST`) and its `(st_dev, st_ino)`
+       equals `external_root_fd_` or any ancestor visited from
+       `external_root_fd_`, close temporary descriptors and `external_root_fd_`
+       and return `errc_t::invalid_argument`. Any `openat` or `fstat` failure
+       during either walk closes temporary descriptors and `external_root_fd_`
+       and returns `errc_t::io_error`.
+2. **Open existing lineage or atomically create a new lineage:**
+   The commit point that makes a lineage exist is one no-replace `link(2)` of
+   the counter file `<lineage_root>/.meta/token_seq`. No lock is involved in
+   creation. "Data entries" below means any entry (other than `.` and `..`) in
+   `refs/`, `.meta/tokens/`, `packs/`, `nodes/`, or `commits/`. Only the first
+   install of `.meta/token_seq` uses `link(2)`; `allocate_next_token()` keeps
+   replacing the counter with `rename(2)` under `LOCK_EX` (section 3.4). Open
+   proceeds in steps 1–6 (closing `external_root_fd_` and `lock_fd_`, if opened,
+   before returning on any error):
+   1. If `<lineage_root>/.meta/token_seq` exists: the lineage exists. Validate
+      `<lineage_root>/.meta/token_seq` (opened with
+      `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` and verified
+      `S_ISREG(st.st_mode)` via `fstat`: size `20` bytes,
+      `magic == "H5OSSEQ1"`, and valid CRC-32C; else return `errc_t::corrupt`,
+      and return `errc_t::io_error` if `.meta/token_seq` is a symlink or
+      non-regular file or an OS open/stat/read error occurs — the token counter
+      is **never** re-initialized) and verify the layout:
+      - Check every layout directory entry (`<lineage_root>`, `.meta`,
+        `.meta/tokens`, `packs`, `nodes`, `commits`, `refs`, `.tmp`) without
+        following symlinks (`lstat` or `open` with
+        `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstat`):
+        - If `.meta` or `.meta/tokens` (or any other required layout directory)
+          is absent (`ENOENT`), return `errc_t::corrupt`.
+        - If any existing layout entry is a symlink (`S_ISLNK` / `ELOOP` /
+          `ENOTDIR`), is not a directory (`!S_ISDIR`), or resides on a different
+          filesystem device (`st_dev`) from `<lineage_root>`, return
+          `errc_t::io_error`.
+      - Open `<lineage_root>/.lock` (if not already opened in step 3) with
+        `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (mode `0644`) and verify
+        `S_ISREG(st.st_mode)` and matching `st_dev` via `fstat`
+        (`errc_t::io_error` if symlink or non-regular). `<lineage_root>/.lock`
+        is never unlinked or replaced, guaranteeing that all processes lock the
+        same inode.
+   2. If `<lineage_root>/.meta/token_seq` is absent (`ENOENT`) and
+      `cfg.create_if_missing` is `false`: return `errc_t::corrupt` if data
+      entries exist (probing `refs/`, `.meta/tokens/`, `packs/`, `nodes/`, and
+      `commits/` without following symlinks, treating `ENOENT` on
+      `<lineage_root>` or a missing subdirectory as having no entries there and
+      returning `errc_t::io_error` on any symlink/non-directory or OS directory
+      read error), else return `errc_t::not_found`. Create nothing.
+   3. If `<lineage_root>/.meta/token_seq` is absent (`ENOENT`) and
+      `cfg.create_if_missing` is `true`: `mkdir` `<lineage_root>` and the layout
+      directories `packs`, `nodes`, `commits`, `refs`, `.tmp`, `.meta`, and
+      `.meta/tokens` (mode `0755`), each tolerating `EEXIST` (verifying without
+      following symlinks that `<lineage_root>` and every layout entry is a real
+      directory on the same `st_dev` as `<lineage_root>`; an existing entry that
+      is not a real directory, a cross-device entry, or any other `mkdir`
+      failure such as an absent parent directory of `<lineage_root>` returns
+      `errc_t::io_error`), and open `<lineage_root>/.lock` with
+      `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (mode `0644`, verifying
+      `S_ISREG(st.st_mode)` via `fstat`). These steps are idempotent and safe
+      for concurrent openers; none of them makes the lineage exist.
+   4. **Data check:** If data entries exist, check
+      `<lineage_root>/.meta/token_seq` again. If it now exists, another opener
+      created the lineage meanwhile: go to step 1. If it is still absent: return
+      `errc_t::corrupt` (data without a counter; the counter is never
+      re-initialized). Data can only be written through an open store, and an
+      open store implies an installed counter, so the re-check removes a false
+      `corrupt`.
+   5. Stage a 20-byte `"H5OSSEQ1"` record with `last_seq = 0` (and CRC-32C) in
+      `.tmp/` via `stage_temp_file` (`write` + `fsync` + `close`), then
+      `link(staged, "<lineage_root>/.meta/token_seq")`:
+      - `link` succeeds (`0`): this process created the lineage. Unlink the
+        staged file, then call `fsync_dir` on `<lineage_root>/.meta`,
+        `fsync_dir` on `<lineage_root>`, and `fsync_dir` on the parent directory
+        of `<lineage_root>` before returning.
+      - `link` fails with `EEXIST`: another opener won. Unlink the staged file,
+        then go to step 1.
+      - Any other `link` `errno`: unlink the staged file and return
+        `errc_t::io_error`.
+   6. **Durability argument:** The counter is linked only after the layout
+      directories exist, and synced before `open` returns, so no ref or object
+      can be written before the counter is durable. A crash before the `link`
+      leaves no counter and no data, so the next `open` retries from step 3. A
+      crash after the `link` but before the syncs can lose the counter; it
+      cannot lose data, because no store had been returned yet.
 
 ### 3.2 `fsync`, atomic staging, and `errno` mapping discipline
 
 To ensure correctness across process exit, crashes, and concurrent readers
 without ever exposing partially written or non-durable objects:
 
-1. **Saving `errno` before cleanup:** Immediately after any failing POSIX call,
-   capture `const int saved_errno = errno;` before invoking cleanup calls such
-   as `close(2)`, `unlink(2)`, or `flock(..., LOCK_UN)`, so cleanup syscalls
-   cannot overwrite the originating `errno`. Retry `EINTR` loops on `read`,
-   `pread`, `write`, and `flock` before classifying failure; never retry
-   `close(2)` after `EINTR` on POSIX/Linux because the file descriptor is
-   already closed.
+1. **Saving `errno` before cleanup and `EINTR` discipline:** Immediately after
+   any failing POSIX call, capture `const int saved_errno = errno;` before
+   invoking cleanup calls such as `close(2)`, `unlink(2)`, or
+   `flock(..., LOCK_UN)`, so cleanup syscalls cannot overwrite the originating
+   `errno`. Retry `EINTR` in loops only on `read`, `pread`, `write`, and `flock`
+   before classifying failure. Syscalls outside those retry loops (`open`,
+   `openat`, `fstat`, `lstat`, `mkdir`, `fsync`, `link`, `rename`, `unlink`,
+   `opendir`, `readdir`, and `close(2)`, which must never be retried after
+   `EINTR` on POSIX/Linux because the file descriptor is already closed) are not
+   retried on `EINTR`; if one fails with `EINTR`, `saved_errno == EINTR` is
+   mapped directly by the `errno` table below (`errc_t::io_error` everywhere
+   outside the `put_ref` commit and post-commit paths,
+   `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` before the `put_ref`
+   commit point, and `{cas_outcome_t::unknown, errc_t::uncertain}` on ambiguous
+   `put_ref` `link`/`rename` or post-commit persistence).
 2. **Staging helper (`stage_temp_file`):** Generate a unique path
    `<lineage_root>/.tmp/tmp.<pid>.<atomic_counter>`, open with
    `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC` (mode `0644`, masked
    by `umask`; retry with the next counter on `EEXIST`), write all bytes in a
    loop handling `EINTR` and short `write(2)` calls, call `fsync(fd)`, and check
    `close(fd) == 0`. On any error, capture `saved_errno`, close `fd` if still
-   open, `unlink` the temporary path, and map `saved_errno` per the table below
-   (`errc_t::io_error`). All subdirectories under `<lineage_root>` must reside
-   on the same local POSIX filesystem (verified on `open`); if a subsequent
-   `link(2)` or `rename(2)` nevertheless fails with `EXDEV` (for example, due to
-   a mount added after `open`), it is handled deterministically per the `errno`
-   mapping table below (`errc_t::io_error` for `put_immutable` and metadata
-   updates; `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` for `put_ref`
-   `rename`; `{cas_outcome_t::unknown, errc_t::uncertain}` for `put_ref` `link`).
+   open, `unlink` the temporary path if created, and map `saved_errno` per the
+   table below (`ENOENT` on opening inside `.tmp/` after `local_store_t::open`
+   indicates a missing layout directory and maps to `errc_t::corrupt` —
+   `{cas_outcome_t::failed_pre_cas, errc_t::corrupt}` before the `put_ref`
+   commit point and `{cas_outcome_t::unknown, errc_t::uncertain}` after it —
+   while any other error maps to `errc_t::io_error`). All subdirectories under
+   `<lineage_root>` must reside on the same local POSIX filesystem (verified on
+   `open`); if a subsequent `link(2)` or `rename(2)` nevertheless fails with
+   `EXDEV` (for example, due to a mount added after `open`), it is handled
+   deterministically per the `errno` mapping table below (`errc_t::io_error` for
+   `put_immutable` and metadata updates;
+   `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` for `put_ref` `rename`;
+   `{cas_outcome_t::unknown, errc_t::uncertain}` for `put_ref` `link`).
 3. **Directory sync helper (`fsync_dir`):** Open the target directory with
-   `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, invoke `fsync(dir_fd)`,
-   and check `close(dir_fd) == 0` (capturing `saved_errno` before closing on
-   `fsync` failure). Call `fsync_dir` after every directory-mutating `mkdir`,
-   `link(2)`, or `rename(2)`, as well as on idempotent `put_immutable` hits and
-   ref recovery barriers. An `fsync_dir` failure returns `errc_t::io_error`
-   everywhere except after the `put_ref` commit point (`link == 0` or
-   `rename == 0` on `refs/<branch>`), where `refs/<branch>` is already visible
-   in the filesystem namespace and `put_ref` must return
+   `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (`O_RDONLY | O_DIRECTORY |
+   O_CLOEXEC` when syncing the external parent directory of `<lineage_root>` at
+   creation time in `open` step 5), invoke `fsync(dir_fd)`, and check
+   `close(dir_fd) == 0` (capturing `saved_errno` before closing on `fsync`
+   failure). Call `fsync_dir` after every directory-mutating `mkdir`, `link(2)`,
+   or `rename(2)`, on idempotent `put_immutable` hits, on the one-time
+   per-instance per-kind read sync barrier (section 3.3), and on ref recovery
+   barriers (section 3.4). After `local_store_t::open`, if opening a required
+   layout directory in `fsync_dir` fails with `ENOENT`, `fsync_dir` returns
+   `errc_t::corrupt` (`{cas_outcome_t::failed_pre_cas, errc_t::corrupt, "", ...}`
+   before the `put_ref` commit point); any other `open` `errno` or any `fsync`
+   or unretried `close(2)` failure (including `EINTR`) returns
+   `errc_t::io_error` (`{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`
+   before the `put_ref` commit point) — except after the `put_ref` commit point
+   (`link == 0` or `rename == 0` on `refs/<branch>`), where `refs/<branch>` is
+   already visible in the filesystem namespace and any `fsync_dir` failure
+   (including `ENOENT`) must return
    `{cas_outcome_t::unknown, errc_t::uncertain, "", ...}` (section 3.4).
 4. **Authoritative `errno`-to-`errc_t` mapping:** All `local_store_t` operations
    classify captured `saved_errno` values according to one table:
 
    | Syscall site / operation | `saved_errno` / condition | Mapped result |
    | --- | --- | --- |
-   | `open` probing `<lineage_root>` with `create_if_missing == false` | `ENOENT` | `errc_t::not_found` |
-   | `open` (existing lineage) or ref operations probing `.meta`, `.meta/tokens`, `.meta/token_seq`, or required layout directories | `ENOENT` | `errc_t::corrupt` (`{failed_pre_cas, corrupt}` in `put_ref`) |
-   | Read/stat `open` or `openat` of `<kind>/<id>`, `refs/<branch>`, `.meta/tokens/<branch>`, or `<external_root>/<key>` components | `ENOENT` | `errc_t::not_found` (`If-Match` missing ref maps to `{lost, precondition_failed}`; missing `.meta/tokens/<branch>` triggers token repair under `LOCK_EX`) |
-   | Any `open` / `openat` / `lstat` / `fstat` encountering a symlink, non-directory traversal component, non-regular target file, negative `st_size`, or mismatched `st_dev` | `ELOOP`, `ENOTDIR` (including intermediate symlinks opened with `O_DIRECTORY \| O_NOFOLLOW` on Linux), `!S_ISDIR`, `!S_ISREG`, `st_size < 0`, or cross-device layout subdir | `errc_t::io_error` (`{failed_pre_cas, io_error}` in `put_ref`) |
+   | `open` probing `.meta/token_seq` with `create_if_missing == false` | `ENOENT` (and no data entries exist) | `errc_t::not_found` (`errc_t::corrupt` if data entries exist without `.meta/token_seq`) |
+   | Existing-lineage `open` or any post-`open` operation encountering a missing `.meta/token_seq` or any missing required layout directory (`<lineage_root>`, `packs`, `nodes`, `commits`, `refs`, `.tmp`, `.meta`, `.meta/tokens`) — including layout verification, `stage_temp_file`, pre-commit `fsync_dir`, `put_immutable` `link` when `<kind_dir>` is absent, `read_token_seq` / `allocate_next_token` `rename`, `ref_recovery_barrier`, pre-commit token repair `rename`, and immutable read/stat `<kind_dir>` open | `ENOENT` | `errc_t::corrupt` (`{cas_outcome_t::failed_pre_cas, errc_t::corrupt}` before the `put_ref` commit point) |
+   | Read/stat `open` or `openat` of `<id>` inside an existing `<kind_dir>`, `refs/<branch>` inside an existing `refs/`, `.meta/tokens/<branch>` inside an existing `.meta/tokens/`, or `ext.key` components under `external_root_fd_` | `ENOENT` | `errc_t::not_found` (`If-Match` missing ref maps to `{lost, precondition_failed}`; missing `.meta/tokens/<branch>` triggers token repair under `LOCK_EX`) |
+   | Any `open` / `openat` / `lstat` / `fstat` encountering a symlink (except `external_root` itself at `open`), non-directory traversal component, non-regular target file, negative `st_size`, or mismatched `st_dev` | `ELOOP`, `ENOTDIR` (including intermediate symlinks opened with `O_DIRECTORY \| O_NOFOLLOW` on Linux), `!S_ISDIR`, `!S_ISREG`, `st_size < 0`, or cross-device layout subdir | `errc_t::io_error` (`{failed_pre_cas, io_error}` in `put_ref`) |
    | `stage_temp_file` `open` (`O_CREAT \| O_EXCL`) | `EEXIST` | Retry with next atomic temp counter |
+   | `open` (new-lineage step 5) `link(staged, ".meta/token_seq")` | `EEXIST` | Unlink staged file and validate existing lineage from `open` step 1 (any other `errno`, including `EINTR`, -> `errc_t::io_error`) |
    | `put_immutable` `link(tmp, target)` | `EEXIST` | Compare existing file bytes: `ok` (`created = false`) after `fsync(fd)` + `fsync_dir` if identical; `errc_t::conflict` if length or bytes differ |
-   | `put_immutable` `link(tmp, target)` | Any `errno != EEXIST` (including `EXDEV`, `ENOSPC`, `EROFS`, `EACCES`, `EIO`) | `errc_t::io_error` |
+   | `put_immutable` `link(tmp, target)` | `ENOENT` when `<lineage_root>/<kind_dir>` is absent -> `errc_t::corrupt`; any other `errno != EEXIST` (including `EXDEV`, `ENOSPC`, `EROFS`, `EACCES`, `EIO`, `EINTR`) -> `errc_t::io_error` | `errc_t::corrupt` or `errc_t::io_error` |
    | `put_ref` (`If-None-Match: *`) `link(tmp_body, "refs/<branch>")` | `EEXIST` | `{cas_outcome_t::lost, errc_t::precondition_failed}` |
-   | `put_ref` (`If-None-Match: *`) `link(tmp_body, "refs/<branch>")` | Any `errno != EEXIST` | `{cas_outcome_t::unknown, errc_t::uncertain}` |
+   | `put_ref` (`If-None-Match: *`) `link(tmp_body, "refs/<branch>")` | Any `errno != EEXIST` (including `EINTR`) | `{cas_outcome_t::unknown, errc_t::uncertain}` |
    | `put_ref` (`If-Match`) `rename(tmp_body, "refs/<branch>")` | `EACCES`, `EPERM`, `ENOENT`, `ENOTDIR`, `EINVAL`, `EROFS`, `EXDEV`, `ENAMETOOLONG`, `ENOSPC`, `EDQUOT`, `EBUSY` | `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` (proves `refs/<branch>` was not replaced) |
-   | `put_ref` (`If-Match`) `rename(tmp_body, "refs/<branch>")` | Any other `errno` (e.g., `EIO`, `ENOMEM`) | `{cas_outcome_t::unknown, errc_t::uncertain}` (ambiguous commit outcome) |
-   | Post-commit ref persistence (`fsync_dir("refs")`, `.meta/tokens/<branch>` stage/`rename`, `fsync_dir(".meta/tokens")`) after `link == 0` or `rename == 0` on `refs/<branch>` | Any `errno` | `{cas_outcome_t::unknown, errc_t::uncertain}` |
-   | All other OS / filesystem calls (`mkdir`, `write`, `read`, `pread`, `fsync`, `fsync_dir`, `close`, `flock`, `.meta/token_seq` stage/`rename`, pre-commit token repair) | Any non-`EINTR` `errno` | `errc_t::io_error` (`{failed_pre_cas, io_error}` before `put_ref` commit point) |
+   | `put_ref` (`If-Match`) `rename(tmp_body, "refs/<branch>")` | Any other `errno` (e.g., `EIO`, `ENOMEM`, `EINTR`) | `{cas_outcome_t::unknown, errc_t::uncertain}` (ambiguous commit outcome) |
+   | Post-commit ref persistence (`fsync_dir("refs")`, `.meta/tokens/<branch>` stage/`rename`, `fsync_dir(".meta/tokens")`) after `link == 0` or `rename == 0` on `refs/<branch>` | Any `errno` (including `ENOENT` and `EINTR`) | `{cas_outcome_t::unknown, errc_t::uncertain}` |
+   | All other OS / filesystem calls (`read`, `pread`, `write`, and `flock` after `EINTR` retry loops; `open`, `openat`, `fstat`, `lstat`, `mkdir`, `fsync`, non-`ENOENT` `fsync_dir`, unretried `close`, `opendir`, `readdir`, non-`ENOENT` `.meta/token_seq` `rename`, and non-`ENOENT` pre-commit token repair `rename`) | Any remaining `errno` (including `EINTR` on syscalls outside retry loops) | `errc_t::io_error` (`{failed_pre_cas, io_error}` before `put_ref` commit point) |
 
 ### 3.3 `put_immutable` and native immutable read operations
 
@@ -626,8 +744,8 @@ without ever exposing partially written or non-durable objects:
 3. Attempt exclusive atomic creation via `link(tmp_path, target_path)`, capture
    `saved_errno = errno` if `link != 0`, and unconditionally `unlink(tmp_path)`:
    - **Key did not exist (`link` returns 0):** Call `fsync_dir` on
-     `<lineage_root>/<kind_dir>` (propagating `errc_t::io_error` on failure),
-     and return
+     `<lineage_root>/<kind_dir>` (propagating `errc_t::corrupt` or
+     `errc_t::io_error` per section 3.2 on failure), and return
      `put_receipt_t{ .key = "<kind_dir>/<id>", .version = "", .size = data.size(), .sha256 = *digest, .created = true }`.
    - **Key already exists (`link` fails with `saved_errno == EEXIST`):** Open
      the existing `target_path` with
@@ -639,38 +757,72 @@ without ever exposing partially written or non-durable objects:
      - **Identical bytes:** To uphold durable-before-visible even if a prior
        writer crashed after `link` and before `fsync_dir`, call `fsync(fd)` on
        the existing file, close `fd` (checking error), and call `fsync_dir` on
-       `<lineage_root>/<kind_dir>` (returning `errc_t::io_error` if either sync
-       fails) before returning idempotent success with `created = false`,
+       `<lineage_root>/<kind_dir>` (returning `errc_t::io_error` — or
+       `errc_t::corrupt` if `<kind_dir>` is absent per section 3.2 — if either
+       sync fails) before returning idempotent success with `created = false`,
        `size = data.size()`, and `sha256 = *digest`.
      - **Different bytes (or different length, including early EOF on read):**
        Close `fd`, leave the existing file untouched, and return
        `errc_t::conflict`.
    - **Any other `link` failure (`saved_errno != EEXIST`):** Return
+     `errc_t::corrupt` if `saved_errno == ENOENT` and
+     `<lineage_root>/<kind_dir>` is absent after `open` (section 3.2), otherwise
      `errc_t::io_error`.
 
 #### `stat_immutable`, `get_immutable`, and `get_immutable_range`
 
 All native immutable read and metadata calls resolve `<target_path>` =
-`<lineage_root>/<kind_dir>/<id>` without taking `flock`:
+`<lineage_root>/<kind_dir>/<id>` without taking `flock`. Each call opens
+`<lineage_root>/<kind_dir>` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+O_CLOEXEC` (`ENOENT` -> `errc_t::corrupt`; any other `errno`, including `ELOOP`,
+`ENOTDIR`, or `EINTR` -> `errc_t::io_error`) and opens `<id>` relative to that
+directory descriptor via
+`openat(kind_dfd, id, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)` (closing
+`kind_dfd` afterward; `ENOENT` on `<id>` -> `errc_t::not_found`, and any other
+`errno`, including `ELOOP` or `EINTR` -> `errc_t::io_error`), so a missing
+`<lineage_root>/<kind_dir>` after `open` always maps to `errc_t::corrupt` rather
+than `errc_t::not_found`.
+
+Before any successful `stat_immutable`, `get_immutable`, or
+`get_immutable_range` returns, the backend ensures `<lineage_root>/<kind_dir>`
+has been synced via `fsync_dir` at least once for this `local_store_t` instance
+and `kind`: `local_store_t` caches a per-`immutable_kind_t` boolean "synced"
+flag (initialized to `false` at `open` and never reset), calls `fsync_dir` on
+`<lineage_root>/<kind_dir>` when that flag is `false`, and sets the flag to
+`true` only after `fsync_dir` succeeds. A failed sync leaves the flag `false`
+and returns `errc_t::io_error` (or `errc_t::corrupt` if opening `<kind_dir>` in
+`fsync_dir` fails with `ENOENT` per section 3.2).
 
 1. **`stat_immutable(kind, id)`:**
    - Validate `validate_object_id(id)` (`errc_t::invalid_argument`).
-   - Open `<target_path>` with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`
-     (`ENOENT` -> `errc_t::not_found`; any other `errno` -> `errc_t::io_error`).
+   - Open `<target_path>` under verified `<lineage_root>/<kind_dir>` with
+     `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` (`ENOENT` on `<kind_dir>`
+     -> `errc_t::corrupt`; `ENOENT` on `<id>` -> `errc_t::not_found`; any other
+     `errno` -> `errc_t::io_error`).
    - Call `fstat(fd, &st)` and close `fd`: if `fstat != 0`,
      `!S_ISREG(st.st_mode)`, or `st.st_size < 0`, return `errc_t::io_error`.
+   - If the cached per-kind synced flag for `kind` is `false`, call `fsync_dir`
+     on `<lineage_root>/<kind_dir>` (returning `errc_t::io_error` on sync
+     failure, or `errc_t::corrupt` if `<kind_dir>` is missing, without setting
+     the flag) and cache `true` for `kind`.
    - Return `object_meta_t{ .size = static_cast<std::uint64_t>(st.st_size), .version = "" }`.
 2. **`get_immutable(kind, id, max_size)`:**
    - Validate `validate_object_id(id)` (`errc_t::invalid_argument`).
-   - Open `<target_path>` with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`
-     (`ENOENT` -> `errc_t::not_found`; any other `errno` -> `errc_t::io_error`).
+   - Open `<target_path>` under verified `<lineage_root>/<kind_dir>` with
+     `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` (`ENOENT` on `<kind_dir>`
+     -> `errc_t::corrupt`; `ENOENT` on `<id>` -> `errc_t::not_found`; any other
+     `errno` -> `errc_t::io_error`).
    - Call `fstat(fd, &st)`: if `fstat != 0`, `!S_ISREG(st.st_mode)`, or
      `st.st_size < 0`, close `fd` and return `errc_t::io_error`. Let
      `file_size = static_cast<std::uint64_t>(st.st_size)`.
-   - **Size ceiling check before allocation:** If `file_size > max_size`, close
-     `fd` and return `errc_t::corrupt` without allocating a buffer or reading
-     the file (section 2.3). If `file_size > std::numeric_limits<std::size_t>::max()`,
-     close `fd` and return `errc_t::io_error`.
+   - **Size ceiling check before allocation:** Compute the effective limit
+     `effective_max = std::min(max_size, class_max(kind))`, where
+     `class_max(kind)` is the M1 class maximum from section 2.3 (`301,989,952` B
+     for `pack`, `12,320` B for `node`, `9,659` B for `commit`). If
+     `file_size > effective_max`, close `fd` and return `errc_t::corrupt`
+     without allocating a buffer or reading the file (section 2.3). If
+     `file_size > std::numeric_limits<std::size_t>::max()`, close `fd` and
+     return `errc_t::io_error`.
    - Allocate `std::vector<std::byte> buf(static_cast<std::size_t>(file_size))`
      and read `file_size` bytes via a `pread(2)` loop advancing `done` from `0`
      and retrying on `EINTR`:
@@ -678,29 +830,37 @@ All native immutable read and metadata calls resolve `<target_path>` =
        after `fstat`), close `fd` and return `errc_t::short_object`.
      - If `pread` returns `< 0` (non-`EINTR`), capture `saved_errno`, close
        `fd`, and return `errc_t::io_error`.
-   - Close `fd` and return `buf`.
+   - Close `fd`. If the cached per-kind synced flag for `kind` is `false`, call
+     `fsync_dir` on `<lineage_root>/<kind_dir>` (returning `errc_t::io_error` on
+     sync failure, or `errc_t::corrupt` if `<kind_dir>` is missing, without
+     setting the flag) and cache `true` for `kind`. Return `buf`.
 3. **`get_immutable_range(kind, id, offset, out)`:**
    - Validate `validate_object_id(id)` (`errc_t::invalid_argument`).
    - Check arithmetic bounds: if `out.size() > UINT64_MAX - offset` or
      `offset + out.size() > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())`,
      return `errc_t::invalid_argument`.
-   - Open `<target_path>` with `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`
-     (`ENOENT` -> `errc_t::not_found`; any other `errno` -> `errc_t::io_error`).
+   - Open `<target_path>` under verified `<lineage_root>/<kind_dir>` with
+     `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` (`ENOENT` on `<kind_dir>`
+     -> `errc_t::corrupt`; `ENOENT` on `<id>` -> `errc_t::not_found`; any other
+     `errno` -> `errc_t::io_error`).
    - Call `fstat(fd, &st)`: if `fstat != 0`, `!S_ISREG(st.st_mode)`, or
      `st.st_size < 0`, close `fd` and return `errc_t::io_error`. Let
      `file_size = static_cast<std::uint64_t>(st.st_size)`.
    - Enforce exact range bounds (`not_found` checked before `short_object`): if
      `offset > file_size` or `out.size() > file_size - offset`, close `fd` and
      return `errc_t::short_object`. (When `out.empty()` and
-     `offset <= file_size`, close `fd` and return `result_t<void>{}`.)
+     `offset <= file_size`, close `fd`, run the cached per-kind `fsync_dir`
+     check on `<lineage_root>/<kind_dir>` below, and return `result_t<void>{}`.)
    - Read `out.size()` bytes via a `pread(2)` loop advancing `offset + done` and
      retrying on `EINTR`:
      - If `pread` returns `0` before `done == out.size()` (concurrent truncation
        after `fstat`), close `fd` and return `errc_t::short_object`.
      - If `pread` returns `< 0` (non-`EINTR`), capture `saved_errno`, close
        `fd`, and return `errc_t::io_error`.
-   - Close `fd` and return `result_t<void>{}`.
-
+   - Close `fd`. If the cached per-kind synced flag for `kind` is `false`, call
+     `fsync_dir` on `<lineage_root>/<kind_dir>` (returning `errc_t::io_error` on
+     sync failure, or `errc_t::corrupt` if `<kind_dir>` is missing, without
+     setting the flag) and cache `true` for `kind`. Return `result_t<void>{}`.
 ### 3.4 Stored conditional tokens and lock protocol for refs
 
 *(M1 design choice satisfying `poc/CHARTER.md:72,138-141` and
@@ -720,13 +880,16 @@ taken from generation `g`; it is a **stored monotonic token** minted from
   | Offset | Width | Type | Field | Constraints |
   | --- | --- | --- | --- | --- |
   | `0` | `8` | `char[8]` | `magic` | ASCII `"H5OSSEQ1"` (`48 35 4f 53 53 45 51 31`) |
-  | `8` | `8` | `uint64_t` | `last_seq` | `0` on a newly created lineage; highest issued sequence number (`>= 1`) thereafter |
+  | `8` | `8` | `uint64_t` | `last_seq` | `0` installed at lineage creation by no-replace `link(2)`; highest issued sequence number (`>= 1`) thereafter |
   | `16` | `4` | `uint32_t` | `crc32c` | CRC-32C of bytes `0..15` |
 
   Token `seq` (`uint64_t`, `seq >= 1`) formats as the 17-character ASCII string
-  `"v"` + 16 lowercase hex digits, e.g., `"v0000000000000001"`. Sequence `0` is
-  stored as the initial counter state at lineage creation (section 3.1) and is
-  never issued as a ref token.
+  `"v"` + 16 lowercase hex digits, e.g., `"v0000000000000001"`. Sequence `0`
+  (`last_seq = 0`) is the initial counter value installed at lineage creation by
+  a no-replace `link(2)` (section 3.1) — not by `rename(2)` — and is never
+  issued as a ref token. Only that first install uses `link(2)`; subsequent
+  counter updates in `allocate_next_token()` replace `.meta/token_seq` via
+  `rename(2)` under `LOCK_EX`.
 
 - **`<lineage_root>/.meta/tokens/<branch>` (60 bytes):**
 
@@ -751,96 +914,139 @@ barrier before reading, creating, or repairing a ref binding:
 
 1. **`read_token_seq()` and `allocate_next_token()` (caller holds `ref_mu_` + `LOCK_EX`):**
    - Verify `<lineage_root>/.meta` exists as a real directory (`ENOENT` ->
-     `errc_t::corrupt`; symlink/non-directory -> `errc_t::io_error`) and open
-     `<lineage_root>/.meta/token_seq` with
+     `errc_t::corrupt`; `ELOOP`, `ENOTDIR`, `!S_ISDIR`, or any other `errno` ->
+     `errc_t::io_error`) and open `<lineage_root>/.meta/token_seq` with
      `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`. If `.meta/token_seq` is
      absent (`ENOENT`), return `errc_t::corrupt` — the counter is never
-     re-initialized. If `!S_ISREG(st.st_mode)` or an OS read error occurs,
-     return `errc_t::io_error`.
-   - Read and validate the 20-byte `"H5OSSEQ1"` record: if byte length `!= 20`,
-     `magic != "H5OSSEQ1"`, or `crc32c` mismatches, return `errc_t::corrupt`.
-     `read_token_seq()` returns `last_seq`.
+     re-initialized. If `open` fails with any other `errno` (including `ELOOP`
+     or `EINTR`), if `fstat` fails, `!S_ISREG(st.st_mode)`, or `st.st_size < 0`,
+     or if `pread` fails (retrying on `EINTR`; any non-`EINTR` `errno` ->
+     `errc_t::io_error`), return `errc_t::io_error`.
+   - Read and validate the 20-byte `"H5OSSEQ1"` record: if byte length `!= 20`
+     (from `fstat` or early EOF on `pread`), `magic != "H5OSSEQ1"`, or `crc32c`
+     mismatches, return `errc_t::corrupt`. `read_token_seq()` returns
+     `last_seq`.
    - `allocate_next_token()` reads `prev = read_token_seq()`, fails with
      `errc_t::io_error` if `prev == UINT64_MAX`, sets `next = prev + 1`
      (`next >= 1`), stages the 20-byte `"H5OSSEQ1"` record (`last_seq = next`)
-     into `.tmp/` via `stage_temp_file`, `rename`s it over `.meta/token_seq`,
-     calls `fsync_dir(".meta")`, and returns `next`.
+     into `.tmp/` via `stage_temp_file`, `rename`s it over `.meta/token_seq`
+     under `ref_mu_` + `LOCK_EX` (only the initial `last_seq = 0` install at
+     lineage creation uses `link(2)`; on `rename` failure, `unlink` the staged
+     file and map `ENOENT` when `.meta/` is absent to `errc_t::corrupt` and any
+     other `errno` to `errc_t::io_error`), calls `fsync_dir(".meta")` (`ENOENT`
+     on opening `.meta` -> `errc_t::corrupt`; any other `errno`, including
+     `EINTR` on unretried `close(2)`, -> `errc_t::io_error`), and returns
+     `next`.
 2. **Recovery barrier and token resolution helper (`ref_recovery_barrier` and `read_or_repair_tok`, caller holds `ref_mu_` + `LOCK_EX`):**
    - **`ref_recovery_barrier(branch)`:**
-     1. Check that `.meta` and `.meta/tokens` exist as real directories
-        (`ENOENT` -> `errc_t::corrupt`; symlink/non-directory ->
-        `errc_t::io_error`) and call `last_seq = read_token_seq()` (propagating
-        `errc_t::corrupt` or `errc_t::io_error`), so an absent `.meta` or
-        `.meta/token_seq` fails with `errc_t::corrupt` on every ref operation.
+     1. Check that `<lineage_root>/refs`, `<lineage_root>/.meta`, and
+        `<lineage_root>/.meta/tokens` exist as real directories (`ENOENT` ->
+        `errc_t::corrupt`; `ELOOP`, `ENOTDIR`, `!S_ISDIR`, or any other `errno`
+        -> `errc_t::io_error`) and call `last_seq = read_token_seq()`
+        (propagating `errc_t::corrupt` or `errc_t::io_error`), so an absent
+        `refs/`, `.meta/`, `.meta/tokens/`, or `.meta/token_seq` after `open`
+        fails with `errc_t::corrupt` on every ref operation.
      2. Open `<lineage_root>/refs/<branch>` with
         `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`:
-        - If opened: call `fstat(fd, &st)` (`!S_ISREG(st.st_mode)` or
-          `st.st_size < 0` -> close `fd` and return `errc_t::io_error`) and call
-          `fsync(fd)` on the ref file (on failure, capture `saved_errno`, close
-          `fd`, and return `errc_t::io_error`).
+        - If opened: call `fstat(fd, &st)` (`fstat != 0`,
+          `!S_ISREG(st.st_mode)`, or `st.st_size < 0` -> close `fd` and return
+          `errc_t::io_error`), enforce the 80-byte ref class ceiling
+          (section 2.3) by closing `fd` and returning `errc_t::corrupt` if
+          `static_cast<std::uint64_t>(st.st_size) > 80`, and call `fsync(fd)` on
+          the ref file (on failure with any `errno`, capture `saved_errno`,
+          close `fd`, and return `errc_t::io_error`).
         - If `open` fails with `ENOENT`: record that `refs/<branch>` is absent
-          and continue the barrier.
-        - Any other `open` failure (including `ELOOP`): return
-          `errc_t::io_error`.
-     3. Call `fsync_dir("refs")` and `fsync_dir(".meta/tokens")`. If either
-        directory sync fails, close `fd` (if open) and return
-        `errc_t::io_error` (`get_ref` returns `errc_t::io_error`; `put_ref`
-        returns `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`).
+          and continue the barrier (step 3 still opens and syncs `refs/`, so a
+          concurrently removed `refs/` directory still fails with
+          `errc_t::corrupt`).
+        - Any other `open` failure (including `ELOOP`, `ENOTDIR`, `EISDIR`,
+          `EACCES`, `EIO`, or `EINTR`): return `errc_t::io_error`.
+     3. Call `fsync_dir("refs")` and `fsync_dir(".meta/tokens")`. If opening
+        `refs` or `.meta/tokens` fails with `ENOENT`, close `fd` (if open) and
+        return `errc_t::corrupt` (`get_ref` returns `errc_t::corrupt`; `put_ref`
+        returns `{cas_outcome_t::failed_pre_cas, errc_t::corrupt, "", ...}`). If
+        either directory sync fails with any other `errno` (including `ELOOP`,
+        `ENOTDIR`, `EIO`, or `EINTR` on `fsync` or unretried `close(2)`), close
+        `fd` (if open) and return `errc_t::io_error` (`get_ref` returns
+        `errc_t::io_error`; `put_ref` returns
+        `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`).
    - **`read_or_repair_tok(branch, fd, st, last_seq)`** (invoked when the
-     barrier found `refs/<branch>` present):
-     1. Enforce the 80-byte ref class ceiling before allocation (section 2.3):
-        if `static_cast<std::uint64_t>(st.st_size) > 80`, close `fd` and return
-        `errc_t::corrupt`.
-     2. Read all `st.st_size` bytes from `fd` into `body` (`pread` loop retrying
-        on `EINTR`; early EOF -> `errc_t::short_object`; OS error ->
-        `errc_t::io_error`), close `fd`, and compute `digest = sha256(body)`
-        (propagating `errc_t::io_error` if OpenSSL fails).
-     3. Open `<lineage_root>/.meta/tokens/<branch>` with
+     barrier found `refs/<branch>` present, with `st.st_size <= 80` already
+     verified by `ref_recovery_barrier`):
+     1. Read all `st.st_size` bytes from `fd` into `body` (`pread` loop retrying
+        on `EINTR`; early EOF -> `errc_t::short_object`; any non-`EINTR` OS
+        error -> `errc_t::io_error`), close `fd`, and compute
+        `digest = sha256(body)` (propagating `errc_t::io_error` if OpenSSL
+        fails).
+     2. Open `<lineage_root>/.meta/tokens/<branch>` with
         `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`:
-        - **Present:** `fstat` (`!S_ISREG(tok_st.st_mode)` -> `errc_t::io_error`),
-          read, and validate the 60-byte `"H5OSTOK1"` record:
-          - If `tok_st.st_size != 60`, `magic != "H5OSTOK1"`, `crc32c`
-            mismatches, `rec.token_seq == 0`, or `rec.token_seq > last_seq`,
-            return `errc_t::corrupt`. A **malformed** token record cannot arise
-            from an interrupted atomic `stage_temp_file` + `rename` and is never
-            repaired.
-          - If `rec.ref_inode == uint64_t(st.st_ino)`: return
-            `(body, format_token(rec.token_seq))` when
-            `rec.body_sha256 == *digest`, or return `errc_t::corrupt` if
-            `rec.body_sha256 != *digest` (in-place mutation of `refs/<branch>`).
+        - **Present:** `fstat` (`fstat != 0`, `!S_ISREG(tok_st.st_mode)`, or
+          `tok_st.st_size < 0` -> `errc_t::io_error`), read (`pread` loop
+          retrying on `EINTR`; any non-`EINTR` OS error -> `errc_t::io_error`),
+          and validate the 60-byte `"H5OSTOK1"` record:
+          - If `tok_st.st_size != 60` (or early EOF `< 60` bytes),
+            `magic != "H5OSTOK1"`, `crc32c` mismatches, `rec.token_seq == 0`, or
+            `rec.token_seq > last_seq`, return `errc_t::corrupt`. A
+            **malformed** token record cannot arise from an interrupted atomic
+            `stage_temp_file` + `rename` and is never repaired.
+          - If `rec.ref_inode == uint64_t(st.st_ino)`: when
+            `rec.body_sha256 == *digest`, the binding already matches the
+            current ref (including after an interrupted install where
+            `rename(tmp_tok, ".meta/tokens/<branch>")` took effect before a
+            crash or `fsync_dir(".meta/tokens")` error, and
+            `ref_recovery_barrier` has now synced `refs/<branch>`, `refs/`, and
+            `.meta/tokens/`); accept the binding as is and return
+            `(body, format_token(rec.token_seq))` without allocating a new
+            sequence. If `rec.body_sha256 != *digest`, return `errc_t::corrupt`
+            (in-place mutation of `refs/<branch>`).
           - If `rec.ref_inode != uint64_t(st.st_ino)`: the record is a
-            structurally valid **stale** binding from the previous ref inode
-            (possible only when a prior `If-Match` writer crashed after
-            atomically `rename`-replacing `refs/<branch>` and before replacing
-            `.meta/tokens/<branch>`). Proceed to repair below.
-        - **Missing (`ENOENT`):** Possible when a prior writer crashed after
-          linking `refs/<branch>` and before installing `.meta/tokens/<branch>`.
-          Proceed to repair below.
-        - **Any other `open` error (e.g., `ELOOP`, `EACCES`, `EIO`):** Return
-          `errc_t::io_error`.
-     4. **Repair missing or valid-stale binding:** Mint
-        `seq = allocate_next_token()`, stage the 60-byte `"H5OSTOK1"` record
-        with `(seq, uint64_t(st.st_ino), *digest)` via `stage_temp_file` in
-        `.tmp/`, `rename` over `<lineage_root>/.meta/tokens/<branch>`, call
-        `fsync_dir(".meta/tokens")`, and return `(body, format_token(seq))`.
-        Because `tmp_body` and the old `refs/<branch>` coexisted before
-        `rename`, `st.st_ino` always changes on atomic replacement even if
-        identical ref bytes were written back.
+            structurally valid **stale** binding from a previous ref inode (for
+            example, when a prior `If-Match` writer crashed or errored after
+            atomically `rename`-replacing `refs/<branch>` and before
+            `rename(tmp_tok, ".meta/tokens/<branch>")` took effect). Proceed to
+            step 3 to repair.
+        - **Missing (`ENOENT`):** Possible when a prior `If-None-Match: *`
+          writer crashed or errored after linking `refs/<branch>` and before
+          `rename(tmp_tok, ".meta/tokens/<branch>")` took effect (unless
+          `.meta/tokens/` itself was removed after the barrier, which step 3
+          detects as `ENOENT` -> `errc_t::corrupt`). Proceed to step 3 to
+          repair.
+        - **Any other `open` error (e.g., `ELOOP`, `ENOTDIR`, `EISDIR`,
+          `EACCES`, `EIO`, `EINTR`):** Return `errc_t::io_error`.
+     3. **Repair missing or valid-stale binding (never invoked for an
+        already-matching binding):** Executed only by `get_ref(branch)` or
+        `put_ref(branch, body, if_match_t)` while holding `ref_mu_` and
+        `flock(lock_fd_, LOCK_EX)` when `.meta/tokens/<branch>` is missing or
+        valid-stale. Mint `seq = allocate_next_token()`, stage the 60-byte
+        `"H5OSTOK1"` record with `(seq, uint64_t(st.st_ino), *digest)` via
+        `stage_temp_file` in `.tmp/`, `rename` over
+        `<lineage_root>/.meta/tokens/<branch>` (on failure, `unlink` the staged
+        file and map `ENOENT` when `.meta/tokens/` is absent to
+        `errc_t::corrupt` and any other `errno` to `errc_t::io_error`), call
+        `fsync_dir(".meta/tokens")` (`ENOENT` on missing `.meta/tokens/` ->
+        `errc_t::corrupt`; any other `errno`, including `EINTR` on unretried
+        `close(2)`, -> `errc_t::io_error`), and return
+        `(body, format_token(seq))`. Because `tmp_body` and the old
+        `refs/<branch>` coexisted before `rename`, `st.st_ino` always changes on
+        atomic replacement even if identical ref bytes were written back.
 3. **`get_ref(branch)`:**
    - Validate `validate_branch_name(branch)` (`errc_t::invalid_argument`).
    - Acquire `ref_mu_` and `flock(lock_fd_, LOCK_EX)` (retrying on `EINTR`;
      `errc_t::io_error` on lock failure).
-   - Run `ref_recovery_barrier(branch)` (propagating `errc_t::corrupt` or
-     `errc_t::io_error` after releasing locks).
+   - Run `ref_recovery_barrier(branch)` (propagating `errc_t::corrupt` —
+     including missing `refs/`, `.meta/`, `.meta/tokens/`, or `.meta/token_seq`,
+     or a stored `refs/<branch>` larger than `80` bytes — or `errc_t::io_error`
+     after releasing locks).
    - If `refs/<branch>` is absent (`ENOENT`), release locks and return
      `errc_t::not_found`.
    - Otherwise invoke `read_or_repair_tok`, release locks, and return
      `ref_object_t{body, token}` (or propagate `corrupt` / `short_object` /
      `io_error`).
 4. **`put_ref(branch, body, if_none_match_star_t)` (creation):**
-   - Validate `validate_branch_name(branch)`; if invalid or if `body.empty()`,
-     return `{cas_outcome_t::failed_pre_cas, errc_t::invalid_argument, "", ...}`
-     before touching disk.
+   - Validate `validate_branch_name(branch)` and check `body` size; if `branch`
+     is invalid, `body.empty()`, or `body.size() > 80`, return
+     `{cas_outcome_t::failed_pre_cas, errc_t::invalid_argument, "", ...}` before
+     computing `sha256` or staging to disk.
    - Compute `digest = sha256(body)`; if OpenSSL fails, return
      `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`.
    - Stage `body` into `tmp_body` in `.tmp/` via `stage_temp_file` (`write` +
@@ -851,12 +1057,14 @@ barrier before reading, creating, or repairing a ref binding:
      failure, `unlink(tmp_body)` and return
      `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`).
    - Run `ref_recovery_barrier(branch)`:
-     - On failure (`errc_t::corrupt` when `.meta`, `.meta/tokens`, or
-       `.meta/token_seq` is absent/invalid; `errc_t::io_error` when a barrier
+     - On failure (`errc_t::corrupt` when `refs/`, `.meta/`, `.meta/tokens/`, or
+       `.meta/token_seq` is absent/invalid, or when an existing stored
+       `refs/<branch>` exceeds `80` bytes; `errc_t::io_error` when a barrier
        open or sync fails), `unlink(tmp_body)`, release locks, and return
        `{cas_outcome_t::failed_pre_cas, err.code, "", err.message}`.
-     - If the barrier found `refs/<branch>` already present, close the opened
-       ref descriptor, `unlink(tmp_body)`, release locks, and return
+     - If the barrier found `refs/<branch>` already present (and `<= 80` bytes),
+       close the opened ref descriptor, `unlink(tmp_body)`, release locks, and
+       return
        `{cas_outcome_t::lost, errc_t::precondition_failed, "", "ref exists"}`.
    - Allocate `seq = allocate_next_token()`. On failure (`corrupt` or
      `io_error`), `unlink(tmp_body)`, release locks, and return
@@ -882,28 +1090,42 @@ barrier before reading, creating, or repairing a ref binding:
      section 3.4).
    - **Post-`link` error and crash recovery:** Once `link(tmp_body, "refs/<branch>")`
      returns `0`, `refs/<branch>` is visible in the filesystem namespace. Any
-     I/O error during `fsync_dir("refs")`, `.meta/tokens/<branch>` staging or
+     failure during `fsync_dir("refs")`, `.meta/tokens/<branch>` staging or
      renaming, or `fsync_dir(".meta/tokens")` must therefore release locks and
      return `{cas_outcome_t::unknown, errc_t::uncertain, "", ...}` rather than
      `failed_pre_cas`. If the writer crashes or encounters an error after `link`
-     succeeds and before `.meta/tokens/<branch>` is durably installed, and
-     `refs/<branch>` survives on disk (guaranteed once `fsync_dir("refs")`
-     completes), `refs/<branch>` exists with `.meta/tokens/<branch>` missing; a
-     subsequent `get_ref(branch)` or `If-Match` `put_ref(branch, ...)` runs
-     `ref_recovery_barrier` and `read_or_repair_tok` (step 2) under `LOCK_EX`
-     and — provided `.meta/token_seq` and `.meta/tokens/` are intact and
-     writable — allocates a **new** sequence number via `allocate_next_token()`
-     and writes `.meta/tokens/<branch>`, guaranteeing that no token seen before
-     the crash (nor the unpersisted sequence from the crashed call) can ever
-     match again. (A subsequent `If-None-Match: *` `put_ref` observes that
-     `refs/<branch>` already exists and returns `{lost, precondition_failed}`
-     without needing token repair.)
+     succeeds and `refs/<branch>` survives on disk (guaranteed once
+     `fsync_dir("refs")` completes), two disk states are possible:
+     1. `rename(tmp_tok, ".meta/tokens/<branch>")` already took effect before
+        the crash or `fsync_dir(".meta/tokens")` failure: the stored binding
+        already matches `refs/<branch>`'s `(st.st_ino, *digest)` with
+        `seq <= last_seq`. A subsequent `get_ref(branch)` or `If-Match`
+        `put_ref(branch, ...)` acquires `ref_mu_` and `flock(lock_fd_, LOCK_EX)`,
+        runs `ref_recovery_barrier` (syncing `refs/<branch>`, `refs/`, and
+        `.meta/tokens/`), and runs `read_or_repair_tok` (step 2), which accepts
+        the matching binding as is without allocating a new sequence.
+     2. `rename(tmp_tok, ".meta/tokens/<branch>")` did not take effect:
+        `refs/<branch>` exists with `.meta/tokens/<branch>` missing (`ENOENT`).
+        A subsequent `get_ref(branch)` or `If-Match` `put_ref(branch, ...)`
+        acquires `ref_mu_` and `flock(lock_fd_, LOCK_EX)`, runs
+        `ref_recovery_barrier` and `read_or_repair_tok` (step 2), and — provided
+        `.meta/token_seq` and `.meta/tokens/` are intact and writable —
+        allocates a **new** sequence number via `allocate_next_token()` and
+        writes and syncs `.meta/tokens/<branch>`, guaranteeing that no token
+        seen before the crash (nor the unpersisted sequence from the crashed
+        call) can ever match again.
+     (A subsequent `If-None-Match: *` `put_ref(branch, ...)` acquires `ref_mu_`
+     and `flock(lock_fd_, LOCK_EX)`, runs `ref_recovery_barrier`, observes that
+     `refs/<branch>` already exists with size `<= 80` bytes, and returns
+     `{lost, precondition_failed}` without invoking `read_or_repair_tok` or
+     modifying `.meta/tokens/<branch>`.)
 
 5. **`put_ref(branch, body, if_match_t)` (conditional advance / replacement):**
-   - Validate `validate_branch_name(branch)`; if invalid, if `body.empty()`, or
-     if `cond.expected_token.empty()`, return
+   - Validate `validate_branch_name(branch)`, `body` size, and
+     `cond.expected_token`; if `branch` is invalid, `body.empty()`,
+     `body.size() > 80`, or `cond.expected_token.empty()`, return
      `{cas_outcome_t::failed_pre_cas, errc_t::invalid_argument, "", ...}` before
-     touching disk.
+     computing `sha256` or staging to disk.
    - Compute `digest = sha256(body)`; if OpenSSL fails, return
      `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`.
    - Stage `body` into `tmp_body` under `<lineage_root>/.tmp/` via
@@ -915,9 +1137,10 @@ barrier before reading, creating, or repairing a ref binding:
      locking fails, `unlink(tmp_body)` and return
      `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}`.
    - Run `ref_recovery_barrier(branch)`:
-     - On failure (`errc_t::corrupt` when `.meta`, `.meta/tokens`, or
-       `.meta/token_seq` is absent/invalid; `errc_t::io_error` when a barrier
-       open or sync fails), `unlink(tmp_body)`, release locks, and return
+     - On failure (`errc_t::corrupt` when `refs/`, `.meta/`, `.meta/tokens/`, or
+       `.meta/token_seq` is absent/invalid, or when the stored `refs/<branch>`
+       exceeds `80` bytes; `errc_t::io_error` when a barrier open or sync
+       fails), `unlink(tmp_body)`, release locks, and return
        `{cas_outcome_t::failed_pre_cas, err.code, "", err.message}`.
      - If `refs/<branch>` is absent (`ENOENT`), `unlink(tmp_body)`, release
        locks, and return
@@ -927,10 +1150,10 @@ barrier before reading, creating, or repairing a ref binding:
        (`sections/publication.tex:168-175`).
      - If `refs/<branch>` exists, resolve its current opaque token `current_tok`
        via `read_or_repair_tok` (step 2). If `read_or_repair_tok` fails (for
-       example, stored ref exceeds `80` B or `.meta/tokens/<branch>` is
-       malformed -> `corrupt`, concurrent truncation -> `short_object`, or
-       OS/OpenSSL failure -> `io_error`), `unlink(tmp_body)`, release locks, and
-       return `{cas_outcome_t::failed_pre_cas, err.code, "", err.message}`.
+       example, `.meta/tokens/<branch>` is malformed or has a digest mismatch on
+       the current inode -> `corrupt`, concurrent truncation -> `short_object`,
+       or OS/OpenSSL failure -> `io_error`), `unlink(tmp_body)`, release locks,
+       and return `{cas_outcome_t::failed_pre_cas, err.code, "", err.message}`.
    - Compare `current_tok` and `cond.expected_token` byte-for-byte:
      - **Unequal (`current_tok != cond.expected_token`):** `unlink(tmp_body)`,
        release locks, and return
@@ -960,6 +1183,22 @@ barrier before reading, creating, or repairing a ref binding:
           `{cas_outcome_t::unknown, errc_t::uncertain, "", ...}`.
        6. Release `flock(lock_fd_, LOCK_UN)` and `ref_mu_`, and return
           `{cas_outcome_t::ok, errc_t::ok, format_token(seq), ""}`.
+   - **Post-`rename` error and crash recovery:** If `rename(tmp_body, "refs/<branch>")`
+     returns `0` and the writer crashes or encounters an error during step 3 or
+     step 4 while the replaced `refs/<branch>` survives on disk:
+     - If `rename(tmp_tok, ".meta/tokens/<branch>")` already took effect, the
+       binding already matches `(st.st_ino, *digest)`; a subsequent
+       `get_ref(branch)` or `If-Match` `put_ref(branch, ...)` holding `ref_mu_`
+       and `flock(lock_fd_, LOCK_EX)` syncs `refs/` and `.meta/tokens/` in
+       `ref_recovery_barrier` and accepts the matching binding as is in
+       `read_or_repair_tok`.
+     - If `rename(tmp_tok, ".meta/tokens/<branch>")` did not take effect,
+       `.meta/tokens/<branch>` holds the previous ref's **stale** inode
+       (`rec.ref_inode != uint64_t(st.st_ino)`); a subsequent `get_ref(branch)`
+       or `If-Match` `put_ref(branch, ...)` holding `ref_mu_` and
+       `flock(lock_fd_, LOCK_EX)` runs `ref_recovery_barrier` and
+       `read_or_repair_tok`, allocates a new sequence via
+       `allocate_next_token()`, and replaces and syncs `.meta/tokens/<branch>`.
 
 #### Failure classification around the conditional commit point
 
@@ -972,18 +1211,18 @@ ever performed inside `put_ref` (`sections/publication.tex:156,203`).
 
 | Failure point | `refs/<branch>` mutated by call? | `outcome` | `err` | `version_token` |
 | --- | --- | --- | --- | --- |
-| Invalid `branch`, empty `body`, or empty `expected_token` | No | `failed_pre_cas` | `invalid_argument` | `""` |
+| Invalid `branch`, empty `body`, `body.size() > 80`, or empty `expected_token` | No | `failed_pre_cas` | `invalid_argument` | `""` |
 | Pre-commit `sha256(body)`, `stage_temp_file(body)`, or `flock(LOCK_EX)` failure | No | `failed_pre_cas` | `io_error` | `""` |
-| `ref_recovery_barrier` failure: missing/invalid `.meta`, `.meta/tokens`, or `.meta/token_seq` (`corrupt`); ref/dir open or `fsync`/`fsync_dir` failure (`io_error`) | No | `failed_pre_cas` | `corrupt` or `io_error` | `""` |
-| `If-None-Match: *` finds existing ref (barrier opened `refs/<branch>` or `link` `EEXIST`) | No | `lost` | `precondition_failed` | `""` |
+| `ref_recovery_barrier` failure: missing/invalid `refs/`, `.meta/`, `.meta/tokens/`, or `.meta/token_seq`, or stored `refs/<branch>` larger than `80` B (`corrupt`); ref/dir open or `fsync`/`fsync_dir` failure (`io_error`) | No | `failed_pre_cas` | `corrupt` or `io_error` | `""` |
+| `If-None-Match: *` finds existing ref (barrier opened `refs/<branch>` with size `<= 80` B, or `link` `EEXIST`) | No | `lost` | `precondition_failed` | `""` |
 | `If-Match` finds missing ref (`ENOENT`) | No | `lost` | `precondition_failed` | `""` |
-| `read_or_repair_tok` fails (`corrupt` on oversized ref or malformed `.meta/tokens/<branch>`, `short_object`, or `io_error`) | No | `failed_pre_cas` | `corrupt`, `short_object`, or `io_error` | `""` |
+| `read_or_repair_tok` fails (`corrupt` on malformed `.meta/tokens/<branch>`, in-place ref digest mismatch, or missing `.meta/tokens/`; `short_object`; or `io_error`) | No | `failed_pre_cas` | `corrupt`, `short_object`, or `io_error` | `""` |
 | `If-Match` observes `current_tok != expected_token` | No | `lost` | `precondition_failed` | `""` |
 | `allocate_next_token` fails (`corrupt` or `io_error`) | No | `failed_pre_cas` | `corrupt` or `io_error` | `""` |
 | `rename(tmp_body, "refs/<branch>")` fails with `EACCES`, `EPERM`, `ENOENT`, `ENOTDIR`, `EINVAL`, `EROFS`, `EXDEV`, `ENAMETOOLONG`, `ENOSPC`, `EDQUOT`, or `EBUSY` | No | `failed_pre_cas` | `io_error` | `""` |
 | `link(tmp_body, "refs/<branch>")` fails with `errno != EEXIST`, or `rename(tmp_body, "refs/<branch>")` fails with any other `errno` (e.g., `EIO`) | Indeterminate (may or may not have mutated) | `unknown` | `uncertain` | `""` |
 | Post-`link` / post-`rename`: `fsync_dir("refs")` fails | Yes in namespace (may or may not survive crash) | `unknown` | `uncertain` | `""` |
-| Post-`link` / post-`rename`: `.meta/tokens/<branch>` stage/`rename` or `fsync_dir(".meta/tokens")` fails | Yes (token binding missing or stale; repaired by a later `get_ref` or `If-Match` `put_ref` if `.meta/tokens/<branch>` is not malformed and metadata writes succeed) | `unknown` | `uncertain` | `""` |
+| Post-`link` / post-`rename`: `.meta/tokens/<branch>` stage/`rename` or `fsync_dir(".meta/tokens")` fails | Yes (if `.meta/tokens/<branch>` `rename` already took effect, a later `get_ref(branch)` or `If-Match` `put_ref(branch, ...)` under `ref_mu_` + `flock(lock_fd_, LOCK_EX)` syncs the directories and accepts the matching binding as is; if the binding is missing or stale, that `get_ref` or `If-Match` `put_ref` under `ref_mu_` + `flock(lock_fd_, LOCK_EX)` repairs it via `allocate_next_token()`, provided `.meta/tokens/<branch>` is not malformed and metadata writes succeed) | `unknown` | `uncertain` | `""` |
 
 #### Cross-process races and non-reusable tokens
 
@@ -1021,14 +1260,17 @@ instance or `O_CLOEXEC` `lock_fd_` across `fork(2)`):
      earlier content"* (`sections/publication.tex:173-174`).
 
   `local_store_t` enforces this invariant independently of payload contents:
-  `.meta/token_seq` is durably initialized once at lineage creation (`last_seq = 0`),
-  never re-initialized (an absent `.meta` or `.meta/token_seq` in an existing
-  lineage is `errc_t::corrupt`), and strictly monotonic across updates, crashes,
-  and process restarts; moreover, every `put_ref` creates its staged file in
-  `.tmp/` while the old `refs/<branch>` still holds its inode. Consequently,
-  even writing byte-for-byte identical payload bytes back to `refs/<branch>`
-  installs a new inode (`tmp_ino != old_ino`) and allocates a strictly greater
-  `seq`, producing a fresh token that never collides with any earlier token.
+  `.meta/token_seq` is durably installed once at lineage creation
+  (`last_seq = 0`) by a no-replace `link(2)` (only that first install uses
+  `link(2)`; `allocate_next_token()` updates it via `rename(2)` under
+  `LOCK_EX`), never re-initialized (an absent `refs/`, `.meta/`,
+  `.meta/tokens/`, or `.meta/token_seq` after `open` is `errc_t::corrupt`), and
+  strictly monotonic across updates, crashes, and process restarts; moreover,
+  every `put_ref` creates its staged file in `.tmp/` while the old
+  `refs/<branch>` still holds its inode. Consequently, even writing
+  byte-for-byte identical payload bytes back to `refs/<branch>` installs a new
+  inode (`tmp_ino != old_ino`) and allocates a strictly greater `seq`, producing
+  a fresh token that never collides with any earlier token.
 
 ### 3.5 External base objects
 
@@ -1037,36 +1279,41 @@ instance or `O_CLOEXEC` `lock_fd_` across `fork(2)`):
 
 Pinned external objects (standalone base `.h5` files in M1; `.h5.onion` sidecars
 in M4) live outside `<lineage_root>/` under the required `<external_root>/`
-configured at `local_store_t::open` (which fails with `errc_t::invalid_argument`
-if `external_root` is empty or overlaps `lineage_root` in either direction;
-section 3.1).
+configured at `local_store_t::open` (section 3.1). At `open`, `local_store_t`
+opens `external_root` once with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` (following
+symlinks only for the root itself), verifies disjointness from `lineage_root` in
+both directions by `(st_dev, st_ino)` ancestor walks with `openat(..., "..", ...)`
+rather than path canonicalization (failing with `errc_t::invalid_argument` if
+`external_root` is empty or if either root's identity equals or is an ancestor
+of the other), and retains that open directory descriptor (`external_root_fd_`)
+for the lifetime of the `local_store_t` instance.
 
 1. **Key validation and symlink-free `openat` path resolution:**
    - Every external access first calls `validate_external_key(ext.key)`
      (section 2.3: 1..4096 UTF-8 bytes, no NUL, no `\`, no leading or trailing
      `/`, no `"//"`, and no `"."` or `".."` path segment). Validation failure
      returns `errc_t::invalid_argument` without filesystem I/O.
-   - To prevent lexical traversal or symlink escape outside `<external_root>`
-     (and to prevent blocking when a path names a FIFO), `local_store_t`
-     resolves `<external_root>/<ext.key>` component-by-component using a shared
-     helper `open_external_regular(ext.key)`:
-     1. Open `<external_root>` with
-        `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (`ENOENT` ->
-        `errc_t::not_found`; `ELOOP`, `ENOTDIR`, or any other `errno` ->
-        `errc_t::io_error`).
+   - To prevent lexical traversal or symlink escape outside the bound
+     `external_root_fd_` directory (and to prevent blocking when a path names a
+     FIFO), `local_store_t` resolves `ext.key` component-by-component starting
+     from the retained `external_root_fd_` descriptor using a shared helper
+     `open_external_regular(ext.key)`:
+     1. Set `cur_dfd = external_root_fd_` (`external_root_fd_` itself is owned
+        by `local_store_t` and is never closed by `open_external_regular`).
      2. For each intermediate directory segment of `ext.key` (every `/`-delimited
         segment before the final leaf segment), call
         `openat(cur_dfd, segment, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
-        and close the previous `cur_dfd` (saving `errno` first on error):
-        `ENOENT` returns `errc_t::not_found`; any other `errno` — including
-        `ELOOP` and `ENOTDIR` (which Linux returns when `O_DIRECTORY | O_NOFOLLOW`
-        encounters an intermediate symlink, as well as a non-directory file) —
+        and close the previous `cur_dfd` if `cur_dfd != external_root_fd_`
+        (saving `errno` first on error): `ENOENT` returns `errc_t::not_found`;
+        any other `errno` — including `ELOOP` and `ENOTDIR` (an intermediate
+        symlink opened with `O_DIRECTORY | O_NOFOLLOW` fails with `ELOOP` or, on
+        Linux, `ENOTDIR`, and a non-directory file fails with `ENOTDIR`) —
         returns `errc_t::io_error`.
      3. For the final leaf segment of `ext.key`, call
         `openat(cur_dfd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)`
-        and close `cur_dfd` (saving `errno` first on error): `ENOENT` returns
-        `errc_t::not_found`; `ELOOP` (leaf symlink) or any other `errno` returns
-        `errc_t::io_error`.
+        and close `cur_dfd` if `cur_dfd != external_root_fd_` (saving `errno`
+        first on error): `ENOENT` returns `errc_t::not_found`; `ELOOP` (leaf
+        symlink) or any other `errno` returns `errc_t::io_error`.
      4. Call `fstat(fd, &st)`: if `fstat != 0`, `!S_ISREG(st.st_mode)`
         (rejecting directories, FIFOs opened non-blocking, sockets, and device
         nodes), or `st.st_size < 0`, close `fd` and return `errc_t::io_error`.
@@ -1114,6 +1361,8 @@ section 3.1).
 
 ---
 
+---
+
 ## 4. Immutable Lineage Object Byte Encodings
 
 All multi-byte integer fields in `packs/<id>`, `nodes/<id>`, and `commits/<id>`
@@ -1132,41 +1381,61 @@ memory damage only and do not provide cryptographic authentication.
 Per charter requirement R7, neither radix nodes nor commits carry an
 `H5FD_mem_t` allocation-type field.
 
-Across all three immutable object classes (and 80-byte branch ref bodies in
-section 4.4), read-time validation strictly orders checks so oversized objects
-are rejected before allocation and truncation is never misclassified as content
-corruption (sections 1.3 and 2.1):
+Read-time validation strictly orders checks so oversized objects are rejected
+before allocation and truncation is never misclassified as content corruption
+(sections 1.3 and 2.1). Steps 1 to 3 apply to all three immutable object
+classes (`packs/<id>`, `nodes/<id>`, `commits/<id>`) and to branch ref bodies
+(`refs/<branch>`, section 4.4); steps 4 to 6 apply only to `packs`, `nodes`,
+and `commits`:
 
-1. **Existence (`errc_t::not_found`):** Missing `<kind>/<id>` (or `refs/<branch>`)
-   in the store.
+1. **Existence (`errc_t::not_found`):** Missing `<kind>/<id>` (or
+   `refs/<branch>`) in the store.
 2. **Class size ceiling before allocation (`errc_t::corrupt`):** Whole-object
-   readers pass the class maximum byte size to `get_immutable(kind, id, max_size)`
-   (`301,989,952` B for packs, `12,320` B for nodes, `9,659` B for commits;
-   `80` B for ref bodies in `get_ref`) and reject any larger stored object with
-   `errc_t::corrupt` before allocating or reading its payload. Because no valid
-   header can declare an expected length above its class maximum, an object
-   exceeding the ceiling can never be a truncated prefix (`short_object`).
-3. **Fixed-header truncation (`errc_t::short_object`):** Stored object length is
-   smaller than the class's fixed header size (`64` B for packs, `32` B for
-   nodes, `176` B for commits; `80` B for fixed-size refs), or a requested byte
-   range `[offset, offset + len)` exceeds the stored object length.
-4. **Header checksum and bounds (`errc_t::corrupt`):** Verify `magic`,
-   `header_crc32c` (CRC-32C Castagnoli checksum over all fixed-header bytes
-   preceding the checksum field; section 2.2), `version == 1`, zeroed reserved
-   fields, and header-level structural bounds that determine the expected object
-   length.
-5. **Checksum-verified total-length check (`errc_t::short_object` vs `errc_t::corrupt`):**
-   Compare actual stored byte length against the expected byte length derived from
-   the checksum-verified header:
+   readers pass `max_size` equal to the class maximum byte size to
+   `get_immutable(kind, id, max_size)` (`301,989,952` B for packs, `12,320` B
+   for nodes, `9,659` B for commits), where the effective pre-allocation limit
+   is `min(max_size, class_max(kind))`; `get_ref` (via the common ref barrier)
+   enforces the `80` B ceiling for ref bodies before allocation. Any stored
+   object exceeding that limit fails with `errc_t::corrupt` without allocating
+   or reading its payload, while concurrent truncation during the backend read
+   returns `errc_t::short_object`. Because no valid header or ref can declare
+   an expected length above its class maximum, an object exceeding the ceiling
+   can never be a truncated prefix (`short_object`).
+3. **Fixed-header or fixed-record truncation (`errc_t::short_object`):** Stored
+   object length is smaller than the class's fixed header size (`64` B for
+   packs, `32` B for nodes, `176` B for commits) or the fixed `80` B ref record
+   size, or a requested byte range `[offset, offset + len)` exceeds the stored
+   object length.
+4. **Header checksum and bounds — packs, nodes, and commits only
+   (`errc_t::corrupt`):** Verify `magic`, `header_crc32c` (CRC-32C Castagnoli
+   checksum over all fixed-header bytes preceding the checksum field;
+   section 2.2), `version == 1`, zeroed reserved fields, and header-level
+   structural bounds that determine the expected object length.
+5. **Checksum-verified total-length check — packs, nodes, and commits only
+   (`errc_t::short_object` vs `errc_t::corrupt`):** Compare actual stored byte
+   length against the expected byte length derived from the checksum-verified
+   header:
    - `actual_size < expected_size` $\rightarrow$ `errc_t::short_object`
      (truncated payload, CRC table, or variable-length section).
    - `actual_size > expected_size` $\rightarrow$ `errc_t::corrupt`
      (excess trailing bytes; section 2.1).
-6. **Payload integrity and semantic invariants (`errc_t::io_error` / `errc_t::corrupt`):**
-   Compute whole-object SHA-256 on whole-object reads (propagating OpenSSL failure
-   from `sha256` as `errc_t::io_error`) and compare against `<id>`
-   (`errc_t::corrupt` on mismatch), then verify per-page or trailing CRC-32C
-   checksums and cross-field / slot / string invariants (`errc_t::corrupt`).
+6. **Payload integrity and semantic invariants — packs, nodes, and commits only
+   (`errc_t::io_error` / `errc_t::corrupt`):** Compute whole-object SHA-256 on
+   whole-object reads (propagating OpenSSL failure from `sha256` as
+   `errc_t::io_error`) and compare against `<id>` (`errc_t::corrupt` on
+   mismatch), then verify per-page or trailing CRC-32C checksums and
+   cross-field / slot / string invariants (`errc_t::corrupt`).
+
+Branch refs (`refs/<branch>`, section 4.4) have no separate `header_crc32c`, no
+variable-length section, and no content-addressed SHA-256 key `<id>`. After
+existence (`not_found`), the `80` B stored-size ceiling (`corrupt` before
+allocation, or `short_object` on concurrent truncation during `get_ref`),
+backend `.meta` / token-metadata and non-empty `version_token` checks
+(`corrupt`), and the `< 80` B short-body check (`short_object`, such as for a
+short body written through raw `put_ref`), ref validation rejects any body
+`> 80` B (`corrupt`) and verifies `magic == "H5OSREF1"`,
+`format_version == 1`, zeroed reserved bytes, the trailing `crc32c` over bytes
+`0..75`, and non-zero `generation` and `incarnation` (all `errc_t::corrupt`).
 
 ### Common format constants and C++23 types (`include/objstore/format.hpp`)
 
@@ -1349,9 +1618,10 @@ cache `hdr_cache`, `read_pack_page` executes the following checks in exact order
 1. **Argument checks:** Validate `validate_object_id(pack_id_hex)`, verify that
    `page_size` is a power of two in `[32, 65536]`, and require
    `out.size() == page_size` (`errc_t::invalid_argument` on any violation).
-2. **Header (read or cached):** If `hdr_cache != nullptr` and `pack_id_hex` is
-   present in `hdr_cache->by_pack_id`, use the cached decoded `pack_header_t hdr`
-   (saving only the 64-byte header range read). Otherwise read bytes `[0, 64)` via
+2. **Header (read or cached):** If `hdr_cache != nullptr` and
+   `hdr_cache->by_pack_id.find(std::string{pack_id_hex}) != hdr_cache->by_pack_id.end()`,
+   use the cached decoded `pack_header_t hdr` (saving only the 64-byte header
+   range read). Otherwise read bytes `[0, 64)` via
    `store.get_immutable_range(immutable_kind_t::pack, pack_id_hex, 0, hdr64)`
    (`errc_t::not_found` if missing; `errc_t::short_object` if `< 64` bytes;
    `errc_t::io_error` on I/O error).
@@ -1361,7 +1631,7 @@ cache `hdr_cache`, `read_pack_page` executes the following checks in exact order
    `reserved1 == 0^44`, `5 <= page_log2 <= 16`, and
    `1 <= page_count <= (1U << (28 - page_log2))` (`errc_t::corrupt` on any
    failure). If `hdr_cache != nullptr`, store `hdr` in
-   `hdr_cache->by_pack_id[pack_id_hex]`.
+   `hdr_cache->by_pack_id[std::string{pack_id_hex}]`.
 4. **Stored size against expected size (every call, including cache hits):** Query
    `meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex)`
    (`errc_t::not_found` / `errc_t::io_error`) and compare `meta.size` against
@@ -1460,11 +1730,14 @@ $$\text{node\_bytes} = 32 + 256 \times 48 = 32 + 12{,}288 = \mathbf{12{,}320\tex
 
 1. **Length and digests:** Nodes are read whole via
    `get_immutable(immutable_kind_t::node, node_id, k_max_node_bytes)` with
-   `k_max_node_bytes = 12,320`.
+   `k_max_node_bytes = 12,320` (effective limit
+   `min(max_size, class_max(node)) = 12,320` B).
    - Missing object $\rightarrow$ `errc_t::not_found`.
    - Stored size `> 12,320` bytes $\rightarrow$ `errc_t::corrupt` before
      allocation.
-   - `< 32` bytes $\rightarrow$ `errc_t::short_object`.
+   - Concurrent truncation during the backend read, or `< 32` bytes
+     $\rightarrow$ `errc_t::short_object` (OS/transport failure $\rightarrow$
+     `errc_t::io_error`).
    - Invalid `magic`, `header_crc32c` checksum, `version != 1`, `level > 7`,
      `slot_encoding != 1`, `fanout != 256`, or non-zero `reserved` $\rightarrow$
      `errc_t::corrupt`.
@@ -1618,8 +1891,9 @@ Total commit size and class-maximum arithmetic:
   bytes (equivalently `8 + 255 + 4,096 + 1,024 + 4,096 = 9,479` bytes).
 - Class maximum commit size (`k_max_commit_bytes`):
   `176` (fixed header) `+ 9,479` (`k_max_commit_var_bytes`) `+ 4` (`commit_crc32c`)
-  `= 9,659` bytes, passed to `get_immutable(commit, id, k_max_commit_bytes)` to
-  reject oversized objects with `errc_t::corrupt` before allocation.
+  `= 9,659` bytes, passed to `get_immutable(commit, id, k_max_commit_bytes)`
+  (effective limit `min(max_size, class_max(commit)) = 9,659` B) to reject
+  oversized objects with `errc_t::corrupt` before allocation.
 
 $$\text{commit\_bytes} = 180 + \text{var\_section\_bytes} = 188 + \text{branch\_len} + \text{base\_key\_len} + \text{base\_version\_len} + \text{provenance\_len}\quad(\in [189, 9659]\text{ B}).$$
 
@@ -1627,7 +1901,7 @@ $$\text{commit\_bytes} = 180 + \text{var\_section\_bytes} = 188 + \text{branch\_
 
 | Check (evaluated in order) | Violation condition | Error raised |
 | --- | --- | --- |
-| 1. Store lookup & class ceiling | `commits/<id>` absent; or (on `read_commit`) stored size `> 9,659` B in `get_immutable(commit, id, 9659)` before allocation; or I/O error | `errc_t::not_found` / `errc_t::corrupt` / `errc_t::io_error` |
+| 1. Store lookup & class ceiling | `commits/<id>` absent; (on `read_commit`) stored size `> 9,659` B exceeding `min(max_size, class_max(commit))` in `get_immutable(commit, id, 9659)` before allocation; concurrent truncation during backend read; or I/O error | `errc_t::not_found` / `errc_t::corrupt` / `errc_t::short_object` / `errc_t::io_error` |
 | 2. Fixed-header availability | `bytes.size() < 176` | `errc_t::short_object` |
 | 3. Fixed-header magic & CRC | `magic != "H5OSCOM1"` or `header_crc32c != crc32c(bytes[0..171])` | `errc_t::corrupt` |
 | 4. Fixed-header field bounds | `version != 1`, `page_log2` $\notin [5,16]$, `height > 8`, `(flags & ~0x7u) != 0`, `reserved != 0^12`, `external_pack_count != 0`, or `var_section_bytes` $\notin [9, 9479]$ | `errc_t::corrupt` |
@@ -1685,11 +1959,15 @@ objects allocated.
 implementing `sections/publication.tex:20-21,136-140`.)*
 
 A branch ref `<lineage_root>/refs/<branch>` stores an **80-byte**, fixed-size,
-little-endian binary payload encoding $H = (C, g, i)$ (class maximum `80` bytes;
-any stored ref file larger than `80` bytes is rejected by the backend with
-`errc_t::corrupt` before allocating or reading its body). Per the RFC, the ref
-carries *"the tip commit C, a generation g that is fresh at every advance, and
-an incarnation i that is fresh when the branch is created"*
+little-endian binary payload encoding $H = (C, g, i)$ (class maximum `80` bytes:
+raw `put_ref` rejects bodies over `80` bytes with `errc_t::invalid_argument`
+before staging; a stored ref body over `80` bytes is rejected as
+`errc_t::corrupt` by the backend ref barrier before allocation and by the typed
+ref reader; and a stored ref body under `80` bytes, such as one written through
+raw `put_ref`, is rejected by the typed ref reader as `errc_t::short_object`).
+Per the RFC, the ref carries *"the tip commit C, a generation g that is fresh
+at every advance, and an incarnation i that is fresh when the branch is
+created"*
 (`sections/publication.tex:20-21`):
 
 - **Branch creation (`If-None-Match: *`):** Mint fresh `g = mint_id128()` and
@@ -1794,14 +2072,21 @@ Offset  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  ASCII
 
 ## 5. Typed store I/O and integrity checks (`include/objstore/store_io.hpp`)
 
-`store_io.hpp` binds the pure byte-level codecs of `format.hpp` (section 4) to `object_store_t` (section 2.3) without issuing any direct POSIX calls
+`store_io.hpp` binds the pure byte-level codecs of `format.hpp` (section 4) to
+`object_store_t` (section 2.3) without issuing any direct POSIX calls
 (`poc/CHARTER.md:134-137`). Upper layers (M1 tests and the M2+ storage engine)
 read and write lineage packs, radix nodes, commits, branch refs, and pinned
 external bases through these typed helpers so receipt checking, SHA-256 content
 addressing, per-page CRC-32C checksum verification (for accidental-damage
 detection), class byte-size ceilings before allocation, and base-size /
 base-digest verification are enforced in one place (`poc/CHARTER.md:67-68,72,192`;
-`sections/design.tex:195-203`; `sections/publication.tex:130-140`).
+`sections/design.tex:195-203`; `sections/publication.tex:130-140`). Storage
+durability is guaranteed by the `object_store_t` backend: alongside durable
+write staging and the ref recovery barrier, `local_store_t` syncs an immutable
+object's kind directory via `fsync_dir` once per store instance and kind
+(caching a per-kind synced flag that is never reset) before a successful
+`get_immutable`, `get_immutable_range`, or `stat_immutable` returns, failing
+with `errc_t::io_error` if that directory sync fails (section 3.3).
 
 ### 5.1 No-bytes-on-error and no-fallback rule
 
@@ -1991,9 +2276,12 @@ result_t<void>                  read_base_range(object_store_t              &sto
      `store.get_immutable(kind, *_id_hex, max_size)` with
      `max_size = k_max_pack_bytes` (`301,989,952`) for `read_pack`,
      `k_max_node_bytes` (`12,320`) for `read_node`, and `k_max_commit_bytes`
-     (`9,659` = `176 + 9,479 + 4`) for `read_commit` (`errc_t::not_found` if
-     missing; `errc_t::corrupt` before allocation if the stored size exceeds
-     `max_size`; `errc_t::io_error` on OS/transport failure).
+     (`9,659` = `176 + 9,479 + 4`) for `read_commit`, where the effective
+     pre-allocation limit is `min(max_size, class_max(kind))`
+     (`errc_t::not_found` if missing; `errc_t::corrupt` before allocation if
+     the stored size exceeds `min(max_size, class_max(kind))`;
+     `errc_t::short_object` on concurrent truncation during the backend read;
+     `errc_t::io_error` on OS/transport failure).
    - Apply the fixed-header truncation check (`short_object`), fixed-header
      magic/CRC-32C checksum/bounds verification (`corrupt`), and
      checksum-verified total-length comparison (`actual < expected` $\rightarrow$
@@ -2019,9 +2307,10 @@ result_t<void>                  read_base_range(object_store_t              &sto
      1. **Argument checks:** Validate `validate_object_id(pack_id_hex)`, verify
         that `page_size` is a power of two in `[32, 65536]`, and require
         `out.size() == page_size` (`errc_t::invalid_argument`).
-     2. **Header (read or cached):** If `hdr_cache != nullptr` and `pack_id_hex`
-        is present in `hdr_cache->by_pack_id`, use the cached decoded
-        `pack_header_t hdr`. Otherwise read bytes `[0, 64)` via
+     2. **Header (read or cached):** If `hdr_cache != nullptr` and
+        `hdr_cache->by_pack_id.find(std::string{pack_id_hex}) != hdr_cache->by_pack_id.end()`,
+        use the cached decoded `pack_header_t hdr`. Otherwise read bytes
+        `[0, 64)` via
         `store.get_immutable_range(immutable_kind_t::pack, pack_id_hex, 0, hdr64)`
         (`errc_t::not_found` if missing; `errc_t::short_object` if `< 64` bytes;
         `errc_t::io_error` on I/O error).
@@ -2029,7 +2318,7 @@ result_t<void>                  read_base_range(object_store_t              &sto
         `hdr = decode_pack_header(hdr64)` (`errc_t::corrupt` on bad magic,
         `header_crc32c` checksum, version, reserved bytes, `page_log2`, or
         `page_count`), and if `hdr_cache != nullptr`, store `hdr` in
-        `hdr_cache->by_pack_id[pack_id_hex]`.
+        `hdr_cache->by_pack_id[std::string{pack_id_hex}]`.
      4. **Stored size against expected size (every call, including cache hits):**
         Query `meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex)`
         (`errc_t::not_found` / `errc_t::io_error`) and compare `meta.size`
@@ -2053,13 +2342,18 @@ result_t<void>                  read_base_range(object_store_t              &sto
      9. **Copy to `out`:** Copy `tmp_page` into `out` only after step 8 succeeds.
 
 4. **Typed branch ref operations (`read_ref`, `create_ref`, `advance_ref`):**
-   - `read_ref`: validates `branch` (`invalid_argument`), calls
-     `store.get_ref(branch)` (`not_found` if absent; `corrupt` before allocation
-     if the stored ref body exceeds `k_max_ref_bytes = 80` B or if token metadata
-     is corrupt; `io_error` on I/O failure), requires `!raw.version_token.empty()`
-     (`corrupt`), decodes `decode_ref(raw.body)` (`< 80` B $\rightarrow$
-     `short_object`; `> 80` B or bad magic/version/reserved/CRC-32C checksum/zero
-     `generation` or `incarnation` $\rightarrow$ `corrupt`), and returns
+   - `read_ref`: validates `branch` (`errc_t::invalid_argument`), calls
+     `store.get_ref(branch)` (`errc_t::not_found` if absent; `errc_t::corrupt`
+     before allocation if the stored ref body exceeds `k_max_ref_bytes = 80` B;
+     `errc_t::short_object` on concurrent truncation during the backend read;
+     `errc_t::corrupt` if backend `.meta` or token-binding metadata is corrupt,
+     including an in-place ref body mutation that mismatches
+     `.meta/tokens/<branch>`; `errc_t::io_error` on I/O or OpenSSL failure),
+     requires `!raw.version_token.empty()` (`errc_t::corrupt`), decodes
+     `decode_ref(raw.body)` (treating a short stored body `< 80` B, such as one
+     written through raw `put_ref`, as `errc_t::short_object`, and treating a
+     stored body `> 80` B or bad magic/version/reserved/CRC-32C checksum/zero
+     `generation` or `incarnation` as `errc_t::corrupt`), and returns
      `loaded_ref_t{head, raw.version_token}`.
    - `create_ref`: validates `branch` (`{failed_pre_cas, invalid_argument, ...}`),
      mints `g = mint_id128()` and `i = mint_id128()` (`{failed_pre_cas, io_error, ...}`
@@ -2143,16 +2437,18 @@ condition aborts the operation and returns no payload bytes.
 | Operation | Ordered checks (1 -> N) | Error / outcome raised on failure |
 | --- | --- | --- |
 | `write_pack` | 1. `encode_pack(page_log2, contiguous_pages)` (`5 <= page_log2 <= 16`, non-empty, multiple of $S$, `<= 256 MiB`)<br>2. `digest = sha256(bytes)` (`id = *digest`, `id_hex = format_hex64(id)`)<br>3. `store.put_immutable(pack, id_hex, bytes)`<br>4. Receipt check: `key == "packs/" + id_hex`, `size == bytes.size()`, `sha256 == id` | 1. `errc_t::invalid_argument`<br>2. `errc_t::io_error`<br>3. `errc_t::conflict` / `errc_t::io_error`<br>4. `errc_t::corrupt` |
-| `read_pack` | 1. `parse_hex64(pack_id_hex)`<br>2. `store.get_immutable(pack, pack_id_hex, k_max_pack_bytes)` (`301,989,952` B ceiling before allocation)<br>3. Fixed-header availability: `bytes.size() >= 64`<br>4. `decode_pack_header(bytes[0..63])` (magic, `header_crc32c` checksum, version, `page_log2`, reserved, `page_count`)<br>5. Checksum-verified total size `expected = 64 + N * (S + 4)`:<br>   - `bytes.size() < expected`<br>   - `bytes.size() > expected`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. All $N$ trailing `uint32_t` CRC-32C checksums match `crc32c(page_k)` | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
-| `read_pack_page` | 1. Argument checks: `validate_object_id(pack_id_hex)`, `page_size` power of two in `[32, 65536]`, `out.size() == page_size`<br>2. Header (read or cached): on `hdr_cache` hit use cached `pack_header_t`; on miss `get_immutable_range(pack, id, 0, hdr64)`:<br>   - missing key or I/O error<br>   - `< 64` bytes<br>3. Header decode *(on `hdr_cache` miss)*: `decode_pack_header(hdr64)` and cache decoded `hdr`<br>4. Stored size against expected size *(every call, including `hdr_cache` hits)*: `stat_immutable(pack, id)` vs `expected = 64 + N * (S + 4)`:<br>   - missing key or I/O error<br>   - `meta.size < expected`<br>   - `meta.size > expected`<br>5. Page size match: `(1ULL << hdr.page_log2) == page_size`<br>6. Offset alignment and index: `byte_offset >= 64`, `(byte_offset - 64) % page_size == 0`, `k = (byte_offset - 64) / page_size < hdr.page_count`<br>7. Payload and CRC range reads: `get_immutable_range` for payload `[byte_offset, +S)` and CRC `[64 + N*S + 4*k, +4)`<br>8. CRC check: `crc32c(tmp_page) == expected_page_crc` *(whole-pack SHA-256 not checked)*<br>9. Copy `tmp_page` to `out` | 1. `errc_t::invalid_argument`<br>2a. `errc_t::not_found` / `errc_t::io_error`<br>2b. `errc_t::short_object`<br>3. `errc_t::corrupt`<br>4a. `errc_t::not_found` / `errc_t::io_error`<br>4b. `errc_t::short_object`<br>4c. `errc_t::corrupt`<br>5. `errc_t::corrupt`<br>6. `errc_t::corrupt`<br>7. `errc_t::not_found` / `errc_t::short_object` / `errc_t::io_error`<br>8. `errc_t::corrupt`<br>9. *(succeeds)* |
+| `read_pack` | 1. `parse_hex64(pack_id_hex)`<br>2. `store.get_immutable(pack, pack_id_hex, k_max_pack_bytes)` (effective limit `min(max_size, class_max(pack)) = 301,989,952` B before allocation; concurrent truncation during read)<br>3. Fixed-header availability: `bytes.size() >= 64`<br>4. `decode_pack_header(bytes[0..63])` (magic, `header_crc32c` checksum, version, `page_log2`, reserved, `page_count`)<br>5. Checksum-verified total size `expected = 64 + N * (S + 4)`:<br>   - `bytes.size() < expected`<br>   - `bytes.size() > expected`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. All $N$ trailing `uint32_t` CRC-32C checksums match `crc32c(page_k)` | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::short_object` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
+| `read_pack_page` | 1. Argument checks: `validate_object_id(pack_id_hex)`, `page_size` power of two in `[32, 65536]`, `out.size() == page_size`<br>2. Header (read or cached): on `hdr_cache` hit (`by_pack_id.find(std::string{pack_id_hex})`) use cached `pack_header_t`; on miss `get_immutable_range(pack, id, 0, hdr64)`:<br>   - missing key or I/O error<br>   - `< 64` bytes<br>3. Header decode *(on `hdr_cache` miss)*: `decode_pack_header(hdr64)` and cache decoded `hdr` at `by_pack_id[std::string{pack_id_hex}]`<br>4. Stored size against expected size *(every call, including `hdr_cache` hits)*: `stat_immutable(pack, id)` vs `expected = 64 + N * (S + 4)`:<br>   - missing key or I/O error<br>   - `meta.size < expected`<br>   - `meta.size > expected`<br>5. Page size match: `(1ULL << hdr.page_log2) == page_size`<br>6. Offset alignment and index: `byte_offset >= 64`, `(byte_offset - 64) % page_size == 0`, `k = (byte_offset - 64) / page_size < hdr.page_count`<br>7. Payload and CRC range reads: `get_immutable_range` for payload `[byte_offset, +S)` and CRC `[64 + N*S + 4*k, +4)`<br>8. CRC check: `crc32c(tmp_page) == expected_page_crc` *(whole-pack SHA-256 not checked)*<br>9. Copy `tmp_page` to `out` | 1. `errc_t::invalid_argument`<br>2a. `errc_t::not_found` / `errc_t::io_error`<br>2b. `errc_t::short_object`<br>3. `errc_t::corrupt`<br>4a. `errc_t::not_found` / `errc_t::io_error`<br>4b. `errc_t::short_object`<br>4c. `errc_t::corrupt`<br>5. `errc_t::corrupt`<br>6. `errc_t::corrupt`<br>7. `errc_t::not_found` / `errc_t::short_object` / `errc_t::io_error`<br>8. `errc_t::corrupt`<br>9. *(succeeds)* |
 | `write_node` | 1. `encode_node(node)` (`level <= 7`, `fanout == 256`, slot rules, `>= 1` non-empty slot)<br>2. `digest = sha256(bytes)` (`id = *digest`, `id_hex = format_hex64(id)`)<br>3. `store.put_immutable(node, id_hex, bytes)`<br>4. Receipt check: `key == "nodes/" + id_hex`, `size == 12320`, `sha256 == id` | 1. `errc_t::invalid_argument`<br>2. `errc_t::io_error`<br>3. `errc_t::conflict` / `errc_t::io_error`<br>4. `errc_t::corrupt` |
-| `read_node` | 1. `parse_hex64(node_id_hex)`<br>2. `store.get_immutable(node, node_id_hex, k_max_node_bytes)` (`12,320` B ceiling before allocation)<br>3. Fixed-header availability: `bytes.size() >= 32`<br>4. Fixed-header magic, `header_crc32c` checksum, `version == 1`, `level <= 7`, `slot_encoding == 1`, `fanout == 256`, `reserved == 0^14`<br>5. Checksum-verified total size (`12320` B):<br>   - `bytes.size() < 12320`<br>   - `bytes.size() > 12320`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. Per-slot rules (level-kind separation, `extent` rejected, `non_empty >= 1`, zero padding, non-zero `object_id` for `child`/`page`, aligned `byte_offset`) | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
+| `read_node` | 1. `parse_hex64(node_id_hex)`<br>2. `store.get_immutable(node, node_id_hex, k_max_node_bytes)` (effective limit `min(max_size, class_max(node)) = 12,320` B before allocation; concurrent truncation during read)<br>3. Fixed-header availability: `bytes.size() >= 32`<br>4. Fixed-header magic, `header_crc32c` checksum, `version == 1`, `level <= 7`, `slot_encoding == 1`, `fanout == 256`, `reserved == 0^14`<br>5. Checksum-verified total size (`12320` B):<br>   - `bytes.size() < 12320`<br>   - `bytes.size() > 12320`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. Per-slot rules (level-kind separation, `extent` rejected, `non_empty >= 1`, zero padding, non-zero `object_id` for `child`/`page`, aligned `byte_offset`) | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::short_object` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
 | `write_commit` | 1. `encode_commit(commit)` (geometry, flags, base/root invariants, string validators)<br>2. `digest = sha256(bytes)` (`id = *digest`, `id_hex = format_hex64(id)`)<br>3. `store.put_immutable(commit, id_hex, bytes)`<br>4. Receipt check: `key == "commits/" + id_hex`, `size == bytes.size()`, `sha256 == id` | 1. `errc_t::invalid_argument`<br>2. `errc_t::io_error`<br>3. `errc_t::conflict` / `errc_t::io_error`<br>4. `errc_t::corrupt` |
-| `read_commit` | 1. `parse_hex64(commit_id_hex)`<br>2. `store.get_immutable(commit, commit_id_hex, k_max_commit_bytes)` (`9,659` B ceiling before allocation)<br>3. Fixed-header availability: `bytes.size() >= 176`<br>4. Fixed-header magic, `header_crc32c` checksum, `version == 1`, `page_log2`, `height`, `flags`, `reserved`, `external_pack_count == 0`, `var_section_bytes in [9, 9479]`<br>5. Checksum-verified total size `expected = 180 + var_section_bytes`:<br>   - `bytes.size() < expected`<br>   - `bytes.size() > expected`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. Trailing `commit_crc32c` checksum, parent/op, empty-map/root, base/`base_limit`, and cursor-bounded variable-string framing/UTF-8/validator invariants | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
-| `read_ref` | 1. `validate_branch_name(branch)`<br>2. `store.get_ref(branch)` (`80` B ceiling before allocation)<br>3. `!raw.version_token.empty()`<br>4. Truncated ref body: `raw.body.size() < 80`<br>5. Excess bytes (`> 80`), magic `"H5OSREF1"`, `version == 1`, reserved zero, `crc32c` checksum, non-zero `g` and `i` | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::io_error`<br>3. `errc_t::corrupt`<br>4. `errc_t::short_object`<br>5. `errc_t::corrupt` |
+| `read_commit` | 1. `parse_hex64(commit_id_hex)`<br>2. `store.get_immutable(commit, commit_id_hex, k_max_commit_bytes)` (effective limit `min(max_size, class_max(commit)) = 9,659` B before allocation; concurrent truncation during read)<br>3. Fixed-header availability: `bytes.size() >= 176`<br>4. Fixed-header magic, `header_crc32c` checksum, `version == 1`, `page_log2`, `height`, `flags`, `reserved`, `external_pack_count == 0`, `var_section_bytes in [9, 9479]`<br>5. Checksum-verified total size `expected = 180 + var_section_bytes`:<br>   - `bytes.size() < expected`<br>   - `bytes.size() > expected`<br>6. Whole-object digest `digest = sha256(bytes)` and `*digest == expected_id`:<br>   - `sha256(bytes)` fails<br>   - `*digest != expected_id`<br>7. Trailing `commit_crc32c` checksum, parent/op, empty-map/root, base/`base_limit`, and cursor-bounded variable-string framing/UTF-8/validator invariants | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::short_object` / `errc_t::io_error`<br>3. `errc_t::short_object`<br>4. `errc_t::corrupt`<br>5a. `errc_t::short_object`<br>5b. `errc_t::corrupt`<br>6a. `errc_t::io_error`<br>6b. `errc_t::corrupt`<br>7. `errc_t::corrupt` |
+| `read_ref` | 1. `validate_branch_name(branch)`<br>2. `store.get_ref(branch)` (stored body `> 80` B rejected before allocation; concurrent truncation during read; `.meta` / token-metadata check)<br>3. `!raw.version_token.empty()`<br>4. Short ref body (e.g., `< 80` B written via raw `put_ref`): `raw.body.size() < 80`<br>5. Excess bytes (`> 80`), magic `"H5OSREF1"`, `version == 1`, reserved zero, `crc32c` checksum, non-zero `g` and `i` | 1. `errc_t::invalid_argument`<br>2. `errc_t::not_found` / `errc_t::corrupt` / `errc_t::short_object` / `errc_t::io_error`<br>3. `errc_t::corrupt`<br>4. `errc_t::short_object`<br>5. `errc_t::corrupt` |
 | `create_ref` | 1. `validate_branch_name(branch)`<br>2. `mint_id128()` for `g` and `i`, `encode_ref({tip_commit_id, g, i})`<br>3. `store.put_ref(branch, bytes, if_none_match_star_t{})` | 1. `{failed_pre_cas, errc_t::invalid_argument}`<br>2. `{failed_pre_cas, errc_t::io_error}`<br>3. `{ok, ok}` / `{lost, precondition_failed}` / `{failed_pre_cas, ...}` / `{unknown, uncertain}` |
 | `advance_ref` | 1. `validate_branch_name(branch)`, `!is_all_zero(prior.head.incarnation)`, `!prior.version_token.empty()`<br>2. `mint_id128()` (`g != prior.head.generation`), `encode_ref({new_tip_commit_id, g, prior.head.incarnation})`<br>3. `store.put_ref(branch, bytes, if_match_t{prior.version_token})` | 1. `{failed_pre_cas, errc_t::invalid_argument}`<br>2. `{failed_pre_cas, errc_t::io_error}`<br>3. `{ok, ok}` / `{lost, precondition_failed}` / `{failed_pre_cas, ...}` / `{unknown, uncertain}` |
 | `read_base_range` | 1. `validate_external_key(binding.key)`, `!binding.sha256 \|\| !is_all_zero(*binding.sha256)`, `offset + out.size()` no overflow<br>2. `store.stat_external({binding.key, binding.version})` *(runs on every call)*:<br>   - non-empty `version` on unversioned store<br>   - missing base object<br>   - I/O or non-regular file<br>3. Bound-size equality *(runs on every call)*:<br>   - `meta.size < binding.size`<br>   - `meta.size > binding.size`<br>4. Requested slice bounds: `offset <= binding.size && out.size() <= binding.size - offset`<br>5. *(If `verify == on && binding.sha256.has_value()` and not cached in `verify_state` under `supports_external_versions && !binding.version.empty()`)* Single-stream `[0, binding.size)` via `get_external_range` into OpenSSL `EVP_sha256()` while capturing `[offset, offset + out.size())`; on match record `verify_state` *(only for immutable snapshots)* and copy captured bytes to `out`<br>6. *(Otherwise: `verify == off`, no recorded digest, or immutable-snapshot `verify_state` cache hit)* `store.get_external_range({binding.key, binding.version}, offset, tmp)` $\rightarrow$ copy `tmp` to `out` | 1. `errc_t::invalid_argument`<br>2a. `errc_t::unsupported`<br>2b. `errc_t::not_found`<br>2c. `errc_t::io_error`<br>3a. `errc_t::short_object`<br>3b. `errc_t::corrupt`<br>4. `errc_t::short_object`<br>5. `errc_t::not_found` / `errc_t::short_object` / `errc_t::io_error` / `errc_t::corrupt`<br>6. `errc_t::not_found` / `errc_t::short_object` / `errc_t::io_error` |
+
+---
 
 ---
 
@@ -2319,11 +2615,13 @@ with `file(GLOB ...)` or `if(EXISTS ...)` probes), so every intermediate step
 registers and compiles only the library units and test executables that exist at
 that step.
 
-`OBJSTORE_ENABLE_TEST_HOOKS` (default `ON`) compiles the test-only
-critical-section delay hook (`OBJSTORE_TEST_CAS_DELAY_MS`) into
-`src/store/local_store.cpp` so `store_ref_race` widens the CAS race window
-deterministically (section 7.2); setting `-DOBJSTORE_ENABLE_TEST_HOOKS=OFF`
-omits the environment read altogether.
+`OBJSTORE_ENABLE_TEST_HOOKS` defaults to `OFF`. Only when
+`-DOBJSTORE_ENABLE_TEST_HOOKS=ON` is set does CMake add the `PRIVATE`
+compile-time definition `OBJSTORE_ENABLE_TEST_HOOKS=1` to `objstore_store`
+(compiling the test-only CAS pause/delay hook into `src/store/local_store.cpp`)
+and build and register `store_ref_race` (section 7.2). With the default `OFF`,
+`objstore_store` omits all test-hook code and environment reads, and
+`store_ref_race` is not registered (12 M1 tests instead of 13).
 
 `OBJSTORE_WITH_HDF5` defaults to `AUTO` in a fresh CMake cache so invocations
 supplying `-DCMAKE_PREFIX_PATH=<hdf5-install>` (or `-DHDF5_ROOT=...`)
@@ -2353,7 +2651,7 @@ enable_testing()
 find_package(OpenSSL REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
-  "Enable test-only critical-section delay hooks in local_store_t" ON)
+  "Enable test-only CAS hooks in local_store_t and register store_ref_race" OFF)
 
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
@@ -2387,8 +2685,11 @@ set(OBJSTORE_STORE_TESTS
   store_base
   store_integrity
   store_reopen
-  store_ref_race
 )
+# Added in Step 7 once tests/store/test_store_ref_race.cpp exists.
+if(OBJSTORE_ENABLE_TEST_HOOKS)
+  list(APPEND OBJSTORE_STORE_TESTS store_ref_race)
+endif()
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   add_executable(test_${st} tests/store/test_${st}.cpp)
@@ -2472,24 +2773,26 @@ endif()
 
 All build directories live outside the git working tree under `<workspace>/build/hdf5/debug/...`.
 
-1. **HDF5-free M1 store configuration (`-DOBJSTORE_WITH_HDF5=OFF`, 13 M1 tests):**
+1. **HDF5-free M1 store gate configuration (`-DOBJSTORE_WITH_HDF5=OFF -DOBJSTORE_ENABLE_TEST_HOOKS=ON`, 13 M1 tests; 12 M1 tests when `OBJSTORE_ENABLE_TEST_HOOKS=OFF`):**
 
 ```sh
 cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
       -B build/hdf5/debug/object-store-vfd-m1 \
       -DCMAKE_BUILD_TYPE=Debug \
       -DOBJSTORE_WITH_HDF5=OFF \
+      -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
   && cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel \
   && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 --no-tests=error --output-on-failure
 ```
 
-2. **Full M0 + M1 configuration with HDF5 (`-DCMAKE_PREFIX_PATH=<hdf5-install>`, 24 tests = 11 M0 + 13 M1):**
+2. **Full M0 + M1 gate configuration with HDF5 (`-DCMAKE_PREFIX_PATH=<hdf5-install> -DOBJSTORE_ENABLE_TEST_HOOKS=ON`, 24 tests = 13 M1 + 11 M0; 23 tests when `OBJSTORE_ENABLE_TEST_HOOKS=OFF`):**
 
 ```sh
 cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
       -B build/hdf5/debug/object-store-vfd-m1-hdf5 \
       -DCMAKE_BUILD_TYPE=Debug \
       -DOBJSTORE_WITH_HDF5=ON \
+      -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
       -DCMAKE_PREFIX_PATH=<hdf5-install> \
   && cmake --build build/hdf5/debug/object-store-vfd-m1-hdf5 --parallel \
   && ctest --test-dir build/hdf5/debug/object-store-vfd-m1-hdf5 --no-tests=error --output-on-failure
@@ -2502,8 +2805,12 @@ a **fresh** build directory whose `CMakeCache.txt` does not already define
 `-UOBJSTORE_WITH_HDF5` is passed explicitly. Re-running `cmake` on an existing
 build directory preserves its cached `ON` or `OFF` setting. Configuring a fresh
 build directory without `-DOBJSTORE_WITH_HDF5=...` and with
-`-DCMAKE_PREFIX_PATH=<hdf5-install>` exercises `AUTO` detection and must
-register and pass all 24 CTest tests.)*
+`-DCMAKE_PREFIX_PATH=<hdf5-install> -DOBJSTORE_ENABLE_TEST_HOOKS=ON` exercises
+`AUTO` detection and must register and pass all 24 CTest tests—or 23 tests,
+omitting `store_ref_race`, when `OBJSTORE_ENABLE_TEST_HOOKS` is left at its
+`OFF` default.)*
+
+---
 
 ---
 
@@ -2516,27 +2823,49 @@ register and pass all 24 CTest tests.)*
   (deriving from `std::runtime_error`) and an HDF5-free `CHECK(cond)` macro that
   prints `file:line: CHECK failed: <expr>` to `stderr` and **throws
   `objstore_test::failure_t`** instead of calling `std::exit(1)`. Every test
-  `main` (and every forked child runner in `store_ref_race`) executes its test
-  body inside a `try / catch` block (`run_test_main(fn)`) that catches
-  `failure_t` and `std::exception` and returns exit code `1` only after stack
-  unwinding completes. All local `local_store_t` handles, file descriptors, and
-  `scratch_dir_t` instances therefore unwind deterministically even when an
-  assertion fails.
+  `main` (and every forked child runner in `store_local_refs` and
+  `store_ref_race`) executes its test body inside a `try / catch` block
+  (`run_test_main(fn)`) that catches `failure_t` and `std::exception` and
+  returns exit code `1` only after stack unwinding completes. All local
+  `local_store_t` handles, file descriptors, and `scratch_dir_t` instances
+  therefore unwind deterministically even when an assertion fails.
 - **Disjoint scratch paths (`scratch_dir_t`):**
   `scratch_dir_t` creates a fresh root directory via `mkdtemp(3)` under
-  `${TMPDIR:-/tmp}/objstore_m1_<test>_XXXXXX` (falling back to `./objstore_m1_<test>_XXXXXX`
-  inside `<workspace>/build/hdf5/debug/...` if `$TMPDIR` is unavailable),
-  exposes pre-created sibling paths `dir.lineage_root()` (`<root>/lineage`, or
-  not yet created when testing `create_if_missing`) and `dir.external_root()`
-  (`<root>/external`) so `lineage_root` and `external_root` are always disjoint
-  canonical paths (section 3.5), and recursively removes its own `mkdtemp`-minted
-  root in `~scratch_dir_t()`. No test ever writes inside `worktrees/` or `repos/`.
-- **Process-local store opens across `fork()` (section 3.1):**
+  `${TMPDIR:-/tmp}/objstore_m1_<test>_XXXXXX` (falling back to
+  `./objstore_m1_<test>_XXXXXX` inside `<workspace>/build/hdf5/debug/...` if
+  `$TMPDIR` is unavailable), records its creator PID (`owner_pid_ = getpid()`),
+  exposes sibling paths `dir.lineage_root()` (`<root>/lineage`, not pre-created
+  when testing first-open or `create_if_missing`) and `dir.external_root()`
+  (`<root>/external`, pre-created as a real directory unless testing symlinked
+  `external_root` binding) so `lineage_root` and `external_root` have disjoint
+  directory identities (section 3.1, section 3.5), and recursively removes its
+  `mkdtemp`-minted root in `~scratch_dir_t()` **only** when
+  `getpid() == owner_pid_` (so stack unwinding inside a forked child never
+  deletes the parent's live scratch directory). No test ever writes inside
+  `worktrees/` or `repos/`.
+- **Process-local store opens across `fork()` and per-executable process counts
+  (section 3.1):**
   No test ever holds an open `local_store_t` across `fork()`. Any parent setup
   store used to seed objects before `fork()` is destroyed before `fork()` is
   called, and every child process opens its own `local_store_t` after `fork()`
   (or after `execv()`). All test pipes and temporary descriptors use
-  `O_CLOEXEC` (`pipe2(..., O_CLOEXEC)`).
+  `O_CLOEXEC` (`pipe2(..., O_CLOEXEC)`). Across the 13 M1 test executables
+  (when `OBJSTORE_ENABLE_TEST_HOOKS=ON`), CTest starts **35 processes** in total
+  (13 initial test processes plus 22 child processes):
+  - **1 process each (10 executables, 10 processes total):** `test_store_hash`,
+    `test_store_codec_pack`, `test_store_codec_node`, `test_store_codec_commit`,
+    `test_store_codec_ref`, `test_store_local_immutable`, `test_store_ref_cas`,
+    `test_store_token_crash`, `test_store_base`, and `test_store_integrity`.
+  - **3 processes (`test_store_local_refs`):** 1 parent process plus 2 forked
+    child processes in the concurrent-first-open subtest.
+  - **4 processes (`test_store_reopen`):** 1 parent process plus 3 sequential
+    `fork` + `execv` child processes (`--write`, `--advance`, `--verify`).
+  - **18 processes (`test_store_ref_race`, registered only when
+    `OBJSTORE_ENABLE_TEST_HOOKS=ON`):** 1 parent process plus 17 forked child
+    processes (1 child writer in the deterministic lock-exclusion subtest, 8 in
+    the creation stress race, and 8 in the advance stress race). When
+    `OBJSTORE_ENABLE_TEST_HOOKS=OFF`, `store_ref_race` is not registered and the
+    12 registered M1 executables run **17 processes** in total.
 - **CRC recomputation in codec rejection fixtures:**
   In `store_codec_pack`, `store_codec_node`, `store_codec_commit`, and
   `store_codec_ref`, dedicated checksum tests flip 1 bit without updating CRCs,
@@ -2544,14 +2873,19 @@ register and pass all 24 CTest tests.)*
   rejection fixture recomputes `header_crc32c` (and trailing `commit_crc32c` or
   ref `crc32c` where present) after mutating the target bytes so decoding passes
   all CRC checks and reaches the intended validation branch.
-- **Cold caches and isolated fixtures per fault case:**
+- **Cold caches, isolated fixtures, and opaque-token discipline:**
   In `store_integrity` and `store_base`, each negative fault case runs against a
   fresh fixture directory (or freshly written untouched object key) with a newly
   constructed, cold `pack_header_cache_t` or `base_verify_state_t` so neither an
   earlier mutation nor an earlier cache entry contaminates subsequent cases.
-  Warm-cache checks (`pack_header_cache_t` hits in `store_integrity`;
-  previously populated `base_verify_state_t` in `store_base`) run in dedicated,
-  explicitly named subtests.
+  Warm-cache and seeded-state checks (`pack_header_cache_t` hits in
+  `store_integrity`; pre-seeded `base_verify_state_t` ignored on unversioned
+  local bases in `store_base`) run in dedicated, explicitly named subtests. All
+  ref tests treat `version_token` as opaque and compare tokens **only** for
+  equality or inequality (`==` / `!=`), never lexicographic order (`<` / `>`).
+  User-space CTest does **not** simulate kernel or power crashes between
+  `link(2)` and `fsync_dir` (unsynced dentry loss requires kernel block-layer
+  fault injection such as `dm-flakey`).
 
 ### 7.2 CTest matrix
 
@@ -2562,48 +2896,38 @@ register and pass all 24 CTest tests.)*
 | `store_codec_node` | `test_store_codec_node` | `encode_node` / `decode_node` round-trip for leaf (`level = 0`, `page` slots) and interior (`level = 1..7`, `child` slots) nodes; the section 4.2 worked example encodes to **12,320 bytes** (`32 + 256 * 48`); `< 32` B and `32..12319` B (with valid 32-B header and valid `header_crc32c`) raise `short_object`; `>= 12321` B (extra byte), bad magic `"H5OSNOD1"`, and raw header 1-bit flip (`header_crc32c`) raise `corrupt`; with `header_crc32c` **recomputed** over bytes `0..27`, `version != 1`, `level > 7`, `slot_encoding != 1`, `fanout != 256`, non-zero header `reserved`, non-zero slot `reserved`, `slot_kind_t::extent` (`kind = 3`), `kind >= 4`, `child` at `level = 0`, `page` at `level >= 1`, `empty` slot with non-zero `object_id`/`byte_offset`, `child`/`page` with all-zero `object_id`, `child` with non-zero `byte_offset`, `page` with `byte_offset < 64` or misaligned `(byte_offset - 64) % 32 != 0` or past max pack payload, and an **all-empty node** (`256` empty slots) each raise `corrupt`. | Recomputing `header_crc32c` forces `decode_node` past the header checksum into each header and slot invariant; omitting M1 gating accepts `extent` (`kind = 3`); failing to require `non_empty_slots >= 1` accepts an all-empty node; `size != 12320 -> corrupt` misclassifies `12319`-byte truncation. |
 | `store_codec_commit` | `test_store_codec_commit` | `encode_commit` / `decode_commit` round-trip across root/child, base-free/base-bound, with/without `base_digest`, **255-byte `branch`**, and UTF-8 `provenance`; the section 4.3 worked example encodes to **203 bytes** (`176 + 23 + 4`); `< 176` B and `176..(179 + var_section_bytes)` (truncated variable tail with intact `header_crc32c`) raise `short_object`; extra trailing byte, bad magic `"H5OSCOM1"`, raw header 1-bit flip (`header_crc32c`), and raw variable-string 1-bit flip (`commit_crc32c`) raise `corrupt`; with **both `header_crc32c` and trailing `commit_crc32c` recomputed**, `version != 1`, `page_log2` outside `[5,16]`, `height > 8`, reserved `flags` bits, non-zero `reserved`, `external_pack_count != 0`, `var_section_bytes` outside `[9, 9479]`, all-zero `op_id`, `has_parent` vs `parent_id` mismatch, `(height == 0) != is_all_zero(root_node_id)`, `base_limit > eof`, `base_size < base_limit`, `!has_base` with non-zero `base_limit`/`base_size`/`base_key_len`/`base_version_len`, `has_base_digest` without `has_base` or with zero `base_digest`, invalid `branch`/`base_key`, and truncated/under-consumed string cursors inside `var_section_bytes` each raise `corrupt`. | Recomputing both `header_crc32c` and `commit_crc32c` guarantees every semantic, flag, and variable-string framing check is actually executed rather than short-circuited by a stale CRC; without authenticated `var_section_bytes`, mid-string truncation misclassifies as `corrupt` instead of `short_object`. |
 | `store_codec_ref` | `test_store_codec_ref` | `encode_ref` / `decode_ref` round-trip; the section 4.4 worked example (`C = 9f86d081...0a08`, `g = 0123456789abcdef0123456789abcdef`, `i = fedcba9876543210fedcba9876543210`) encodes to **80 bytes** with little-endian CRC-32C **`0xe4a3f4ee`** (`ee f4 a3 e4` at bytes `76..79`); `0..79` B raises `short_object`; `>= 81` B (extra byte), bad magic `"H5OSREF1"`, and raw 1-bit flip (`crc32c`) raise `corrupt`; with trailing `crc32c` **recomputed** over bytes `0..75`, `format_version != 1`, non-zero `reserved_flags`/`reserved_pad`, all-zero `generation`, and all-zero `incarnation` each raise `corrupt`; `encode_ref` rejects zero `g` or zero `i` with `invalid_argument`. | Because `decode_ref` checks `crc32c` before `is_all_zero(generation)` and `is_all_zero(incarnation)`, mutating `g` or `i` to zero without recomputing `crc32c` would fail the CRC check and never test the zero-ID rejection path. |
-| `store_local_immutable` | `test_store_local_immutable` | `local_store_t::open` rejects empty `external_root` and overlapping `lineage_root`/`external_root` (either inside or equal to the other) with `errc_t::invalid_argument`; `put_immutable`, `get_immutable` (with `max_size`), `get_immutable_range`, and `stat_immutable` work across `pack`, `node`, and `commit`; first put sets `receipt.created == true` and matching `key`/`size`/`sha256`; re-putting identical bytes succeeds idempotently with `receipt.created == false`; re-putting different bytes returns `errc_t::conflict` and leaves stored bytes untouched; `get_immutable` rejects stored files larger than `max_size` (including sparse files via `truncate(2)`) with `errc_t::corrupt` before reading/allocating; range read past object end returns `errc_t::short_object`; missing immutable or external key returns `errc_t::not_found`; external leaf or intermediate directory symlink (`ELOOP`) and FIFO (`mkfifo`, opened non-blocking via `O_NONBLOCK`) fail with `errc_t::io_error` without blocking; `.tmp/` retains zero staging files. | Allowing default/overlapping `external_root` exposes mutable lineage files through external reads; opening a FIFO without `O_NONBLOCK` hangs indefinitely; skipping `max_size` in `get_immutable` attempts a multi-gigabyte allocation on a sparse corrupt file; using `rename` instead of `link` in `put_immutable` overwrites conflicting keys. |
-| `store_local_refs` | `test_store_local_refs` | Raw `local_store_t::get_ref` and `put_ref` using hand-encoded 80-byte bodies (no `store_io` dependency): `open` on a new lineage creates `.meta/token_seq` with `last_seq = 0`; `get_ref` on missing branch returns `not_found`; `put_ref` with `if_none_match_star_t` creates `refs/<branch>` and `.meta/tokens/<branch>` (`cas_outcome_t::ok`, token `E_0 = "v0000000000000001"`), and duplicate create returns `{lost, precondition_failed}`; `put_ref` with `if_match_t{E_0}` returns `{ok, ok, E_1}` (`E_1 != E_0`), and stale `if_match_t{E_0}` returns `{lost, precondition_failed}`; writing **identical 80 bytes** back with `if_match_t{E_1}` mints `E_2 != E_1` and retires `E_1` (`lost`); `if_match_t` on missing branch returns `lost`; **255-byte branch name round-trip** (`put_ref` create, `put_ref` advance, `get_ref` on a 255-char branch verifying `.meta/tokens/<255-char-branch>` fits `NAME_MAX = 255`) succeeds, and 256-char branch fails with `invalid_argument`; `get_ref` on an `81`-byte or sparse `1 MiB` `refs/<branch>` file fails with `errc_t::corrupt` before allocation; deleting `.meta/tokens/<branch>` repairs to a fresh token `E_3 > E_2`; deleting `.meta/token_seq` (or `.meta/`) on an existing lineage fails with `errc_t::corrupt` on `open` (both `create_if_missing = false` and `true`), `get_ref`, and `put_ref` (`failed_pre_cas` + `corrupt`) without re-initializing `token_seq`. | Keeping a `.tok` suffix fails the 255-byte branch round-trip with `ENAMETOOLONG` on `NAME_MAX = 255` filesystems; re-initializing an absent `.meta/token_seq` on an existing lineage re-issues `"v0000000000000001"` and breaks permanent token non-reusability. |
-| `store_ref_cas` | `test_store_ref_cas` | Typed `store_io` ref lifecycle (`create_ref`, `advance_ref`, `read_ref`): `create_ref` mints non-zero `(g_0, i_0)` and returns `cas_outcome_t::ok` with `E_0`; duplicate `create_ref` returns `lost` (`precondition_failed`) without modifying the ref; `advance_ref` with `prior` (`E_0`) returns `ok` with `E_1 != E_0`, preserves `head.incarnation == i_0`, and mints `head.generation != g_0`; `advance_ref` with stale `prior` (`E_0`) returns `lost`; **255-byte branch name round-trip** succeeds end to end through `write_commit`, `create_ref`, `read_ref`, `advance_ref`, and `read_commit`; raw `put_ref` writing identical 80-byte ref payload back with `if_match_t{E_1}` yields `E_2 != E_1` and retires `E_1` (`lost`); `read_ref` classifies `< 80`-byte ref bodies as `short_object` and `> 80`-byte or bad-CRC/zero-ID bodies as `corrupt`. | Deriving tokens from payload hashes reuses `E_1` on identical 80-byte ABA writes; failing to copy `prior.head.incarnation` in `advance_ref` breaks M5 branch-creation vs advance reconciliation; treating `< 80`-byte refs as `corrupt` violates `short_object` ordering. |
-| `store_token_crash` | `test_store_token_crash` | Typed `store_io` crash recovery and `.meta` corruption handling (section 3.4): (1) after `create_ref` (`E_0`) and `advance_ref` (`E_1`), unlinking `.meta/tokens/<branch>` (simulating a crash between `link`/`rename` of `refs/<branch>` and token-record persistence) and separately leaving a stale `.meta/tokens/<branch>` after an atomic `refs/<branch>` replacement both cause the next `read_ref` (under the `LOCK_EX` recovery barrier) to allocate a fresh token `E_2` unequal to `E_0` and `E_1`, reject stale `advance_ref` with `E_1` (`lost`), and accept `advance_ref` with `E_2` (`ok`); (2) **absent `token_seq` in an existing lineage**: unlinking `.meta/token_seq` (and separately removing `.meta/` after removing its children) in an existing lineage causes `read_ref` to return `errc_t::corrupt`, `advance_ref` / `create_ref` to return `{cas_outcome_t::failed_pre_cas, errc_t::corrupt}`, and a fresh `local_store_t::open` (with `create_if_missing = false` and `create_if_missing = true`) to return `errc_t::corrupt` without re-creating `.meta/token_seq`. | Treating missing/stale `.meta/tokens/<branch>` as unrecoverable wedges a branch after an interrupted CAS, whereas re-initializing a missing `.meta/token_seq` in an existing lineage resets the monotonic counter to `0` and allows old tokens to match again. |
-| `store_base` | `test_store_base` | External base binding and full-stream verification (`poc/CHARTER.md:67-68,192`; `sections/evaluation.tex:102-104`): (1) **missing base read**: `read_base_range` on a non-existent `<external_root>/<binding.key>` (and after deleting an existing base file) returns `errc_t::not_found` under both `base_verify_t::off` and `base_verify_t::on` and leaves `0xA5`-filled `out` untouched; (2) shortened base (`actual < binding.size` -> `short_object`), lengthened base (`actual > binding.size` -> `corrupt`), and slice past `binding.size` (`short_object`) are detected on every call; non-empty `binding.version` returns `unsupported` on `local_store_t`; (3) on a `16,384`-byte base file, flipping 1 byte in place at offset `12,000` (**outside** the requested `[0, 64)` read range, preserving file size) succeeds under `base_verify_t::off` (zero-copy default), fails with `errc_t::corrupt` (leaving `0xA5` `out` untouched) under `base_verify_t::on` with a **fresh** `base_verify_state_t`, and—after first running a passing verified read `[0, 64)` on clean bytes to populate `state` and then flipping byte `12,000` in place—**also fails with `errc_t::corrupt`** when called again with that same `&state` (because `local_store_t` lacks immutable external versions and ignores `verify_state`); (4) with `verify == on` and `!binding.sha256.has_value()`, `read_base_range` checks `size == binding.size`, skips SHA-256, and succeeds. | Hashing only the requested `[0, 64)` slice misses corruption at offset `12,000`; honoring `verify_state->digest_verified` on `local_store_t` (`supports_external_versions == false`) misses an in-place mutation of the unversioned POSIX file after the first verified read; omitting the missing-base case leaves `not_found` untested in `read_base_range`. |
-| `store_integrity` | `test_store_integrity` | Storage-object integrity, pre-allocation size ceilings, SHA-256 vs CRC separation, and header-cache size enforcement (`poc/CHARTER.md:67,192`; `sections/evaluation.tex:55-57`), using a fresh fixture and cold cache per fault case: (1) for every class (`pack`, `node`, `commit`, `ref`), missing file -> `not_found`, mid-header and mid-body/CRC truncation -> `short_object`, and +1 trailing byte or 1-bit flip -> `corrupt`; (2) **oversized-object rejection per class before allocation**: sparse files exceeding each class maximum (`pack` at `301,989,953` B and `1 TiB`; `node` at `12,321` B and `1 GiB`; `commit` at `9,660` B and `1 GiB`; `ref` at `81` B and `1 MiB`) fail immediately with `errc_t::corrupt` via `read_pack`, `read_node`, `read_commit`, and `read_ref`; (3) **separating SHA-256 check from CRC check**: storing a valid-CRC encoded `pack`, `node`, and `commit` under a different valid 64-hex key `wrong_id != sha256_hex(bytes)` makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt` (while `read_pack_page` on `wrong_id` succeeds), and storing a 1-bit-corrupted (bad-CRC) `pack`, `node`, and `commit` under its **recomputed** whole-file SHA-256 key `sha256_hex(corrupt_bytes)` also makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt`; (4) in a 3-page pack, flipping 1 bit in page 1 fails `read_pack_page` on page 1 (`corrupt`) while pages 0 and 2 succeed; (5) **pack truncation and growth on a `pack_header_cache_t` hit**: after populating `pack_header_cache_t` via a valid `read_pack_page` on page 0, truncating 1 byte off the trailing CRC table causes the next `read_pack_page` on page 0 **using the warm `hdr_cache`** to return `errc_t::short_object` (and appending 1 byte returns `errc_t::corrupt`); (6) `0xA5`-prefilled output spans stay all-`0xA5` on every error. | Without the valid-CRC/wrong-key and bad-CRC/matching-key pair, a reader that omitted whole-object SHA-256 (or omitted per-page/trailing CRC-32C) would still pass a naive 1-bit flip test; skipping `stat_immutable` on a `pack_header_cache_t` hit misses pack truncation (`short_object`) on warm reads; allocating before checking class ceilings OOMs on sparse 1 TiB files. |
+| `store_local_immutable` | `test_store_local_immutable` | (1) `local_store_t::open` rejects empty `external_root` and overlapping `lineage_root`/`external_root` (equal, ancestor, or descendant by `st_dev`/`st_ino`, including through a symlinked `external_root`) with `errc_t::invalid_argument`; (2) **symlinked `external_root` descriptor binding at `open`:** opening with `external_root` set to a symlink `<root>/ext_link -> <root>/ext_real` succeeds and binds the directory descriptor at `open`, so retargeting `<root>/ext_link` afterward to `<lineage_root>` still reads `<root>/ext_real` files and returns `errc_t::not_found` for lineage relative paths (`"refs/main"`, `"packs/<id>"`); (3) `put_immutable`, `stat_immutable`, `get_immutable`, and `get_immutable_range` succeed across `pack`, `node`, and `commit`—including on a freshly opened `local_store_t` instance where the first read per kind executes `fsync_dir` on `<lineage_root>/<kind_dir>` before returning and subsequent reads use the per-instance synced flag (note: a kernel/power crash between `link(2)` and `fsync_dir` is not simulated in user-space CTest); (4) first `put_immutable` sets `receipt.created == true` and matching `key`/`size`/`sha256`, re-putting identical bytes returns `created == false`, and re-putting different bytes returns `errc_t::conflict` leaving stored bytes untouched; (5) **`max_size` clamping to `min(max_size, class_max(kind))`:** `get_immutable` rejects stored files larger than a smaller caller `max_size` **and** clamps `max_size` above the class maximum (e.g. `UINT64_MAX`) to `class_max(kind)`, rejecting sparse files of `301,989,953` B (`pack`), `12,321` B (`node`), and `9,660` B (`commit`) with `errc_t::corrupt` before allocation; (6) range read past object end returns `errc_t::short_object`; missing immutable or external key returns `errc_t::not_found`; external leaf symlink (`ELOOP`), intermediate directory symlink (`ELOOP` or `ENOTDIR` under `O_DIRECTORY \| O_NOFOLLOW`), and FIFO (`mkfifo`, `O_NONBLOCK`) all fail with `errc_t::io_error` without blocking; `.tmp/` retains zero files after non-crashed calls. | Resolving `external_root` by path string on each read instead of retaining the directory descriptor opened at `open` lets a post-`open` symlink retarget expose `<lineage_root>` files; omitting `min(max_size, class_max(kind))` lets `max_size = UINT64_MAX` bypass the class ceiling and allocate gigabytes; requiring raw `ELOOP` misses Linux `ENOTDIR` on `O_DIRECTORY \| O_NOFOLLOW` intermediate symlinks; opening a FIFO without `O_NONBLOCK` hangs. |
+| `store_local_refs` | `test_store_local_refs` | Raw `local_store_t` lineage-creation and ref contract using 80-byte bodies (no `store_io` dependency): (1) **concurrent first `open` after `fork`:** starting with `<lineage_root>` absent, parent forks 2 child processes synchronized via `O_CLOEXEC` pipes so each calls `local_store_t::open` (`create_if_missing = true`) after `fork`; both `open` calls succeed, exactly one process creates `.meta/token_seq` via no-replace `link` (`st_nlink == 1`, valid 20-byte `H5OSSEQ1` record) while the loser sees `EEXIST` without resetting the counter, a ref `"b0"` created by child 0 (`E_0`) is immediately visible to child 1 via `get_ref("b0")` with token `E_0`, and child 1 creating `"b1"` receives `E_1 != E_0`; (2) **empty layout without counter vs data without counter:** an empty pre-created layout directory tree lacking `.meta/token_seq` returns `errc_t::not_found` when `create_if_missing = false` (creating nothing) and succeeds when `create_if_missing = true` by installing `.meta/token_seq` (`last_seq = 0`), whereas a layout lacking `.meta/token_seq` (or `.meta/`) that has any data entry in `refs/`, `.meta/tokens/`, `packs/`, `nodes/`, or `commits/` fails with `errc_t::corrupt` both with `create_if_missing = false` and `create_if_missing = true` without creating `.meta/token_seq` (and `get_ref` / `put_ref` on an open handle after counter deletion fail with `corrupt` / `{failed_pre_cas, corrupt}`); (3) **CAS and opaque tokens:** `get_ref` on missing branch returns `not_found`; `put_ref` (`if_none_match_star_t`) creates `refs/<branch>` and `.meta/tokens/<branch>` (`ok`, non-empty `E_0`) and duplicate create returns `{lost, precondition_failed}`; `put_ref` (`if_match_t{E_0}`) returns `{ok, ok, E_1}` (`E_1 != E_0`) and stale `E_0` returns `lost`; writing **identical 80 bytes** back with `if_match_t{E_1}` mints `E_2` (`E_2 != E_0 && E_2 != E_1`) and retires `E_1`; `if_match_t` on missing branch returns `lost`; deleting `.meta/tokens/<branch>` repairs on `get_ref` to a fresh token `E_3` (`E_3 != E_0 && E_3 != E_1 && E_3 != E_2`, comparing tokens only for equality); (4) **255-byte branch name round-trip** succeeds and 256-char branch returns `invalid_argument`; (5) **ref body size ceiling (`80` B):** `put_ref` with an `81`-byte (or `0`-byte) body fails before staging with `{failed_pre_cas, errc_t::invalid_argument}`, and a stored `81`-byte (or sparse `1 MiB`) `refs/<branch>` file fails with `errc_t::corrupt` in `get_ref` and `{failed_pre_cas, errc_t::corrupt}` in `put_ref` before allocation. | Installing `.meta/token_seq` with `rename` instead of no-replace `link` lets a slower concurrent first `open` overwrite a live counter with `0` and reissue `E_0`; re-initializing a missing counter when data entries exist breaks token non-reusability; failing to recover an empty counterless layout wedges a lineage after a pre-`link` crash; accepting an `81`-byte body in `put_ref` writes an unreadable corrupt ref. |
+| `store_ref_cas` | `test_store_ref_cas` | Typed `store_io` ref lifecycle (`create_ref`, `advance_ref`, `read_ref`): `create_ref` mints non-zero `(g_0, i_0)` and returns `cas_outcome_t::ok` with `E_0`; duplicate `create_ref` returns `lost` (`precondition_failed`) without modifying the ref; `advance_ref` with `prior` (`E_0`) returns `ok` with `E_1 != E_0`, preserves `head.incarnation == i_0`, and mints `head.generation != g_0`; `advance_ref` with stale `prior` (`E_0`) returns `lost`; **255-byte branch name round-trip** succeeds end to end through `write_commit`, `create_ref`, `read_ref`, `advance_ref`, and `read_commit`; raw `put_ref` writing identical 80-byte ref payload back with `if_match_t{E_1}` yields `E_2` (`E_2 != E_0 && E_2 != E_1`) and retires `E_1` (`lost`); writing a `< 80`-byte (`1..79` B) ref body through **raw `put_ref`** (so `.meta/tokens/<branch>` matches the short body) causes typed `read_ref` to return `errc_t::short_object`, whereas a separate **in-place mutation** of `refs/<branch>` on disk (1-bit flip or in-place truncation breaking `.meta/tokens/<branch>` `body_sha256`), a stored `81`-byte ref file, or an 80-byte bad-CRC/zero-ID body written via raw `put_ref` causes `read_ref` to return `errc_t::corrupt`. | Truncating `refs/<branch>` in place on disk trips `.meta/tokens/<branch>` SHA-256 verification (`corrupt`) before `decode_ref` runs, leaving `read_ref`'s `short_object` path untested unless the short ref is written via raw `put_ref`; deriving tokens from payload hashes reuses `E_1` on identical 80-byte ABA writes; failing to preserve `prior.head.incarnation` breaks M5 reconciliation. |
+| `store_token_crash` | `test_store_token_crash` | Typed `store_io` crash recovery and `.meta` corruption handling (section 3.4): (1) after `create_ref` (`E_0`) and `advance_ref` (`E_1`), unlinking `.meta/tokens/<branch>` (simulating a crash between `link`/`rename` of `refs/<branch>` and token-record persistence) and separately leaving a stale `.meta/tokens/<branch>` after an atomic `refs/<branch>` replacement both cause the next `read_ref` (under the `LOCK_EX` recovery barrier) to allocate a fresh token `E_2` (`E_2 != E_0 && E_2 != E_1`), reject stale `advance_ref` with `E_1` (`lost`), and accept `advance_ref` with `E_2` (`ok`); (2) **absent `token_seq` in a lineage with data**: unlinking `.meta/token_seq` (and separately removing `.meta/` after removing its children) in a lineage containing committed objects/refs causes `read_ref` to return `errc_t::corrupt`, `advance_ref` / `create_ref` to return `{cas_outcome_t::failed_pre_cas, errc_t::corrupt}`, and a fresh `local_store_t::open` (with `create_if_missing = false` and `create_if_missing = true`) to return `errc_t::corrupt` without re-creating `.meta/token_seq`. | Treating missing/stale `.meta/tokens/<branch>` as unrecoverable wedges a branch after an interrupted CAS, whereas re-initializing a missing `.meta/token_seq` when data entries exist resets the monotonic counter to `0` and allows old tokens to match again. |
+| `store_base` | `test_store_base` | External base binding and full-stream verification (`poc/CHARTER.md:67-68,192`; `sections/evaluation.tex:102-104`): (1) **missing base read**: `read_base_range` on a non-existent `<external_root>/<binding.key>` (and after deleting an existing base file) returns `errc_t::not_found` under both `base_verify_t::off` and `base_verify_t::on` and leaves `0xA5`-filled `out` untouched; (2) shortened base (`actual < binding.size` -> `short_object`), lengthened base (`actual > binding.size` -> `corrupt`), and slice past `binding.size` (`short_object`) are detected on every call; non-empty `binding.version` returns `unsupported` on `local_store_t`; (3) **local `base_verify_state_t` invariance and seeded-state mutation check**: on a `16,384`-byte base file with recorded `binding.sha256`, a passing `read_base_range` `[0, 64)` under `base_verify_t::on` on `local_store_t` succeeds **and leaves the caller's `base_verify_state_t` unchanged** (unpopulated); flipping 1 byte in place at offset `12,000` (**outside** `[0, 64)`, preserving size) succeeds under `base_verify_t::off` and fails with `errc_t::corrupt` (leaving `0xA5` `out` untouched) under `base_verify_t::on` with a fresh `base_verify_state_t`; and in a **separate case** that explicitly seeds a matching `base_verify_state_t` for `binding`, mutates byte `12,000` in place, and calls `read_base_range` `[0, 64)` with `base_verify_t::on` and `&seeded_state`, the call still fails with `errc_t::corrupt` (because `local_store_t` has `supports_external_versions == false` and never trusts `verify_state`); (4) with `verify == on` and `!binding.sha256.has_value()`, `read_base_range` checks `size == binding.size`, skips SHA-256, leaves `state` unchanged, and succeeds. | Populating or trusting `base_verify_state_t` when `supports_external_versions == false` violates section 5.3 and misses an in-place overwrite of the unversioned POSIX file on subsequent verified reads; hashing only the requested `[0, 64)` slice misses corruption at offset `12,000`; omitting the missing-base case leaves `not_found` untested in `read_base_range`. |
+| `store_integrity` | `test_store_integrity` | Storage-object integrity, pre-allocation size ceilings, SHA-256 vs CRC separation, and header-cache size enforcement (`poc/CHARTER.md:67,192`; `sections/evaluation.tex:55-57`), using a fresh fixture and cold cache per fault case: (1) for `pack`, `node`, and `commit`, missing file -> `not_found`, mid-header and mid-body/CRC truncation -> `short_object`, and +1 trailing byte or 1-bit flip -> `corrupt`; for `ref`, missing branch -> `not_found`, short ref (`1..79` B, mid-header and mid-body/CRC) written through **raw `put_ref`** -> `short_object` via `read_ref`, and **separate in-place mutation** of `refs/<branch>` on disk (1-bit flip or in-place truncation mismatches `.meta/tokens/<branch>` `body_sha256`) as well as raw-`put_ref` 80-byte CRC/field corruption -> `corrupt` via `read_ref`; (2) **oversized-object rejection per class before allocation**: sparse files exceeding each class maximum (`pack` at `301,989,953` B and `1 TiB`; `node` at `12,321` B and `1 GiB`; `commit` at `9,660` B and `1 GiB`; `ref` at `81` B and `1 MiB`) fail immediately with `errc_t::corrupt` via `read_pack`, `read_node`, `read_commit`, and `read_ref`; (3) **separating SHA-256 check from CRC check**: storing a valid-CRC encoded `pack`, `node`, and `commit` under a different valid 64-hex key `wrong_id != format_hex64(*sha256(bytes))` makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt` (while `read_pack_page` on `wrong_id` succeeds), and storing a 1-bit-corrupted (bad-CRC) `pack`, `node`, and `commit` under its **recomputed** whole-file SHA-256 key `format_hex64(*sha256(corrupt_bytes))` also makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt`; (4) in a 3-page pack, flipping 1 bit in page 1 fails `read_pack_page` on page 1 (`corrupt`) while pages 0 and 2 succeed; (5) **pack truncation and growth on a `pack_header_cache_t` hit**: after populating `pack_header_cache_t` via a valid `read_pack_page` on page 0, truncating 1 byte off the trailing CRC table causes the next `read_pack_page` on page 0 **using the warm `hdr_cache`** to return `errc_t::short_object` (and appending 1 byte returns `errc_t::corrupt`); (6) `0xA5`-prefilled output spans stay all-`0xA5` on every error. | Without the valid-CRC/wrong-key and bad-CRC/matching-key pair (using `sha256` + `format_hex64`), a reader omitting whole-object SHA-256 or per-page/trailing CRC-32C passes a naive 1-bit flip test; truncating `refs/<branch>` in place triggers token-digest `corrupt` instead of testing `read_ref`'s `short_object` branch; skipping `stat_immutable` on a `pack_header_cache_t` hit misses pack truncation; allocating before checking class ceilings OOMs on sparse 1 TiB files. |
 | `store_reopen` | `test_store_reopen` | Multi-process persistence, post-exit range reads of all three immutable classes, and post-exit conditional ref advance (`poc/CHARTER.md:192`): parent creates `scratch_dir_t` (`lineage_root`, `external_root`, and `<root>/manifest.txt`—opening **no** `local_store_t` in the parent) and runs three sequential child processes via `fork` + `execv`, checking `waitpid` (`WIFEXITED(st) && WEXITSTATUS(st) == 0`) after each: (1) `--write <lineage> <ext> <manifest>` opens its own `local_store_t`, writes a 3-page pack, leaf node, root commit `C_0`, and branch `"main"` (`create_ref` -> `E_0`, `head_0`), writes `pack_id`, `node_id`, `C_0`, `E_0`, `head_0`, and expected byte digests into `<manifest>`, closes the store, and exits; (2) `--advance <lineage> <ext> <manifest>` opens a fresh `local_store_t` (`create_if_missing = false`), parses `<manifest>`, performs **post-exit byte-range reads (`get_immutable_range`) on `packs/<pack_id>`** (header `[0, 64)`, page slices, CRC table `[12352, 12364)`, plus `read_pack_page` on pages `0..2`), **`nodes/<node_id>`** (header `[0, 32)` and 48-byte slot ranges `[32 + 48*i, +48)` for slots `0, 1, 2, 255`), and **`commits/<C_0>`** (fixed header `[0, 176)` and variable tail + CRC `[176, 180 + var_section_bytes)`), alongside whole-object `read_pack`/`read_node`/`read_commit`; calls `read_ref("main")` and checks `version_token == E_0` and `head == head_0`; writes child commit `C_1` (`parent_id = C_0`), performs a **conditional advance** `advance_ref(store, "main", loaded_0, C_1)` with the persisted `E_0` (`cas_outcome_t::ok`, `E_1 != E_0`, `incarnation == head_0.incarnation`), verifies a **stale-token advance** reusing `loaded_0` (`E_0`) returns `cas_outcome_t::lost` (`precondition_failed`) and duplicate `create_ref("main", C_1)` returns `lost`, appends `C_1`, `E_1`, `head_1` to `<manifest>`, and exits; (3) `--verify <lineage> <ext> <manifest>` opens a third fresh `local_store_t` (`create_if_missing = false`), verifies `read_ref("main")` equals `(head_1, E_1)`, range-reads `commits/<C_1>`, verifies stale `if_match_t{E_0}` still returns `lost`, and exits. | Only testing whole-object `read_node`/`read_commit` leaves post-exit range reads of nodes and commits untested; stopping after read-only reopen fails to verify that `.meta/token_seq` and `.meta/tokens/main` support conditional `If-Match` advances and stale-token `lost` rejection in a new process; passing expectations via a manifest file and checking `waitpid` prevents a crashing writer or mismatched IDs from passing silently. |
-| `store_ref_race` | `test_store_ref_race` | Cross-process CAS serialization with deterministic race-window widening (`poc/CHARTER.md:72`): parent seeds `C_0` in a scoped `local_store_t` that is **destroyed before `fork()`**, sets `OBJSTORE_TEST_CAS_DELAY_MS=50` in the environment (`OBJSTORE_ENABLE_TEST_HOOKS=1`, making `local_store_t::put_ref` sleep `50 ms` between precondition read/check and `link`/`rename` while holding `LOCK_EX`), and runs two 8-process race rounds (`N = 8`), each with `O_CLOEXEC` pipes (`ready_pipe`, `release_pipe`, and per-child `result_pipe[k]`): (1) **Creation race (`If-None-Match: *`):** immediately after `fork()`, child `k` closes `ready_pipe[0]`, `release_pipe[1]`, `result_pipe[k][0]`, and both ends of `result_pipe[j]` for all `j != k`, opens **its own** `local_store_t::open(...)`, prepares `C_k`, writes 1 byte `'R'` to `ready_pipe[1]`, closes `ready_pipe[1]`, and waits (`poll` with `10 s` timeout) for EOF on `release_pipe[0]`; parent closes its unused child-side pipe ends, waits (`poll`, `10 s` timeout) until all 8 `'R'` bytes arrive, then closes `release_pipe[1]` to release all 8 children simultaneously into `create_ref("race", C_k)`; each child writes its fixed-size outcome record to `result_pipe[k][1]`, closes `release_pipe[0]` and `result_pipe[k][1]`, and exits `0` after unwinding its store. Parent polls `result_pipe[0..7][0]` and reaps all 8 children with a `15 s` deadline (sending `SIGKILL` + `waitpid` and failing on timeout), checks `WIFEXITED && WEXITSTATUS == 0` for all 8, asserts **1 `cas_outcome_t::ok` and 7 `cas_outcome_t::lost`**, and verifies in a fresh store open that `read_ref("race")` equals the sole winner's `(attempted_head, version_token)`. (2) **Advance race (`If-Match`):** parent forks 8 fresh children; each child closes unused/sibling pipe ends, opens **its own** `local_store_t`, calls `read_ref("race")` to load `(H_0, E_0)`, writes `'R'` to `ready_pipe[1]` **after** reading `(H_0, E_0)`, closes `ready_pipe[1]`, blocks on `release_pipe[0]` EOF, and on simultaneous release calls `advance_ref("race", prior, C'_k)`, writes its outcome, closes its remaining pipe ends, and exits `0`. Parent enforces the same readiness/timeout/exit checks and asserts **1 `ok`, 7 `lost`**, and `read_ref("race")` matching the winner's `attempted_head` with `incarnation == H_0.incarnation`. | With `OBJSTORE_TEST_CAS_DELAY_MS=50` sleeping `50 ms` after reading `current_tok == E_0` and before `rename`, an unlocked implementation—or a test/implementation that opened `local_store_t` before `fork()` so children share one open `.lock` file description and do not exclude one another under `flock(2)`—lets all 8 children pass the `E_0` check during the `50 ms` window and return `ok` (`ok_count == 8`), failing deterministically instead of passing by timing luck. |
+| `store_ref_race` | `test_store_ref_race` | Cross-process `flock` exclusion proof and multi-process CAS stress (`poc/CHARTER.md:72`), registered in CTest **only** when `OBJSTORE_ENABLE_TEST_HOOKS` is `ON` (default `OFF`) and failing immediately if the compiled-in hook is inactive: (1) **Deterministic `If-Match` lock-exclusion check:** parent seeds `C_0`, `C_1`, and branch `"lock_probe"` (`create_ref` -> `(H_0, E_0)`) in a scoped `local_store_t` **destroyed before `fork()`**, creates `O_CLOEXEC` `paused_pipe` and `resume_pipe`, and forks 1 child writer; after `fork()`, the child closes unused pipe ends, opens **its own** `local_store_t`, reads `(H_0, E_0)`, and calls `advance_ref("lock_probe", prior, C_1)` with the test hook armed to pause `local_store_t::put_ref` **after** its successful `current_tok == expected_token` comparison and **before** `rename`, writing 1 byte `'P'` to `paused_pipe[1]` and waiting (`poll`, `10 s` timeout) on `resume_pipe[0]`; parent requires `'P'` on `paused_pipe[0]` before EOF (failing if the hook did not fire), opens `<lineage_root>/.lock` with its own independent descriptor (`O_RDWR \| O_NOFOLLOW \| O_CLOEXEC`), requires `flock(probe_fd, LOCK_EX \| LOCK_NB) == -1` with `errno == EWOULDBLOCK`, closes `probe_fd`, closes `resume_pipe[1]` to release the child, reaps the child with a `15 s` deadline (`SIGKILL` + `waitpid` on timeout) requiring `WIFEXITED && WEXITSTATUS == 0`, and verifies `read_ref("lock_probe")` advanced to `C_1` (`E_1 != E_0`); (2) **8-process creation stress race (`If-None-Match: *`, `N = 8`):** parent forks 8 children synchronized on `O_CLOEXEC` `ready_pipe`/`release_pipe`/`result_pipe[k]`; each child opens its own `local_store_t` after `fork()`, signals `'R'`, and on simultaneous release calls `create_ref("race", C_k)`; parent reaps all 8 with a `15 s` deadline (`WIFEXITED && WEXITSTATUS == 0`) and asserts **exactly 1 `cas_outcome_t::ok` and 7 `cas_outcome_t::lost`**, with `read_ref("race")` matching the sole winner's `(attempted_head, version_token)`; (3) **8-process advance stress race (`If-Match`, `N = 8`):** 8 fresh forked children each open their own `local_store_t`, read `(H_0, E_0)` from `"race"`, signal `'R'`, and on simultaneous release call `advance_ref("race", prior, C'_k)`; parent asserts **exactly 1 `ok` and 7 `lost`**, with `read_ref("race")` matching the winner's head and `incarnation == H_0.incarnation` (claiming only single-winner outcome consistency, while subtest (1) proves `LOCK_EX` exclusion; any optional hook delay validates its environment integer and caps it at a fixed maximum). | If `put_ref` omits `flock(LOCK_EX)`, unlocks before `rename`, locks a different inode, or shares an open `.lock` file description across `fork()`, the parent's `flock(LOCK_EX \| LOCK_NB)` while the child is paused after precondition match succeeds instead of failing with `EWOULDBLOCK`; if the test hook is inactive, `'P'` never arrives and subtest (1) fails explicitly. |
 
 ### 7.3 Charter M1 and revision-evidence traceability
 
-Every required M1 exit-evidence check (`poc/CHARTER.md:192`) maps to named CTest
-targets in section 7.2:
+Every required M1 exit-evidence check (`poc/CHARTER.md:192`) and round-1 /
+round-2 revision invariant maps to named CTest targets in section 7.2:
 
-- **Post-exit byte-range reads of packs, nodes, and commits:** `store_reopen`
-  (`get_immutable_range` across `packs/<id>`, `nodes/<id>`, and `commits/<id>`,
-  plus `read_pack_page` across all pages, in a fresh child process after writer
-  exit).
-- **Fresh process reading the persisted conditional token and performing a
-  conditional advance (`ok`), plus stale-token advance returning `lost`:**
-  `store_reopen` (`--advance` and `--verify` child processes).
-- **Missing external base read (`errc_t::not_found`):** `store_base` (via
-  `read_base_range` with `base_verify_t::off` and `base_verify_t::on`) and
-  `store_local_immutable` (via `stat_external` and `get_external_range`).
-- **Absent `.meta/token_seq` (or `.meta/`) in an existing lineage returning
-  `errc_t::corrupt` without re-initialization:** `store_local_refs` (raw
-  `local_store_t::open`, `get_ref`, and `put_ref`) and `store_token_crash`
-  (typed `read_ref`, `create_ref`, `advance_ref`, and store reopen).
-- **255-byte branch name round-trip (`.meta/tokens/<branch>` within
-  `NAME_MAX = 255`):** `store_local_refs` (raw `put_ref`/`get_ref` on disk),
-  `store_ref_cas` (typed `write_commit`, `create_ref`, `read_ref`,
-  `advance_ref`, `read_commit`), `store_codec_commit`, and `store_hash`
-  (`validate_branch_name` accepting 1..255 bytes and rejecting 256 bytes).
-- **Oversized-object rejection per class (`errc_t::corrupt` before allocation):**
-  `store_integrity` (sparse files exceeding `301,989,952` B for pack, `12,320` B
-  for node, `9,659` B for commit, and `80` B for ref), plus
-  `store_local_immutable` (`get_immutable` `max_size`) and `store_local_refs`
-  (`get_ref` `> 80` B).
-- **Pack truncation (and trailing-byte growth) detected on a
-  `pack_header_cache_t` hit:** `store_integrity` (`read_pack_page` returning
-  `errc_t::short_object` on truncation and `errc_t::corrupt` on appended bytes
-  when `hdr_cache` already holds the pack's decoded 64-byte header).
+| Requirement / revision invariant | CTest target(s) | Verification coverage |
+| --- | --- | --- |
+| Post-exit byte-range reads of packs, nodes, and commits | `store_reopen` | `get_immutable_range` across `packs/<id>`, `nodes/<id>`, and `commits/<id>`, plus `read_pack_page` across all pages, in a fresh `fork` + `execv` child after writer exit. |
+| Post-exit conditional token persistence, `If-Match` advance (`ok`), and stale-token rejection (`lost`) | `store_reopen` | `--advance` and `--verify` child processes reopen the lineage, advance `"main"` from persisted `E_0` to `E_1 != E_0`, and confirm `E_0` returns `lost`. |
+| Concurrent first `open` of a new lineage after `fork` (section 3.1) | `store_local_refs` | Two forked child processes concurrently open an absent `<lineage_root>` (`create_if_missing = true`); both succeed, exactly one no-replace `link` creates `.meta/token_seq` without counter reset, child 0's ref is visible to child 1, and child 1's ref receives `E_1 != E_0`. |
+| Data without `.meta/token_seq` (`corrupt`) and empty layout without `.meta/token_seq` recovery (section 3.1) | `store_local_refs`, `store_token_crash` | Data entries in `refs/`, `.meta/tokens/`, `packs/`, `nodes/`, or `commits/` without `.meta/token_seq` return `errc_t::corrupt` with `create_if_missing` both `false` and `true` (and on `get_ref`/`put_ref`/`read_ref`/`create_ref`/`advance_ref`); an empty layout without `.meta/token_seq` returns `not_found` (`create_if_missing = false`) and installs `.meta/token_seq` (`create_if_missing = true`). |
+| Immutable reads after per-instance, per-kind directory `fsync_dir` barrier and crash-simulation limit (section 3.3) | `store_local_immutable` | `stat_immutable`, `get_immutable`, and `get_immutable_range` across `pack`, `node`, and `commit` succeed after the per-instance per-kind `fsync_dir` barrier; section 7.1 and 7.2 document that power/kernel crash between `link` and `fsync_dir` is not simulated in user-space CTest. |
+| Symlinked `external_root` bound to a retained directory descriptor at `open` and `ELOOP` / `ENOTDIR` symlink rejection (sections 3.1 and 3.5; section 7.2) | `store_local_immutable` | `external_root` given as a symlink is opened and checked by `st_dev`/`st_ino` ancestry at `open`; retargeting that symlink to `<lineage_root>` later cannot reach lineage files; leaf and intermediate symlinks under `external_root` fail with `errc_t::io_error` whether the OS reports `ELOOP` or `ENOTDIR`. |
+| Missing external base read (`errc_t::not_found`) | `store_base`, `store_local_immutable` | `read_base_range` (with `base_verify_t::off` and `on`), `stat_external`, and `get_external_range` return `errc_t::not_found` and leave output spans untouched. |
+| Local `base_verify_state_t` unchanged after verified read, plus seeded-state in-place mutation (`corrupt`) (section 7.2) | `store_base` | Verified local `read_base_range` leaves `base_verify_state_t` unchanged; a separate case seeds a matching `base_verify_state_t`, mutates byte `12,000` in place, and verifies `errc_t::corrupt`. |
+| `put_ref` `> 80`-byte (`81`-byte) body `invalid_argument` and stored `81`-byte ref `corrupt` (sections 2.3 and 3.4) | `store_local_refs`, `store_ref_cas`, `store_integrity` | `put_ref` with an `81`-byte body returns `{failed_pre_cas, invalid_argument}` before staging; a stored `81`-byte (or sparse `1 MiB`) ref returns `corrupt` in `get_ref`, `{failed_pre_cas, corrupt}` in `put_ref`, and `corrupt` in `read_ref` before allocation. |
+| `get_immutable` `max_size` clamped to `min(max_size, class_max(kind))` and oversized-object `corrupt` before allocation (section 2.3) | `store_local_immutable`, `store_integrity` | `get_immutable` with `max_size > class_max(kind)` (e.g. `UINT64_MAX`) still rejects `class_max(kind) + 1` files (`301,989,953` B pack, `12,321` B node, `9,660` B commit) with `errc_t::corrupt` before allocation, matching `read_pack`/`read_node`/`read_commit`/`read_ref`. |
+| Short ref via raw `put_ref` (`short_object`) vs in-place ref mutation (`corrupt`), `sha256` + `format_hex64` key mismatch checks, and equality-only token comparisons (section 7.2) | `store_ref_cas`, `store_integrity`, `store_local_refs`, `store_token_crash` | Short (`1..79` B) refs written via raw `put_ref` return `short_object` in `read_ref`; separate in-place disk mutations of `refs/<branch>` return `corrupt`; wrong-key/bad-CRC fixtures compute keys with `format_hex64(*sha256(...))`; all token assertions use `==` / `!=` only. |
+| 255-byte branch name round-trip within `NAME_MAX = 255` | `store_local_refs`, `store_ref_cas`, `store_codec_commit`, `store_hash` | Raw `put_ref`/`get_ref`, typed `write_commit`/`create_ref`/`read_ref`/`advance_ref`/`read_commit`, commit codec, and `validate_branch_name` accept 255-byte branches and reject 256-byte branches. |
+| Pack truncation (`short_object`) and trailing-byte growth (`corrupt`) on a warm `pack_header_cache_t` hit | `store_integrity` | `read_pack_page` with a populated `pack_header_cache_t` detects `-1` B truncation (`short_object`) and `+1` B growth (`corrupt`). |
+| Deterministic `flock(LOCK_EX)` exclusion under pause hook (`EWOULDBLOCK`) and 8-process CAS stress races (sections 6.2 and 7.2) | `store_ref_race` | Registered only when `OBJSTORE_ENABLE_TEST_HOOKS=ON` (fails if hook inactive): paused `If-Match` child writer holds `.lock` so parent `flock(LOCK_EX \| LOCK_NB)` fails with `EWOULDBLOCK` before release; 8-process creation and advance stress rounds each assert 1 `ok` and 7 `lost`. |
+
+---
 
 ---
 
@@ -2616,7 +2940,11 @@ exist at that step—never pre-registering unimplemented test targets and never
 using `if(EXISTS ...)` or `file(GLOB ...)`. Build directories live outside the
 working tree under `build/hdf5/debug/...`; every `ctest` command is chained on
 `cmake --build` with `&&` and passes `--no-tests=error` so neither stale
-binaries nor an unmatched `-R` filter can produce a false pass.
+binaries nor an unmatched `-R` filter can produce a false pass. Cumulative
+registered M1 test counts across Steps 1 to 8 are `0, 1, 5, 7, 10, 11, 13, 13`
+(with `store_ref_race` registered in Steps 7 and 8 only when
+`OBJSTORE_ENABLE_TEST_HOOKS=ON`, and `24` total CTest tests—`13` M1 plus `11`
+M0—when HDF5 and test hooks are both `ON`).
 
 1. **Step 1 — CMake split and `error.hpp` skeleton:**
    - Add `include/objstore/error.hpp` and `src/store/error.cpp`.
@@ -2624,13 +2952,13 @@ binaries nor an unmatched `-R` filter can produce a false pass.
      setting:
      - `OBJSTORE_STORE_SOURCES` to `src/store/error.cpp`;
      - `OBJSTORE_STORE_TESTS` to empty (`set(OBJSTORE_STORE_TESTS)`);
-     - `OBJSTORE_ENABLE_TEST_HOOKS` (`ON` by default) and `OBJSTORE_WITH_HDF5`
+     - `OBJSTORE_ENABLE_TEST_HOOKS` (`OFF` by default) and `OBJSTORE_WITH_HDF5`
        (`AUTO` | `ON` | `OFF`).
    - **Gate:**
      - Configure and build `build/hdf5/debug/object-store-vfd-m1` with
        `-DCMAKE_BUILD_TYPE=Debug -DOBJSTORE_WITH_HDF5=OFF` (`objstore_store`
-       compiles and archives cleanly with zero HDF5 dependency; 0 M1 tests are
-       registered in this step).
+       compiles and archives cleanly with zero HDF5 dependency and hooks `OFF`;
+       0 M1 tests are registered in this step).
      - Configure, build, and run
        `ctest --test-dir build/hdf5/debug/object-store-vfd-m1-hdf5 --no-tests=error --output-on-failure`
        with `-DCMAKE_BUILD_TYPE=Debug -DOBJSTORE_WITH_HDF5=ON -DCMAKE_PREFIX_PATH=<hdf5-install>`
@@ -2650,7 +2978,7 @@ binaries nor an unmatched `-R` filter can produce a false pass.
    - In `objstore/CMakeLists.txt`, append `src/store/hash.cpp` and
      `src/store/object_store.cpp` to `OBJSTORE_STORE_SOURCES`, and set
      `OBJSTORE_STORE_TESTS` to `store_hash`.
-   - **Gate:**
+   - **Gate (1 M1 test):**
      `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_hash$' --no-tests=error --output-on-failure`.
 
 3. **Step 3 — Experimental binary codecs (pack, node, commit, ref):**
@@ -2668,18 +2996,19 @@ binaries nor an unmatched `-R` filter can produce a false pass.
    - In `objstore/CMakeLists.txt`, append `src/store/format.cpp` to
      `OBJSTORE_STORE_SOURCES` and append `store_codec_pack`, `store_codec_node`,
      `store_codec_commit`, and `store_codec_ref` to `OBJSTORE_STORE_TESTS`.
-   - **Gate:**
+   - **Gate (5 M1 tests):**
      `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_codec_(pack|node|commit|ref)$' --no-tests=error --output-on-failure`.
 
 4. **Step 4 — Complete local POSIX backend (`local_store_t`) and raw backend tests:**
    - Implement `include/objstore/local_store.hpp` and the complete
      `src/store/local_store.cpp` in one step so every virtual method of
      `local_store_t` is defined together:
-     - `open` validating non-empty disjoint canonical `lineage_root` and
-       `external_root`, opening `.lock` with `O_CLOEXEC`, initializing
-       `.meta/token_seq` (`last_seq = 0`) and syncing parent directories only
-       for a new lineage, and rejecting an existing lineage lacking `.meta` or
-       `.meta/token_seq` with `errc_t::corrupt` (sections 3.1 and 3.4);
+     - `open` validating non-empty disjoint `lineage_root` and `external_root`,
+       opening `.lock` with `O_CLOEXEC`, creating a new lineage atomically via
+       lock-free staged `link(2)` of `.meta/token_seq` (`last_seq = 0`) and
+       directory syncs, completing creation on an empty layout lacking
+       `.meta/token_seq`, and rejecting any lineage that has data entries
+       without `.meta/token_seq` with `errc_t::corrupt` (sections 3.1 and 3.4);
      - `.tmp/` `stage_temp_file` (`write` + `fsync` + `close`), `fsync_dir`,
        `put_immutable` (`link` + `EEXIST` byte-equality `fsync` + `fsync_dir` vs
        `conflict`), `stat_immutable`, `get_immutable` (rejecting files `> max_size`
@@ -2693,17 +3022,28 @@ binaries nor an unmatched `-R` filter can produce a false pass.
        and `.meta/tokens/`), `.meta/tokens/<branch>` (no `.tok` suffix), 80-byte
        ref size ceiling, ambiguous `link`/`rename` errno classification
        (`cas_outcome_t::unknown` with `errc_t::uncertain`), and the
-       `OBJSTORE_ENABLE_TEST_HOOKS` (`OBJSTORE_TEST_CAS_DELAY_MS`) delay hook.
+       `#ifdef OBJSTORE_ENABLE_TEST_HOOKS` CAS pause/delay hook (compiled only
+       when `OBJSTORE_ENABLE_TEST_HOOKS=ON`).
    - Add `tests/store/test_store_local_immutable.cpp` and
      `tests/store/test_store_local_refs.cpp` (exercising raw `get_ref`/`put_ref`
      with hand-encoded 80-byte bodies, 255-byte branch names, oversized ref
-     rejection, `.meta/tokens/<branch>` repair, and missing `.meta/token_seq`
-     rejection without depending on `store_io`).
+     rejection, `.meta/tokens/<branch>` repair, missing `.meta/token_seq`
+     rejection, and the new lineage-creation cases—concurrent first open by two
+     forked children, each opening independently after `fork()`, data
+     entries without `.meta/token_seq` counter, and empty layout directories
+     without `.meta/token_seq` counter—without depending on `store_io`).
    - In `objstore/CMakeLists.txt`, append `src/store/local_store.cpp` to
      `OBJSTORE_STORE_SOURCES` and append `store_local_immutable` and
      `store_local_refs` to `OBJSTORE_STORE_TESTS`.
-   - **Gate:**
-     `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_local_(immutable|refs)$' --no-tests=error --output-on-failure`.
+   - **Gate (7 M1 tests):**
+     `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_local_(immutable|refs)$' --no-tests=error --output-on-failure`,
+     verifying `store_local_immutable` and `store_local_refs` including the new
+     `store_local_refs` creation tests: concurrent first open (two forked children,
+     each opening the same new lineage independently after `fork()`, both
+     succeeding with one `link` winner and cross-process ref visibility), data
+     without counter (`errc_t::corrupt` with and without `create_if_missing`),
+     and empty layout without counter (`create_if_missing = true` installing
+     `.meta/token_seq` cleanly).
 
 5. **Step 5 — Typed store I/O (`store_io`), typed ref helpers, and external base verification:**
    - Implement `include/objstore/store_io.hpp` and `src/store/store_io.cpp`:
@@ -2721,7 +3061,7 @@ binaries nor an unmatched `-R` filter can produce a false pass.
    - In `objstore/CMakeLists.txt`, append `src/store/store_io.cpp` to
      `OBJSTORE_STORE_SOURCES` and append `store_ref_cas`, `store_token_crash`,
      and `store_base` to `OBJSTORE_STORE_TESTS`.
-   - **Gate:**
+   - **Gate (10 M1 tests):**
      `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_(ref_cas|token_crash|base)$' --no-tests=error --output-on-failure`.
 
 6. **Step 6 — End-to-end integrity, size-ceiling, SHA-256/CRC separation, and warm header-cache matrix:**
@@ -2734,81 +3074,186 @@ binaries nor an unmatched `-R` filter can produce a false pass.
      untouched `0xA5` sentinel spans.
    - In `objstore/CMakeLists.txt`, append `store_integrity` to
      `OBJSTORE_STORE_TESTS`.
-   - **Gate:**
+   - **Gate (11 M1 tests):**
      `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_integrity$' --no-tests=error --output-on-failure`.
 
-7. **Step 7 — Multi-process reopen, 8-way fork CAS races, and full-matrix builds:**
+7. **Step 7 — Multi-process reopen, paused-writer lock-exclusion & 8-way fork CAS races, and full-matrix builds:**
    - Implement `tests/store/test_store_reopen.cpp` (three-phase `fork` + `execv`
      manifest-verified post-exit range reads of packs, nodes, and commits, plus
      persisted-token `advance_ref` and stale-token `lost` checks) and
-     `tests/store/test_store_ref_race.cpp` (8-process creation and advance races
-     with post-`fork` store opens, `OBJSTORE_TEST_CAS_DELAY_MS=50`, readiness
-     acknowledgements, simultaneous pipe release, and bounded timeouts), keeping
-     `objstore/docs/store-format.md` (this document) synchronized with the code.
-   - In `objstore/CMakeLists.txt`, append `store_reopen` and `store_ref_race` to
-     `OBJSTORE_STORE_TESTS`, reaching the final `CMakeLists.txt` of section 6.2.
-   - **Gate:**
-     - Filtered multi-process gate:
-       `cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_(reopen|ref_race)$' --no-tests=error --output-on-failure`.
-     - Rebuild and run the complete CTest suite in **both**
-       `build/hdf5/debug/object-store-vfd-m1` (`13/13` M1 tests with
+     `tests/store/test_store_ref_race.cpp` (direct lock-exclusion assertion via
+     one paused-writer child holding `LOCK_EX` across its post-comparison hook
+     pipe while the parent verifies `flock(LOCK_EX | LOCK_NB)` fails with
+     `EWOULDBLOCK`, followed by 8-process creation and advance stress races with
+     post-`fork` store opens, readiness acknowledgements, simultaneous pipe
+     release, and bounded timeouts), keeping `objstore/docs/store-format.md`
+     (this document) synchronized with the code.
+   - In `objstore/CMakeLists.txt`, append `store_reopen` unconditionally to
+     `OBJSTORE_STORE_TESTS` and append `store_ref_race` inside
+     `if(OBJSTORE_ENABLE_TEST_HOOKS)`, reaching the final `CMakeLists.txt` of
+     section 6.2.
+   - **Gate (13 M1 tests with hooks `ON`; 24 total with HDF5):**
+     - Reconfigure `build/hdf5/debug/object-store-vfd-m1` passing
+       `-DOBJSTORE_ENABLE_TEST_HOOKS=ON` explicitly, build, and run filtered
+       multi-process gates—using a dedicated `-R '^store_ref_race$'` filter with
+       `--no-tests=error` so CTest fails if `store_ref_race` is not registered:
+       ```sh
+       cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
+             -B build/hdf5/debug/object-store-vfd-m1 \
+             -DCMAKE_BUILD_TYPE=Debug \
+             -DOBJSTORE_WITH_HDF5=OFF \
+             -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
+         && cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel \
+         && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_reopen$' --no-tests=error --output-on-failure \
+         && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 -R '^store_ref_race$' --no-tests=error --output-on-failure
+       ```
+     - Reconfigure (passing `-DOBJSTORE_ENABLE_TEST_HOOKS=ON` explicitly on
+       every configure command), rebuild, and run the complete CTest suite in
+       **both** `build/hdf5/debug/object-store-vfd-m1` (`13/13` M1 tests with
        `--no-tests=error`) and `build/hdf5/debug/object-store-vfd-m1-hdf5`
-       (`24/24` M0 + M1 tests with `--no-tests=error`), plus verify fresh
-       build-directory `AUTO` configuration (`24/24` with
-       `-DCMAKE_PREFIX_PATH=<hdf5-install>`).
+       (`24/24` tests = `13` M1 plus `11` M0 with `--no-tests=error`; `store_ref_race`
+       is registered only when `OBJSTORE_ENABLE_TEST_HOOKS=ON`, yielding `12` M1
+       and `23` total when `OFF`), plus verify fresh build-directory `AUTO`
+       configuration (`24/24` tests):
+       ```sh
+       cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
+             -B build/hdf5/debug/object-store-vfd-m1 \
+             -DCMAKE_BUILD_TYPE=Debug \
+             -DOBJSTORE_WITH_HDF5=OFF \
+             -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
+         && cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel \
+         && ctest --test-dir build/hdf5/debug/object-store-vfd-m1 --no-tests=error --output-on-failure
+
+       cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
+             -B build/hdf5/debug/object-store-vfd-m1-hdf5 \
+             -DCMAKE_BUILD_TYPE=Debug \
+             -DOBJSTORE_WITH_HDF5=ON \
+             -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
+             -DCMAKE_PREFIX_PATH=<hdf5-install> \
+         && cmake --build build/hdf5/debug/object-store-vfd-m1-hdf5 --parallel \
+         && ctest --test-dir build/hdf5/debug/object-store-vfd-m1-hdf5 --no-tests=error --output-on-failure
+
+       cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
+             -B build/hdf5/debug/object-store-vfd-m1-auto \
+             -DCMAKE_BUILD_TYPE=Debug \
+             -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
+             -DCMAKE_PREFIX_PATH=<hdf5-install> \
+         && cmake --build build/hdf5/debug/object-store-vfd-m1-auto --parallel \
+         && ctest --test-dir build/hdf5/debug/object-store-vfd-m1-auto --no-tests=error --output-on-failure
+       ```
 
 8. **Step 8 — Valgrind per-process memory-safety and file-descriptor leak gate:**
-   - Run all 13 `test_store_*` executables under `/usr/bin/valgrind` in the
-     HDF5-off Debug build, writing **one log file per process (`vg.%p.log`)** so
-     parent and child reports across `fork` and `execv` (`store_reopen` and
-     `store_ref_race`) never overwrite or interleave with one another (direct
-     invocation is used instead of `ctest -T memcheck` because CTest's memcheck
-     handler injects a single non-`%p` `--log-file` per test):
+   - Configure and build `build/hdf5/debug/object-store-vfd-m1` with
+     `-DOBJSTORE_WITH_HDF5=OFF -DOBJSTORE_ENABLE_TEST_HOOKS=ON`, then run all 13
+     `test_store_*` executables under `/usr/bin/valgrind`, writing **one log
+     file per process (`${VG_DIR}/${bin}/vg.%p.log`)** so parent and child
+     reports across `fork` and `execv` (`store_local_refs`, `store_reopen`, and
+     `store_ref_race`) never overwrite, collide, or interleave with one another
+     (direct invocation is used instead of `ctest -T memcheck` because CTest's
+     memcheck handler injects a single non-`%p` `--log-file` per test).
+   - Expected per-process Valgrind report counts per executable (**35 reports
+     total** across the **13 M1 executables**):
+     - `test_store_hash`: **1**
+     - `test_store_codec_pack`: **1**
+     - `test_store_codec_node`: **1**
+     - `test_store_codec_commit`: **1**
+     - `test_store_codec_ref`: **1**
+     - `test_store_local_immutable`: **1**
+     - `test_store_local_refs`: **3** (`1` parent + `2` forked children in the two-process concurrent-create case)
+     - `test_store_ref_cas`: **1**
+     - `test_store_token_crash`: **1**
+     - `test_store_base`: **1**
+     - `test_store_integrity`: **1**
+     - `test_store_reopen`: **4** (`1` parent + `3` sequential `fork` + `execv` children: `--write`, `--advance`, `--verify`)
+     - `test_store_ref_race`: **18** (`1` parent + `1` paused-writer child for the lock-exclusion assertion + `8` creation-race children + `8` advance-race children)
+   - The gate fails explicitly if the log directory cannot be created, if any
+     executable exits non-zero, if any executable produces fewer or more
+     per-process reports than its expected count above, if the total report
+     count is not `35`, or if any report lacks `ERROR SUMMARY: 0 errors` (with
+     `--errors-for-leak-kinds=definite,indirect` and `--track-fds=yes`):
      ```sh
+     cmake -S worktrees/hdf5/feature-object-store-vfd/objstore \
+           -B build/hdf5/debug/object-store-vfd-m1 \
+           -DCMAKE_BUILD_TYPE=Debug \
+           -DOBJSTORE_WITH_HDF5=OFF \
+           -DOBJSTORE_ENABLE_TEST_HOOKS=ON \
+       && cmake --build build/hdf5/debug/object-store-vfd-m1 --parallel || exit 1
+
      VG_DIR=build/hdf5/debug/object-store-vfd-m1/valgrind
-     rm -rf "${VG_DIR}" && mkdir -p "${VG_DIR}"
-     for bin in \
-         test_store_hash \
-         test_store_codec_pack \
-         test_store_codec_node \
-         test_store_codec_commit \
-         test_store_codec_ref \
-         test_store_local_immutable \
-         test_store_local_refs \
-         test_store_ref_cas \
-         test_store_token_crash \
-         test_store_base \
-         test_store_integrity \
-         test_store_reopen \
-         test_store_ref_race; do
+     if ! rm -rf "${VG_DIR}" || ! mkdir -p "${VG_DIR}"; then
+       echo "Failed to create Valgrind log directory ${VG_DIR}" >&2
+       exit 1
+     fi
+
+     total_reports=0
+     for spec in \
+         test_store_hash:1 \
+         test_store_codec_pack:1 \
+         test_store_codec_node:1 \
+         test_store_codec_commit:1 \
+         test_store_codec_ref:1 \
+         test_store_local_immutable:1 \
+         test_store_local_refs:3 \
+         test_store_ref_cas:1 \
+         test_store_token_crash:1 \
+         test_store_base:1 \
+         test_store_integrity:1 \
+         test_store_reopen:4 \
+         test_store_ref_race:18; do
+       bin="${spec%%:*}"
+       expected="${spec##*:}"
+       bin_dir="${VG_DIR}/${bin}"
+       if ! mkdir "${bin_dir}"; then
+         echo "Failed to create Valgrind log directory ${bin_dir}" >&2
+         exit 1
+       fi
        /usr/bin/valgrind \
          --leak-check=full \
          --show-leak-kinds=all \
+         --errors-for-leak-kinds=definite,indirect \
          --track-fds=yes \
          --trace-children=yes \
          --error-exitcode=99 \
-         --log-file="${VG_DIR}/vg.%p.log" \
+         --log-file="${bin_dir}/vg.%p.log" \
          "build/hdf5/debug/object-store-vfd-m1/${bin}" || exit 1
-     done
-     set -- "${VG_DIR}"/vg.*.log
-     test -f "$1"
-     for log in "$@"; do
-       grep -q "ERROR SUMMARY: 0 errors from 0 contexts" "${log}" || {
-         echo "Valgrind errors in ${log}" >&2
-         cat "${log}" >&2
+       actual=0
+       for log in "${bin_dir}"/vg.*.log; do
+         [ -f "${log}" ] || continue
+         actual=$((actual + 1))
+         if [ "$(grep -Fc "ERROR SUMMARY:" "${log}" || true)" -ne 1 ] || \
+            ! grep -Fq "ERROR SUMMARY: 0 errors" "${log}"; then
+           echo "Valgrind errors or incomplete report in ${log}" >&2
+           cat "${log}" >&2
+           exit 1
+         fi
+       done
+       if [ "${actual}" -ne "${expected}" ]; then
+         echo "Expected ${expected} Valgrind report(s) for ${bin}, found ${actual}" >&2
          exit 1
-       }
+       fi
+       total_reports=$((total_reports + actual))
      done
+     if [ "${total_reports}" -ne 35 ]; then
+       echo "Expected 35 total Valgrind reports, found ${total_reports}" >&2
+       exit 1
+     fi
      ```
-     *(With Valgrind 3.26 `--track-fds=yes`, any unclosed non-inherited file
-     descriptor increments `ERROR SUMMARY` in that process's `vg.<pid>.log`, so
-     both memory errors/leaks and leaked descriptors across parent and child
-     processes fail the loop immediately.)*
-   - **Final gate:** 0 Valgrind errors and 0 leaked file descriptors across
-     every generated `vg.<pid>.log` for all 13 M1 tests (including all child
-     PIDs spawned by `store_reopen` and `store_ref_race`), `24/24` CTest tests
-     green in the HDF5-enabled build, and `git status` clean of untracked build
-     or scratch files.
+     *(With Valgrind `--track-fds=yes` and
+     `--errors-for-leak-kinds=definite,indirect`, any definite or indirect leak
+     and any unclosed non-inherited file descriptor increments `ERROR SUMMARY`
+     in that process's `vg.<pid>.log`, and per-executable report-count checks
+     ensure a skipped or uninstrumented child process cannot pass silently.)*
+   - **Final gate (13 M1 tests; 24 total with HDF5 when hooks are `ON`):**
+     - All **35** expected per-process Valgrind reports generated across the
+       **13** M1 test executables, each containing `ERROR SUMMARY: 0 errors`
+       with 0 definite/indirect memory leaks and 0 leaked file descriptors;
+     - Full HDF5-enabled gate configured explicitly with
+       `-DCMAKE_BUILD_TYPE=Debug -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON -DCMAKE_PREFIX_PATH=<hdf5-install>`
+       passing **`24/24`** CTest tests (`13` M1 plus `11` M0 = `24`, with
+       `store_ref_race` registered only when `OBJSTORE_ENABLE_TEST_HOOKS=ON`);
+     - `git status` clean of untracked build or scratch files.
+
+---
 
 ---
 
@@ -2874,13 +3319,17 @@ binaries nor an unmatched `-R` filter can produce a false pass.
    bytes (`1.5x` index-to-payload size). This is benign for small M4
    compatibility fixtures, while native lineages use `S = 4096` B (`12.03 KiB`
    leaf per `1 MiB` span, and `48` B per `1 MiB` under M6 adaptive extents).
-6. **Orphan `.tmp/` files after `SIGKILL` or power loss:**
-   Normal failures always `unlink` `.tmp/tmp.<pid>.<seq>`, and readers never
-   consult `.tmp/`, so crash leftovers cannot corrupt reads or CAS outcomes.
-   However, with garbage collection disabled in M1–M7 (`poc/CHARTER.md:177-178`),
-   repeated hard crashes (`SIGKILL`) leave unlinked staging files in `.tmp/`
-   until the lineage directory is removed or a future GC / startup sweep reaps
-   quiescent `.tmp/` entries.
+6. **`.tmp/` space leak after crashes (deferred to garbage collection):**
+   Normal error paths always `unlink` staged `<lineage_root>/.tmp/tmp.<pid>.<seq>`
+   files before returning, and readers never consult `.tmp/`, so crash leftovers
+   in `.tmp/` never affect read integrity, lineage creation, or CAS correctness.
+   However, a hard crash (`SIGKILL` or power loss) during staging leaves unlinked
+   temporary files in `.tmp/`, leaking disk space. M1 performs **no** automatic
+   cleanup of `.tmp/`—in particular, sweeping `.tmp/` during `local_store_t::open`
+   would race with a concurrent process executing `put_immutable`, which stages
+   into `.tmp/` without acquiring `.lock`. Reaping quiescent `.tmp/` leftovers is
+   therefore deferred to garbage collection (out of scope for M1;
+   `poc/CHARTER.md:177-178`).
 
 ---
 
@@ -2958,3 +3407,16 @@ binaries nor an unmatched `-R` filter can produce a false pass.
 5. **Typed `create_ref` / `advance_ref` returning `write_ref_result_t` (carrying `attempted_head` alongside `cas_outcome_t`):** Avoids double-wrapping four-state CAS outcomes in `result_t` and exposes the exact minted `(C, g, i)` needed by M5 intent-journal recording and race tests, while re-drawing `g` if `g == prior.head.generation`.
 6. **Optional `pack_header_cache_t *` on `read_pack_page`:** Defaults to `nullptr`. A session may cache the decoded `pack_header_t` per immutable `pack_id`, which saves the 64-byte header read; the stored pack size is still checked on every call (section 5.3).
 7. **`OBJSTORE_WITH_HDF5` tri-state cache string (`AUTO` default, `ON`, `OFF`):** Preserves zero-flag compatibility with M0 `-DCMAKE_PREFIX_PATH=<hdf5-install>` builds while supporting explicit HDF5-free M1 builds (`-DOBJSTORE_WITH_HDF5=OFF`) and strict CI gating (`-DOBJSTORE_WITH_HDF5=ON`).
+
+### 10.3 Local directory backend (section 3)
+
+1. **Atomic lineage creation via no-replace `link(2)` of `.meta/token_seq`
+   (mirroring S3 `If-None-Match: *`):**
+   Making a local lineage exist at the single no-replace `link(staged, ".meta/token_seq")`
+   commit point—with idempotent lock-free layout directory creation beforehand
+   and no advisory lock during creation—is the same create-if-absent commit point
+   that `If-None-Match: *` provides on S3, where the first conditional ref write
+   creates the lineage and no lock exists. The local `.meta/token_seq` counter
+   file exists solely because local POSIX files lack permanently non-reusable
+   version tokens; on S3, the object `ETag` (paired with a ref payload that
+   always carries a fresh generation `g`) plays that role directly.
