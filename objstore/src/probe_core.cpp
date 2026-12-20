@@ -1,0 +1,197 @@
+#include "probe_core.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace objstore::probe {
+namespace {
+
+struct state_t {
+    std::mutex            mu;
+    std::vector<record_t> trace;
+    uint64_t              seq = 0;
+    std::string           fault_cb;
+    uint64_t              fault_remaining = 0; // 0 = disarmed
+    std::map<const objstore_probe_txn *, std::unique_ptr<objstore_probe_txn>> txns;
+};
+
+state_t &st()
+{
+    static state_t s;
+    return s;
+}
+
+std::atomic<uint64_t> g_serial{0};
+std::atomic<uint64_t> g_instance{0};
+
+} // namespace
+
+uint64_t next_serial() { return ++g_serial; }
+uint64_t next_instance_id() { return ++g_instance; }
+
+record_t make_record(const char *callback)
+{
+    record_t r;
+    std::memset(&r, 0, sizeof r);
+    std::snprintf(r.callback, sizeof r.callback, "%s", callback);
+    r.mem_type = -1;
+    r.closing  = -1;
+    r.addr = r.size = r.aux = OBJSTORE_PROBE_NA;
+    r.txn_serial            = OBJSTORE_PROBE_NA;
+    r.eoa_before = r.eoa_after = r.eof_before = r.eof_after = OBJSTORE_PROBE_NA;
+    return r;
+}
+
+void trace_append(record_t rec)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    rec.seq = ++s.seq;
+    s.trace.push_back(rec);
+}
+
+bool fault_hit(const char *callback)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    if (s.fault_remaining == 0 || s.fault_cb != callback)
+        return false;
+    return --s.fault_remaining == 0;
+}
+
+bool txn_is_live(const objstore_probe_txn *txn)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    return s.txns.find(txn) != s.txns.end();
+}
+
+void txn_event(const objstore_probe_txn *txn, const char *callback, uint64_t instance_id, int new_count)
+{
+    auto r        = make_record(callback);
+    r.instance_id = instance_id;
+    r.txn_serial  = txn ? txn->serial : OBJSTORE_PROBE_NA;
+    r.aux         = static_cast<uint64_t>(new_count);
+    trace_append(r);
+}
+
+} // namespace objstore::probe
+
+using namespace objstore::probe;
+
+extern "C" {
+
+objstore_probe_txn_t *objstore_probe_txn_create(void)
+{
+    auto t    = std::make_unique<objstore_probe_txn>();
+    t->serial = next_serial();
+    auto *raw = t.get();
+    {
+        auto &s = st();
+        std::lock_guard lk(s.mu);
+        s.txns.emplace(raw, std::move(t));
+    }
+    auto r       = make_record("txn_create");
+    r.txn_serial = raw->serial;
+    r.status     = 0;
+    trace_append(r);
+    return raw;
+}
+
+int objstore_probe_txn_free(objstore_probe_txn_t *txn)
+{
+    auto    &s      = st();
+    int      rc     = OBJSTORE_PROBE_INVALID;
+    uint64_t serial = OBJSTORE_PROBE_NA;
+    {
+        std::lock_guard lk(s.mu);
+        auto it = s.txns.find(txn);
+        if (it == s.txns.end())
+            return OBJSTORE_PROBE_INVALID;
+        serial = it->second->serial;
+        if (it->second->fapl_borrows.load() != 0 || it->second->attachments.load() != 0)
+            rc = OBJSTORE_PROBE_BUSY;
+        else {
+            s.txns.erase(it);
+            rc = OBJSTORE_PROBE_OK;
+        }
+    }
+    auto r       = make_record("txn_free");
+    r.txn_serial = serial;
+    r.status     = rc;
+    trace_append(r);
+    return rc;
+}
+
+uint64_t objstore_probe_txn_serial(const objstore_probe_txn_t *t) { return t ? t->serial : 0; }
+int objstore_probe_txn_fapl_borrows(const objstore_probe_txn_t *t) { return t ? t->fapl_borrows.load() : -1; }
+int objstore_probe_txn_attachments(const objstore_probe_txn_t *t) { return t ? t->attachments.load() : -1; }
+
+size_t objstore_probe_trace_size(void)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    return s.trace.size();
+}
+
+int objstore_probe_trace_get(size_t index, objstore_probe_trace_record_t *out)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    if (!out || index >= s.trace.size())
+        return 1;
+    *out = s.trace[index];
+    return 0;
+}
+
+void objstore_probe_trace_clear(void)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    s.trace.clear();
+}
+
+int objstore_probe_trace_write_jsonl(const char *path)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    FILE *f = std::fopen(path, "w");
+    if (!f)
+        return 1;
+    auto num = [](uint64_t v) { return v == OBJSTORE_PROBE_NA ? -1LL : static_cast<long long>(v); };
+    for (const auto &r : s.trace)
+        std::fprintf(f,
+                     "{\"seq\":%llu,\"callback\":\"%s\",\"instance\":%llu,\"txn_serial\":%lld,"
+                     "\"mem_type\":%d,\"addr\":%lld,\"size\":%lld,\"closing\":%d,"
+                     "\"eoa_before\":%lld,\"eoa_after\":%lld,\"eof_before\":%lld,\"eof_after\":%lld,"
+                     "\"status\":%d,\"aux\":%lld}\n",
+                     static_cast<unsigned long long>(r.seq), r.callback,
+                     static_cast<unsigned long long>(r.instance_id), num(r.txn_serial), r.mem_type,
+                     num(r.addr), num(r.size), r.closing, num(r.eoa_before), num(r.eoa_after),
+                     num(r.eof_before), num(r.eof_after), r.status, num(r.aux));
+    return std::fclose(f) == 0 ? 0 : 1;
+}
+
+int objstore_probe_fault_set(const char *callback, uint64_t nth)
+{
+    if (!callback || nth == 0)
+        return 1;
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    s.fault_cb        = callback;
+    s.fault_remaining = nth;
+    return 0;
+}
+
+void objstore_probe_fault_clear(void)
+{
+    auto &s = st();
+    std::lock_guard lk(s.mu);
+    s.fault_cb.clear();
+    s.fault_remaining = 0;
+}
+
+} // extern "C"
