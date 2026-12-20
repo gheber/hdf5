@@ -38,7 +38,9 @@ holds code, fixture generators, tests and benchmark commands.
 | Milestone | Status |
 | --- | --- |
 | M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
-| M1 to M7 | not started |
+| M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
+| M2: Storage engine | [Specification and reference traces](docs/storage-engine.md); no engine implementation yet |
+| M3 to M7 | not started |
 
 ## Building and testing the M0 probe
 
