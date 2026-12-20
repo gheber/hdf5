@@ -53,8 +53,8 @@ check_sync_recovery(fsync_target_t target, std::initializer_list<fsync_target_t>
 std::array<std::byte, 20>
 raw_counter(const fs::path &root, deadline_t deadline)
 {
-    const auto path = root / ".meta/token_seq";
-    const fd_t file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    const auto  path = root / ".meta/token_seq";
+    const fd_t  file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     struct stat st {};
     CHECK(::fstat(file.fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 20);
     return file.receive<std::array<std::byte, 20>>(deadline);
@@ -174,7 +174,7 @@ test_containment(bool symlink)
     CHECK(fs::create_directory(inner));
     // For the real-directory swap, open binds inner before its parent is renamed.
     const local_store_config_t cfg{root, symlink ? outer : inner, true};
-    int status = -1;
+    int                        status = -1;
     reset();
     set_hook(point_t::after_lineage_mkdir, [&]() noexcept {
         status = run_test_main([&] {
@@ -216,16 +216,16 @@ test_read_sync()
     const scratch_dir_t dir("read_sync");
     const auto          store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     const auto          pack  = write_pack(*store, 12, std::array<std::byte, 4096>{}).value();
-    node_t leaf;
+    node_t              leaf;
     leaf.slots[0]   = {slot_kind_t::page, pack.id, k_pack_header_bytes};
     const auto node = write_node(*store, leaf).value();
-    commit_t commit;
-    commit.op_id      = {1};
-    commit.branch     = "main";
-    commit.eof        = 4096;
-    commit.height     = 1;
+    commit_t   commit;
+    commit.op_id        = {1};
+    commit.branch       = "main";
+    commit.eof          = 4096;
+    commit.height       = 1;
     commit.root_node_id = node.id;
-    const auto root = write_commit(*store, commit).value();
+    const auto root     = write_commit(*store, commit).value();
     reset();
     const auto check_reads = [&](immutable_kind_t kind, const write_object_result_t &object,
                                  fsync_target_t target) {

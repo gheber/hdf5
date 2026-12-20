@@ -111,10 +111,10 @@ test_lock_exclusion()
 loaded_ref_t
 race(const local_store_config_t &cfg, const std::optional<loaded_ref_t> &initial = {})
 {
-    constexpr std::size_t        n = 8;
-    std::array<sha256_t, n>      tips;
+    constexpr std::size_t   n = 8;
+    std::array<sha256_t, n> tips;
     {
-        const auto store = local_store_t::open(cfg).value();
+        const auto              store = local_store_t::open(cfg).value();
         std::optional<sha256_t> parent;
         if (initial)
             parent = initial->head.tip_commit_id;
@@ -135,7 +135,7 @@ race(const local_store_config_t &cfg, const std::optional<loaded_ref_t> &initial
                 pipe.reader.close();
                 pipe.writer.close();
             }
-            const auto store = local_store_t::open(cfg).value();
+            const auto   store = local_store_t::open(cfg).value();
             loaded_ref_t prior;
             if (initial) {
                 prior = read_ref(*store, "race").value();
@@ -156,7 +156,7 @@ race(const local_store_config_t &cfg, const std::optional<loaded_ref_t> &initial
     release.writer.close(); // One EOF broadcasts to all eight waiting readers.
 
     std::optional<write_ref_result_t> winner;
-    unsigned losses = 0;
+    unsigned                          losses = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const auto result = receive_result(results[i].reader, deadline);
         CHECK(result.attempted_head.tip_commit_id == tips[i]);

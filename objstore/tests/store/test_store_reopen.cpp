@@ -148,10 +148,10 @@ reopen(object_store_t &store, const fs::path &path, bool advance)
     const fd_t  file(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     CHECK(::read(file.fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()));
     std::istringstream in(text);
-    const auto pack_id = check_ranges(store, in, immutable_kind_t::pack);
-    const auto node_id = check_ranges(store, in, immutable_kind_t::node);
-    const auto root_id = check_ranges(store, in, immutable_kind_t::commit);
-    const auto prior   = load_ref(in, root_id);
+    const auto         pack_id = check_ranges(store, in, immutable_kind_t::pack);
+    const auto         node_id = check_ranges(store, in, immutable_kind_t::node);
+    const auto         root_id = check_ranges(store, in, immutable_kind_t::commit);
+    const auto         prior   = load_ref(in, root_id);
 
     const auto pack = read_pack(store, pack_id).value();
     CHECK(pack.header.page_log2 == 12 && pack.header.page_count == 3);
@@ -172,10 +172,10 @@ reopen(object_store_t &store, const fs::path &path, bool advance)
     if (advance) {
         CHECK((in >> std::ws).eof());
         check_ref(store, prior);
-        commit.parent_id  = prior.head.tip_commit_id;
-        commit.op_id      = mint_id128().value();
-        commit.provenance = "reopen advance";
-        const auto child  = write_commit(store, commit).value();
+        commit.parent_id         = prior.head.tip_commit_id;
+        commit.op_id             = mint_id128().value();
+        commit.provenance        = "reopen advance";
+        const auto         child = write_commit(store, commit).value();
         std::ostringstream out;
         record_object(out, immutable_kind_t::commit, child, encode_commit(commit).value());
         const auto next = advance_ref(store, "main", prior, child.id);
@@ -206,12 +206,13 @@ main(int argc, char **argv)
     return run_test_main([&] {
         if (argc == 1) {
             const scratch_dir_t dir("reopen");
-            auto lineage  = dir.lineage_root().string();
-            auto external = dir.external_root().string();
-            auto manifest = (dir.lineage_root().parent_path() / "manifest.txt").string();
-            children_t children;
+            auto                lineage  = dir.lineage_root().string();
+            auto                external = dir.external_root().string();
+            auto                manifest = (dir.lineage_root().parent_path() / "manifest.txt").string();
+            children_t          children;
             for (std::string phase : {"--write", "--advance", "--verify"}) {
-                char *args[]{argv[0], phase.data(), lineage.data(), external.data(), manifest.data(), nullptr};
+                char *args[]{argv[0],         phase.data(),    lineage.data(),
+                             external.data(), manifest.data(), nullptr};
                 children.start([&] {
                     ::execv(args[0], args);
                     throw std::system_error(errno, std::generic_category(), "execv");
