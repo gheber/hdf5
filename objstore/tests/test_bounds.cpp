@@ -64,7 +64,7 @@ vfd_level()
     for (int i = 0; i < 50; ++i)
         CHECK(buf[i] == 0xAB);
     for (int i = 50; i < 100; ++i)
-        CHECK(buf[i] == 0); // short pread, remainder zero-filled
+        CHECK(buf[i] == 0);  // short pread, remainder zero-filled
     CHECK(buf[100] == 0x55); // nothing written beyond the request
 
     // Requests ending at EOA are fine, one byte more is not.
@@ -77,7 +77,7 @@ vfd_level()
     CHECK(wr < 0);
     H5Eclear2(H5E_DEFAULT);
     {
-        auto t = trace();
+        auto t  = trace();
         int  ir = find_cb(t, "read"), iw = find_cb(t, "write");
         std::fprintf(stderr,
                      "OBSERVATION: past-EOA read: H5FDread=%d driver read record %s; write: H5FDwrite=%d "
@@ -129,13 +129,14 @@ hdf5_level()
     CHECK(H5Dread(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, v.data()) >= 0);
     for (int x : v)
         CHECK(x == fill);
-    auto t = trace();
+    auto t          = trace();
     bool beyond_eof = false;
     for (const auto &r : t)
         if (std::string(r.callback) == "read" && r.status == 0 && r.mem_type == H5FD_MEM_DRAW &&
             r.addr + r.size > r.eof_before)
             beyond_eof = true;
-    std::fprintf(stderr, "OBSERVATION: unwritten early-alloc dataset read reached the driver beyond EOF: %d\n",
+    std::fprintf(stderr,
+                 "OBSERVATION: unwritten early-alloc dataset read reached the driver beyond EOF: %d\n",
                  (int)beyond_eof);
     CHECK(beyond_eof); // otherwise this test does not exercise the zero fill
 

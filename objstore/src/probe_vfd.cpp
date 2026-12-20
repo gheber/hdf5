@@ -39,8 +39,8 @@ struct file_t {
     uint64_t                  serial      = 0;
     objstore_probe_txn       *txn         = nullptr;
     objstore_probe_features_t features{1, 1, 1, 1};
-    bool     bound_here  = false;
-    std::string name;
+    bool                      bound_here = false;
+    std::string               name;
 
     file_t()                          = default;
     file_t(const file_t &)            = delete;

@@ -77,7 +77,8 @@ trace_append_noexcept(const record_t &rec) noexcept
     }
 }
 
-bool fault_hit(const char *callback, int closing)
+bool
+fault_hit(const char *callback, int closing)
 {
     auto           &s = st();
     std::lock_guard lk(s.mu);
@@ -99,7 +100,7 @@ txn_is_live(const objstore_probe_txn *txn)
 bool
 txn_live_serial(const objstore_probe_txn *txn, uint64_t &serial)
 {
-    auto           &s  = st();
+    auto           &s = st();
     std::lock_guard lk(s.mu);
     auto            it = s.txns.find(txn);
     if (it == s.txns.end())
@@ -210,7 +211,7 @@ int
 objstore_probe_txn_fapl_borrows(const objstore_probe_txn_t *t)
 {
     return c_guard<int>(-1, [t] {
-        auto           &s  = st();
+        auto           &s = st();
         std::lock_guard lk(s.mu);
         auto            it = s.txns.find(t);
         return it == s.txns.end() ? -1 : it->second->fapl_borrows.load();
@@ -220,7 +221,7 @@ int
 objstore_probe_txn_attachments(const objstore_probe_txn_t *t)
 {
     return c_guard<int>(-1, [t] {
-        auto           &s  = st();
+        auto           &s = st();
         std::lock_guard lk(s.mu);
         auto            it = s.txns.find(t);
         return it == s.txns.end() ? -1 : it->second->attachments.load();
@@ -266,8 +267,8 @@ objstore_probe_trace_write_jsonl(const char *path)
     return c_guard<int>(1, [path] { return trace_write_jsonl_unguarded(path); });
 }
 
-
-int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter)
+int
+objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int closing_filter)
 {
     return c_guard<int>(1, [&] {
         if (!callback || nth == 0 || closing_filter < -1 || closing_filter > 1)
@@ -294,7 +295,7 @@ objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback,
     return c_guard<int>(-1, [&] {
         if (!txn || !txn_is_live(txn))
             return -1;
-        auto *t = const_cast<objstore_probe_txn *>(txn); // only the mutex is taken
+        auto           *t = const_cast<objstore_probe_txn *>(txn); // only the mutex is taken
         std::lock_guard lk(t->mu);
         if (!t->sticky_set)
             return 0;

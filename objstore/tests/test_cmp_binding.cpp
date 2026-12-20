@@ -51,18 +51,18 @@ main()
     for (auto &r : t)
         if (std::string(r.callback) == "cmp")
             CHECK(r.status != 0); // never equal for two transactions
-    CHECK(ncmp >= 1); // OBSERVATION: HDF5 calls cmp once when the second open finds a candidate
+    CHECK(ncmp >= 1);             // OBSERVATION: HDF5 calls cmp once when the second open finds a candidate
     CHECK(objstore_probe_txn_attachments(t1) == 1 && objstore_probe_txn_attachments(t2) == 1);
     H5Fclose(fb);
     H5Fclose(fa);
 
     // Class cmp called directly on three handles with distinct serials.
     {
-        auto *t3 = objstore_probe_txn_create();
-        hid_t p3 = fapl_for(t3);
-        H5FD_t *a = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p1, HADDR_MAX);
-        H5FD_t *b = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p2, HADDR_MAX);
-        H5FD_t *c = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p3, HADDR_MAX);
+        auto   *t3 = objstore_probe_txn_create();
+        hid_t   p3 = fapl_for(t3);
+        H5FD_t *a  = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p1, HADDR_MAX);
+        H5FD_t *b  = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p2, HADDR_MAX);
+        H5FD_t *c  = H5FDopen(path.c_str(), H5F_ACC_RDONLY, p3, HADDR_MAX);
         CHECK(a && b && c);
         const uint64_t sa = objstore_probe_txn_serial(t1), sb = objstore_probe_txn_serial(t2),
                        sc = objstore_probe_txn_serial(t3);
@@ -74,7 +74,7 @@ main()
         CHECK(sgn(H5FDcmp(b, c)) == -sgn(H5FDcmp(c, b)));
         CHECK(sgn(H5FDcmp(a, c)) == -sgn(H5FDcmp(c, a)));
         // Transitivity: sort the three by serial, then every ordered pair must agree.
-        H5FD_t *h[3]  = {a, b, c};
+        H5FD_t  *h[3]  = {a, b, c};
         uint64_t sr[3] = {sa, sb, sc};
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j)

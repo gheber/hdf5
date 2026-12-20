@@ -84,12 +84,12 @@ case_write_then_flush()
     CHECK(r && std::string(r->callback) == "write" && r->status == -1);
 
     objstore_probe_trace_clear();
-    herr_t fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
+    herr_t   fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
     sticky_t st2 = sticky(s.txn);
     CHECK(fl2 >= 0); // the sticky error is a record, it does not poison later flushes
     {
         // Retention is not vacuous: later operations on the same transaction succeeded.
-        const auto t2 = trace();
+        const auto t2       = trace();
         int        ok_after = 0;
         for (const auto &r : t2)
             if ((std::string(r.callback) == "write" || std::string(r.callback) == "flush") && r.status == 0 &&
@@ -110,7 +110,7 @@ case_write_then_flush()
     say_sticky("after injected flush", st3);
     {
         // The injected flush really failed and was recorded, yet the first error is kept.
-        const auto t3 = trace();
+        const auto t3           = trace();
         bool       flush_failed = false;
         for (const auto &r : t3)
             if (std::string(r.callback) == "flush" && r.status == -1 && r.seq > st1.seq)
@@ -170,7 +170,8 @@ case_close_fault(const char *cb)
 }
 
 // First failure is a non-closing flush, then a write fails: the flush stays.
-int case_flush_first()
+int
+case_flush_first()
 {
     session_t s;
     s.write_data();
@@ -206,7 +207,8 @@ int case_flush_first()
 
 // First failure is a non-closing truncate reached through H5Fflush (OBSERVATION: H5Fflush calls
 // truncate with closing=0), then a write fails: the truncate stays.
-int case_truncate_via_flush()
+int
+case_truncate_via_flush()
 {
     session_t s;
     s.write_data();
@@ -237,7 +239,8 @@ int case_truncate_via_flush()
 }
 
 // Same through the public VFD API, without HDF5 above the driver.
-int case_truncate_first()
+int
+case_truncate_first()
 {
     auto  path = tmp_path("sticky_trunc");
     auto *txn  = objstore_probe_txn_create();
@@ -274,7 +277,8 @@ int case_truncate_first()
     return 0;
 }
 
-int run_child(const char *name, int (*fn)())
+int
+run_child(const char *name, int (*fn)())
 {
     std::fflush(nullptr);
     pid_t pid = fork();
