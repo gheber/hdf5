@@ -669,7 +669,18 @@ At `local_store_t::open(cfg)`:
         `errc_t::io_error`.
 
       These steps are idempotent and safe for concurrent openers; none of them
-      makes the lineage exist.
+      makes the lineage exist. From here until `open` returns, every operation
+      on the lineage (step 4's probes, step 5's staging and `link`, and the
+      return through step 1, including its layout checks, the `.lock` open
+      and `make_lineage_durable()`) resolves relative to the retained
+      `<lineage_root>` descriptor (`openat`, `fstatat` with
+      `AT_SYMLINK_NOFOLLOW`, `linkat`, `unlinkat`; `fsync_dir` on the retained
+      descriptor itself for `<lineage_root>`), so a swap of the
+      `<lineage_root>` path after the containment recheck cannot redirect
+      them. The parent-directory sync in `make_lineage_durable()` is the only
+      path-based operation left. An existing lineage reached directly in
+      step 1 (no `mkdir`) is validated by the ancestry walks of item 1 above;
+      M1 does not defend it against a path swap during `open`.
    4. **Data check:** If data entries exist, check
       `<lineage_root>/.meta/token_seq` again. If it now exists, another opener
       created the lineage meanwhile: go to step 1. If it is still absent: return
@@ -682,7 +693,8 @@ At `local_store_t::open(cfg)`:
       entries are found and before the re-check.
    5. Stage a 20-byte `"H5OSSEQ1"` record with `last_seq = 0` (and CRC-32C) in
       `.tmp/` via `stage_temp_file` (`write` + `fsync` + `close`), then
-      `link(staged, "<lineage_root>/.meta/token_seq")`. Test-only hook
+      `linkat(lineage_fd, staged, lineage_fd, ".meta/token_seq", 0)` (relative to
+      the descriptor retained in step 3). Test-only hook
       (compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` ON): the backend calls
       hook point `before_initial_link` (API declared in
       `objstore/include/objstore/test_hooks.hpp`, section 6.1) after staging
@@ -693,17 +705,20 @@ At `local_store_t::open(cfg)`:
         path has no `fsync_dir` calls of its own (M1 design choice: one code
         path, step 1, makes every successful open durable).
       - `link` fails with `EEXIST`: another opener won. Unlink the staged file,
-        then go to step 1.
+        then go to step 1. Test-only (hooks ON): before going to step 1, the
+        backend increments the `initial_link_eexist` counter (section 6.1).
       - Any other `link` `errno`: unlink the staged file and return
         `errc_t::io_error`.
    6. **Durability argument:** A store is returned only after
       `make_lineage_durable()` (step 1) has made the counter's directory entry
       and the lineage directory entry durable, so any object or ref written
       through any open store is written after the counter is durable. A crash
-      before the `link` leaves no counter and no data, so the next `open`
-      retries from step 3. A crash after the `link` but before every opener's
-      sync can lose the counter, but no store had been returned yet by any
-      process, so no data exists.
+      before the `link` leaves no counter and no data; unless another opener
+      installs the counter meanwhile, the next creating `open` retries from
+      step 3, and a non-creating `open` returns `not_found` in step 2. A crash
+      after the `link` but before any opener completes
+      `make_lineage_durable()` can lose the counter, but no store had been
+      returned yet by any process, so no data exists.
 
 ### 3.2 `fsync`, atomic staging, and `errno` mapping discipline
 
@@ -746,8 +761,9 @@ without ever exposing partially written or non-durable objects:
    `{cas_outcome_t::unknown, errc_t::uncertain}` for `put_ref` `link`).
 3. **Directory sync helper (`fsync_dir`):** Open the target directory with
    `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (`O_RDONLY | O_DIRECTORY |
-   O_CLOEXEC` when syncing the external parent directory of `<lineage_root>` at
-   creation time in `open` step 5), invoke `fsync(dir_fd)`, and check
+   O_CLOEXEC` when syncing the parent directory of `<lineage_root>` in
+   `make_lineage_durable()`, which `open` step 1 runs on every successful
+   open), invoke `fsync(dir_fd)`, and check
    `close(dir_fd) == 0` (capturing `saved_errno` before closing on `fsync`
    failure). Call `fsync_dir` after every directory-mutating `mkdir`, `link(2)`,
    or `rename(2)`, on idempotent `put_immutable` hits, on the per-call read
@@ -779,7 +795,7 @@ without ever exposing partially written or non-durable objects:
    | `stage_temp_file` `open` (`O_CREAT \| O_EXCL`) | `EEXIST` | Retry with next atomic temp counter |
    | `open` (new-lineage step 5) `link(staged, ".meta/token_seq")` | `EEXIST` | Unlink staged file and validate existing lineage from `open` step 1 (any other `errno`, including `EINTR`, -> `errc_t::io_error`) |
    | `put_immutable` `link(tmp, target)` | `EEXIST` | Compare existing file bytes: `ok` (`created = false`) after `fsync(fd)` + `fsync_dir` if identical; `errc_t::conflict` if length or bytes differ |
-   | `put_immutable` `link(tmp, target)` | `ENOENT` when `<lineage_root>/<kind_dir>` is absent -> `errc_t::corrupt`; any other `errno != EEXIST` (including `EXDEV`, `ENOSPC`, `EROFS`, `EACCES`, `EIO`, `EINTR`) -> `errc_t::io_error` | `errc_t::corrupt` or `errc_t::io_error` |
+   | `put_immutable` `link(tmp, target)` | `ENOENT` when `<lineage_root>/<kind_dir>` or `<lineage_root>/.tmp` is absent (checked after the failure) -> `errc_t::corrupt`; any other `errno != EEXIST` (including `EXDEV`, `ENOSPC`, `EROFS`, `EACCES`, `EIO`, `EINTR`) -> `errc_t::io_error` | `errc_t::corrupt` or `errc_t::io_error` |
    | `put_ref` (`If-None-Match: *`) `link(tmp_body, "refs/<branch>")` | `EEXIST` | `{cas_outcome_t::lost, errc_t::precondition_failed}` |
    | `put_ref` (`If-None-Match: *`) `link(tmp_body, "refs/<branch>")` | Any `errno != EEXIST` (including `EINTR`) | `{cas_outcome_t::unknown, errc_t::uncertain}` |
    | `put_ref` (`If-Match`) `rename(tmp_body, "refs/<branch>")` | `EACCES`, `EPERM`, `ENOENT`, `ENOTDIR`, `EINVAL`, `EROFS`, `EXDEV`, `ENAMETOOLONG`, `ENOSPC`, `EDQUOT`, `EBUSY` | `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` (proves `refs/<branch>` was not replaced) |
@@ -994,7 +1010,7 @@ barrier before reading, creating, or repairing a ref binding:
      `errc_t::io_error`), `rename`s it over `.meta/token_seq`
      under `ref_mu_` + `LOCK_EX` (only the initial `last_seq = 0` install at
      lineage creation uses `link(2)`; on `rename` failure, `unlink` the staged
-     file and map `ENOENT` when `.meta/` is absent to `errc_t::corrupt` and any
+     file and map `ENOENT` when `.meta/` or `.tmp/` is absent to `errc_t::corrupt` and any
      other `errno` to `errc_t::io_error`), calls `fsync_dir(".meta")` (`ENOENT`
      on opening `.meta` -> `errc_t::corrupt`; any other `errno`, including
      `EINTR` on unretried `close(2)`, -> `errc_t::io_error`), and returns
@@ -2715,8 +2731,9 @@ compile-time definition `OBJSTORE_ENABLE_TEST_HOOKS=1` to `objstore_store`,
 add `src/store/test_hooks.cpp` to it, and build and register `store_ref_race`
 and `store_lineage_hooks` (section 7.2), each also compiled with
 `OBJSTORE_ENABLE_TEST_HOOKS=1` (`PRIVATE`). The hooks are the in-process
-callbacks, per-target `fsync_dir` counters, one-shot injected `fsync_dir`
-failure and `put_ref` lock-event log declared in
+callbacks, per-target `fsync_dir` counters, the `initial_link_eexist` counter
+(initial `link` of `.meta/token_seq` lost with `EEXIST`), one-shot injected
+`fsync_dir` failure and `put_ref` lock-event log declared in
 `include/objstore/test_hooks.hpp` (sections 3.1 to 3.4); there is no
 environment-variable delay. With the default `OFF`, `objstore_store` contains
 no hook code, counters or environment reads, and neither test is registered
@@ -3022,7 +3039,7 @@ omitting `store_ref_race` and `store_lineage_hooks`, when `OBJSTORE_ENABLE_TEST_
 | `store_integrity` | `test_store_integrity` | Storage-object integrity, pre-allocation size ceilings, SHA-256 vs CRC separation, and header-cache size enforcement (`poc/CHARTER.md:67,192`; `sections/evaluation.tex:55-57`), using a fresh fixture and cold cache per fault case: (1) for `pack`, `node`, and `commit`, missing file -> `not_found`, mid-header and mid-body/CRC truncation -> `short_object`, and +1 trailing byte or 1-bit flip -> `corrupt`; for `ref`, missing branch -> `not_found`, short ref (`1..79` B, mid-header and mid-body/CRC) written through **raw `put_ref`** -> `short_object` via `read_ref`, and **separate in-place mutation** of `refs/<branch>` on disk (1-bit flip or in-place truncation mismatches `.meta/tokens/<branch>` `body_sha256`) as well as raw-`put_ref` 80-byte CRC/field corruption -> `corrupt` via `read_ref`; (2) **oversized-object rejection per class before allocation**: sparse files exceeding each class maximum (`pack` at `301,989,953` B and `1 TiB`; `node` at `12,321` B and `1 GiB`; `commit` at `9,660` B and `1 GiB`; `ref` at `81` B and `1 MiB`) fail immediately with `errc_t::corrupt` via `read_pack`, `read_node`, `read_commit`, and `read_ref`; (3) **separating SHA-256 check from CRC check**: storing a valid-CRC encoded `pack`, `node`, and `commit` under a different valid 64-hex key `wrong_id != format_hex64(*sha256(bytes))` makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt` (while `read_pack_page` on `wrong_id` succeeds), and storing a 1-bit-corrupted (bad-CRC) `pack`, `node`, and `commit` under its **recomputed** whole-file SHA-256 key `format_hex64(*sha256(corrupt_bytes))` also makes `read_pack`, `read_node`, and `read_commit` fail with `errc_t::corrupt`; (4) in a 3-page pack, flipping 1 bit in page 1 fails `read_pack_page` on page 1 (`corrupt`) while pages 0 and 2 succeed; (5) **pack truncation and growth on a `pack_header_cache_t` hit**: after populating `pack_header_cache_t` via a valid `read_pack_page` on page 0, truncating 1 byte off the trailing CRC table causes the next `read_pack_page` on page 0 **using the warm `hdr_cache`** to return `errc_t::short_object` (and appending 1 byte returns `errc_t::corrupt`); (6) `0xA5`-prefilled output spans stay all-`0xA5` on every error. | Without the valid-CRC/wrong-key and bad-CRC/matching-key pair (using `sha256` + `format_hex64`), a reader omitting whole-object SHA-256 or per-page/trailing CRC-32C passes a naive 1-bit flip test; truncating `refs/<branch>` in place triggers token-digest `corrupt` instead of testing `read_ref`'s `short_object` branch; skipping `stat_immutable` on a `pack_header_cache_t` hit misses pack truncation; allocating before checking class ceilings OOMs on sparse 1 TiB files. |
 | `store_reopen` | `test_store_reopen` | Multi-process persistence, post-exit range reads of all three immutable classes, and post-exit conditional ref advance (`poc/CHARTER.md:192`): parent creates `scratch_dir_t` (`lineage_root`, `external_root`, and `<root>/manifest.txt`—opening **no** `local_store_t` in the parent) and runs three sequential child processes via `fork` + `execv`, checking `waitpid` (`WIFEXITED(st) && WEXITSTATUS(st) == 0`) after each: (1) `--write <lineage> <ext> <manifest>` opens its own `local_store_t`, writes a 3-page pack, leaf node, root commit `C_0`, and branch `"main"` (`create_ref` -> `E_0`, `head_0`), writes `pack_id`, `node_id`, `C_0`, `E_0`, `head_0`, and expected byte digests into `<manifest>`, closes the store, and exits; (2) `--advance <lineage> <ext> <manifest>` opens a fresh `local_store_t` (`create_if_missing = false`), parses `<manifest>`, performs **post-exit byte-range reads (`get_immutable_range`) on `packs/<pack_id>`** (header `[0, 64)`, page slices, CRC table `[12352, 12364)`, plus `read_pack_page` on pages `0..2`), **`nodes/<node_id>`** (header `[0, 32)` and 48-byte slot ranges `[32 + 48*i, +48)` for slots `0, 1, 2, 255`), and **`commits/<C_0>`** (fixed header `[0, 176)` and variable tail + CRC `[176, 180 + var_section_bytes)`), alongside whole-object `read_pack`/`read_node`/`read_commit`; calls `read_ref("main")` and checks `version_token == E_0` and `head == head_0`; writes child commit `C_1` (`parent_id = C_0`), performs a **conditional advance** `advance_ref(store, "main", loaded_0, C_1)` with the persisted `E_0` (`cas_outcome_t::ok`, `E_1 != E_0`, `incarnation == head_0.incarnation`), verifies a **stale-token advance** reusing `loaded_0` (`E_0`) returns `cas_outcome_t::lost` (`precondition_failed`) and duplicate `create_ref("main", C_1)` returns `lost`, appends `C_1`, `E_1`, `head_1` to `<manifest>`, and exits; (3) `--verify <lineage> <ext> <manifest>` opens a third fresh `local_store_t` (`create_if_missing = false`), verifies `read_ref("main")` equals `(head_1, E_1)`, range-reads `commits/<C_1>`, verifies stale `if_match_t{E_0}` still returns `lost`, and exits. | Only testing whole-object `read_node`/`read_commit` leaves post-exit range reads of nodes and commits untested; stopping after read-only reopen fails to verify that `.meta/token_seq` and `.meta/tokens/main` support conditional `If-Match` advances and stale-token `lost` rejection in a new process; passing expectations via a manifest file and checking `waitpid` prevents a crashing writer or mismatched IDs from passing silently. |
 | `store_ref_race` | `test_store_ref_race` | Cross-process `flock` exclusion proof and multi-process CAS stress (`poc/CHARTER.md:72`), registered in CTest **only** when `OBJSTORE_ENABLE_TEST_HOOKS` is `ON` (default `OFF`): (1) **Deterministic `If-Match` lock-exclusion check:** parent seeds `C_0`, `C_1`, and branch `"lock_probe"` (`create_ref` -> `(H_0, E_0)`) in a scoped `local_store_t` **destroyed before `fork()`**, creates `O_CLOEXEC` `paused_pipe`, `resume_pipe` and `result_pipe`, and forks 1 child writer; after `fork()`, the child closes unused pipe ends, calls `objstore::test_hooks::reset()`, installs a callback for `point_t::after_cas_compare` that writes 1 byte `'P'` to `paused_pipe[1]` and blocks reading `resume_pipe[0]`, opens **its own** `local_store_t`, reads `(H_0, E_0)`, and calls `advance_ref("lock_probe", prior, C_1)`; the parent closes its copies of the child's write ends and, within one monotonic deadline (`15 s`) for every wait, requires `'P'` on `paused_pipe[0]` before EOF (failing if the hook did not fire), opens `<lineage_root>/.lock` with its own independent descriptor (`O_RDWR \| O_NOFOLLOW \| O_CLOEXEC`), requires **both** `flock(probe_fd, LOCK_EX \| LOCK_NB) == -1` **and** `flock(probe_fd, LOCK_SH \| LOCK_NB) == -1`, each with `errno == EWOULDBLOCK`, closes `probe_fd`, and closes `resume_pipe[1]` to release the child; the child writes the `advance_ref` outcome and its `objstore::test_hooks::lock_events()` log to `result_pipe[1]` and exits; the parent reads them, reaps the child (`WIFEXITED && WEXITSTATUS == 0`), asserts the outcome `ok`, asserts that the log contains `compare_ok` and `rename_done` after one `acquire_ex` and before the next `release` with no `release` between them, and verifies `read_ref("lock_probe")` advanced to `C_1` (`E_1 != E_0`); a timeout, early EOF or abnormal exit fails the test after `SIGKILL` and reaping of the child; (2) **8-process creation stress race (`If-None-Match: *`, `N = 8`):** parent forks 8 children synchronized on `O_CLOEXEC` `ready_pipe`/`release_pipe`/`result_pipe[k]`; each child opens its own `local_store_t` after `fork()`, signals `'R'`, and on simultaneous release calls `create_ref("race", C_k)`; parent collects every result and reaps all 8 within one monotonic deadline (`15 s`; on timeout or abnormal exit all remaining children are killed and reaped and the test fails) and asserts **exactly 1 `cas_outcome_t::ok` and 7 `cas_outcome_t::lost`**, with `read_ref("race")` matching the sole winner's `(attempted_head, version_token)`; (3) **8-process advance stress race (`If-Match`, `N = 8`):** 8 fresh forked children each open their own `local_store_t`, read `(H_0, E_0)` from `"race"`, signal `'R'`, and on simultaneous release call `advance_ref("race", prior, C'_k)`; under the same deadline and reaping rules the parent asserts **exactly 1 `ok` and 7 `lost`**, with `read_ref("race")` matching the winner's head and `incarnation == H_0.incarnation`. The stress rounds claim only single-winner outcome consistency; subtest (1) is the exclusion evidence. | If `put_ref` omits `flock`, takes `LOCK_SH` instead of `LOCK_EX`, unlocks before `rename`, or locks a different inode, one of the parent's non-blocking probes succeeds while the child is paused after its comparison; if it re-acquires the lock between comparison and `rename`, the lock-event log shows a `release` between `compare_ok` and `rename_done`; if the hook is inactive, `'P'` never arrives and subtest (1) fails at the deadline. |
-| `store_lineage_hooks` | `test_store_lineage_hooks` | Lineage creation interleavings, containment recheck, and directory syncs, registered in CTest **only** when `OBJSTORE_ENABLE_TEST_HOOKS` is `ON`; children use the pause protocol and deadline rules of section 7.1: (1) **paused-link creation (D25):** with `<lineage_root>` absent, child B installs a callback at `point_t::before_initial_link` that reports `'P'` and blocks; after `'P'`, child A (no callback) opens with `create_if_missing = true`, creates ref `"a"` and reports its token `E_A`; the parent then releases B; B's callback context records that B's `link` of `.meta/token_seq` failed with `EEXIST`, B's `open` succeeds, the 20-byte `.meta/token_seq` read raw by the parent equals the bytes it held after A issued `E_A`, and the next token B issues (creating ref `"b"`) differs from `E_A`; (2) **data re-check interleaving (D27):** with `<lineage_root>` absent, child B (`create_if_missing = true`) installs a callback at `point_t::after_lineage_mkdir` that reports `'P'` and blocks, so B has already found `.meta/token_seq` absent; after `'P'`, child A opens with `create_if_missing = true`, installs the counter, writes one pack, and exits; the parent then releases B, which creates or tolerates the layout directories, finds data entries in step 4, records through a callback at `point_t::after_data_probe` that it reached the re-check, finds `.meta/token_seq` present, and opens successfully instead of returning `corrupt`; (3) **containment recheck (D22):** in-process, a callback at `point_t::after_lineage_mkdir` replaces the just-created `<lineage_root>` with a symlink to a directory inside `external_root`; `local_store_t::open` returns `errc_t::invalid_argument` and creates no layout directory inside `external_root`; (4) **every open is durable (D20):** in-process, using `fsync_dir_count`, opening an existing lineage adds exactly one sync each of `meta`, `lineage_root` and `lineage_parent`, and in case (1) child B (the `EEXIST` loser) reports the same three increments; (5) **per-call read sync (D21):** in-process, each successful `get_immutable`, `get_immutable_range` and `stat_immutable` adds exactly one sync of its kind (`packs`, `nodes` or `commits`) and no other; after `fail_next_fsync_dir(packs)`, the next `get_immutable_range` on a pack returns `errc_t::io_error` and leaves its `0xA5`-filled output untouched, and a retry succeeds. | Installing the counter with `rename` instead of `link`, or reinitializing it on the losing path, changes `.meta/token_seq` after `E_A` and can reissue `E_A`; returning `corrupt` without the re-check fails case (2); skipping the containment recheck lets layout directories appear inside `external_root`; syncing only on the creating path or caching a per-kind synced flag gives the wrong `fsync_dir_count`; ignoring a failed read sync returns success. |
+| `store_lineage_hooks` | `test_store_lineage_hooks` | Lineage creation interleavings, containment recheck, and directory syncs, registered in CTest **only** when `OBJSTORE_ENABLE_TEST_HOOKS` is `ON`; children use the pause protocol and deadline rules of section 7.1: (1) **paused-link creation (D25):** with `<lineage_root>` absent, child B installs a callback at `point_t::before_initial_link` that reports `'P'` and blocks; after `'P'`, child A (no callback) opens with `create_if_missing = true`, creates ref `"a"` and reports its token `E_A`; the parent then releases B; B reports through its result pipe that `initial_link_eexist()` increased by exactly 1 during its `open`, B's `open` succeeds, the 20-byte `.meta/token_seq` read raw by the parent equals the bytes it held after A issued `E_A`, and the next token B issues (creating ref `"b"`) differs from `E_A`; (2) **data re-check interleaving (D27):** with `<lineage_root>` absent, child B (`create_if_missing = true`) installs a callback at `point_t::after_lineage_mkdir` that reports `'P'` and blocks, so B has already found `.meta/token_seq` absent; after `'P'`, child A opens with `create_if_missing = true`, installs the counter, writes one pack, and exits; the parent then releases B, which creates or tolerates the layout directories, finds data entries in step 4, records through a callback at `point_t::after_data_probe` that it reached the re-check, finds `.meta/token_seq` present, and opens successfully instead of returning `corrupt`; (3) **containment recheck (D22):** in-process, two sub-cases using a callback at `point_t::after_lineage_mkdir`: (3a) the callback replaces the just-created `<lineage_root>` with a symlink to a directory inside `external_root`, and `local_store_t::open` returns `errc_t::io_error` (the `O_NOFOLLOW` open of the root rejects the symlink); (3b) the callback renames the just-created `<lineage_root>` away and renames a real directory that is itself an ancestor of `external_root` into its place, and `open` returns `errc_t::invalid_argument` from the repeated ancestry walk; in both sub-cases no layout directory or `.lock` is created inside `external_root`; (4) **every open is durable (D20):** in-process, using `fsync_dir_count`, opening an existing lineage adds exactly one sync each of `meta`, `lineage_root` and `lineage_parent`, and in case (1) child B (the `EEXIST` loser) reports the same three increments; (5) **per-call read sync (D21):** in-process, each successful `get_immutable`, `get_immutable_range` and `stat_immutable` adds exactly one sync of its kind (`packs`, `nodes` or `commits`) and no other; after `fail_next_fsync_dir(packs)`, the next `get_immutable_range` on a pack returns `errc_t::io_error` and leaves its `0xA5`-filled output untouched, and a retry succeeds. | Installing the counter with `rename` instead of `link`, or reinitializing it on the losing path, changes `.meta/token_seq` after `E_A` and can reissue `E_A`; returning `corrupt` without the re-check fails case (2); skipping the containment recheck lets layout directories appear inside `external_root`; syncing only on the creating path or caching a per-kind synced flag gives the wrong `fsync_dir_count`; ignoring a failed read sync returns success. |
 
 ### 7.3 Charter M1 and revision-evidence traceability
 
@@ -3035,7 +3052,7 @@ round-2 revision invariant maps to named CTest targets in section 7.2:
 | Post-exit conditional token persistence, `If-Match` advance (`ok`), and stale-token rejection (`lost`) | `store_reopen` | `--advance` and `--verify` child processes reopen the lineage, advance `"main"` from persisted `E_0` to `E_1 != E_0`, and confirm `E_0` returns `lost`. |
 | Concurrent first `open` of a new lineage after `fork` (section 3.1; D25) | `store_lineage_hooks`, `store_local_refs` | Deterministic: an opener paused before its initial `link` loses with `EEXIST` after another opener issued `E_A`; the counter is unchanged and the loser's next token differs from `E_A`. Stress: two unpaused openers both succeed, one valid counter exists, refs are mutually visible, and tokens differ. |
 | Every successful `open` makes the lineage durable (section 3.1; D20) | `store_lineage_hooks` | Opening an existing lineage and the `EEXIST`-loser open each sync `.meta`, `<lineage_root>` and its parent once, counted by `fsync_dir_count`. |
-| Containment recheck after creating the lineage root (sections 3.1 and 3.5; D22) | `store_lineage_hooks` | A symlink swapped in at `after_lineage_mkdir` makes `open` return `invalid_argument` without creating directories inside `external_root`. |
+| Containment recheck after creating the lineage root (sections 3.1 and 3.5; D22) | `store_lineage_hooks` | A symlink swapped in at `after_lineage_mkdir` makes `open` return `io_error`; a real directory that is an ancestor of `external_root` swapped in at that point makes `open` return `invalid_argument`; neither creates directories inside `external_root`. |
 | Data re-check during concurrent creation and a leftover staged file (section 3.1; D23, D27) | `store_lineage_hooks`, `store_local_refs` | An opener paused after its data probe succeeds once another opener has installed the counter; a counterless layout with only a staged `.tmp/` file opens and keeps that file. |
 | Data without `.meta/token_seq` (`corrupt`) and empty layout without `.meta/token_seq` recovery (section 3.1) | `store_local_refs`, `store_token_crash` | Data entries in `refs/`, `.meta/tokens/`, `packs/`, `nodes/`, or `commits/` without `.meta/token_seq` return `errc_t::corrupt` with `create_if_missing` both `false` and `true` (and on `get_ref`/`put_ref`/`read_ref`/`create_ref`/`advance_ref`); an empty layout without `.meta/token_seq` returns `not_found` (`create_if_missing = false`) and installs `.meta/token_seq` (`create_if_missing = true`). |
 | Immutable reads after a per-call kind-directory `fsync_dir` and crash-simulation limit (section 3.3; D21) | `store_lineage_hooks`, `store_local_immutable` | Each successful `stat_immutable`, `get_immutable`, and `get_immutable_range` syncs its kind directory exactly once (counted), an injected sync failure returns `io_error` with unchanged output and a retry succeeds; section 7.1 documents that a power/kernel crash between `link` and `fsync_dir` is not simulated in user-space CTest. |
@@ -3047,7 +3064,7 @@ round-2 revision invariant maps to named CTest targets in section 7.2:
 | Short ref via raw `put_ref` (`short_object`) vs in-place ref mutation (`corrupt`), `sha256` + `format_hex64` key mismatch checks, and equality-only token comparisons (section 7.2) | `store_ref_cas`, `store_integrity`, `store_local_refs`, `store_token_crash` | Short (`1..79` B) refs written via raw `put_ref` return `short_object` in `read_ref`; separate in-place disk mutations of `refs/<branch>` return `corrupt`; wrong-key/bad-CRC fixtures compute keys with `format_hex64(*sha256(...))`; all token assertions use `==` / `!=` only. |
 | 255-byte branch name round-trip within `NAME_MAX = 255` | `store_local_refs`, `store_ref_cas`, `store_codec_commit`, `store_hash` | Raw `put_ref`/`get_ref`, typed `write_commit`/`create_ref`/`read_ref`/`advance_ref`/`read_commit`, commit codec, and `validate_branch_name` accept 255-byte branches and reject 256-byte branches. |
 | Pack truncation (`short_object`) and trailing-byte growth (`corrupt`) on a warm `pack_header_cache_t` hit | `store_integrity` | `read_pack_page` with a populated `pack_header_cache_t` detects `-1` B truncation (`short_object`) and `+1` B growth (`corrupt`). |
-| Deterministic `flock(LOCK_EX)` exclusion under the `after_cas_compare` hook and 8-process CAS stress races (sections 6.2 and 7.2; D26) | `store_ref_race` | Registered only when `OBJSTORE_ENABLE_TEST_HOOKS=ON` (fails if the hook is inactive): while the `If-Match` child writer is paused after its comparison, the parent's `LOCK_EX \| LOCK_NB` and `LOCK_SH \| LOCK_NB` probes both fail with `EWOULDBLOCK`, and the child's lock-event log places `compare_ok` and `rename_done` inside one `LOCK_EX` hold; 8-process creation and advance stress rounds each assert 1 `ok` and 7 `lost`. |
+| Deterministic `flock(LOCK_EX)` exclusion under the `after_cas_compare` hook and 8-process CAS stress races (sections 6.2 and 7.2; D26) | `store_ref_race` | Registered only when `OBJSTORE_ENABLE_TEST_HOOKS=ON` (fails if the hook is inactive): while the `If-Match` child writer is paused after its comparison, the parent's `LOCK_EX \| LOCK_NB` and `LOCK_SH \| LOCK_NB` probes both fail with `EWOULDBLOCK`, and the child's lock-event log has indices `acquire_ex < compare_ok < rename_done < release` with no `release` between `acquire_ex` and `rename_done`; 8-process creation and advance stress rounds each assert 1 `ok` and 7 `lost`. |
 
 ---
 
@@ -3155,7 +3172,8 @@ total is `25` CTest tests (`14` M1 plus `11` M0) with hooks `ON` and `23`
        (`cas_outcome_t::unknown` with `errc_t::uncertain`);
      - only under `#ifdef OBJSTORE_ENABLE_TEST_HOOKS` (D28): calls to the hook
        points `after_lineage_mkdir`, `after_data_probe`, `before_initial_link`,
-       and `after_cas_compare`, a per-target count of every `fsync_dir` call,
+       and `after_cas_compare`, a per-target count of every `fsync_dir` call, the
+       `initial_link_eexist` counter,
        a one-shot injected `fsync_dir` failure (`EIO`, mapped to
        `errc_t::io_error`), and lock-event recording in `put_ref`.
    - Add `include/objstore/test_hooks.hpp` (declarations inside
@@ -3226,9 +3244,9 @@ total is `25` CTest tests (`14` M1 plus `11` M0) with hooks `ON` and `23`
      paused-writer child stops at the `after_cas_compare` hook while holding
      `LOCK_EX`, and the parent requires both `flock(LOCK_EX | LOCK_NB)` and
      `flock(LOCK_SH | LOCK_NB)` to fail with `EWOULDBLOCK`; the child sends its
-     lock-event log through the result pipe, and the test asserts that
-     `compare_ok` and `rename_done` lie between one `acquire_ex` and its
-     `release`; then 8-process creation and advance stress races with
+     lock-event log through the result pipe, and the test asserts the event
+     indices `acquire_ex < compare_ok < rename_done < release` with no
+     `release` between `acquire_ex` and `rename_done`; then 8-process creation and advance stress races with
      post-`fork` store opens, readiness acknowledgements, and simultaneous pipe
      release; all waits use one monotonic deadline), and next to it
      `tests/store/test_store_lineage_hooks.cpp` (the five D28 cases: the D25
@@ -3585,7 +3603,6 @@ total is `25` CTest tests (`14` M1 plus `11` M0) with hooks `ON` and `23`
    `make_lineage_durable()` on every success path, not only on the creator
    path, because an opener that finds the counter may write objects or refs
    before the creator has synced the counter and lineage directory entries.
-3. **One kind-directory sync per immutable read call (D21):** A per-instance,
-   per-kind "already synced" flag cannot cover objects that another process
-   links after the flag was set, so the backend syncs the kind directory on
-   every successful immutable read call.
+3. **One kind-directory sync per immutable read call (D21):** Another process
+   may link an object after an earlier directory sync, so the backend syncs the
+   kind directory on every successful immutable read call.
