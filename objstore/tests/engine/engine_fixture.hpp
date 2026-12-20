@@ -78,6 +78,33 @@ write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, boo
     return id;
 }
 
+struct base_fixture_t {
+    scratch_dir_t dir{"engine_base"};
+    std::unique_ptr<objstore::local_store_t> store =
+        objstore::local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    objstore::sha256_t genesis = init_trace(*store, dir.external_root(), t1_trace(false));
+};
+
+struct c1_fixture_t : base_fixture_t {
+    objstore::sha256_t c1 = write_c1(*store, genesis);
+};
+
+inline void
+check_bytes(objstore::session_t &session, std::uint64_t addr, std::span<const std::byte> expected)
+{
+    std::vector<std::byte> actual(expected.size(), std::byte{0xa5});
+    CHECK(session.read(addr, actual));
+    CHECK(std::ranges::equal(actual, expected));
+}
+
+template <class T>
+void
+check_error(const objstore::eresult_t<T> &result, objstore::errc_t code,
+            objstore::reason_t reason = objstore::reason_t::none)
+{
+    CHECK(!result && result.error().code == code && result.error().reason == reason);
+}
+
 inline objstore::sha256_t
 write_c2(objstore::session_t &writer)
 {

@@ -83,7 +83,8 @@ target_link_libraries(objstore_engine PUBLIC objstore_store)
 target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
 
 foreach(t engine_address engine_radix engine_session engine_model_t1 engine_replay
-          engine_differential engine_restart engine_isolation)
+          engine_differential engine_restart engine_isolation engine_publication engine_damage
+          engine_boundaries)
   add_executable(test_${t} tests/engine/test_${t}.cpp)
   target_include_directories(test_${t} PRIVATE tests/store)
   target_compile_definitions(test_${t} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -97,6 +98,9 @@ target_link_libraries(test_engine_session PRIVATE objstore_engine)
 target_link_libraries(test_engine_differential PRIVATE objstore_engine)
 target_link_libraries(test_engine_restart PRIVATE objstore_engine)
 target_link_libraries(test_engine_isolation PRIVATE objstore_engine)
+target_link_libraries(test_engine_publication PRIVATE objstore_engine)
+target_link_libraries(test_engine_damage PRIVATE objstore_engine)
+target_link_libraries(test_engine_boundaries PRIVATE objstore_engine)
 target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
 target_link_libraries(test_engine_replay PRIVATE objstore_store)
 

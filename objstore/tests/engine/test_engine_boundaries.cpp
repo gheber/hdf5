@@ -1,0 +1,218 @@
+#include "counted_store.hpp"
+#include "engine_fixture.hpp"
+
+using namespace objstore;
+using namespace objstore_test;
+
+namespace {
+
+struct empty_fixture_t {
+    scratch_dir_t dir{"engine_boundaries"};
+    std::unique_ptr<local_store_t> store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+
+    sha256_t genesis(std::uint8_t log2 = 12)
+    {
+        const auto result = create_genesis(*store, {"main", log2, {}, {}});
+        CHECK(result.status == publish_status_t::published);
+        return result.commit_id;
+    }
+};
+
+commit_t
+publish_and_check(object_store_t &store, session_t &writer, const std::vector<std::byte> &expected,
+                  std::uint64_t limit)
+{
+    CHECK(writer.eof() == expected.size() && writer.base_limit() == limit);
+    check_bytes(writer, 0, expected);
+    const auto result = writer.publish();
+    CHECK(result.status == publish_status_t::published);
+    check_reader(*session_t::open_branch_read(store, "main", {}).value(), result.commit_id, expected, limit);
+    return read_commit(store, format_hex64(result.commit_id)).value();
+}
+
+// N1-N3: reject the entire range before touching a valid first page. N4: EOA is not EOF.
+void
+ranges()
+{
+    base_fixture_t f;
+    counted_store_t calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, "main", {}).value();
+    auto expected = t1_base();
+    const auto reads = calls.reads;
+    const auto patch = t1_write_payload(1, 8);
+    auto out = patch;
+    CHECK(writer->set_eoa(4096));
+    check_error(writer->read(UINT64_MAX - 3, out), errc_t::invalid_argument, reason_t::overflow);
+    CHECK(out == patch);
+    check_error(writer->write(UINT64_MAX - 3, patch), errc_t::invalid_argument, reason_t::overflow);
+    check_error(writer->write(4089, patch), errc_t::invalid_argument, reason_t::beyond_eoa);
+    CHECK(writer->set_eoa(17000));
+    CHECK(writer->read(17000, {}) && writer->write(17000, {}));
+    check_error(writer->read(17001, {}), errc_t::invalid_argument, reason_t::beyond_eoa);
+    check_error(writer->write(17001, {}), errc_t::invalid_argument, reason_t::beyond_eoa);
+    CHECK(calls.reads == reads && !calls.writes() && !writer->sticky_error());
+    CHECK(writer->eof() == 16384 && !writer->stats().dirty && !writer->stats().staged);
+    check_bytes(*writer, 0, expected);
+
+    CHECK(writer->set_eoa(5000) && writer->write(4999, std::span(patch).first(1)));
+    CHECK(writer->eof() == 16384 && writer->set_eoa(16384));
+    expected[4999] = patch[0];
+    publish_and_check(*f.store, *writer, expected, 16384);
+}
+
+// N5: an engine-generated page would already have zero slack, so build the input with M1.
+void
+slack(bool extend_by_write)
+{
+    empty_fixture_t f;
+    auto data = t1_write_payload(1, 4096);
+    node_t leaf;
+    leaf.slots[0] = {slot_kind_t::page, write_pack(*f.store, 12, data).value().id, 64};
+    commit_t input;
+    input.branch = "main";
+    input.op_id = mint_id128().value();
+    input.eof = 100;
+    input.height = 1;
+    input.root_node_id = write_node(*f.store, leaf).value().id;
+    const auto id = write_commit(*f.store, input).value().id;
+    CHECK(create_ref(*f.store, "main", id).outcome == cas_outcome_t::ok);
+    counted_store_t calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, "main", {}).value();
+    CHECK(writer->set_eoa(200));
+    const auto reads = calls.reads;
+    check_bytes(*writer, 100, std::vector<std::byte>(100));
+    CHECK(calls.reads == reads);
+    data.resize(100);
+    if (extend_by_write) {
+        data.resize(4100);
+        data.back() = std::byte{0xee};
+        CHECK(writer->set_eoa(4100) && writer->write(4099, std::span(data).last(1)));
+    }
+    else {
+        data.resize(4096);
+        CHECK(writer->set_eoa(4096) && writer->truncate());
+    }
+    publish_and_check(*f.store, *writer, data, 0);
+}
+
+// N6, N8: validate public entry points as well as the pure address helpers.
+void
+config_and_empty()
+{
+    empty_fixture_t f;
+    counted_store_t calls(*f.store);
+    for (std::uint8_t log2 : {4, 17, 64}) {
+        const auto bad = create_genesis(calls, {"main", log2, {}, {}});
+        CHECK(bad.status == publish_status_t::refused && bad.error.reason == reason_t::bad_config);
+        CHECK(bad.error.code == errc_t::invalid_argument && bad.head == ref_head_t{} && is_all_zero(bad.commit_id));
+    }
+    CHECK(!calls.writes());
+    const auto id = f.genesis();
+    const auto empty = read_commit(*f.store, format_hex64(id)).value();
+    CHECK(empty.height == 0 && is_all_zero(empty.root_node_id) && !empty.base);
+    check_reader(*session_t::open_commit(*f.store, id, {}).value(), id, {}, 0);
+    check_error(session_t::open_branch_write(calls, "main", {4163}), errc_t::invalid_argument, reason_t::bad_config);
+    CHECK(session_t::open_branch_write(calls, "main", {4164}));
+
+    c1_fixture_t mapped;
+    auto writer = session_t::open_branch_write(*mapped.store, "main", {}).value();
+    CHECK(writer->set_eoa(0) && writer->truncate());
+    const auto trimmed = publish_and_check(*mapped.store, *writer, {}, 0);
+    CHECK(trimmed.height == 0 && is_all_zero(trimmed.root_node_id) && trimmed.base_limit == 0);
+}
+
+// N7: reopen to put page 299 below the session mask but outside the root's domain.
+void
+beyond_tree()
+{
+    empty_fixture_t f;
+    f.genesis(5);
+    auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
+    const auto page = t1_write_payload(1, 32);
+    CHECK(writer->set_eoa(9600) && writer->write(0, page) && writer->truncate());
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    const auto snapshot = read_commit(*f.store, format_hex64(result.commit_id)).value();
+    CHECK(snapshot.height == 1 && snapshot.page_log2 == 5 && snapshot.eof == 9600 && !snapshot.base);
+    counted_store_t calls(*f.store);
+    auto reader = session_t::open_commit(calls, result.commit_id, {}).value();
+    CHECK(reader->set_eoa(9600) && reader->stats().mask_from == 300);
+    const auto reads = calls.reads;
+    check_bytes(*reader, 299 * 32, std::vector<std::byte>(32));
+    CHECK(calls.reads == reads);
+    check_bytes(*reader, 0, page);
+    CHECK(calls.reads > reads);
+}
+
+// N9: inspect actual put sizes, not the result of the capacity helper.
+void
+packing(engine_config_t cfg, std::size_t pages, const std::vector<std::size_t> &sizes)
+{
+    empty_fixture_t f;
+    f.genesis();
+    counted_store_t calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, "main", cfg).value();
+    CHECK(writer->set_eoa(pages * 4096));
+    for (auto i = pages; i > 0; --i)
+        CHECK(writer->write((i - 1) * 4096, t1_write_payload(i, 4096)));
+    CHECK(writer->stats().dirty == pages && writer->flush());
+    CHECK(writer->stats().staged == pages && !writer->stats().dirty);
+    CHECK(writer->flush() && calls.pack_sizes == sizes && calls.writes() == sizes.size());
+    for (auto i : {std::size_t{1}, pages - 1, pages})
+        check_bytes(*writer, (i - 1) * 4096, t1_write_payload(i, 4096));
+}
+
+// N11: the cutoff, not a materialized boundary page, must keep the suffix zero.
+void
+base_cutoff()
+{
+    base_fixture_t f;
+    auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
+    CHECK(writer->set_eoa(5000) && writer->truncate());
+    CHECK(writer->set_eoa(16384) && writer->truncate());
+    CHECK(!writer->stats().dirty && !writer->stats().staged);
+    auto expected = t1_base();
+    std::fill(expected.begin() + 5000, expected.end(), std::byte{});
+    const auto child = publish_and_check(*f.store, *writer, expected, 5000);
+    CHECK(child.height == 0 && is_all_zero(child.root_node_id) && child.base_limit == 5000);
+}
+
+// N12: inherit C1's nonzero bytes at 9000, mask them, then trim a staged replacement in that page.
+void
+masked_rewrite()
+{
+    c1_fixture_t f;
+    auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
+    CHECK(writer->set_eoa(8192) && writer->truncate());
+    CHECK(writer->set_eoa(16384) && writer->truncate());
+    const auto patch = t1_write_payload(3, 32);
+    CHECK(writer->write(9020, patch) && writer->flush());
+    CHECK(writer->stats().staged == 1 && writer->stats().mask_from == 2);
+    CHECK(writer->set_eoa(9030) && writer->truncate());
+    CHECK(writer->stats().dirty == 1 && !writer->stats().staged);
+    CHECK(writer->set_eoa(16384) && writer->truncate() && writer->flush());
+    CHECK(writer->stats().staged == 1 && writer->stats().packs_uploaded == 2);
+    auto expected = reference_snapshots().front();
+    std::fill(expected.begin() + 8192, expected.end(), std::byte{});
+    std::copy_n(patch.begin(), 10, expected.begin() + 9020);
+    publish_and_check(*f.store, *writer, expected, 5000);
+}
+
+} // namespace
+
+int
+main()
+{
+    return run_test_main([] {
+        ranges();
+        slack(false);
+        slack(true);
+        config_and_empty();
+        beyond_tree();
+        packing({12364}, 7, {12364, 12364, 4164});
+        packing({}, 4091, {16773164});
+        packing({}, 4092, {16773164, 4164});
+        base_cutoff();
+        masked_rewrite();
+    });
+}

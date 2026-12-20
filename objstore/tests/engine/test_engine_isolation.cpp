@@ -1,3 +1,4 @@
+#include "counted_store.hpp"
 #include "engine_fixture.hpp"
 
 using namespace objstore;
@@ -40,12 +41,21 @@ fork_isolation(object_store_t &store, const sha256_t &c1)
 {
     const auto main = read_ref(store, "main").value();
     const auto expected = reference_snapshots();
-    const auto forked = fork_branch(store, c1, "side");
+    counted_store_t create(store);
+    const auto forked = fork_branch(create, c1, "side");
+    CHECK(create.writes() == 1 && create.refs == 1);
+    CHECK(std::holds_alternative<if_none_match_star_t>(create.last_condition));
+    CHECK(decode_ref(create.last_body).value() == forked.head);
     CHECK(forked.status == publish_status_t::published && forked.commit_id == c1);
     const auto side = read_ref(store, "side").value();
     CHECK(side.head == forked.head && side.head.tip_commit_id == c1);
     check_reader(*session_t::open_branch_read(store, "side", {}).value(), c1, expected[0]);
-    const auto duplicate = fork_branch(store, c1, "side");
+    counted_store_t retry(store);
+    const auto duplicate = fork_branch(retry, c1, "side");
+    CHECK(retry.writes() == 1 && retry.refs == 1);
+    CHECK(std::holds_alternative<if_none_match_star_t>(retry.last_condition));
+    CHECK(duplicate.commit_id == c1 && decode_ref(retry.last_body).value() == duplicate.head);
+    CHECK(duplicate.error.code == errc_t::precondition_failed);
     CHECK(duplicate.status == publish_status_t::lost && duplicate.error.reason == reason_t::cas_lost);
     check_ref(store, "side", side);
 
