@@ -56,7 +56,8 @@ make_record(const char *callback)
     return r;
 }
 
-uint64_t trace_append(record_t rec)
+uint64_t
+trace_append(record_t rec)
 {
     auto           &s = st();
     std::lock_guard lk(s.mu);
@@ -280,13 +281,15 @@ int objstore_probe_fault_set_closing(const char *callback, uint64_t nth, int clo
     });
 }
 
-int objstore_probe_fault_set(const char *callback, uint64_t nth)
+int
+objstore_probe_fault_set(const char *callback, uint64_t nth)
 {
     return objstore_probe_fault_set_closing(callback, nth, -1);
 }
 
-int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
-                                    uint64_t *seq)
+int
+objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callback, size_t callback_cap,
+                                uint64_t *seq)
 {
     return c_guard<int>(-1, [&] {
         if (!txn || !txn_is_live(txn))
@@ -304,7 +307,8 @@ int objstore_probe_txn_sticky_error(const objstore_probe_txn_t *txn, char *callb
     });
 }
 
-void objstore_probe_fault_clear(void)
+void
+objstore_probe_fault_clear(void)
 {
     c_guard_void([] {
         auto           &s = st();

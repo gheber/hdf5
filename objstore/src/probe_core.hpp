@@ -11,8 +11,8 @@ struct objstore_probe_txn {
     uint64_t         serial = 0;
     std::atomic<int> fapl_borrows{0};
     std::atomic<int> attachments{0};
-    std::mutex       mu;         // guards bound_name
-    std::string      bound_name; // set by the first successful open
+    std::mutex       mu;                 // guards bound_name
+    std::string      bound_name;         // set by the first successful open
     bool             sticky_set = false; // guarded by mu
     std::string      sticky_cb;
     uint64_t         sticky_seq = 0;

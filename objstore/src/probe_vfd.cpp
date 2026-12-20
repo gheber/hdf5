@@ -26,18 +26,18 @@ namespace objstore::probe {
 namespace {
 
 struct fapl_info_t {
-    objstore_probe_txn *txn = nullptr;
+    objstore_probe_txn       *txn = nullptr;
     objstore_probe_features_t features{1, 1, 1, 1};
 };
 
 struct file_t {
-    H5FD_t   pub; // must stay first: HDF5 hands us H5FD_t* for the whole object
-    int      fd          = -1;
-    haddr_t  eoa         = 0;
-    haddr_t  eof         = 0; // logical: high-water mark of written bytes
-    uint64_t instance_id = 0;
-    uint64_t serial      = 0;
-    objstore_probe_txn *txn = nullptr;
+    H5FD_t                    pub; // must stay first: HDF5 hands us H5FD_t* for the whole object
+    int                       fd          = -1;
+    haddr_t                   eoa         = 0;
+    haddr_t                   eof         = 0; // logical: high-water mark of written bytes
+    uint64_t                  instance_id = 0;
+    uint64_t                  serial      = 0;
+    objstore_probe_txn       *txn         = nullptr;
     objstore_probe_features_t features{1, 1, 1, 1};
     bool     bound_here  = false;
     std::string name;
@@ -54,12 +54,14 @@ struct file_t {
 
 std::atomic<int> g_enforce{1};
 
-bool is_sticky_cb(const char *cb)
+bool
+is_sticky_cb(const char *cb)
 {
     return !std::strcmp(cb, "write") || !std::strcmp(cb, "flush") || !std::strcmp(cb, "truncate");
 }
 
-void record_sticky(objstore_probe_txn *txn, const char *cb, uint64_t seq)
+void
+record_sticky(objstore_probe_txn *txn, const char *cb, uint64_t seq)
 {
     std::lock_guard lk(txn->mu);
     if (txn->sticky_set)
@@ -71,7 +73,7 @@ void record_sticky(objstore_probe_txn *txn, const char *cb, uint64_t seq)
 
 // Appends one record when it goes out of scope, so every return path is traced.
 class call_t {
-public:
+  public:
     call_t(const char *cb, const file_t *f, int closing = -1)
         : rec_(make_record(cb)), f_(f), fault_(fault_hit(cb, closing))
     {
@@ -193,8 +195,8 @@ fapl_free_impl(void *p)
 void *
 fapl_get_impl(H5FD_t *f)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
-    call_t c("fapl_get", file);
+    auto       *file = reinterpret_cast<file_t *>(f);
+    call_t      c("fapl_get", file);
     fapl_info_t tmp{file->txn, file->features};
     if (tmp.txn && txn_is_live(tmp.txn))
         c.rec().aux = static_cast<uint64_t>(tmp.txn->fapl_borrows.load() + 1);
@@ -352,7 +354,7 @@ query_impl(const H5FD_t *f, unsigned long *flags)
     if (flags) {
         // HDF5 also queries the class with f == NULL (H5FD_driver_query); report defaults then.
         const objstore_probe_features_t defaults{1, 1, 1, 1};
-        const auto &ft = f ? reinterpret_cast<const file_t *>(f)->features : defaults;
+        const auto                     &ft = f ? reinterpret_cast<const file_t *>(f)->features : defaults;
         *flags = H5FD_FEAT_DEFAULT_VFD_COMPATIBLE | H5FD_FEAT_READWRITE_NO_H5_CALLS;
         if (ft.aggregate_metadata)
             *flags |= H5FD_FEAT_AGGREGATE_METADATA;
@@ -476,7 +478,7 @@ write_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, const void
 herr_t
 flush_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("flush", file, closing ? 1 : 0);
     c.rec().closing = closing ? 1 : 0;
     if (c.injected())
@@ -491,7 +493,7 @@ flush_impl(H5FD_t *f, hid_t, hbool_t closing)
 herr_t
 truncate_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("truncate", file, closing ? 1 : 0);
     c.rec().closing = closing ? 1 : 0;
     if (c.injected())
@@ -605,14 +607,16 @@ objstore_probe_register(objstore_probe_flmap_t flmap)
     });
 }
 
-void objstore_probe_features_default(objstore_probe_features_t *out)
+void
+objstore_probe_features_default(objstore_probe_features_t *out)
 {
     if (out)
         *out = objstore_probe_features_t{1, 1, 1, 1}; // cannot throw
 }
 
-herr_t H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap,
-                                     const objstore_probe_features_t *features)
+herr_t
+H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap,
+                              const objstore_probe_features_t *features)
 {
     return c_guard<herr_t>(-1, [&]() -> herr_t {
         hid_t id = objstore_probe_register(flmap);
@@ -627,12 +631,14 @@ herr_t H5Pset_fapl_objstore_probe_ex(hid_t fapl, objstore_probe_txn_t *txn, objs
     });
 }
 
-herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap)
+herr_t
+H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, objstore_probe_flmap_t flmap)
 {
     return H5Pset_fapl_objstore_probe_ex(fapl, txn, flmap, nullptr);
 }
 
-herr_t H5Pset_fapl_objstore_probe(hid_t fapl, objstore_probe_txn_t *txn)
+herr_t
+H5Pset_fapl_objstore_probe(hid_t fapl, objstore_probe_txn_t *txn)
 {
     return H5Pset_fapl_objstore_probe_flmap(
         fapl, txn, static_cast<objstore_probe_flmap_t>(OBJSTORE_PROBE_DEFAULT_FLMAP));

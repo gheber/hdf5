@@ -24,7 +24,8 @@
 
 namespace {
 
-const char *mt_name(int t)
+const char *
+mt_name(int t)
 {
     static const char *n[] = {"DEFAULT", "SUPER", "BTREE", "DRAW", "GHEAP", "LHEAP", "OHDR"};
     return t >= 0 && t < 7 ? n[t] : "?";
@@ -37,7 +38,8 @@ struct overlap_t {
 };
 
 // First write of type `first_is_raw ? DRAW : metadata`, later write of the other class, overlapping.
-overlap_t find_overlap(const std::vector<rec_t> &t, bool first_is_raw)
+overlap_t
+find_overlap(const std::vector<rec_t> &t, bool first_is_raw)
 {
     auto is_raw = [](const rec_t &r) { return r.mem_type == H5FD_MEM_DRAW; };
     for (size_t i = 0; i < t.size(); ++i) {
@@ -49,13 +51,15 @@ overlap_t find_overlap(const std::vector<rec_t> &t, bool first_is_raw)
             const uint64_t lo = std::max(t[i].addr, t[j].addr);
             const uint64_t hi = std::min(t[i].addr + t[i].size, t[j].addr + t[j].size);
             if (lo < hi)
-                return {true, lo, hi - lo, t[i].seq, t[j].seq, t[j].addr, t[j].size, t[i].mem_type, t[j].mem_type};
+                return {true,      lo,        hi - lo,       t[i].seq,     t[j].seq,
+                        t[j].addr, t[j].size, t[i].mem_type, t[j].mem_type};
         }
     }
     return {};
 }
 
-void say(const char *tag, const overlap_t &o)
+void
+say(const char *tag, const overlap_t &o)
 {
     if (!o.found) {
         std::fprintf(stderr, "OBSERVATION: %s: no overlap\n", tag);
@@ -89,9 +93,14 @@ struct env_t {
         CHECK(objstore_probe_txn_free(txn) == OBJSTORE_PROBE_OK);
         ::unlink(path.c_str());
     }
-    hid_t create() { return H5Fcreate(path.c_str(), H5F_ACC_TRUNC, fcpl, fapl); }
+    hid_t
+    create()
+    {
+        return H5Fcreate(path.c_str(), H5F_ACC_TRUNC, fcpl, fapl);
+    }
     // Read-only reopen through the probe without a transaction.
-    hid_t reopen_ro(objstore_probe_flmap_t map)
+    hid_t
+    reopen_ro(objstore_probe_flmap_t map)
     {
         hid_t ro = H5Pcreate(H5P_FILE_ACCESS);
         CHECK(H5Pset_fapl_objstore_probe_ex(ro, nullptr, map, nullptr) >= 0);
@@ -101,13 +110,14 @@ struct env_t {
     }
 };
 
-bool read_ints(hid_t f, const char *name, std::vector<int> &out)
+bool
+read_ints(hid_t f, const char *name, std::vector<int> &out)
 {
     hid_t ds = H5Dopen2(f, name, H5P_DEFAULT);
     if (ds < 0)
         return false;
-    hid_t sp = H5Dget_space(ds);
-    hssize_t n = H5Sget_simple_extent_npoints(sp);
+    hid_t    sp = H5Dget_space(ds);
+    hssize_t n  = H5Sget_simple_extent_npoints(sp);
     out.assign(static_cast<size_t>(n), -1);
     bool ok = H5Dread(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data()) >= 0;
     H5Sclose(sp);
@@ -115,9 +125,14 @@ bool read_ints(hid_t f, const char *name, std::vector<int> &out)
     return ok;
 }
 
-bool exists(hid_t f, const char *name) { return H5Lexists(f, name, H5P_DEFAULT) > 0; }
+bool
+exists(hid_t f, const char *name)
+{
+    return H5Lexists(f, name, H5P_DEFAULT) > 0;
+}
 
-overlap_t run_raw_to_meta(objstore_probe_flmap_t map, const char *stem)
+overlap_t
+run_raw_to_meta(objstore_probe_flmap_t map, const char *stem)
 {
     env_t e(stem, map);
     hid_t f = e.create();
@@ -184,7 +199,8 @@ overlap_t run_raw_to_meta(objstore_probe_flmap_t map, const char *stem)
     return find_overlap(t, true);
 }
 
-overlap_t run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
+overlap_t
+run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
 {
     env_t e(stem, map);
     hid_t f = e.create();
@@ -194,7 +210,7 @@ overlap_t run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
     CHECK(g1 >= 0);
     H5Gclose(g1);
     CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0); // the header must be on the VFD before it is freed
-    hsize_t dims[1] = {36}; // 144 bytes: fits the 147 byte group object header
+    hsize_t dims[1] = {36};                    // 144 bytes: fits the 147 byte group object header
     hid_t   dc      = H5Pcreate(H5P_DATASET_CREATE);
     CHECK(H5Pset_alloc_time(dc, H5D_ALLOC_TIME_LATE) >= 0);
     hid_t sp = H5Screate_simple(1, dims, nullptr);
@@ -236,7 +252,8 @@ overlap_t run_meta_to_raw(objstore_probe_flmap_t map, const char *stem)
 
 } // namespace
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     CHECK(argc == 2);
