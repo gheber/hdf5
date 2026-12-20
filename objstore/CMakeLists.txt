@@ -23,6 +23,7 @@ set(OBJSTORE_STORE_SOURCES
   src/store/object_store.cpp
   src/store/format.cpp
   src/store/local_store.cpp
+  src/store/store_io.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
@@ -43,6 +44,9 @@ set(OBJSTORE_STORE_TESTS
   store_codec_ref
   store_local_immutable
   store_local_refs
+  store_ref_cas
+  store_token_crash
+  store_base
 )
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)

@@ -1,0 +1,88 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "objstore/error.hpp"
+#include "objstore/format.hpp"
+#include "objstore/hash.hpp"
+#include "objstore/object_store.hpp"
+
+namespace objstore {
+
+struct write_object_result_t {
+    sha256_t      id = {};
+    std::string   id_hex;
+    put_receipt_t receipt = {}; // Verified key, size and SHA-256.
+};
+
+struct pack_object_t {
+    pack_header_t          header = {};
+    std::vector<std::byte> pages; // Contiguous payload without the CRC table.
+};
+
+// Per session, externally synchronized. A hit skips only the header read, never stat.
+struct pack_header_cache_t {
+    std::unordered_map<std::string, pack_header_t> by_pack_id;
+};
+
+struct loaded_ref_t {
+    ref_head_t  head = {};
+    std::string version_token; // Opaque conditional token from get_ref.
+};
+
+struct write_ref_result_t {
+    cas_outcome_t outcome        = cas_outcome_t::failed_pre_cas;
+    errc_t        err            = errc_t::io_error;
+    ref_head_t    attempted_head = {}; // Exact head sent, including for an uncertain outcome.
+    std::string   version_token;       // Populated only on success.
+    std::string   message;
+};
+
+enum class base_verify_t : std::uint8_t {
+    off = 0, // Check bound size only.
+    on  = 1  // Also verify the full object if a digest is recorded.
+};
+
+// Per open. Neither consulted nor updated without an immutable external version.
+struct base_verify_state_t {
+    bool          digest_verified = false;
+    std::string   key;
+    std::string   version;
+    std::uint64_t size   = 0;
+    sha256_t      sha256 = {};
+};
+
+result_t<write_object_result_t> write_pack(object_store_t &store, std::uint8_t page_log2,
+                                           std::span<const std::byte> contiguous_pages);
+result_t<pack_object_t>         read_pack(object_store_t &store, std::string_view pack_id_hex);
+
+// Verify just this page's CRC, not the whole pack's SHA-256. On failure out is unchanged.
+result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                              std::size_t page_size, std::span<std::byte> out,
+                              pack_header_cache_t *hdr_cache = nullptr);
+
+result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
+result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);
+
+result_t<write_object_result_t> write_commit(object_store_t &store, const commit_t &commit);
+result_t<commit_t>              read_commit(object_store_t &store, std::string_view commit_id_hex);
+
+result_t<loaded_ref_t> read_ref(object_store_t &store, std::string_view branch);
+write_ref_result_t     create_ref(object_store_t &store, std::string_view branch,
+                                  const sha256_t &tip_commit_id);
+write_ref_result_t     advance_ref(object_store_t &store, std::string_view branch, const loaded_ref_t &prior,
+                                   const sha256_t &new_tip_commit_id);
+
+// A verified read returns bytes from the stream it hashed. On failure out is unchanged.
+result_t<void> read_base_range(object_store_t &store, const commit_base_binding_t &binding,
+                               std::uint64_t offset, std::span<std::byte> out,
+                               base_verify_t verify = base_verify_t::off,
+                               base_verify_state_t *verify_state = nullptr);
+
+} // namespace objstore
