@@ -47,6 +47,7 @@ set(OBJSTORE_STORE_TESTS
   store_ref_cas
   store_token_crash
   store_base
+  store_integrity
 )
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)

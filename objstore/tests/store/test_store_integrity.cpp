@@ -1,0 +1,438 @@
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <new>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "objstore/local_store.hpp"
+#include "objstore/store_io.hpp"
+#include "store_test_common.hpp"
+
+namespace {
+
+constexpr std::uint64_t first_oversized_ref = 81;
+constexpr std::uint64_t large_ref_size      = 1ULL << 20;
+using small_ref_counts_t                    = std::array<std::size_t, 2>;
+
+// Guard the existing byte-vector storage requests through scalar operator new on
+// this thread. This is not a check of other allocators or of chunked reads.
+struct allocation_watch_t {
+    static inline thread_local std::uint64_t       minimum;
+    static inline thread_local bool                attempted;
+    static inline thread_local small_ref_counts_t *small_counts;
+    static inline thread_local bool                record_small;
+
+    explicit allocation_watch_t(std::uint64_t size, small_ref_counts_t *counts, bool record)
+    {
+        minimum      = size;
+        attempted    = false;
+        small_counts = counts;
+        record_small = record;
+    }
+
+    ~allocation_watch_t()
+    {
+        minimum      = 0;
+        small_counts = nullptr;
+    }
+
+    static bool
+    rejects(std::size_t size)
+    {
+        if (!minimum)
+            return false;
+        if (size >= minimum)
+            return true;
+        if (!small_counts || size < first_oversized_ref || size > first_oversized_ref + 1)
+            return false;
+        auto &count = (*small_counts)[size - first_oversized_ref];
+        if (record_small)
+            ++count;
+        else if (count)
+            --count;
+        else
+            return true;
+        return false;
+    }
+};
+
+// Check the attempt after disarming, even if the store caught bad_alloc.
+auto
+check_allocations(std::uint64_t size, auto call, small_ref_counts_t *counts = nullptr, bool record = false)
+{
+    auto result = [&] {
+        const allocation_watch_t watch(size, counts, record);
+        return call();
+    }();
+    CHECK(!allocation_watch_t::attempted);
+    return result;
+}
+
+} // namespace
+
+void *
+operator new(std::size_t size)
+{
+    if (allocation_watch_t::rejects(size)) {
+        allocation_watch_t::attempted = true;
+        throw std::bad_alloc{};
+    }
+    if (void *p = std::malloc(size ? size : 1))
+        return p;
+    throw std::bad_alloc{};
+}
+
+void
+operator delete(void *p) noexcept
+{
+    std::free(p);
+}
+
+void
+operator delete(void *p, std::size_t) noexcept
+{
+    std::free(p);
+}
+
+namespace {
+
+using namespace objstore;
+namespace fs  = std::filesystem;
+using bytes_t = std::vector<std::byte>;
+
+constexpr std::size_t page_size = 4096;
+constexpr auto        pack      = immutable_kind_t::pack;
+
+struct fixture_t {
+    objstore_test::scratch_dir_t   dir{"integrity"};
+    std::unique_ptr<local_store_t> store =
+        local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+
+    fs::path
+    put(immutable_kind_t kind, const std::string &id, const bytes_t &bytes) const
+    {
+        const auto receipt = store->put_immutable(kind, id, bytes).value();
+        CHECK(receipt.created && receipt.size == bytes.size());
+        CHECK(store->get_immutable(kind, id, UINT64_MAX) == bytes);
+        return dir.lineage_root() / kind_prefix(kind) / id;
+    }
+};
+
+bool
+fails(const auto &result, errc_t code)
+{
+    return !result && result.error().code == code;
+}
+
+std::string
+object_id(const bytes_t &bytes)
+{
+    const auto digest = sha256(bytes);
+    CHECK(digest);
+    return format_hex64(*digest);
+}
+
+void
+flip_bit(const fs::path &path, std::size_t offset, std::byte original)
+{
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    const auto changed = original ^ std::byte{1};
+    const auto written = ::pwrite(fd, &changed, 1, static_cast<off_t>(offset));
+    CHECK(::close(fd) == 0);
+    CHECK(written == 1);
+}
+
+void
+make_sparse(const fs::path &path, std::uint64_t size)
+{
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    CHECK(::close(fd) == 0);
+    fs::resize_file(path, size);
+    CHECK(fs::file_size(path) == size);
+}
+
+void
+check_page(object_store_t &store, const std::string &id, const bytes_t &original, std::size_t index,
+           errc_t expected, pack_header_cache_t &cache)
+{
+    const auto                       offset = k_pack_header_bytes + index * page_size;
+    std::array<std::byte, page_size> out;
+    out.fill(std::byte{0xa5});
+    const auto before = out;
+    const auto result = read_pack_page(store, id, offset, page_size, out, &cache);
+    if (expected == errc_t::ok) {
+        CHECK(result);
+        CHECK(std::ranges::equal(out, std::span(original).subspan(offset, page_size)));
+    }
+    else {
+        CHECK(fails(result, expected));
+        CHECK(out == before);
+    }
+}
+
+void
+check_cold_page(object_store_t &store, const std::string &id, const bytes_t &original, std::size_t index,
+                errc_t expected)
+{
+    pack_header_cache_t cache;
+    check_page(store, id, original, index, expected, cache);
+}
+
+void
+test_storage_faults(immutable_kind_t kind, auto read, const bytes_t &bytes, std::size_t header_size,
+                    std::size_t body_bit_offset)
+{
+    const auto id = object_id(bytes);
+    // Keep the original key: a digest check before the length check would misclassify truncations.
+    auto fault = [&](auto mutate, errc_t expected) {
+        fixture_t  f;
+        const auto path = f.put(kind, id, bytes);
+        CHECK(read(*f.store, id));
+        mutate(path);
+        CHECK(fails(read(*f.store, id), expected));
+        if (kind == pack)
+            check_cold_page(*f.store, id, bytes, 0, expected);
+    };
+    fault([](const auto &path) { CHECK(fs::remove(path)); }, errc_t::not_found);
+    for (auto length : {header_size / 2, header_size + (bytes.size() - header_size) / 2, bytes.size() - 1})
+        fault([&](const auto &path) { fs::resize_file(path, length); }, errc_t::short_object);
+    fault([&](const auto &path) { fs::resize_file(path, bytes.size() + 1); }, errc_t::corrupt);
+
+    // Also remove the digest mismatch as a possible reason to reject the extra byte.
+    {
+        fixture_t f;
+        auto      extra = bytes;
+        extra.push_back(std::byte{});
+        const auto key = object_id(extra);
+        // A node already occupies the entire class limit, so even the raw read must reject it.
+        CHECK(f.store->put_immutable(kind, key, extra).value().created);
+        if (kind == immutable_kind_t::node)
+            CHECK(fails(f.store->get_immutable(kind, key, UINT64_MAX), errc_t::corrupt));
+        CHECK(fails(read(*f.store, key), errc_t::corrupt));
+    }
+    {
+        fixture_t  f;
+        const auto path = f.put(kind, id, bytes);
+        flip_bit(path, body_bit_offset, bytes.at(body_bit_offset));
+        CHECK(fails(read(*f.store, id), errc_t::corrupt));
+        if (kind == pack) {
+            check_cold_page(*f.store, id, bytes, 1, errc_t::corrupt);
+            check_cold_page(*f.store, id, bytes, 0, errc_t::ok);
+            check_cold_page(*f.store, id, bytes, 2, errc_t::ok);
+        }
+    }
+}
+
+void
+test_checksums(immutable_kind_t kind, auto read, const bytes_t &bytes, std::size_t crc_offset)
+{
+    const auto id = object_id(bytes);
+    {
+        fixture_t f;
+        auto      wrong_id = id;
+        wrong_id.back()    = id.back() == '0' ? '1' : '0';
+        CHECK(validate_object_id(wrong_id) && wrong_id != id);
+        f.put(kind, wrong_id, bytes);
+        CHECK(fails(read(*f.store, wrong_id), errc_t::corrupt));
+        if (kind == pack)
+            check_cold_page(*f.store, wrong_id, bytes, 1, errc_t::ok);
+    }
+    {
+        fixture_t f;
+        auto      bad = bytes;
+        bad.at(crc_offset) ^= std::byte{1};
+        const auto key = object_id(bad);
+        CHECK(key != id);
+        f.put(kind, key, bad);
+        CHECK(fails(read(*f.store, key), errc_t::corrupt));
+        if (kind == pack)
+            check_cold_page(*f.store, key, bytes, 1, errc_t::corrupt);
+    }
+}
+
+void
+test_warm_cache(const bytes_t &bytes)
+{
+    const auto id = object_id(bytes);
+    for (bool truncate : {true, false}) {
+        fixture_t           f;
+        const auto          path = f.put(pack, id, bytes);
+        pack_header_cache_t cache;
+        check_page(*f.store, id, bytes, 0, errc_t::ok, cache);
+        const auto header = cache.by_pack_id.at(id);
+        CHECK(header.page_log2 == 12 && header.page_count == 3);
+        // Neither page 0 nor its CRC changes. Only a fresh size check can detect this.
+        fs::resize_file(path, truncate ? bytes.size() - 1 : bytes.size() + 1);
+        check_page(*f.store, id, bytes, 0, truncate ? errc_t::short_object : errc_t::corrupt, cache);
+    }
+}
+
+void
+test_ceilings(immutable_kind_t kind, auto read, std::uint64_t one_over, std::uint64_t large)
+{
+    const std::string id(64, 'a');
+    for (auto size : {one_over, large}) {
+        fixture_t f;
+        make_sparse(f.dir.lineage_root() / kind_prefix(kind) / id, size);
+        CHECK(f.store->stat_immutable(kind, id).value().size == size);
+        CHECK(fails(check_allocations(size, [&] { return read(*f.store, id); }), errc_t::corrupt));
+        // A later decoder failure on the sparse zero bytes is not evidence of a backend ceiling.
+        const auto raw = check_allocations(size, [&] { return f.store->get_immutable(kind, id, UINT64_MAX); });
+        CHECK(fails(raw, errc_t::corrupt));
+    }
+}
+
+void
+test_immutables()
+{
+    bytes_t pages(3 * page_size);
+    for (std::size_t i = 0; i < pages.size(); ++i)
+        pages[i] = static_cast<std::byte>(i % 127 + i / page_size);
+    const auto encoded = encode_pack(12, pages).value();
+    CHECK(encoded.size() == k_pack_header_bytes + pages.size() + 12);
+    test_storage_faults(pack, read_pack, encoded, k_pack_header_bytes, k_pack_header_bytes + page_size + 17);
+    // Corrupt page 1's CRC, not the header or page 0's checksum.
+    test_checksums(pack, read_pack, encoded, k_pack_header_bytes + pages.size() + 4);
+    {
+        fixture_t  f;
+        const auto id   = object_id(encoded);
+        const auto path = f.put(pack, id, encoded);
+        flip_bit(path, k_pack_header_bytes - 1, encoded[k_pack_header_bytes - 1]);
+        check_cold_page(*f.store, id, encoded, 0, errc_t::corrupt);
+    }
+    test_warm_cache(encoded);
+    test_ceilings(pack, read_pack, 301'989'953, 1ULL << 40);
+
+    constexpr auto node_kind = immutable_kind_t::node;
+    node_t         node;
+    node.slots[0]   = {slot_kind_t::page, sha256(encoded).value(), k_pack_header_bytes};
+    const auto leaf = encode_node(node).value();
+    // The slot ID remains structurally valid. Nodes have a CRC only on the header.
+    test_storage_faults(node_kind, read_node, leaf, k_node_header_bytes, k_node_header_bytes + 8);
+    test_checksums(node_kind, read_node, leaf, k_node_header_bytes - 4);
+    test_ceilings(node_kind, read_node, 12'321, 1ULL << 30);
+
+    commit_t commit;
+    commit.branch     = "main";
+    commit.op_id      = {1};
+    commit.provenance = "integrity";
+    const auto record = encode_commit(commit).value();
+    constexpr auto commit_kind = immutable_kind_t::commit;
+    test_storage_faults(commit_kind, read_commit, record, k_commit_header_bytes, record.size() - 5);
+    test_checksums(commit_kind, read_commit, record, record.size() - k_commit_crc_bytes);
+    test_ceilings(commit_kind, read_commit, 9'660, 1ULL << 30);
+}
+
+void
+put_raw_ref(object_store_t &store, std::span<const std::byte> body)
+{
+    const auto put = store.put_ref("main", body, if_none_match_star_t{});
+    CHECK(put.outcome == cas_outcome_t::ok && put.err == errc_t::ok && !put.version_token.empty());
+    const auto raw = store.get_ref("main").value();
+    CHECK(raw.version_token == put.version_token && std::ranges::equal(raw.body, body));
+}
+
+void
+test_refs()
+{
+    const ref_head_t head{sha256_t{1}, id128_t{2}, id128_t{3}};
+    const auto       bytes = encode_ref(head).value();
+    CHECK(bytes.size() == 80);
+    {
+        fixture_t f;
+        CHECK(fails(read_ref(*f.store, "main"), errc_t::not_found));
+    }
+    // The token must authenticate the short body so that the typed reader sees its actual length.
+    for (std::size_t size = 1; size < bytes.size(); ++size) {
+        fixture_t f;
+        put_raw_ref(*f.store, std::span(bytes).first(size));
+        CHECK(fails(read_ref(*f.store, "main"), errc_t::short_object));
+    }
+    for (bool truncate : {false, true}) {
+        fixture_t f;
+        put_raw_ref(*f.store, bytes);
+        CHECK(read_ref(*f.store, "main").value().head == head);
+        const auto path = f.dir.lineage_root() / "refs/main";
+        if (truncate)
+            fs::resize_file(path, 79);
+        else
+            flip_bit(path, 13, bytes[13]);
+        // Same inode, stale digest: the backend itself must fail, not just the codec.
+        CHECK(fails(f.store->get_ref("main"), errc_t::corrupt));
+        CHECK(fails(read_ref(*f.store, "main"), errc_t::corrupt));
+    }
+    {
+        fixture_t f;
+        auto      bad = bytes;
+        bad.back() ^= std::byte{1};
+        put_raw_ref(*f.store, bad);
+        CHECK(fails(read_ref(*f.store, "main"), errc_t::corrupt));
+    }
+    // Zero generation or incarnation with an otherwise valid record, including its CRC.
+    for (auto offset : {44, 60}) {
+        fixture_t f;
+        auto      bad = bytes;
+        std::fill_n(bad.begin() + offset, 16, std::byte{});
+        const auto crc = crc32c(std::span(bad).first(76));
+        for (unsigned i = 0; i < 4; ++i)
+            bad[76 + i] = static_cast<std::byte>(crc >> (8 * i));
+        put_raw_ref(*f.store, bad);
+        CHECK(fails(read_ref(*f.store, "main"), errc_t::corrupt));
+    }
+    {
+        fixture_t                       f;
+        const std::array<std::byte, 81> extra{};
+        const auto put = f.store->put_ref("main", extra, if_none_match_star_t{});
+        CHECK(put.outcome == cas_outcome_t::failed_pre_cas && put.err == errc_t::invalid_argument);
+        CHECK(put.version_token.empty() && !fs::exists(f.dir.lineage_root() / "refs/main"));
+    }
+    {
+        fixture_t  f;
+        const auto path = f.dir.lineage_root() / "refs/main";
+        // No stale token binding that could mask a missed size check.
+        make_sparse(path, large_ref_size);
+        const auto check_ref_ceiling = [&](auto call, auto check) {
+            small_ref_counts_t counts{};
+            // Use the same operation on the same path with a larger oversized
+            // body as the control. Allow its 81- and 82-byte requests so that
+            // path and diagnostic allocations of those sizes are not mistaken
+            // for storage for the 81-byte body (or its size plus one).
+            for (auto size : {large_ref_size, first_oversized_ref}) {
+                fs::resize_file(path, size);
+                CHECK(fs::file_size(path) == size);
+                const auto result = check_allocations(large_ref_size, call, &counts, size == large_ref_size);
+                check(result);
+                CHECK(!fs::exists(f.dir.lineage_root() / ".meta/tokens/main"));
+            }
+        };
+        const auto check_corrupt = [](const auto &result) { CHECK(fails(result, errc_t::corrupt)); };
+        check_ref_ceiling([&] { return read_ref(*f.store, "main"); }, check_corrupt);
+        check_ref_ceiling([&] { return f.store->get_ref("main"); }, check_corrupt);
+        check_ref_ceiling([&] { return f.store->put_ref("main", bytes, if_none_match_star_t{}); },
+                          [](const auto &put) {
+                              CHECK(put.outcome == cas_outcome_t::failed_pre_cas && put.err == errc_t::corrupt);
+                              CHECK(put.version_token.empty());
+                          });
+    }
+}
+
+} // namespace
+
+int
+main()
+{
+    return objstore_test::run_test_main([] {
+        test_immutables();
+        test_refs();
+    });
+}
