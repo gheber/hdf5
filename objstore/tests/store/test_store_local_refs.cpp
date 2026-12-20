@@ -49,7 +49,8 @@ fails(const auto &result, errc_t code)
 bool
 failed_pre_cas(const put_ref_result_t &result, errc_t code)
 {
-    return result.outcome == cas_outcome_t::failed_pre_cas && result.err == code && result.version_token.empty();
+    return result.outcome == cas_outcome_t::failed_pre_cas && result.err == code &&
+           result.version_token.empty();
 }
 
 bool
@@ -92,11 +93,11 @@ void
 check_counter(const fs::path &root, std::uint64_t last_seq)
 {
     const auto  path = root / ".meta/token_seq";
-    struct stat st{};
+    struct stat st {};
     CHECK(::lstat(path.c_str(), &st) == 0);
     CHECK(S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size == 20);
     std::array<std::byte, 20> record{};
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    const int                 fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     CHECK(fd >= 0);
     const auto n = ::read(fd, record.data(), record.size());
     CHECK(::close(fd) == 0);
@@ -154,7 +155,7 @@ struct pipe_t {
         while (done < size) {
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - clock_t::now());
             CHECK(left.count() > 0);
-            pollfd pfd{reader, POLLIN, 0};
+            pollfd    pfd{reader, POLLIN, 0};
             const int rc = ::poll(&pfd, 1, static_cast<int>(left.count()));
             if (rc < 0 && errno == EINTR)
                 continue;
@@ -179,7 +180,8 @@ struct children_t {
                 ::kill(pid, SIGKILL);
         for (auto pid : pids)
             if (pid > 0)
-                while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+                while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                }
     }
 
     void
@@ -190,8 +192,8 @@ struct children_t {
             for (auto &pid : pids) {
                 if (pid <= 0)
                     continue;
-                int status = 0;
-                const auto rc = ::waitpid(pid, &status, WNOHANG);
+                int        status = 0;
+                const auto rc     = ::waitpid(pid, &status, WNOHANG);
                 if (rc == 0 || (rc < 0 && errno == EINTR))
                     continue;
                 if (rc == pid || (rc < 0 && errno == ECHILD))
@@ -211,7 +213,7 @@ test_concurrent_first_open()
     const local_store_config_t cfg{dir.lineage_root(), dir.external_root(), true};
     CHECK(!fs::exists(cfg.lineage_root));
     CHECK(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR);
-    pipe_t ready, gate[2], token;
+    pipe_t     ready, gate[2], token;
     children_t children;
     const auto deadline = clock_t::now() + std::chrono::seconds(10);
     for (int i = 0; i < 2; ++i) {
@@ -282,8 +284,8 @@ test_empty_layout()
     CHECK(!fs::exists(root));
     make_layout(root);
     CHECK(fails(local_store_t::open({root, dir.external_root(), false}), errc_t::not_found));
-    const auto layout = fs::recursive_directory_iterator(root);
-    std::size_t count = 0;
+    const auto  layout = fs::recursive_directory_iterator(root);
+    std::size_t count  = 0;
     for (const auto &entry : layout) {
         CHECK(entry.is_directory());
         ++count;
@@ -339,12 +341,12 @@ test_counterless_data()
 void
 test_lineage_replacement()
 {
-    const scratch_dir_t dir("local_ref_replacement");
-    const auto root = dir.lineage_root();
-    const auto moved = root.parent_path() / "original";
+    const scratch_dir_t        dir("local_ref_replacement");
+    const auto                 root  = dir.lineage_root();
+    const auto                 moved = root.parent_path() / "original";
     const local_store_config_t cfg{root, dir.external_root()};
-    const auto original = local_store_t::open(cfg).value();
-    const auto token = put(*original, "main", body(1));
+    const auto                 original = local_store_t::open(cfg).value();
+    const auto                 token    = put(*original, "main", body(1));
     fs::rename(root, moved);
     CHECK(fails(original->get_ref("main"), errc_t::corrupt));
     CHECK(failed_pre_cas(original->put_ref("new", body(2), if_none_match_star_t{}), errc_t::corrupt));

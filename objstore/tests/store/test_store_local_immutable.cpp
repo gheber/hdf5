@@ -72,15 +72,15 @@ test_roots()
 void
 test_lineage_replacement()
 {
-    const scratch_dir_t dir("local_object_replacement");
-    const auto root = dir.lineage_root();
-    const auto moved = root.parent_path() / "original";
+    const scratch_dir_t        dir("local_object_replacement");
+    const auto                 root  = dir.lineage_root();
+    const auto                 moved = root.parent_path() / "original";
     const local_store_config_t cfg{root, dir.external_root()};
-    const auto original = local_store_t::open(cfg).value();
-    const auto kind = immutable_kind_t::pack;
+    const auto                 original = local_store_t::open(cfg).value();
+    const auto                 kind     = immutable_kind_t::pack;
     fs::rename(root, moved);
     CHECK(fails(original->stat_immutable(kind, id), errc_t::corrupt));
-    const auto replacement = local_store_t::open(cfg).value();
+    const auto       replacement = local_store_t::open(cfg).value();
     const std::array data{std::byte{1}};
     CHECK(replacement->put_immutable(kind, id, data).value().created);
     std::array out{std::byte{0xa5}};
@@ -103,7 +103,7 @@ test_immutable(immutable_kind_t kind, const std::string &prefix, std::uint64_t o
     const auto          root  = dir.lineage_root();
     const auto          store = local_store_t::open({root, dir.external_root()}).value();
     const std::vector   data{std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
-    const auto digest =
+    const auto          digest =
         parse_hex64("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").value();
     std::array<std::byte, 2> out{};
     CHECK(fails(store->stat_immutable(kind, id), errc_t::not_found));
@@ -207,11 +207,11 @@ test_external_files()
     CHECK(::mkfifo((ext / "fifo").c_str(), 0600) == 0);
     // Interrupt a blocking open without SA_RESTART. EINTR can itself map to
     // io_error, so check the alarm separately before trying the next call.
-    struct sigaction action{};
+    struct sigaction action {};
     action.sa_handler = [](int) { fifo_timeout = 1; };
     CHECK(::sigemptyset(&action.sa_mask) == 0);
     CHECK(::sigaction(SIGALRM, &action, nullptr) == 0);
-    const external_ref_t fifo{"fifo", ""};
+    const external_ref_t     fifo{"fifo", ""};
     std::array<std::byte, 1> out{};
     ::alarm(5);
     CHECK(fails(store->stat_external(fifo), errc_t::io_error));

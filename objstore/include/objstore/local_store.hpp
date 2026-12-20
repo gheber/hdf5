@@ -15,7 +15,7 @@ namespace objstore {
 struct local_store_config_t {
     std::filesystem::path lineage_root;             // Required lineage directory.
     std::filesystem::path external_root;            // Required disjoint root for external keys.
-    bool                 create_if_missing = true; // Create the lineage layout if absent.
+    bool                  create_if_missing = true; // Create the lineage layout if absent.
 };
 
 // Single-process POSIX backend. Do not use an instance across fork(), in either
@@ -31,21 +31,21 @@ class local_store_t final : public object_store_t {
 
     store_capabilities_t capabilities() const noexcept override;
 
-    result_t<put_receipt_t> put_immutable(immutable_kind_t kind, std::string_view id,
-                                         std::span<const std::byte> data) override;
-    result_t<object_meta_t> stat_immutable(immutable_kind_t kind, std::string_view id) override;
+    result_t<put_receipt_t>          put_immutable(immutable_kind_t kind, std::string_view id,
+                                                   std::span<const std::byte> data) override;
+    result_t<object_meta_t>          stat_immutable(immutable_kind_t kind, std::string_view id) override;
     result_t<std::vector<std::byte>> get_immutable(immutable_kind_t kind, std::string_view id,
                                                    std::uint64_t max_size) override;
     result_t<void> get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
                                        std::span<std::byte> out) override;
 
     result_t<object_meta_t> stat_external(const external_ref_t &ext) override;
-    result_t<void> get_external_range(const external_ref_t &ext, std::uint64_t offset,
-                                      std::span<std::byte> out) override;
+    result_t<void>          get_external_range(const external_ref_t &ext, std::uint64_t offset,
+                                               std::span<std::byte> out) override;
 
     result_t<ref_object_t> get_ref(std::string_view branch) override;
-    put_ref_result_t      put_ref(std::string_view branch, std::span<const std::byte> body,
-                                  const ref_condition_t &cond) override;
+    put_ref_result_t       put_ref(std::string_view branch, std::span<const std::byte> body,
+                                   const ref_condition_t &cond) override;
 
   private:
     struct impl_t;

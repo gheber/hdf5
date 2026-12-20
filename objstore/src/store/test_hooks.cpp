@@ -18,11 +18,11 @@ struct sync_state_t {
 
 using callback_t = std::shared_ptr<const std::function<void()>>;
 
-std::mutex state_mu;
+std::mutex                                                                       state_mu;
 std::array<callback_t, static_cast<std::size_t>(point_t::after_cas_compare) + 1> callbacks;
-std::array<sync_state_t, static_cast<std::size_t>(fsync_target_t::tokens) + 1> syncs;
-std::uint64_t link_eexist = 0;
-std::vector<lock_event_t> events;
+std::array<sync_state_t, static_cast<std::size_t>(fsync_target_t::tokens) + 1>   syncs;
+std::uint64_t                                                                    link_eexist = 0;
+std::vector<lock_event_t>                                                        events;
 
 } // namespace
 
@@ -31,7 +31,7 @@ reset()
 {
     // Destroy callback captures outside the state mutex.
     decltype(callbacks) previous;
-    std::lock_guard guard(state_mu);
+    std::lock_guard     guard(state_mu);
     previous.swap(callbacks);
     syncs       = {};
     link_eexist = 0;
@@ -94,7 +94,7 @@ bool
 on_fsync_dir(fsync_target_t target)
 {
     std::lock_guard guard(state_mu);
-    auto &state = syncs.at(static_cast<std::size_t>(target));
+    auto           &state = syncs.at(static_cast<std::size_t>(target));
     ++state.count;
     return std::exchange(state.fail_next, false);
 }

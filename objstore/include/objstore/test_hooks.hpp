@@ -14,11 +14,11 @@ enum class lock_event_t : std::uint8_t { acquire_ex, compare_ok, rename_done, re
 
 // Process-local state. Callbacks run synchronously on the calling thread and
 // must not throw. after_cas_compare runs while both ref locks are held.
-void reset();
-void set_hook(point_t point, std::function<void()> callback); // Empty clears this point.
-std::uint64_t fsync_dir_count(fsync_target_t target);
-std::uint64_t initial_link_eexist();
-void fail_next_fsync_dir(fsync_target_t target);
+void                      reset();
+void                      set_hook(point_t point, std::function<void()> callback); // Empty clears this point.
+std::uint64_t             fsync_dir_count(fsync_target_t target);
+std::uint64_t             initial_link_eexist();
+void                      fail_next_fsync_dir(fsync_target_t target);
 std::vector<lock_event_t> lock_events();
 
 namespace detail {

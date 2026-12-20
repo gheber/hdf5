@@ -27,16 +27,16 @@
 namespace objstore {
 namespace {
 
-namespace fs = std::filesystem;
+namespace fs    = std::filesystem;
 using failure_t = std::unexpected<error_t>;
 
-constexpr int directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-constexpr int read_flags      = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-constexpr auto io_chunk_max   = static_cast<std::size_t>(std::numeric_limits<ssize_t>::max());
-constexpr auto sequence_magic = std::string_view{"H5OSSEQ1"};
-constexpr auto binding_magic  = std::string_view{"H5OSTOK1"};
-constexpr std::size_t sequence_size = 20;
-constexpr std::size_t binding_size  = 60;
+constexpr int         directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+constexpr int         read_flags      = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+constexpr auto        io_chunk_max    = static_cast<std::size_t>(std::numeric_limits<ssize_t>::max());
+constexpr auto        sequence_magic  = std::string_view{"H5OSSEQ1"};
+constexpr auto        binding_magic   = std::string_view{"H5OSTOK1"};
+constexpr std::size_t sequence_size   = 20;
+constexpr std::size_t binding_size    = 60;
 
 failure_t
 fail(errc_t code, const char *message)
@@ -47,13 +47,15 @@ fail(errc_t code, const char *message)
 failure_t
 os_error(const char *operation, int saved_errno, errc_t code = errc_t::io_error)
 {
-    return std::unexpected(error_t{code, std::string(operation) + ": " +
-                                            std::generic_category().message(saved_errno)});
+    return std::unexpected(
+        error_t{code, std::string(operation) + ": " + std::generic_category().message(saved_errno)});
 }
 
 class fd_t {
   public:
-    explicit fd_t(int fd = -1) noexcept : fd_(fd) {}
+    explicit fd_t(int fd = -1) noexcept : fd_(fd)
+    {
+    }
     ~fd_t()
     {
         if (fd_ >= 0)
@@ -62,17 +64,29 @@ class fd_t {
 
     fd_t(const fd_t &)            = delete;
     fd_t &operator=(const fd_t &) = delete;
-    fd_t(fd_t &&other) noexcept : fd_(other.release()) {}
-    fd_t &operator=(fd_t &&other) noexcept
+    fd_t(fd_t &&other) noexcept : fd_(other.release())
+    {
+    }
+    fd_t &
+    operator=(fd_t &&other) noexcept
     {
         std::swap(fd_, other.fd_);
         return *this;
     }
 
-    int get() const noexcept { return fd_; }
-    int release() noexcept { return std::exchange(fd_, -1); }
+    int
+    get() const noexcept
+    {
+        return fd_;
+    }
+    int
+    release() noexcept
+    {
+        return std::exchange(fd_, -1);
+    }
 
-    result_t<void> close_checked()
+    result_t<void>
+    close_checked()
     {
         if (fd_ >= 0 && ::close(release()) != 0) {
             const int saved_errno = errno;
@@ -108,11 +122,19 @@ stat_fd(int fd)
 }
 
 struct regular_file_t {
-    fd_t         fd;
-    struct stat  st;
+    fd_t        fd;
+    struct stat st;
 
-    std::uint64_t size() const noexcept { return static_cast<std::uint64_t>(st.st_size); }
-    std::uint64_t inode() const noexcept { return static_cast<std::uint64_t>(st.st_ino); }
+    std::uint64_t
+    size() const noexcept
+    {
+        return static_cast<std::uint64_t>(st.st_size);
+    }
+    std::uint64_t
+    inode() const noexcept
+    {
+        return static_cast<std::uint64_t>(st.st_ino);
+    }
 };
 
 result_t<regular_file_t>
@@ -163,8 +185,8 @@ result_t<void>
 pread_exact(int fd, std::uint64_t offset, std::span<std::byte> bytes)
 {
     while (!bytes.empty()) {
-        const auto n = ::pread(fd, bytes.data(), std::min(bytes.size(), io_chunk_max),
-                               static_cast<off_t>(offset));
+        const auto n =
+            ::pread(fd, bytes.data(), std::min(bytes.size(), io_chunk_max), static_cast<off_t>(offset));
         if (n < 0) {
             const int saved_errno = errno;
             if (saved_errno == EINTR)
@@ -214,7 +236,7 @@ result_t<bool>
 ancestor_includes(int start_fd, dir_identity_t start, dir_identity_t sought)
 {
     fd_t current;
-    int current_fd = start_fd;
+    int  current_fd = start_fd;
     for (;;) {
         if (start == sought)
             return true;
@@ -226,8 +248,8 @@ ancestor_includes(int start_fd, dir_identity_t start, dir_identity_t sought)
             return std::unexpected(std::move(identity.error()));
         if (*identity == start)
             return false;
-        start = *identity;
-        current = std::move(*parent);
+        start      = *identity;
+        current    = std::move(*parent);
         current_fd = current.get();
     }
 }
@@ -266,7 +288,7 @@ existing_ancestor(const fs::path &path)
 enum class layout_dir_t { packs, nodes, commits, refs, tmp, meta, tokens };
 constexpr std::array layout_names{"packs", "nodes", "commits", "refs", ".tmp", ".meta", "tokens"};
 constexpr std::array top_level_dirs{layout_dir_t::packs, layout_dir_t::nodes, layout_dir_t::commits,
-                                    layout_dir_t::refs, layout_dir_t::tmp, layout_dir_t::meta};
+                                    layout_dir_t::refs,  layout_dir_t::tmp,   layout_dir_t::meta};
 constexpr std::array data_dirs{layout_dir_t::refs, layout_dir_t::tokens, layout_dir_t::packs,
                                layout_dir_t::nodes, layout_dir_t::commits};
 
@@ -329,7 +351,7 @@ using test_hooks::fsync_target_t;
 // In layout_dir_t order. Staging names are not durability targets.
 constexpr std::array<std::optional<fsync_target_t>, layout_names.size()> layout_sync_targets{
     fsync_target_t::packs, fsync_target_t::nodes, fsync_target_t::commits, fsync_target_t::refs,
-    std::nullopt, fsync_target_t::meta, fsync_target_t::tokens};
+    std::nullopt,          fsync_target_t::meta,  fsync_target_t::tokens};
 #endif
 
 result_t<void>
@@ -417,7 +439,7 @@ lineage_t::has_counter() const
         return std::unexpected(std::move(meta.error()));
     }
     struct stat st {};
-    const int rc = ::fstatat(meta->get(), "token_seq", &st, AT_SYMLINK_NOFOLLOW);
+    const int   rc = ::fstatat(meta->get(), "token_seq", &st, AT_SYMLINK_NOFOLLOW);
     if (rc != 0) {
         const int saved_errno = errno;
         if (saved_errno != ENOENT)
@@ -438,9 +460,9 @@ dir_has_entries(fd_t fd)
     }
     fd.release(); // closedir owns the descriptor now.
     for (;;) {
-        errno = 0;
-        const auto *entry = ::readdir(dir);
-        const int saved_errno = errno;
+        errno                   = 0;
+        const auto *entry       = ::readdir(dir);
+        const int   saved_errno = errno;
         if (entry && (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0))
             continue;
         const bool found = entry != nullptr;
@@ -495,19 +517,25 @@ lineage_t::open_lock() const
 struct staged_file_t {
     fd_t          dir;
     std::string   name;
-    std::uint64_t inode = 0;
+    std::uint64_t inode  = 0;
     bool          linked = false;
 
-    explicit staged_file_t(fd_t tmp) : dir(std::move(tmp)) {}
+    explicit staged_file_t(fd_t tmp) : dir(std::move(tmp))
+    {
+    }
     staged_file_t(staged_file_t &&other) noexcept
         : dir(std::move(other.dir)), name(std::move(other.name)), inode(other.inode),
           linked(std::exchange(other.linked, false))
     {
     }
-    ~staged_file_t() { discard(); }
+    ~staged_file_t()
+    {
+        discard();
+    }
 
     // Consume the name even on failure: unlinkat must not be retried on EINTR.
-    int discard() noexcept
+    int
+    discard() noexcept
     {
         if (std::exchange(linked, false) && ::unlinkat(dir.get(), name.c_str(), 0) != 0)
             return errno;
@@ -521,9 +549,9 @@ stage_temp_file(const lineage_t &lineage, std::span<const std::byte> bytes, bool
     auto tmp = lineage.open_layout(layout_dir_t::tmp);
     if (!tmp)
         return std::unexpected(std::move(tmp.error()));
-    staged_file_t staged(std::move(*tmp));
+    staged_file_t                     staged(std::move(*tmp));
     static std::atomic<std::uint64_t> counter{0};
-    const auto prefix = "tmp." + std::to_string(::getpid()) + ".";
+    const auto                        prefix = "tmp." + std::to_string(::getpid()) + ".";
     for (;;) {
         staged.name = prefix + std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
         fd_t file(::openat(staged.dir.get(), staged.name.c_str(),
@@ -608,7 +636,7 @@ std::array<std::byte, sequence_size>
 sequence_record(std::uint64_t last_seq)
 {
     std::array<std::byte, sequence_size> bytes{};
-    auto out = std::span(bytes);
+    auto                                 out = std::span(bytes);
     std::memcpy(out.data(), sequence_magic.data(), sequence_magic.size());
     store_le(out.subspan<8, 8>(), last_seq);
     store_le(out.subspan<16, 4>(), crc32c(out.first<16>()));
@@ -619,7 +647,7 @@ std::array<std::byte, binding_size>
 binding_record(std::uint64_t seq, std::uint64_t inode, const sha256_t &digest)
 {
     std::array<std::byte, binding_size> bytes{};
-    auto out = std::span(bytes);
+    auto                                out = std::span(bytes);
     std::memcpy(out.data(), binding_magic.data(), binding_magic.size());
     store_le(out.subspan<8, 8>(), seq);
     store_le(out.subspan<16, 8>(), inode);
@@ -635,7 +663,7 @@ read_record(regular_file_t file, std::string_view magic)
     if (file.size() != N)
         return fail(errc_t::corrupt, "invalid metadata record size");
     std::array<std::byte, N> bytes{};
-    const auto fields = std::span(bytes).template first<N - 4>();
+    const auto               fields = std::span(bytes).template first<N - 4>();
     if (auto read = pread_exact(file.fd.get(), 0, bytes); !read) {
         if (read.error().code == errc_t::short_object)
             return fail(errc_t::corrupt, "truncated metadata record");
@@ -688,7 +716,7 @@ std::string
 format_token(std::uint64_t seq)
 {
     constexpr std::string_view hex = "0123456789abcdef";
-    std::string token(17, 'v');
+    std::string                token(17, 'v');
     for (std::size_t i = token.size() - 1; i > 0; --i) {
         token[i] = hex[seq & 0xf];
         seq >>= 4;
@@ -763,7 +791,7 @@ read_or_repair_tok(const lineage_t &lineage, const char *branch, regular_file_t 
         if (!bytes)
             return std::unexpected(std::move(bytes.error()));
         const auto record = std::span(*bytes);
-        const auto seq = load_le(record.subspan<8, 8>());
+        const auto seq    = load_le(record.subspan<8, 8>());
         if (seq == 0 || seq > last_seq)
             return fail(errc_t::corrupt, "invalid ref binding sequence");
         if (load_le(record.subspan<16, 8>()) == file.inode()) {
@@ -799,14 +827,17 @@ flock_retry(int fd, int mode) noexcept
 
 class ref_lock_t {
   public:
-    ref_lock_t(std::mutex &mu, fd_t &fd) : guard_(mu), fd_(fd) {}
+    ref_lock_t(std::mutex &mu, fd_t &fd) : guard_(mu), fd_(fd)
+    {
+    }
     ~ref_lock_t()
     {
         if (held_)
             unlock();
     }
 
-    result_t<void> acquire()
+    result_t<void>
+    acquire()
     {
         if (fd_.get() < 0)
             return fail(errc_t::io_error, "lineage lock invalidated");
@@ -817,7 +848,8 @@ class ref_lock_t {
     }
 
     // Check after the potentially blocking flock, before even token repair.
-    result_t<void> verify(const lineage_t &lineage) const
+    result_t<void>
+    verify(const lineage_t &lineage) const
     {
         auto held = stat_fd(fd_.get());
         if (!held)
@@ -832,7 +864,8 @@ class ref_lock_t {
         return {};
     }
 
-    result_t<void> release()
+    result_t<void>
+    release()
     {
         if (const int saved_errno = unlock(); saved_errno != 0)
             return os_error("flock LOCK_UN", saved_errno);
@@ -840,7 +873,8 @@ class ref_lock_t {
     }
 
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
-    void record_put_ref() noexcept
+    void
+    record_put_ref() noexcept
     {
         record_ = true;
         test_hooks::detail::record_lock_event(test_hooks::lock_event_t::acquire_ex);
@@ -848,9 +882,10 @@ class ref_lock_t {
 #endif
 
   private:
-    int unlock() noexcept
+    int
+    unlock() noexcept
     {
-        held_ = false;
+        held_                 = false;
         const int saved_errno = flock_retry(fd_.get(), LOCK_UN);
         // Drop the open file description while still holding ref_mu. No waiter
         // may cache the old number or reuse it after the kernel recycles it.
@@ -864,10 +899,10 @@ class ref_lock_t {
     }
 
     std::lock_guard<std::mutex> guard_;
-    fd_t                      &fd_;
-    bool                       held_ = false;
+    fd_t                       &fd_;
+    bool                        held_ = false;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
-    bool                       record_ = false;
+    bool record_ = false;
 #endif
 };
 
@@ -893,8 +928,17 @@ bool
 rename_definitely_failed(int saved_errno) noexcept
 {
     switch (saved_errno) {
-        case EACCES: case EPERM: case ENOENT: case ENOTDIR: case EINVAL: case EROFS:
-        case EXDEV: case ENAMETOOLONG: case ENOSPC: case EDQUOT: case EBUSY:
+        case EACCES:
+        case EPERM:
+        case ENOENT:
+        case ENOTDIR:
+        case EINVAL:
+        case EROFS:
+        case EXDEV:
+        case ENAMETOOLONG:
+        case ENOSPC:
+        case EDQUOT:
+        case EBUSY:
             return true;
         default:
             return false;
@@ -907,9 +951,12 @@ validate_immutable(immutable_kind_t kind, std::string_view id)
     if (auto valid = validate_object_id(id); !valid)
         return std::unexpected(std::move(valid.error()));
     switch (kind) {
-        case immutable_kind_t::pack:   return layout_dir_t::packs;
-        case immutable_kind_t::node:   return layout_dir_t::nodes;
-        case immutable_kind_t::commit: return layout_dir_t::commits;
+        case immutable_kind_t::pack:
+            return layout_dir_t::packs;
+        case immutable_kind_t::node:
+            return layout_dir_t::nodes;
+        case immutable_kind_t::commit:
+            return layout_dir_t::commits;
     }
     return fail(errc_t::invalid_argument, "invalid immutable kind");
 }
@@ -918,9 +965,12 @@ std::uint64_t
 class_max(immutable_kind_t kind) noexcept
 {
     switch (kind) {
-        case immutable_kind_t::pack:   return k_max_pack_bytes;
-        case immutable_kind_t::node:   return k_max_node_bytes;
-        case immutable_kind_t::commit: return k_max_commit_bytes;
+        case immutable_kind_t::pack:
+            return k_max_pack_bytes;
+        case immutable_kind_t::node:
+            return k_max_node_bytes;
+        case immutable_kind_t::commit:
+            return k_max_commit_bytes;
     }
     return 0;
 }
@@ -965,7 +1015,7 @@ result_t<regular_file_t>
 open_external_regular(int external_root, std::string_view key)
 {
     fd_t current;
-    int parent = external_root;
+    int  parent = external_root;
     for (auto slash = key.find('/'); slash != std::string_view::npos; slash = key.find('/')) {
         auto next = open_dir(parent, std::string(key.substr(0, slash)).c_str(), errc_t::not_found);
         if (!next)
@@ -973,7 +1023,7 @@ open_external_regular(int external_root, std::string_view key)
         if (auto closed = current.close_checked(); !closed)
             return std::unexpected(std::move(closed.error()));
         current = std::move(*next);
-        parent = current.get();
+        parent  = current.get();
         key.remove_prefix(slash + 1);
     }
     auto file = open_regular(parent, std::string(key).c_str());
@@ -995,7 +1045,8 @@ struct local_store_t::impl_t {
 
     // Only the external root and lock descriptors survive open(). Check the
     // actual directory we will operate on, not a separate pathname probe.
-    result_t<lineage_t> reopen_lineage() const
+    result_t<lineage_t>
+    reopen_lineage() const
     {
         auto lineage = open_lineage(lineage_root, errc_t::corrupt);
         if (lineage && lineage->root_id != root_id)
@@ -1007,18 +1058,20 @@ struct local_store_t::impl_t {
                              const ref_condition_t &cond, bool &may_have_committed);
 };
 
-local_store_t::local_store_t(std::unique_ptr<impl_t> impl) noexcept : impl_(std::move(impl)) {}
+local_store_t::local_store_t(std::unique_ptr<impl_t> impl) noexcept : impl_(std::move(impl))
+{
+}
 local_store_t::~local_store_t() = default;
 
 result_t<std::unique_ptr<local_store_t>>
 local_store_t::open(const local_store_config_t &cfg)
 {
-    if (cfg.lineage_root.empty() || cfg.external_root.empty() ||
-        cfg.lineage_root.native().contains('\0') || cfg.external_root.native().contains('\0'))
+    if (cfg.lineage_root.empty() || cfg.external_root.empty() || cfg.lineage_root.native().contains('\0') ||
+        cfg.external_root.native().contains('\0'))
         return fail(errc_t::invalid_argument, "lineage and external directory paths are required");
 
     std::error_code ec;
-    auto path = fs::absolute(cfg.lineage_root, ec);
+    auto            path = fs::absolute(cfg.lineage_root, ec);
     if (ec)
         return os_error("resolve absolute lineage path", ec.value());
     // Neither trailing separators nor '/.' may hide a final symlink. The path
@@ -1073,7 +1126,7 @@ local_store_t::open(const local_store_config_t &cfg)
         return std::unexpected(std::move(has_counter.error()));
 
     fd_t lock;
-    int unlink_error = 0;
+    int  unlink_error = 0;
     if (!*has_counter) {
         if (cfg.create_if_missing) {
             if (auto created = ensure_dir(AT_FDCWD, path.c_str()); !created)
@@ -1124,7 +1177,7 @@ local_store_t::open(const local_store_config_t &cfg)
 #endif
             const int rc = ::linkat(staged->dir.get(), staged->name.c_str(), meta->get(), "token_seq", 0);
             const int saved_errno = rc != 0 ? errno : 0;
-            unlink_error = staged->discard();
+            unlink_error          = staged->discard();
             if (rc != 0 && saved_errno != EEXIST)
                 return os_error("install initial token_seq", saved_errno);
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
@@ -1155,11 +1208,11 @@ local_store_t::open(const local_store_config_t &cfg)
     if (unlink_error != 0)
         return os_error("unlink staged token_seq", unlink_error);
 
-    auto impl = std::make_unique<impl_t>();
-    impl->lineage_root = std::move(path);
-    impl->root_id = lineage->root_id;
+    auto impl              = std::make_unique<impl_t>();
+    impl->lineage_root     = std::move(path);
+    impl->root_id          = lineage->root_id;
     impl->external_root_fd = std::move(*external);
-    impl->lock_fd = std::move(lock);
+    impl->lock_fd          = std::move(lock);
     return std::unique_ptr<local_store_t>(new local_store_t(std::move(impl)));
 }
 
@@ -1188,9 +1241,9 @@ local_store_t::put_immutable(immutable_kind_t kind, std::string_view id, std::sp
     if (!folder)
         return std::unexpected(std::move(folder.error()));
     const std::string name(id);
-    const int rc = ::linkat(staged->dir.get(), staged->name.c_str(), folder->get(), name.c_str(), 0);
-    const int saved_errno = rc != 0 ? errno : 0;
-    const int unlink_error = staged->discard();
+    const int         rc = ::linkat(staged->dir.get(), staged->name.c_str(), folder->get(), name.c_str(), 0);
+    const int         saved_errno  = rc != 0 ? errno : 0;
+    const int         unlink_error = staged->discard();
     if (rc != 0 && saved_errno != EEXIST)
         return os_error("link immutable object", saved_errno, install_error(*lineage, *dir, saved_errno));
     if (rc != 0) {
@@ -1206,8 +1259,11 @@ local_store_t::put_immutable(immutable_kind_t kind, std::string_view id, std::sp
         return std::unexpected(std::move(synced.error()));
     if (unlink_error != 0)
         return os_error("unlink staged immutable object", unlink_error);
-    return put_receipt_t{.key = std::string(kind_prefix(kind)) + '/' + name,
-                         .version = {}, .size = data.size(), .sha256 = *digest, .created = rc == 0};
+    return put_receipt_t{.key     = std::string(kind_prefix(kind)) + '/' + name,
+                         .version = {},
+                         .size    = data.size(),
+                         .sha256  = *digest,
+                         .created = rc == 0};
 }
 
 result_t<object_meta_t>
@@ -1326,7 +1382,7 @@ local_store_t::get_ref(std::string_view branch)
     if (auto valid = validate_branch_name(branch); !valid)
         return std::unexpected(std::move(valid.error()));
     const std::string name(branch);
-    ref_lock_t lock(impl_->ref_mu, impl_->lock_fd);
+    ref_lock_t        lock(impl_->ref_mu, impl_->lock_fd);
     if (auto acquired = lock.acquire(); !acquired)
         return std::unexpected(std::move(acquired.error()));
 
@@ -1378,7 +1434,7 @@ local_store_t::impl_t::put_ref(std::string_view branch, std::span<const std::byt
     if (!digest)
         return pre_cas(std::move(digest.error()));
     const std::string name(branch);
-    auto lineage = reopen_lineage();
+    auto              lineage = reopen_lineage();
     if (!lineage)
         return pre_cas(std::move(lineage.error()));
     auto staged = stage_temp_file(*lineage, body, true);
@@ -1401,8 +1457,8 @@ local_store_t::impl_t::put_ref(std::string_view branch, std::span<const std::byt
         if (match) {
             if (!snapshot->file)
                 return lost("ref does not exist");
-            auto current = read_or_repair_tok(*lineage, name.c_str(), std::move(*snapshot->file),
-                                               snapshot->last_seq);
+            auto current =
+                read_or_repair_tok(*lineage, name.c_str(), std::move(*snapshot->file), snapshot->last_seq);
             if (!current)
                 return pre_cas(std::move(current.error()));
             if (current->version_token != match->expected_token)
@@ -1423,17 +1479,18 @@ local_store_t::impl_t::put_ref(std::string_view branch, std::span<const std::byt
             return pre_cas(std::move(seq.error()));
         // Allocate the return token before the commit point.
         auto token = format_token(*seq);
-        auto refs = lineage->open_layout(layout_dir_t::refs);
+        auto refs  = lineage->open_layout(layout_dir_t::refs);
         if (!refs)
             return pre_cas(std::move(refs.error()));
-        const int rc = match ? ::renameat(staged->dir.get(), staged->name.c_str(), refs->get(), name.c_str())
-                             : ::linkat(staged->dir.get(), staged->name.c_str(), refs->get(), name.c_str(), 0);
+        const int rc = match
+                           ? ::renameat(staged->dir.get(), staged->name.c_str(), refs->get(), name.c_str())
+                           : ::linkat(staged->dir.get(), staged->name.c_str(), refs->get(), name.c_str(), 0);
         if (rc != 0) {
             const int saved_errno = errno;
             if (!match && saved_errno == EEXIST)
                 return lost("ref exists");
             may_have_committed = !match || !rename_definitely_failed(saved_errno);
-            auto error = os_error(match ? "rename ref" : "link ref", saved_errno);
+            auto error         = os_error(match ? "rename ref" : "link ref", saved_errno);
             if (!may_have_committed)
                 return pre_cas(std::move(error.error()));
             return uncertain(std::move(error.error()));
