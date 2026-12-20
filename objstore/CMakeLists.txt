@@ -21,6 +21,7 @@ set(OBJSTORE_STORE_SOURCES
   src/store/error.cpp
   src/store/hash.cpp
   src/store/object_store.cpp
+  src/store/format.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
@@ -29,7 +30,13 @@ target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
 target_compile_options(objstore_store PRIVATE -Wall -Wextra)
 
 # Grown step by step in section 8 (Step 1 starts with an empty list).
-set(OBJSTORE_STORE_TESTS store_hash)
+set(OBJSTORE_STORE_TESTS
+  store_hash
+  store_codec_pack
+  store_codec_node
+  store_codec_commit
+  store_codec_ref
+)
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   add_executable(test_${st} tests/store/test_${st}.cpp)

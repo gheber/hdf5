@@ -1,0 +1,464 @@
+#include <algorithm>
+#include <concepts>
+#include <cstring>
+#include <new>
+#include <string_view>
+
+#include "objstore/format.hpp"
+#include "objstore/object_store.hpp"
+
+namespace objstore {
+namespace {
+
+using bytes_t  = std::span<const std::byte>;
+using buffer_t = std::span<std::byte>;
+
+constexpr std::string_view pack_magic   = "H5OSPAK1";
+constexpr std::string_view node_magic   = "H5OSNOD1";
+constexpr std::string_view commit_magic = "H5OSCOM1";
+constexpr std::string_view ref_magic    = "H5OSREF1";
+
+// A failed diagnostic allocation must not change the codec error code.
+std::unexpected<error_t>
+codec_error(errc_t code, const char *message) noexcept
+{
+    try {
+        return std::unexpected(error_t{code, message});
+    }
+    catch (const std::bad_alloc &) {
+        return std::unexpected(error_t{code, {}});
+    }
+}
+
+// Callers establish the fixed record size (or remaining string length) first.
+template <std::unsigned_integral T>
+T
+read_le(bytes_t bytes, std::size_t offset) noexcept
+{
+    T value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        value |= std::to_integer<T>(bytes[offset + i]) << (8 * i);
+    return value;
+}
+
+template <std::unsigned_integral T>
+void
+write_le(buffer_t bytes, std::size_t offset, T value) noexcept
+{
+    for (std::size_t i = 0; i < sizeof(T); ++i)
+        bytes[offset + i] = static_cast<std::byte>(value >> (8 * i));
+}
+
+template <std::size_t N>
+void
+read_id(bytes_t bytes, std::size_t offset, std::array<std::uint8_t, N> &id) noexcept
+{
+    std::memcpy(id.data(), bytes.data() + offset, N);
+}
+
+template <std::size_t N>
+void
+write_id(buffer_t bytes, std::size_t offset, const std::array<std::uint8_t, N> &id) noexcept
+{
+    std::memcpy(bytes.data() + offset, id.data(), N);
+}
+
+bool
+reserved_zero(bytes_t bytes) noexcept
+{
+    return std::ranges::all_of(bytes, [](std::byte b) { return b == std::byte{}; });
+}
+
+void
+write_prefix(buffer_t bytes, std::string_view magic) noexcept
+{
+    std::memcpy(bytes.data(), magic.data(), magic.size());
+    write_le(bytes, 8, k_format_version_v1);
+}
+
+void
+write_crc(buffer_t record) noexcept
+{
+    const auto offset = record.size() - 4;
+    write_le(record, offset, crc32c(record.first(offset)));
+}
+
+bool
+valid_crc(bytes_t record) noexcept
+{
+    const auto offset = record.size() - 4;
+    return read_le<std::uint32_t>(record, offset) == crc32c(record.first(offset));
+}
+
+bool
+valid_header(bytes_t header, std::string_view magic) noexcept
+{
+    return std::memcmp(header.data(), magic.data(), magic.size()) == 0 && valid_crc(header) &&
+           read_le<std::uint16_t>(header, 8) == k_format_version_v1;
+}
+
+bool
+valid_page_log2(std::uint8_t log2) noexcept
+{
+    return log2 >= k_min_page_log2 && log2 <= k_max_page_log2;
+}
+
+bool
+valid_slots(const node_t &node) noexcept
+{
+    constexpr auto min_page = 1ULL << k_min_page_log2;
+    bool           nonempty = false;
+    for (const auto &slot : node.slots) {
+        const bool zero = is_all_zero(slot.object_id);
+        switch (slot.kind) {
+            case slot_kind_t::empty:
+                if (!zero || slot.byte_offset != 0)
+                    return false;
+                continue;
+            case slot_kind_t::child:
+                if (node.level == 0 || zero || slot.byte_offset != 0)
+                    return false;
+                break;
+            case slot_kind_t::page:
+                if (node.level != 0 || zero || slot.byte_offset < k_pack_header_bytes ||
+                    slot.byte_offset > k_pack_header_bytes + k_max_pack_payload_bytes - min_page ||
+                    (slot.byte_offset - k_pack_header_bytes) % min_page != 0)
+                    return false;
+                break;
+            default:
+                return false;
+        }
+        nonempty = true;
+    }
+    return nonempty;
+}
+
+// Versions and provenance permit arbitrary non-NUL UTF-8, not just key syntax.
+bool
+valid_text(std::string_view text) noexcept
+{
+    while (!text.empty()) {
+        const auto lead = static_cast<unsigned char>(text.front());
+        text.remove_prefix(1);
+        if (lead == 0)
+            return false;
+        if (lead < 0x80)
+            continue;
+        if (lead < 0xc2 || lead > 0xf4)
+            return false;
+        const std::size_t count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (text.size() < count)
+            return false;
+        // Exclude overlong forms, surrogates and code points beyond U+10FFFF.
+        const auto first = static_cast<unsigned char>(text.front());
+        if ((lead == 0xe0 && first < 0xa0) || (lead == 0xed && first >= 0xa0) ||
+            (lead == 0xf0 && first < 0x90) || (lead == 0xf4 && first >= 0x90))
+            return false;
+        for (unsigned char c : text.substr(0, count))
+            if ((c & 0xc0) != 0x80)
+                return false;
+        text.remove_prefix(count);
+    }
+    return true;
+}
+
+bool
+valid_operation(const commit_t &c) noexcept
+{
+    return !is_all_zero(c.op_id) && (!c.parent_id || !is_all_zero(*c.parent_id));
+}
+
+bool
+valid_root(const commit_t &c) noexcept
+{
+    return (c.height == 0) == is_all_zero(c.root_node_id);
+}
+
+bool
+valid_base(const commit_t &c) noexcept
+{
+    if (!c.base)
+        return c.base_limit == 0;
+    return c.base_limit <= c.eof && c.base_limit <= c.base->size &&
+           (!c.base->sha256 || !is_all_zero(*c.base->sha256));
+}
+
+using strings_t = std::array<std::string_view, 4>;
+
+bool
+valid_strings(const strings_t &fields, bool has_base) noexcept
+{
+    const auto &[branch, key, version, provenance] = fields;
+    if (!validate_branch_name(branch))
+        return false;
+    if (has_base) {
+        if (!validate_external_key(key) || version.size() > 1024 || !valid_text(version))
+            return false;
+    }
+    else if (!key.empty() || !version.empty())
+        return false;
+    return provenance.size() <= 4096 && valid_text(provenance);
+}
+
+bool
+read_strings(bytes_t tail, strings_t &fields) noexcept
+{
+    // The checksum is outside this span, even for a malformed final prefix.
+    for (auto &field : fields) {
+        if (tail.size() < 2)
+            return false;
+        const auto len = read_le<std::uint16_t>(tail, 0);
+        tail = tail.subspan(2);
+        if (tail.size() < len)
+            return false;
+        field = std::string_view(reinterpret_cast<const char *>(tail.data()), len);
+        tail = tail.subspan(len);
+    }
+    return tail.empty();
+}
+
+} // namespace
+
+result_t<std::vector<std::byte>>
+encode_pack(std::uint8_t page_log2, bytes_t contiguous_pages)
+{
+    if (!valid_page_log2(page_log2) || contiguous_pages.empty() ||
+        contiguous_pages.size() > k_max_pack_payload_bytes)
+        return codec_error(errc_t::invalid_argument, "invalid pack geometry");
+    const auto stride = std::size_t{1} << page_log2;
+    if (contiguous_pages.size() % stride != 0)
+        return codec_error(errc_t::invalid_argument, "partial pack page");
+
+    // The payload ceiling and minimum stride bound count to 2^23 before narrowing.
+    const auto count = static_cast<std::uint32_t>(contiguous_pages.size() / stride);
+    const auto table = k_pack_header_bytes + contiguous_pages.size();
+    std::vector<std::byte> bytes(table + 4 * count);
+    write_prefix(bytes, pack_magic);
+    bytes[10] = std::byte{page_log2};
+    write_le(bytes, 12, count);
+    write_crc(buffer_t(bytes).first(k_pack_header_bytes));
+    std::ranges::copy(contiguous_pages, bytes.begin() + k_pack_header_bytes);
+    for (std::size_t i = 0; i < count; ++i)
+        write_le(bytes, table + 4 * i, crc32c(contiguous_pages.subspan(i * stride, stride)));
+    return bytes;
+}
+
+result_t<pack_header_t>
+decode_pack_header(bytes_t hdr64) noexcept
+{
+    if (hdr64.size() < k_pack_header_bytes)
+        return codec_error(errc_t::short_object, "short pack header");
+    if (!valid_header(hdr64.first(k_pack_header_bytes), pack_magic) || hdr64[11] != std::byte{} ||
+        !reserved_zero(hdr64.subspan(16, 44)))
+        return codec_error(errc_t::corrupt, "invalid pack header");
+    pack_header_t header{read_le<std::uint8_t>(hdr64, 10), read_le<std::uint32_t>(hdr64, 12)};
+    if (!valid_page_log2(header.page_log2) || header.page_count == 0 ||
+        header.page_count > (k_max_pack_payload_bytes >> header.page_log2))
+        return codec_error(errc_t::corrupt, "invalid pack geometry");
+    return header;
+}
+
+result_t<std::vector<std::byte>>
+encode_node(const node_t &node)
+{
+    if (node.level >= k_max_tree_height || node.fanout != k_node_fanout_m1 || !valid_slots(node))
+        return codec_error(errc_t::invalid_argument, "invalid node");
+    std::vector<std::byte> bytes(k_node_total_bytes_m1);
+    write_prefix(bytes, node_magic);
+    bytes[10] = std::byte{node.level};
+    bytes[11] = std::byte{1};
+    write_le(bytes, 12, node.fanout);
+    write_crc(buffer_t(bytes).first(k_node_header_bytes));
+    std::size_t offset = k_node_header_bytes;
+    for (const auto &slot : node.slots) {
+        bytes[offset] = static_cast<std::byte>(slot.kind);
+        write_id(bytes, offset + 8, slot.object_id);
+        write_le(bytes, offset + 40, slot.byte_offset);
+        offset += k_node_slot_bytes;
+    }
+    return bytes;
+}
+
+result_t<node_t>
+decode_node(bytes_t bytes) noexcept
+{
+    if (bytes.size() < k_node_header_bytes)
+        return codec_error(errc_t::short_object, "short node header");
+    if (bytes.size() > k_max_node_bytes || !valid_header(bytes.first(k_node_header_bytes), node_magic) ||
+        read_le<std::uint8_t>(bytes, 10) >= k_max_tree_height || bytes[11] != std::byte{1} ||
+        read_le<std::uint16_t>(bytes, 12) != k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
+        return codec_error(errc_t::corrupt, "invalid node header or size");
+    if (bytes.size() < k_node_total_bytes_m1)
+        return codec_error(errc_t::short_object, "short node body");
+
+    node_t node;
+    node.level = read_le<std::uint8_t>(bytes, 10);
+    std::size_t offset = k_node_header_bytes;
+    for (auto &slot : node.slots) {
+        if (!reserved_zero(bytes.subspan(offset + 1, 7)))
+            return codec_error(errc_t::corrupt, "nonzero slot padding");
+        slot.kind = static_cast<slot_kind_t>(bytes[offset]);
+        read_id(bytes, offset + 8, slot.object_id);
+        slot.byte_offset = read_le<std::uint64_t>(bytes, offset + 40);
+        offset += k_node_slot_bytes;
+    }
+    if (!valid_slots(node))
+        return codec_error(errc_t::corrupt, "invalid node slots");
+    return node;
+}
+
+result_t<std::vector<std::byte>>
+encode_commit(const commit_t &commit)
+{
+    if (!valid_page_log2(commit.page_log2) || commit.height > k_max_tree_height ||
+        commit.external_pack_count != 0 || !valid_operation(commit) || !valid_root(commit) ||
+        !valid_base(commit))
+        return codec_error(errc_t::invalid_argument, "invalid commit fields");
+
+    strings_t fields{commit.branch, {}, {}, commit.provenance};
+    std::uint32_t flags = commit.parent_id ? k_commit_has_parent : 0;
+    if (commit.base) {
+        flags |= k_commit_has_base;
+        if (commit.base->sha256)
+            flags |= k_commit_has_base_digest;
+        fields[1] = commit.base->key;
+        fields[2] = commit.base->version;
+    }
+    if (!valid_strings(fields, commit.base.has_value()))
+        return codec_error(errc_t::invalid_argument, "invalid commit strings");
+
+    // Individual string limits bound the sum to k_max_commit_var_bytes.
+    std::uint32_t var_bytes = 0;
+    for (auto field : fields)
+        var_bytes += 2 + static_cast<std::uint32_t>(field.size());
+    std::vector<std::byte> bytes(k_commit_header_bytes + var_bytes + k_commit_crc_bytes);
+    write_prefix(bytes, commit_magic);
+    bytes[10] = std::byte{commit.page_log2};
+    bytes[11] = std::byte{commit.height};
+    write_le(bytes, 12, flags);
+    if (commit.parent_id)
+        write_id(bytes, 16, *commit.parent_id);
+    write_id(bytes, 48, commit.op_id);
+    write_le(bytes, 64, commit.eof);
+    write_le(bytes, 72, commit.base_limit);
+    write_id(bytes, 80, commit.root_node_id);
+    if (commit.base) {
+        write_le(bytes, 112, commit.base->size);
+        if (commit.base->sha256)
+            write_id(bytes, 120, *commit.base->sha256);
+    }
+    write_le(bytes, 156, var_bytes);
+    write_crc(buffer_t(bytes).first(k_commit_header_bytes));
+    std::size_t cursor = k_commit_header_bytes;
+    for (auto field : fields) {
+        write_le(bytes, cursor, static_cast<std::uint16_t>(field.size()));
+        cursor += 2;
+        if (!field.empty())
+            std::memcpy(bytes.data() + cursor, field.data(), field.size());
+        cursor += field.size();
+    }
+    write_crc(bytes);
+    return bytes;
+}
+
+result_t<commit_t>
+decode_commit(bytes_t bytes) noexcept
+try {
+    if (bytes.size() < k_commit_header_bytes)
+        return codec_error(errc_t::short_object, "short commit header");
+    if (bytes.size() > k_max_commit_bytes || !valid_header(bytes.first(k_commit_header_bytes), commit_magic))
+        return codec_error(errc_t::corrupt, "invalid commit header or size");
+
+    commit_t commit;
+    commit.page_log2 = read_le<std::uint8_t>(bytes, 10);
+    commit.height    = read_le<std::uint8_t>(bytes, 11);
+    const auto flags     = read_le<std::uint32_t>(bytes, 12);
+    const auto var_bytes = read_le<std::uint32_t>(bytes, 156);
+    constexpr auto known_flags = k_commit_has_parent | k_commit_has_base | k_commit_has_base_digest;
+    if (!valid_page_log2(commit.page_log2) || commit.height > k_max_tree_height || (flags & ~known_flags) ||
+        !reserved_zero(bytes.subspan(160, 12)) || read_le<std::uint32_t>(bytes, 152) != 0 ||
+        var_bytes < k_min_commit_var_bytes || var_bytes > k_max_commit_var_bytes)
+        return codec_error(errc_t::corrupt, "invalid commit header fields");
+
+    const auto expected = k_commit_header_bytes + var_bytes + k_commit_crc_bytes;
+    if (bytes.size() < expected)
+        return codec_error(errc_t::short_object, "short commit tail");
+    if (bytes.size() > expected || !valid_crc(bytes))
+        return codec_error(errc_t::corrupt, "invalid commit size or checksum");
+
+    // Check the bytes of absent optional fields before discarding them.
+    if (flags & k_commit_has_parent)
+        read_id(bytes, 16, commit.parent_id.emplace());
+    else if (!reserved_zero(bytes.subspan(16, 32)))
+        return codec_error(errc_t::corrupt, "unexpected parent ID");
+    read_id(bytes, 48, commit.op_id);
+    if (!valid_operation(commit))
+        return codec_error(errc_t::corrupt, "invalid operation or parent ID");
+    read_id(bytes, 80, commit.root_node_id);
+    if (!valid_root(commit))
+        return codec_error(errc_t::corrupt, "inconsistent commit root");
+
+    commit.eof        = read_le<std::uint64_t>(bytes, 64);
+    commit.base_limit = read_le<std::uint64_t>(bytes, 72);
+    if (flags & k_commit_has_base)
+        commit.base.emplace().size = read_le<std::uint64_t>(bytes, 112);
+    else if (!reserved_zero(bytes.subspan(112, 8)) || (flags & k_commit_has_base_digest))
+        return codec_error(errc_t::corrupt, "unexpected base fields");
+    if (flags & k_commit_has_base_digest)
+        read_id(bytes, 120, commit.base->sha256.emplace());
+    else if (!reserved_zero(bytes.subspan(120, 32)))
+        return codec_error(errc_t::corrupt, "unexpected base digest");
+    if (!valid_base(commit))
+        return codec_error(errc_t::corrupt, "invalid base binding");
+
+    strings_t fields;
+    if (!read_strings(bytes.subspan(k_commit_header_bytes, var_bytes), fields) ||
+        !valid_strings(fields, commit.base.has_value()))
+        return codec_error(errc_t::corrupt, "invalid commit strings");
+    commit.branch = fields[0];
+    if (commit.base) {
+        commit.base->key     = fields[1];
+        commit.base->version = fields[2];
+    }
+    commit.provenance = fields[3];
+    return commit;
+}
+catch (const std::bad_alloc &) {
+    return codec_error(errc_t::io_error, "out of memory");
+}
+
+result_t<std::array<std::byte, k_ref_encoded_size>>
+encode_ref(const ref_head_t &head) noexcept
+{
+    if (is_all_zero(head.generation) || is_all_zero(head.incarnation))
+        return codec_error(errc_t::invalid_argument, "zero ref ID");
+    std::array<std::byte, k_ref_encoded_size> bytes{};
+    write_prefix(bytes, ref_magic);
+    write_id(bytes, 12, head.tip_commit_id);
+    write_id(bytes, 44, head.generation);
+    write_id(bytes, 60, head.incarnation);
+    write_crc(bytes);
+    return bytes;
+}
+
+result_t<ref_head_t>
+decode_ref(bytes_t bytes) noexcept
+{
+    if (bytes.size() < k_ref_encoded_size)
+        return codec_error(errc_t::short_object, "short ref");
+    if (bytes.size() > k_ref_encoded_size || std::memcmp(bytes.data(), ref_magic.data(), ref_magic.size()) ||
+        read_le<std::uint16_t>(bytes, 8) != k_format_version_v1 || !reserved_zero(bytes.subspan(10, 2)) ||
+        !valid_crc(bytes))
+        return codec_error(errc_t::corrupt, "invalid ref");
+    ref_head_t head;
+    read_id(bytes, 44, head.generation);
+    if (is_all_zero(head.generation))
+        return codec_error(errc_t::corrupt, "zero generation");
+    read_id(bytes, 60, head.incarnation);
+    if (is_all_zero(head.incarnation))
+        return codec_error(errc_t::corrupt, "zero incarnation");
+    read_id(bytes, 12, head.tip_commit_id);
+    return head;
+}
+
+} // namespace objstore
