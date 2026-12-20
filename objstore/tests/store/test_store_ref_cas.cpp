@@ -42,9 +42,9 @@ void
 test_lifecycle(object_store_t &store, const std::string &branch)
 {
     commit_t commit;
-    commit.branch = branch;
-    commit.op_id  = mint_id128().value();
-    const auto root = write_commit(store, commit).value();
+    commit.branch    = branch;
+    commit.op_id     = mint_id128().value();
+    const auto root  = write_commit(store, commit).value();
     commit.parent_id = root.id;
     commit.op_id     = mint_id128().value();
     const auto child = write_commit(store, commit).value();
@@ -73,14 +73,14 @@ test_lifecycle(object_store_t &store, const std::string &branch)
     CHECK(stale.attempted_head.generation != prior.head.generation);
     check_ref(store, branch, advanced);
 
-    auto bad = current;
+    auto bad             = current;
     bad.head.incarnation = {};
     CHECK(invalid(advance_ref(store, branch, bad, root.id)));
     bad = current;
     bad.version_token.clear();
     CHECK(invalid(advance_ref(store, branch, bad, root.id)));
     const std::string too_long(256, 'b');
-    commit.branch = too_long;
+    commit.branch              = too_long;
     const auto rejected_commit = write_commit(store, commit);
     CHECK(!rejected_commit && rejected_commit.error().code == errc_t::invalid_argument);
     CHECK(invalid(create_ref(store, too_long, root.id)));
@@ -104,7 +104,7 @@ void
 test_bad_refs(object_store_t &store, const fs::path &refs)
 {
     const auto valid = encode_ref({sha256_t{1}, id128_t{2}, id128_t{3}}).value();
-    auto put = [&](std::string_view branch, std::span<const std::byte> bytes) {
+    auto       put   = [&](std::string_view branch, std::span<const std::byte> bytes) {
         const auto result = store.put_ref(branch, bytes, if_none_match_star_t{});
         CHECK(result.outcome == cas_outcome_t::ok && result.err == errc_t::ok);
     };
@@ -149,7 +149,7 @@ main()
 {
     return objstore_test::run_test_main([] {
         const scratch_dir_t dir("ref_cas");
-        auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+        auto                store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
         test_lifecycle(*store, "main");
         test_lifecycle(*store, std::string(255, 'b'));
         test_bad_refs(*store, dir.lineage_root() / "refs");

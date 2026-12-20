@@ -29,7 +29,7 @@ replace_head(const fs::path &root, const ref_head_t &head)
     // Install a new inode while leaving the old, structurally valid token record in place.
     const auto staged = root / ".tmp/replacement";
     const auto bytes  = encode_ref(head).value();
-    const int fd = ::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const int  fd     = ::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     CHECK(fd >= 0);
     const auto n = ::write(fd, bytes.data(), bytes.size());
     CHECK(::close(fd) == 0);
@@ -43,10 +43,10 @@ void
 test_recovery(recovery_t scenario)
 {
     const scratch_dir_t dir("token_recovery");
-    const auto root  = dir.lineage_root();
-    auto       store = local_store_t::open({root, dir.external_root()}).value();
-    const auto first = check_success(*store, create_ref(*store, "main", sha256_t{1}));
-    const auto prior = check_success(*store, advance_ref(*store, "main", first, sha256_t{2}));
+    const auto          root  = dir.lineage_root();
+    auto                store = local_store_t::open({root, dir.external_root()}).value();
+    const auto          first = check_success(*store, create_ref(*store, "main", sha256_t{1}));
+    const auto          prior = check_success(*store, advance_ref(*store, "main", first, sha256_t{2}));
     CHECK(first.version_token != prior.version_token);
 
     auto expected = prior.head;
@@ -82,12 +82,12 @@ void
 test_missing_counter(bool remove_meta)
 {
     const scratch_dir_t dir(remove_meta ? "missing_meta" : "missing_counter");
-    const auto root = dir.lineage_root();
-    const auto meta = root / ".meta";
-    auto store = local_store_t::open({root, dir.external_root()}).value();
-    commit_t commit;
-    commit.branch = "main";
-    commit.op_id  = mint_id128().value();
+    const auto          root  = dir.lineage_root();
+    const auto          meta  = root / ".meta";
+    auto                store = local_store_t::open({root, dir.external_root()}).value();
+    commit_t            commit;
+    commit.branch    = "main";
+    commit.op_id     = mint_id128().value();
     const auto tip   = write_commit(*store, commit).value();
     const auto prior = check_success(*store, create_ref(*store, "main", tip.id));
     CHECK(fs::remove(meta / "token_seq"));

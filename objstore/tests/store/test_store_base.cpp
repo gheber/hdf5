@@ -18,7 +18,7 @@ namespace {
 
 using namespace objstore;
 using objstore_test::scratch_dir_t;
-namespace fs = std::filesystem;
+namespace fs   = std::filesystem;
 using output_t = std::array<std::byte, 64>;
 
 std::vector<std::byte>
@@ -60,7 +60,7 @@ write_at(const fs::path &path, std::span<const std::byte> data, off_t offset, in
 }
 
 struct local_base_t {
-    scratch_dir_t dir{"base"};
+    scratch_dir_t                  dir{"base"};
     std::unique_ptr<local_store_t> store =
         local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     const std::vector<std::byte> data = pattern(16'384);
@@ -184,12 +184,12 @@ test_no_digest()
 // Expose range boundaries and immutable snapshots that local_store_t cannot provide.
 struct external_store_t final : object_store_t {
     static constexpr std::size_t chunk = 256 * 1024;
-    std::vector<std::byte> data = pattern(chunk + 47);
-    commit_base_binding_t binding{"key", "version", data.size(), sha256(data).value()};
-    std::size_t stats = 0;
+    std::vector<std::byte>       data  = pattern(chunk + 47);
+    commit_base_binding_t        binding{"key", "version", data.size(), sha256(data).value()};
+    std::size_t                  stats = 0;
     std::vector<std::pair<std::uint64_t, std::size_t>> reads;
-    std::size_t fail_read = 0;
-    std::vector<ref_head_t> ref_attempts;
+    std::size_t                                        fail_read = 0;
+    std::vector<ref_head_t>                            ref_attempts;
 
     store_capabilities_t
     capabilities() const noexcept override
@@ -258,7 +258,7 @@ void
 test_uncertain_ref_writes()
 {
     external_store_t store;
-    auto check = [&](const write_ref_result_t &result, const sha256_t &tip) {
+    auto             check = [&](const write_ref_result_t &result, const sha256_t &tip) {
         CHECK(store.ref_attempts.size() == 1);
         CHECK(result.outcome == cas_outcome_t::unknown && result.err == errc_t::uncertain);
         CHECK(result.version_token.empty());
@@ -268,7 +268,7 @@ test_uncertain_ref_writes()
     check(create_ref(store, "main", sha256_t{1}), sha256_t{1});
     store.ref_attempts.clear();
     const loaded_ref_t prior{{sha256_t{2}, id128_t{3}, id128_t{4}}, "prior"};
-    const auto advanced = advance_ref(store, "main", prior, sha256_t{5});
+    const auto         advanced = advance_ref(store, "main", prior, sha256_t{5});
     check(advanced, sha256_t{5});
     CHECK(advanced.attempted_head.incarnation == prior.head.incarnation);
     CHECK(advanced.attempted_head.generation != prior.head.generation);
@@ -298,10 +298,10 @@ test_single_stream()
     external_store_t store;
     store.binding.version.clear();
     base_verify_state_t state{true, store.binding.key, {}, store.binding.size, *store.binding.sha256};
-    const auto before = state;
-    const auto data   = store.data;
-    output_t out;
-    const auto offset = store.chunk - 32;
+    const auto          before = state;
+    const auto          data   = store.data;
+    output_t            out;
+    const auto          offset = store.chunk - 32;
     CHECK(read_base_range(store, store.binding, offset, out, base_verify_t::on, &state));
     CHECK(std::ranges::equal(out, std::span(data).subspan(offset, out.size())));
     CHECK(same_state(state, before));
@@ -313,10 +313,10 @@ test_single_stream()
 void
 test_snapshot_cache()
 {
-    external_store_t store;
-    auto &binding = store.binding;
+    external_store_t    store;
+    auto               &binding = store.binding;
     base_verify_state_t state;
-    output_t out;
+    output_t            out;
     CHECK(read_base_range(store, binding, 0, out, base_verify_t::on, &state));
     CHECK(store.stats == 1 && store.reads.size() == 2);
     CHECK(same_state(state, {true, binding.key, binding.version, binding.size, *binding.sha256}));
@@ -333,10 +333,10 @@ void
 test_snapshot_identity_change()
 {
     for (bool change_key : {true, false}) {
-        external_store_t store;
-        auto &binding = store.binding;
+        external_store_t    store;
+        auto               &binding = store.binding;
         base_verify_state_t state;
-        output_t out;
+        output_t            out;
         CHECK(read_base_range(store, binding, 0, out, base_verify_t::on, &state));
         CHECK(state.digest_verified && store.reads.size() == 2);
         const auto full_stream = store.reads;
@@ -355,8 +355,8 @@ test_snapshot_identity_change()
 void
 test_snapshot_mismatch()
 {
-    external_store_t store;
-    auto &binding = store.binding;
+    external_store_t    store;
+    auto               &binding = store.binding;
     base_verify_state_t state{true, binding.key, binding.version, binding.size, *binding.sha256};
     (*binding.sha256)[0] ^= 1;
     expect_error(store, binding, 0, base_verify_t::on, errc_t::corrupt, state);

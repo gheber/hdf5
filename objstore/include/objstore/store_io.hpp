@@ -74,15 +74,14 @@ result_t<write_object_result_t> write_commit(object_store_t &store, const commit
 result_t<commit_t>              read_commit(object_store_t &store, std::string_view commit_id_hex);
 
 result_t<loaded_ref_t> read_ref(object_store_t &store, std::string_view branch);
-write_ref_result_t     create_ref(object_store_t &store, std::string_view branch,
-                                  const sha256_t &tip_commit_id);
-write_ref_result_t     advance_ref(object_store_t &store, std::string_view branch, const loaded_ref_t &prior,
-                                   const sha256_t &new_tip_commit_id);
+write_ref_result_t create_ref(object_store_t &store, std::string_view branch, const sha256_t &tip_commit_id);
+write_ref_result_t advance_ref(object_store_t &store, std::string_view branch, const loaded_ref_t &prior,
+                               const sha256_t &new_tip_commit_id);
 
 // A verified read returns bytes from the stream it hashed. On failure out is unchanged.
 result_t<void> read_base_range(object_store_t &store, const commit_base_binding_t &binding,
                                std::uint64_t offset, std::span<std::byte> out,
-                               base_verify_t verify = base_verify_t::off,
+                               base_verify_t        verify       = base_verify_t::off,
                                base_verify_state_t *verify_state = nullptr);
 
 } // namespace objstore

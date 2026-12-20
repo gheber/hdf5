@@ -177,11 +177,11 @@ write_ref(object_store_t &store, std::string_view branch, const ref_head_t &head
 
 // A second range read after hashing could observe a different unversioned file.
 result_t<sha256_t>
-hash_and_capture(object_store_t &store, const external_ref_t &ext, std::uint64_t size,
-                 std::uint64_t offset, std::span<std::byte> captured)
+hash_and_capture(object_store_t &store, const external_ref_t &ext, std::uint64_t size, std::uint64_t offset,
+                 std::span<std::byte> captured)
 {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    const EVP_MD *md = EVP_sha256();
+    const EVP_MD                                           *md = EVP_sha256();
     if (!ctx || !md || EVP_DigestInit_ex(ctx.get(), md, nullptr) != 1)
         return fail(errc_t::io_error, "cannot initialize base SHA-256");
 
@@ -220,7 +220,7 @@ result_t<pack_object_t>
 read_pack(object_store_t &store, std::string_view pack_id_hex)
 {
     pack_header_t header;
-    auto expected_size = [&](bytes_t bytes) -> result_t<std::uint64_t> {
+    auto          expected_size = [&](bytes_t bytes) -> result_t<std::uint64_t> {
         auto decoded = decode_pack_header(bytes);
         if (!decoded)
             return std::unexpected(std::move(decoded.error()));
@@ -376,7 +376,7 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
     if (out.size() > std::numeric_limits<std::uint64_t>::max() - offset)
         return fail(errc_t::invalid_argument, "base range overflow");
     const external_ref_t ext{binding.key, binding.version};
-    auto meta = store.stat_external(ext);
+    auto                 meta = store.stat_external(ext);
     if (!meta)
         return std::unexpected(std::move(meta.error()));
     if (auto checked = check_size(meta->size, binding.size); !checked)
@@ -385,7 +385,7 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
         return fail(errc_t::short_object, "range exceeds bound base size");
 
     std::vector<std::byte> scratch(out.size());
-    const bool check_digest = verify == base_verify_t::on && binding.sha256.has_value();
+    const bool             check_digest = verify == base_verify_t::on && binding.sha256.has_value();
     if (!check_digest || binding.version.empty() || !store.capabilities().supports_external_versions)
         verify_state = nullptr;
     const bool cached = verify_state && verify_state->digest_verified && verify_state->key == binding.key &&
