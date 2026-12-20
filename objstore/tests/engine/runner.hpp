@@ -39,7 +39,8 @@ struct run_result_t {
     std::size_t                         failed_op = 0; // Index into trace.ops when !ok.
     std::string                         message;
     std::size_t                         ops_run = 0;
-    std::vector<std::vector<std::byte>> exports; // One per reopen, in order.
+    std::vector<std::vector<std::byte>> exports;   // Actual export at each reopen, in order.
+    std::vector<std::vector<std::byte>> snapshots; // Independent model bytes per successful publish.
 };
 
 // Called for every successful read with the operation index.
@@ -134,7 +135,7 @@ run_trace(const trace_t &t, target_t &target, const read_observer_t &observe = {
                 return r;
             }
             if (sm == status_t::ok && observe)
-                observe(i, op.addr, bm);
+                observe(i, op.addr, bg);
         }
         if (op.kind == op_kind_t::reopen && sm == status_t::ok) {
             std::vector<std::byte> ex;
@@ -156,6 +157,7 @@ run_trace(const trace_t &t, target_t &target, const read_observer_t &observe = {
             return r;
         }
     }
+    r.snapshots = m.snapshots();
     return r;
 }
 

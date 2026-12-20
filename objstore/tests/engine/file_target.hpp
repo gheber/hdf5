@@ -118,6 +118,11 @@ class file_target_t final : public target_t {
     {
         if (state_ == st_closed)
             return status_t::bad_state;
+        // The discarded work file no longer supplies terminal EOF.
+        close_work();
+        fd_ = ::open(pub_.c_str(), O_RDONLY);
+        if (fd_ < 0)
+            throw std::system_error(errno, std::generic_category(), "open published file");
         state_ = st_closed;
         return status_t::ok;
     }

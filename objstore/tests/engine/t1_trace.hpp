@@ -10,6 +10,12 @@
 
 namespace objstore_test {
 
+inline constexpr const char *k_base_hash = "b18236e5186d9eab4c3a5955f8a5d193d4d998bdd04335e27f97f90ec9db571b";
+inline constexpr const char *k_step5     = "ec18200236eca7fdff064f9104d4abe43d6a97353c0ecfc68e1c99bdcf1c4fbd";
+inline constexpr const char *k_step9     = "574c235e2549cc0e140ec1fbf9be824cd23b1ca1da16ca785955f86444caf478";
+inline constexpr const char *k_c1        = "a376499950b63ee5cdf9aac9cbb8d2e3b58102197466ba954d63ce2f4b50e5eb";
+inline constexpr const char *k_c2        = "56aa8adb09f66f1cf0547b7b8ab6b7aee29dac214b11222499c842d497423e30";
+
 inline constexpr std::uint64_t t1_base_size = 16384;
 
 inline std::uint8_t

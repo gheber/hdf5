@@ -131,7 +131,7 @@ class flat_model_t {
     {
         if (state_ == model_state_t::closed)
             return status_t::bad_state;
-        // Keep the terminal size observable until reopen replaces the session.
+        bytes_ = published_; // Discard the private EOF too. EOA resets on the next open.
         state_ = model_state_t::closed;
         return status_t::ok;
     }
