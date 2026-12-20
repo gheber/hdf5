@@ -86,18 +86,28 @@ public:
     call_t(const call_t &)            = delete;
     call_t &operator=(const call_t &) = delete;
 
-    record_t &rec() { return rec_; }
-    bool      injected() const { return fault_; }
+    record_t &
+    rec()
+    {
+        return rec_;
+    }
+    bool
+    injected() const
+    {
+        return fault_;
+    }
     // Re-bind after the file object came into being (open) or went away (close).
-    void attach(const file_t *f)
+    void
+    attach(const file_t *f)
     {
         f_               = f;
         rec_.instance_id = f->instance_id;
         rec_.txn_serial  = f->serial;
-        rec_.eoa_before = f->eoa;
-        rec_.eof_before = f->eof;
+        rec_.eoa_before  = f->eoa;
+        rec_.eof_before  = f->eof;
     }
-    void detach_snapshot()
+    void
+    detach_snapshot()
     {
         if (f_) {
             rec_.eoa_after = f_->eoa;
@@ -105,31 +115,34 @@ public:
         }
         f_ = nullptr;
     }
-    herr_t ok(herr_t v = 0)
+    herr_t
+    ok(herr_t v = 0)
     {
         status_ = static_cast<int>(v);
         return v;
     }
-    herr_t fail(H5E_minor_t minor, const char *msg)
+    herr_t
+    fail(H5E_minor_t minor, const char *msg)
     {
         OBJSTORE__ERR(minor, msg);
         status_ = -1;
         return -1;
     }
 
-private:
-    record_t     rec_;
+  private:
+    record_t      rec_;
     const file_t *f_;
-    bool         fault_;
-    int          status_ = -1;
+    bool          fault_;
+    int           status_ = -1;
 };
 
 // ---- FAPL callbacks ----
 
-void *fapl_copy_impl(const void *p)
+void *
+fapl_copy_impl(const void *p)
 {
     call_t c("fapl_copy", nullptr);
-    auto *src = static_cast<const fapl_info_t *>(p);
+    auto  *src = static_cast<const fapl_info_t *>(p);
     if (c.injected()) {
         c.fail(H5E_CANTCOPY, "injected fapl_copy fault");
         return nullptr;
@@ -147,9 +160,10 @@ void *fapl_copy_impl(const void *p)
     return dst.release(); // owned by HDF5 until fapl_free
 }
 
-herr_t fapl_free_impl(void *p)
+herr_t
+fapl_free_impl(void *p)
 {
-    call_t c("fapl_free", nullptr);
+    call_t                       c("fapl_free", nullptr);
     std::unique_ptr<fapl_info_t> info(static_cast<fapl_info_t *>(p));
     if (info->txn && txn_is_live(info->txn)) {
         c.rec().txn_serial = info->txn->serial;
@@ -158,7 +172,8 @@ herr_t fapl_free_impl(void *p)
     return c.ok();
 }
 
-void *fapl_get_impl(H5FD_t *f)
+void *
+fapl_get_impl(H5FD_t *f)
 {
     auto *file = reinterpret_cast<file_t *>(f);
     call_t c("fapl_get", file);
@@ -173,12 +188,13 @@ void *fapl_get_impl(H5FD_t *f)
 
 // ---- file callbacks ----
 
-H5FD_t *open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
+H5FD_t *
+open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
 {
     call_t c("open", nullptr);
     c.rec().aux  = flags;
     c.rec().size = maxaddr;
-    auto fail    = [&](H5E_minor_t m, const char *msg) -> H5FD_t * {
+    auto fail    = [&](H5E_minor_t m, const char *msg) -> H5FD_t    *{
         c.fail(m, msg);
         return nullptr;
     };
@@ -218,7 +234,7 @@ H5FD_t *open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
     else {
         if (rdwr)
             return fail(H5E_BADVALUE, "writable open needs a transaction");
-        f->serial = next_serial();
+        f->serial          = next_serial();
         c.rec().txn_serial = f->serial;
     }
     f->instance_id = next_instance_id();
@@ -259,11 +275,12 @@ H5FD_t *open_impl(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
     return reinterpret_cast<H5FD_t *>(f.release()); // freed in close_impl
 }
 
-herr_t close_impl(H5FD_t *_f)
+herr_t
+close_impl(H5FD_t *_f)
 {
     std::unique_ptr<file_t> f(reinterpret_cast<file_t *>(_f));
-    call_t c("close", f.get());
-    herr_t rc = 0;
+    call_t                  c("close", f.get());
+    herr_t                  rc = 0;
     if (c.injected())
         rc = c.fail(H5E_CLOSEERROR, "injected close fault"); // resources are still released
     else if (::close(f->fd) < 0)
@@ -278,10 +295,11 @@ herr_t close_impl(H5FD_t *_f)
     return rc;
 }
 
-int cmp_impl(const H5FD_t *a, const H5FD_t *b)
+int
+cmp_impl(const H5FD_t *a, const H5FD_t *b)
 {
-    auto *fa = reinterpret_cast<const file_t *>(a);
-    auto *fb = reinterpret_cast<const file_t *>(b);
+    auto  *fa = reinterpret_cast<const file_t *>(a);
+    auto  *fb = reinterpret_cast<const file_t *>(b);
     call_t c("cmp", fa);
     c.rec().aux = fb->serial;
     int r       = fa->serial < fb->serial ? -1 : (fa->serial > fb->serial ? 1 : 0);
@@ -289,7 +307,8 @@ int cmp_impl(const H5FD_t *a, const H5FD_t *b)
     return r;
 }
 
-herr_t query_impl(const H5FD_t *f, unsigned long *flags)
+herr_t
+query_impl(const H5FD_t *f, unsigned long *flags)
 {
     call_t c("query", reinterpret_cast<const file_t *>(f));
     if (flags) {
@@ -310,9 +329,10 @@ herr_t query_impl(const H5FD_t *f, unsigned long *flags)
     return c.ok();
 }
 
-haddr_t get_eoa_impl(const H5FD_t *f, H5FD_mem_t t)
+haddr_t
+get_eoa_impl(const H5FD_t *f, H5FD_mem_t t)
 {
-    auto *file = reinterpret_cast<const file_t *>(f);
+    auto  *file = reinterpret_cast<const file_t *>(f);
     call_t c("get_eoa", file);
     c.rec().mem_type = t;
     c.rec().addr     = file->eoa;
@@ -320,9 +340,10 @@ haddr_t get_eoa_impl(const H5FD_t *f, H5FD_mem_t t)
     return file->eoa;
 }
 
-herr_t set_eoa_impl(H5FD_t *f, H5FD_mem_t t, haddr_t addr)
+herr_t
+set_eoa_impl(H5FD_t *f, H5FD_mem_t t, haddr_t addr)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("set_eoa", file);
     c.rec().mem_type = t;
     c.rec().addr     = addr;
@@ -332,9 +353,10 @@ herr_t set_eoa_impl(H5FD_t *f, H5FD_mem_t t, haddr_t addr)
     return c.ok();
 }
 
-haddr_t get_eof_impl(const H5FD_t *f, H5FD_mem_t t)
+haddr_t
+get_eof_impl(const H5FD_t *f, H5FD_mem_t t)
 {
-    auto *file = reinterpret_cast<const file_t *>(f);
+    auto  *file = reinterpret_cast<const file_t *>(f);
     call_t c("get_eof", file);
     c.rec().mem_type = t;
     c.rec().addr     = file->eof; // logical EOF, never EOA
@@ -342,9 +364,10 @@ haddr_t get_eof_impl(const H5FD_t *f, H5FD_mem_t t)
     return file->eof;
 }
 
-herr_t get_handle_impl(H5FD_t *f, hid_t, void **handle)
+herr_t
+get_handle_impl(H5FD_t *f, hid_t, void **handle)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("get_handle", file);
     if (!handle)
         return c.fail(H5E_BADVALUE, "null handle pointer");
@@ -352,9 +375,10 @@ herr_t get_handle_impl(H5FD_t *f, hid_t, void **handle)
     return c.ok();
 }
 
-herr_t read_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, void *buf)
+herr_t
+read_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, void *buf)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("read", file);
     c.rec().mem_type = t;
     c.rec().addr     = addr;
@@ -366,7 +390,8 @@ herr_t read_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, void
     auto  *out  = static_cast<unsigned char *>(buf);
     size_t done = 0;
     // Bytes at or past logical EOF read as zero without touching the file.
-    const size_t from_file = addr >= file->eof ? 0 : static_cast<size_t>(std::min<haddr_t>(size, file->eof - addr));
+    const size_t from_file =
+        addr >= file->eof ? 0 : static_cast<size_t>(std::min<haddr_t>(size, file->eof - addr));
     while (done < from_file) {
         ssize_t n = ::pread(file->fd, out + done, from_file - done, static_cast<off_t>(addr + done));
         if (n < 0) {
@@ -382,9 +407,10 @@ herr_t read_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, void
     return c.ok();
 }
 
-herr_t write_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, const void *buf)
+herr_t
+write_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, const void *buf)
 {
-    auto *file = reinterpret_cast<file_t *>(f);
+    auto  *file = reinterpret_cast<file_t *>(f);
     call_t c("write", file);
     c.rec().mem_type = t;
     c.rec().addr     = addr;
@@ -408,7 +434,8 @@ herr_t write_impl(H5FD_t *f, H5FD_mem_t t, hid_t, haddr_t addr, size_t size, con
     return c.ok();
 }
 
-herr_t flush_impl(H5FD_t *f, hid_t, hbool_t closing)
+herr_t
+flush_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
     auto *file = reinterpret_cast<file_t *>(f);
     call_t c("flush", file, closing ? 1 : 0);
@@ -422,7 +449,8 @@ herr_t flush_impl(H5FD_t *f, hid_t, hbool_t closing)
     return c.ok();
 }
 
-herr_t truncate_impl(H5FD_t *f, hid_t, hbool_t closing)
+herr_t
+truncate_impl(H5FD_t *f, hid_t, hbool_t closing)
 {
     auto *file = reinterpret_cast<file_t *>(f);
     call_t c("truncate", file, closing ? 1 : 0);
@@ -437,7 +465,8 @@ herr_t truncate_impl(H5FD_t *f, hid_t, hbool_t closing)
 
 // The probe records lock traffic but takes no OS lock: a flock would make a
 // second open of the same path fail, which would hide what HDF5 does next.
-herr_t lock_impl(H5FD_t *f, hbool_t rw)
+herr_t
+lock_impl(H5FD_t *f, hbool_t rw)
 {
     call_t c("lock", reinterpret_cast<file_t *>(f));
     c.rec().aux = rw ? 1 : 0;
@@ -446,7 +475,8 @@ herr_t lock_impl(H5FD_t *f, hbool_t rw)
     return c.ok();
 }
 
-herr_t unlock_impl(H5FD_t *f)
+herr_t
+unlock_impl(H5FD_t *f)
 {
     call_t c("unlock", reinterpret_cast<file_t *>(f));
     if (c.injected())
@@ -454,35 +484,36 @@ herr_t unlock_impl(H5FD_t *f)
     return c.ok();
 }
 
-H5FD_class_t make_class(const char *name, H5FD_class_value_t value, bool single)
+H5FD_class_t
+make_class(const char *name, H5FD_class_value_t value, bool single)
 {
     H5FD_class_t c;
     std::memset(&c, 0, sizeof c);
-    c.version   = H5FD_CLASS_VERSION;
-    c.value     = value;
-    c.name      = name;
-    c.maxaddr   = static_cast<haddr_t>(INT64_MAX); // pread offsets are off_t
-    c.fc_degree = H5F_CLOSE_SEMI;
-    c.fapl_size = sizeof(fapl_info_t);
-    c.fapl_get  = fapl_get_impl;
-    c.fapl_copy = fapl_copy_impl;
-    c.fapl_free = fapl_free_impl;
-    c.open      = open_impl;
-    c.close     = close_impl;
-    c.cmp       = cmp_impl;
-    c.query     = query_impl;
-    c.get_eoa   = get_eoa_impl;
-    c.set_eoa   = set_eoa_impl;
-    c.get_eof   = get_eof_impl;
+    c.version    = H5FD_CLASS_VERSION;
+    c.value      = value;
+    c.name       = name;
+    c.maxaddr    = static_cast<haddr_t>(INT64_MAX); // pread offsets are off_t
+    c.fc_degree  = H5F_CLOSE_SEMI;
+    c.fapl_size  = sizeof(fapl_info_t);
+    c.fapl_get   = fapl_get_impl;
+    c.fapl_copy  = fapl_copy_impl;
+    c.fapl_free  = fapl_free_impl;
+    c.open       = open_impl;
+    c.close      = close_impl;
+    c.cmp        = cmp_impl;
+    c.query      = query_impl;
+    c.get_eoa    = get_eoa_impl;
+    c.set_eoa    = set_eoa_impl;
+    c.get_eof    = get_eof_impl;
     c.get_handle = get_handle_impl;
-    c.read      = read_impl;
-    c.write     = write_impl;
-    c.flush     = flush_impl;
-    c.truncate  = truncate_impl;
-    c.lock      = lock_impl;
-    c.unlock    = unlock_impl;
+    c.read       = read_impl;
+    c.write      = write_impl;
+    c.flush      = flush_impl;
+    c.truncate   = truncate_impl;
+    c.lock       = lock_impl;
+    c.unlock     = unlock_impl;
     // alloc and free stay NULL: HDF5 does its own free-space management.
-    const H5FD_mem_t dich[H5FD_MEM_NTYPES]   = H5FD_FLMAP_DICHOTOMY;
+    const H5FD_mem_t dich[H5FD_MEM_NTYPES]    = H5FD_FLMAP_DICHOTOMY;
     const H5FD_mem_t single_[H5FD_MEM_NTYPES] = H5FD_FLMAP_SINGLE;
     std::memcpy(c.fl_map, single ? single_ : dich, sizeof c.fl_map);
     return c;
@@ -498,7 +529,8 @@ using namespace objstore::probe;
 
 extern "C" {
 
-hid_t objstore_probe_register(objstore_probe_flmap_t flmap)
+hid_t
+objstore_probe_register(objstore_probe_flmap_t flmap)
 {
     static std::mutex mu;
     static hid_t      ids[2] = {H5I_INVALID_HID, H5I_INVALID_HID};
@@ -538,10 +570,14 @@ herr_t H5Pset_fapl_objstore_probe_flmap(hid_t fapl, objstore_probe_txn_t *txn, o
 
 herr_t H5Pset_fapl_objstore_probe(hid_t fapl, objstore_probe_txn_t *txn)
 {
-    return H5Pset_fapl_objstore_probe_flmap(fapl, txn,
-                                            static_cast<objstore_probe_flmap_t>(OBJSTORE_PROBE_DEFAULT_FLMAP));
+    return H5Pset_fapl_objstore_probe_flmap(
+        fapl, txn, static_cast<objstore_probe_flmap_t>(OBJSTORE_PROBE_DEFAULT_FLMAP));
 }
 
-void objstore_probe_set_enforce_close_degree(int enforce) { g_enforce.store(enforce != 0); }
+void
+objstore_probe_set_enforce_close_degree(int enforce)
+{
+    g_enforce.store(enforce != 0);
+}
 
 } // extern "C"

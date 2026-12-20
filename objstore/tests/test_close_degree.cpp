@@ -1,6 +1,7 @@
 #include "common.hpp"
 
-static void print_stack(const char *label)
+static void
+print_stack(const char *label)
 {
     std::fprintf(stderr, "--- HDF5 error stack (%s) ---\n", label);
     H5Ewalk2(
@@ -12,11 +13,12 @@ static void print_stack(const char *label)
         nullptr);
 }
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
-    auto path = tmp_path("close_degree");
-    auto *txn = objstore_probe_txn_create();
+    auto  path = tmp_path("close_degree");
+    auto *txn  = objstore_probe_txn_create();
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
 
@@ -29,7 +31,7 @@ int main()
     hid_t f = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
     CHECK(f < 0);
     print_stack("WEAK rejected by open");
-    auto t = trace();
+    auto t  = trace();
     int  io = find_cb(t, "open");
     CHECK(io >= 0 && t[io].status == -1);
     CHECK(objstore_probe_txn_attachments(txn) == 0);
@@ -45,16 +47,16 @@ int main()
     f = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
     std::fprintf(stderr, "OBSERVATION: enforcement off, WEAK FAPL: H5Fcreate -> %lld\n", (long long)f);
     if (f >= 0) {
-        hid_t used = H5Fget_access_plist(f);
-        H5F_close_degree_t got = H5F_CLOSE_DEFAULT;
+        hid_t              used = H5Fget_access_plist(f);
+        H5F_close_degree_t got  = H5F_CLOSE_DEFAULT;
         H5Pget_fclose_degree(used, &got);
         std::fprintf(stderr, "OBSERVATION: file's effective close degree = %d (SEMI=%d WEAK=%d)\n", (int)got,
                      (int)H5F_CLOSE_SEMI, (int)H5F_CLOSE_WEAK);
         H5Pclose(used);
-        hid_t g = H5Gcreate2(f, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        hid_t  g  = H5Gcreate2(f, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         herr_t rc = H5Fclose(f);
-        std::fprintf(stderr, "OBSERVATION: H5Fclose with open group -> %d; group id still valid: %d\n", (int)rc,
-                     (int)H5Iis_valid(g));
+        std::fprintf(stderr, "OBSERVATION: H5Fclose with open group -> %d; group id still valid: %d\n",
+                     (int)rc, (int)H5Iis_valid(g));
         if (H5Iis_valid(g) > 0)
             H5Gclose(g);
     }

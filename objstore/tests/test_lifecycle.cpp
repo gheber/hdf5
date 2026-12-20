@@ -1,10 +1,11 @@
 #include "common.hpp"
 
-int main()
+int
+main()
 {
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
-    auto path = tmp_path("lifecycle");
-    auto *txn = objstore_probe_txn_create();
+    auto  path = tmp_path("lifecycle");
+    auto *txn  = objstore_probe_txn_create();
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(H5Pset_fapl_objstore_probe(fapl, txn) >= 0);
 
@@ -15,7 +16,8 @@ int main()
     dump_trace();
 
     int i_open = find_cb(t, "open"), i_setoea = find_cb(t, "set_eoa"), i_write = find_cb(t, "write");
-    int i_flush = find_last_cb(t, "flush"), i_trunc = find_last_cb(t, "truncate"), i_close = find_last_cb(t, "close");
+    int i_flush = find_last_cb(t, "flush"), i_trunc = find_last_cb(t, "truncate"),
+        i_close = find_last_cb(t, "close");
     CHECK(i_open >= 0 && i_setoea > i_open && i_write > i_setoea);
     CHECK(i_flush > i_write && i_trunc > i_flush && i_close > i_trunc);
     CHECK(t[i_trunc].closing == 1);
@@ -30,7 +32,8 @@ int main()
             saw_typed_meta |= r.mem_type != H5FD_MEM_DEFAULT && r.mem_type != H5FD_MEM_DRAW;
         }
     CHECK(saw_meta && saw_draw);
-    std::fprintf(stderr, "OBSERVATION: write() saw a metadata type other than DEFAULT: %d\n", (int)saw_typed_meta);
+    std::fprintf(stderr, "OBSERVATION: write() saw a metadata type other than DEFAULT: %d\n",
+                 (int)saw_typed_meta);
 
     // get_eof must never report EOA: with allocation ahead of writes they differ somewhere.
     bool eof_lt_eoa = false;

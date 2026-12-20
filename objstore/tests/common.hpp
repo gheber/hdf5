@@ -23,7 +23,8 @@ using rec_t = objstore_probe_trace_record_t;
         }                                                                                                    \
     } while (0)
 
-inline std::vector<rec_t> trace()
+inline std::vector<rec_t>
+trace()
 {
     std::vector<rec_t> v;
     rec_t              r;
@@ -32,7 +33,8 @@ inline std::vector<rec_t> trace()
     return v;
 }
 
-inline void dump_trace()
+inline void
+dump_trace()
 {
     for (const auto &r : trace())
         std::fprintf(stderr,
@@ -49,7 +51,8 @@ inline void dump_trace()
                      r.aux == OBJSTORE_PROBE_NA ? -1LL : (long long)r.aux);
 }
 
-inline int count_cb(const std::vector<rec_t> &t, const char *cb)
+inline int
+count_cb(const std::vector<rec_t> &t, const char *cb)
 {
     int n = 0;
     for (const auto &r : t)
@@ -59,7 +62,8 @@ inline int count_cb(const std::vector<rec_t> &t, const char *cb)
 }
 
 // Index of the first record named cb at or after `from`, or -1.
-inline int find_cb(const std::vector<rec_t> &t, const char *cb, size_t from = 0)
+inline int
+find_cb(const std::vector<rec_t> &t, const char *cb, size_t from = 0)
 {
     for (size_t i = from; i < t.size(); ++i)
         if (std::string(t[i].callback) == cb)
@@ -67,7 +71,8 @@ inline int find_cb(const std::vector<rec_t> &t, const char *cb, size_t from = 0)
     return -1;
 }
 
-inline int find_last_cb(const std::vector<rec_t> &t, const char *cb)
+inline int
+find_last_cb(const std::vector<rec_t> &t, const char *cb)
 {
     for (size_t i = t.size(); i-- > 0;)
         if (std::string(t[i].callback) == cb)
@@ -75,13 +80,15 @@ inline int find_last_cb(const std::vector<rec_t> &t, const char *cb)
     return -1;
 }
 
-inline std::string tmp_path(const char *stem)
+inline std::string
+tmp_path(const char *stem)
 {
     return std::string("objstore_probe_") + stem + "_" + std::to_string(::getpid()) + ".h5";
 }
 
 // Writes a small file: contiguous int dataset, an attribute, a group.
-inline herr_t write_basic_file(const char *path, hid_t fapl)
+inline herr_t
+write_basic_file(const char *path, hid_t fapl)
 {
     hid_t f = H5Fcreate(path, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
     if (f < 0)
@@ -92,7 +99,7 @@ inline herr_t write_basic_file(const char *path, hid_t fapl)
     int     buf[16];
     for (int i = 0; i < 16; ++i)
         buf[i] = i * 3 + 1;
-    herr_t rc = H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf);
+    herr_t  rc       = H5Dwrite(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf);
     hsize_t adims[1] = {1};
     hid_t   asp      = H5Screate_simple(1, adims, nullptr);
     hid_t   at       = H5Acreate2(ds, "attr", H5T_NATIVE_INT, asp, H5P_DEFAULT, H5P_DEFAULT);
@@ -106,12 +113,13 @@ inline herr_t write_basic_file(const char *path, hid_t fapl)
     return rc < 0 ? -1 : 0;
 }
 
-inline bool verify_basic_file(const char *path, hid_t fapl)
+inline bool
+verify_basic_file(const char *path, hid_t fapl)
 {
     hid_t f = H5Fopen(path, H5F_ACC_RDONLY, fapl);
     if (f < 0)
         return false;
-    hid_t ds = H5Dopen2(f, "ds", H5P_DEFAULT);
+    hid_t ds      = H5Dopen2(f, "ds", H5P_DEFAULT);
     int   buf[16] = {};
     bool  ok      = ds >= 0 && H5Dread(ds, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf) >= 0;
     for (int i = 0; ok && i < 16; ++i)
