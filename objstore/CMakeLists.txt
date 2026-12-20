@@ -6,46 +6,102 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS OFF)
 
-# Hint with -DCMAKE_PREFIX_PATH=<hdf5 install> or -DHDF5_ROOT=<hdf5 install>.
-if(HDF5_ROOT)
-  list(APPEND CMAKE_PREFIX_PATH "${HDF5_ROOT}")
-endif()
-find_package(HDF5 CONFIG REQUIRED COMPONENTS C shared)
-if(TARGET hdf5::hdf5-shared)
-  set(OBJSTORE_HDF5_TARGET hdf5::hdf5-shared)
-elseif(TARGET hdf5-shared)
-  set(OBJSTORE_HDF5_TARGET hdf5-shared)
-else()
-  message(FATAL_ERROR "no shared HDF5 C target found")
-endif()
-
-option(OBJSTORE_PROBE_FSYNC "flush callback calls fsync" OFF)
-set(OBJSTORE_PROBE_DEFAULT_FLMAP "DICHOTOMY" CACHE STRING "default fl_map: DICHOTOMY or SINGLE")
-set_property(CACHE OBJSTORE_PROBE_DEFAULT_FLMAP PROPERTY STRINGS DICHOTOMY SINGLE)
-
-add_library(objstore_probe STATIC src/probe_core.cpp src/probe_vfd.cpp)
-target_include_directories(objstore_probe PUBLIC include PRIVATE src)
-target_link_libraries(objstore_probe PUBLIC ${OBJSTORE_HDF5_TARGET})
-target_compile_options(objstore_probe PRIVATE -Wall -Wextra)
-if(OBJSTORE_PROBE_FSYNC)
-  target_compile_definitions(objstore_probe PRIVATE OBJSTORE_PROBE_FSYNC=1)
-endif()
-if(OBJSTORE_PROBE_DEFAULT_FLMAP STREQUAL "SINGLE")
-  target_compile_definitions(objstore_probe PRIVATE OBJSTORE_PROBE_DEFAULT_FLMAP=1)
-endif()
-
 enable_testing()
-foreach(t lifecycle fapl_counts close_degree cmp_binding mem_types semi_close_release sticky_errors eof_eoa bounds)
-  add_executable(test_${t} tests/test_${t}.cpp)
-  target_link_libraries(test_${t} PRIVATE objstore_probe)
-  target_include_directories(test_${t} PRIVATE tests)
-  target_compile_options(test_${t} PRIVATE -Wall -Wextra)
-  add_test(NAME ${t} COMMAND test_${t})
+
+# ---------------------------------------------------------------------------
+# M1: HDF5-independent local object store and experimental format library
+# ---------------------------------------------------------------------------
+find_package(OpenSSL REQUIRED)
+
+option(OBJSTORE_ENABLE_TEST_HOOKS
+  "Enable test-only hooks in local_store_t and register store_ref_race and store_lineage_hooks" OFF)
+
+# Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
+set(OBJSTORE_STORE_SOURCES
+  src/store/error.cpp
+)
+
+add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
+target_include_directories(objstore_store PUBLIC include PRIVATE src)
+target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
+target_compile_options(objstore_store PRIVATE -Wall -Wextra)
+
+# Grown step by step in section 8 (Step 1 starts with an empty list).
+set(OBJSTORE_STORE_TESTS)
+
+foreach(st IN LISTS OBJSTORE_STORE_TESTS)
+  add_executable(test_${st} tests/store/test_${st}.cpp)
+  target_link_libraries(test_${st} PRIVATE objstore_store)
+  target_include_directories(test_${st} PRIVATE tests/store)
+  target_compile_options(test_${st} PRIVATE -Wall -Wextra)
+  add_test(NAME ${st} COMMAND test_${st})
 endforeach()
 
-add_executable(test_reuse tests/test_reuse.cpp)
-target_link_libraries(test_reuse PRIVATE objstore_probe)
-target_include_directories(test_reuse PRIVATE tests)
-target_compile_options(test_reuse PRIVATE -Wall -Wextra)
-add_test(NAME reuse_raw_to_meta COMMAND test_reuse raw_to_meta)
-add_test(NAME reuse_meta_to_raw COMMAND test_reuse meta_to_raw)
+# ---------------------------------------------------------------------------
+# M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
+# ---------------------------------------------------------------------------
+set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build HDF5 probe VFD and M0 tests: AUTO, ON, or OFF")
+set_property(CACHE OBJSTORE_WITH_HDF5 PROPERTY STRINGS AUTO ON OFF)
+
+if(NOT OBJSTORE_WITH_HDF5 MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR "OBJSTORE_WITH_HDF5 must be AUTO, ON, or OFF (got '${OBJSTORE_WITH_HDF5}')")
+endif()
+
+set(OBJSTORE_BUILD_PROBE OFF)
+if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
+  # Hint with -DCMAKE_PREFIX_PATH=<hdf5 install> or -DHDF5_ROOT=<hdf5 install>.
+  if(HDF5_ROOT)
+    list(APPEND CMAKE_PREFIX_PATH "${HDF5_ROOT}")
+  endif()
+  if(OBJSTORE_WITH_HDF5 STREQUAL "ON")
+    find_package(HDF5 CONFIG REQUIRED COMPONENTS C shared)
+    set(OBJSTORE_BUILD_PROBE ON)
+  else() # AUTO
+    find_package(HDF5 CONFIG QUIET COMPONENTS C shared)
+    if(HDF5_FOUND)
+      set(OBJSTORE_BUILD_PROBE ON)
+    else()
+      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping objstore_probe and M0 tests")
+    endif()
+  endif()
+endif()
+
+if(OBJSTORE_BUILD_PROBE)
+  if(TARGET hdf5::hdf5-shared)
+    set(OBJSTORE_HDF5_TARGET hdf5::hdf5-shared)
+  elseif(TARGET hdf5-shared)
+    set(OBJSTORE_HDF5_TARGET hdf5-shared)
+  else()
+    message(FATAL_ERROR "no shared HDF5 C target found")
+  endif()
+
+  option(OBJSTORE_PROBE_FSYNC "flush callback calls fsync" OFF)
+  set(OBJSTORE_PROBE_DEFAULT_FLMAP "DICHOTOMY" CACHE STRING "default fl_map: DICHOTOMY or SINGLE")
+  set_property(CACHE OBJSTORE_PROBE_DEFAULT_FLMAP PROPERTY STRINGS DICHOTOMY SINGLE)
+
+  add_library(objstore_probe STATIC src/probe_core.cpp src/probe_vfd.cpp)
+  target_include_directories(objstore_probe PUBLIC include PRIVATE src)
+  target_link_libraries(objstore_probe PUBLIC ${OBJSTORE_HDF5_TARGET})
+  target_compile_options(objstore_probe PRIVATE -Wall -Wextra)
+  if(OBJSTORE_PROBE_FSYNC)
+    target_compile_definitions(objstore_probe PRIVATE OBJSTORE_PROBE_FSYNC=1)
+  endif()
+  if(OBJSTORE_PROBE_DEFAULT_FLMAP STREQUAL "SINGLE")
+    target_compile_definitions(objstore_probe PRIVATE OBJSTORE_PROBE_DEFAULT_FLMAP=1)
+  endif()
+
+  foreach(t lifecycle fapl_counts close_degree cmp_binding mem_types semi_close_release sticky_errors eof_eoa bounds)
+    add_executable(test_${t} tests/test_${t}.cpp)
+    target_link_libraries(test_${t} PRIVATE objstore_probe)
+    target_include_directories(test_${t} PRIVATE tests)
+    target_compile_options(test_${t} PRIVATE -Wall -Wextra)
+    add_test(NAME ${t} COMMAND test_${t})
+  endforeach()
+
+  add_executable(test_reuse tests/test_reuse.cpp)
+  target_link_libraries(test_reuse PRIVATE objstore_probe)
+  target_include_directories(test_reuse PRIVATE tests)
+  target_compile_options(test_reuse PRIVATE -Wall -Wextra)
+  add_test(NAME reuse_raw_to_meta COMMAND test_reuse raw_to_meta)
+  add_test(NAME reuse_meta_to_raw COMMAND test_reuse meta_to_raw)
+endif()
