@@ -73,7 +73,8 @@ int case_write_then_flush()
     sticky_t st1 = sticky(s.txn);
     say_sticky("after failed flush", st1);
     CHECK(st1.set == 1 && st1.cb == "write");
-    const rec_t *r = rec_by_seq(trace(), st1.seq);
+    const auto   t1 = trace();
+    const rec_t *r  = rec_by_seq(t1, st1.seq);
     CHECK(r && std::string(r->callback) == "write" && r->status == -1);
 
     herr_t fl2 = H5Fflush(s.f, H5F_SCOPE_GLOBAL);
