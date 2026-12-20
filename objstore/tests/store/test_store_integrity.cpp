@@ -287,7 +287,8 @@ test_ceilings(immutable_kind_t kind, auto read, std::uint64_t one_over, std::uin
         CHECK(f.store->stat_immutable(kind, id).value().size == size);
         CHECK(fails(check_allocations(size, [&] { return read(*f.store, id); }), errc_t::corrupt));
         // A later decoder failure on the sparse zero bytes is not evidence of a backend ceiling.
-        const auto raw = check_allocations(size, [&] { return f.store->get_immutable(kind, id, UINT64_MAX); });
+        const auto raw =
+            check_allocations(size, [&] { return f.store->get_immutable(kind, id, UINT64_MAX); });
         CHECK(fails(raw, errc_t::corrupt));
     }
 }
@@ -323,10 +324,10 @@ test_immutables()
     test_ceilings(node_kind, read_node, 12'321, 1ULL << 30);
 
     commit_t commit;
-    commit.branch     = "main";
-    commit.op_id      = {1};
-    commit.provenance = "integrity";
-    const auto record = encode_commit(commit).value();
+    commit.branch              = "main";
+    commit.op_id               = {1};
+    commit.provenance          = "integrity";
+    const auto     record      = encode_commit(commit).value();
     constexpr auto commit_kind = immutable_kind_t::commit;
     test_storage_faults(commit_kind, read_commit, record, k_commit_header_bytes, record.size() - 5);
     test_checksums(commit_kind, read_commit, record, record.size() - k_commit_crc_bytes);
@@ -392,7 +393,7 @@ test_refs()
     {
         fixture_t                       f;
         const std::array<std::byte, 81> extra{};
-        const auto put = f.store->put_ref("main", extra, if_none_match_star_t{});
+        const auto                      put = f.store->put_ref("main", extra, if_none_match_star_t{});
         CHECK(put.outcome == cas_outcome_t::failed_pre_cas && put.err == errc_t::invalid_argument);
         CHECK(put.version_token.empty() && !fs::exists(f.dir.lineage_root() / "refs/main"));
     }
@@ -420,7 +421,8 @@ test_refs()
         check_ref_ceiling([&] { return f.store->get_ref("main"); }, check_corrupt);
         check_ref_ceiling([&] { return f.store->put_ref("main", bytes, if_none_match_star_t{}); },
                           [](const auto &put) {
-                              CHECK(put.outcome == cas_outcome_t::failed_pre_cas && put.err == errc_t::corrupt);
+                              CHECK(put.outcome == cas_outcome_t::failed_pre_cas &&
+                                    put.err == errc_t::corrupt);
                               CHECK(put.version_token.empty());
                           });
     }
