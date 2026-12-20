@@ -490,10 +490,8 @@ Under `<lineage_root>/`, the backend maintains:
 ```text
 <lineage_root>/
   .lock                     # Empty regular file held open (O_CLOEXEC) for flock(2)
-  .tmp/                     # Same-filesystem staging files for atomic link/rename; staged
-                            # files are unlinked on error paths, a crash can leave files
-                            # there, and M1 never cleans them up
-    tmp.<pid>.<seq>         # Unlinked before return on all error paths
+  .tmp/                     # Same-filesystem staging for atomic link/rename; no sweep
+    tmp.<pid>.<seq>          # May remain after a crash or failed cleanup
   .meta/                    # Backend-private conditional-token persistence
     token_seq               # 20-byte monotonic uint64_t token counter record
     tokens/
@@ -519,6 +517,13 @@ be used after `fork(2)` in either the parent or the child process, because
 shared across `fork(2)`. Each process must open its own `local_store_t`. The
 `.lock` descriptor is opened with `O_CLOEXEC`. Multi-process tests that `fork`
 must open `local_store_t` in the child after `fork` (or after `execv`).
+
+**Lineage pathname stability:** The lineage root pathname must resolve to the
+same directory for the lifetime of the store. `local_store_t` saves the validated
+`(st_dev, st_ino)` from `open`, not the lineage root descriptor. Native operations
+reopen the root and use the checked descriptor for lineage I/O. A missing root
+is `corrupt`; a different identity is `io_error`. Ref operations also verify
+`.lock` after acquiring `LOCK_EX` (section 3.4).
 
 External objects referenced by `external_ref_t{key, version}` resolve to
 `<external_root>/<key>`, completely outside `<lineage_root>/`
@@ -677,10 +682,9 @@ At `local_store_t::open(cfg)`:
       `AT_SYMLINK_NOFOLLOW`, `linkat`, `unlinkat`; `fsync_dir` on the retained
       descriptor itself for `<lineage_root>`), so a swap of the
       `<lineage_root>` path after the containment recheck cannot redirect
-      them. The parent-directory sync in `make_lineage_durable()` is the only
-      path-based operation left. An existing lineage reached directly in
-      step 1 (no `mkdir`) is validated by the ancestry walks of item 1 above;
-      M1 does not defend it against a path swap during `open`.
+      them. `make_lineage_durable()` opens the parent via `openat(lineage_fd,
+      "..", ...)`. An existing lineage reached directly in step 1 likewise
+      uses the descriptor validated by the ancestry checks.
    4. **Data check:** If data entries exist, check
       `<lineage_root>/.meta/token_seq` again. If it now exists, another opener
       created the lineage meanwhile: go to step 1. If it is still absent: return
@@ -746,8 +750,8 @@ without ever exposing partially written or non-durable objects:
    by `umask`; retry with the next counter on `EEXIST`), write all bytes in a
    loop handling `EINTR` and short `write(2)` calls, call `fsync(fd)`, and check
    `close(fd) == 0`. On any error, capture `saved_errno`, close `fd` if still
-   open, `unlink` the temporary path if created, and map `saved_errno` per the
-   table below (`ENOENT` on opening inside `.tmp/` after `local_store_t::open`
+   open, attempt to unlink the temporary path if created, and map `saved_errno`
+   per the table below (`ENOENT` on opening inside `.tmp/` after `local_store_t::open`
    indicates a missing layout directory and maps to `errc_t::corrupt` —
    `{cas_outcome_t::failed_pre_cas, errc_t::corrupt}` before the `put_ref`
    commit point and `{cas_outcome_t::unknown, errc_t::uncertain}` after it —
@@ -759,11 +763,19 @@ without ever exposing partially written or non-durable objects:
    `put_immutable` and metadata updates;
    `{cas_outcome_t::failed_pre_cas, errc_t::io_error}` for `put_ref` `rename`;
    `{cas_outcome_t::unknown, errc_t::uncertain}` for `put_ref` `link`).
+
+   Cleanup attempts to unlink only the call's own staging name, once and
+   without retry on `EINTR`; successful `rename` consumes that name. An unlink
+   failure can leave the name behind. It does not override a primary error or
+   a lost or ambiguous CAS. After the initial counter link succeeds (or gets
+   `EEXIST`), or an immutable link succeeds (or finds identical bytes), report
+   any unlink failure as `io_error` after validation and durability checks
+   succeed. After a successful ref link, report it as `{unknown, uncertain}`
+   even if the ref and binding are durable.
 3. **Directory sync helper (`fsync_dir`):** Open the target directory with
-   `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (`O_RDONLY | O_DIRECTORY |
-   O_CLOEXEC` when syncing the parent directory of `<lineage_root>` in
-   `make_lineage_durable()`, which `open` step 1 runs on every successful
-   open), invoke `fsync(dir_fd)`, and check
+   `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. For the parent sync in
+   `make_lineage_durable()`, open `..` relative to the lineage descriptor with
+   `O_RDONLY | O_DIRECTORY | O_CLOEXEC`. Invoke `fsync(dir_fd)` and check
    `close(dir_fd) == 0` (capturing `saved_errno` before closing on `fsync`
    failure). Call `fsync_dir` after every directory-mutating `mkdir`, `link(2)`,
    or `rename(2)`, on idempotent `put_immutable` hits, on the per-call read
@@ -985,8 +997,20 @@ taken from generation `g`; it is a **stored monotonic token** minted from
 `local_store_t`. Every ref operation (`get_ref` and `put_ref`) serializes across
 threads in the instance with `std::mutex ref_mu_` and across processes with
 exclusive `flock(lock_fd_, LOCK_EX)` (retrying `flock` on `EINTR`); there is
-**no `LOCK_SH` fast path**, because every ref operation executes a recovery
-barrier before reading, creating, or repairing a ref binding:
+**no `LOCK_SH` fast path**. Before the recovery barrier, compare the named
+`.lock` under the reopened root (without following symlinks) with the held
+lock descriptor by `(st_dev, st_ino)`. A missing or replaced `.lock` is
+`io_error` (`failed_pre_cas` for `put_ref`).
+
+`LOCK_UN` retries on `EINTR`. On any other failure, the backend closes and
+invalidates the lock descriptor while still holding `ref_mu_`; later ref calls
+cannot acquire it on this instance. An unlock failure changes a successful
+`get_ref` to `io_error` and preserves an existing read error. For `put_ref`,
+it changes `ok` to `{unknown, uncertain}` and `lost` to
+`{failed_pre_cas, io_error}`, without returning a token. It preserves an
+existing `unknown` or `failed_pre_cas`.
+
+The steps below assume successful cleanup and unlock unless noted otherwise:
 
 1. **`read_token_seq()` and `allocate_next_token()` (caller holds `ref_mu_` + `LOCK_EX`):**
    - Verify `<lineage_root>/.meta` exists as a real directory (`ENOENT` ->
@@ -1076,7 +1100,12 @@ barrier before reading, creating, or repairing a ref binding:
             `.meta/tokens/`); accept the binding as is and return
             `(body, format_token(rec.token_seq))` without allocating a new
             sequence. If `rec.body_sha256 != *digest`, return `errc_t::corrupt`
-            (in-place mutation of `refs/<branch>`).
+            before decoding. For example, if an in-place truncation is already
+            reflected in `st.st_size`, the same-inode binding still has the
+            old digest. By contrast, a successful raw `put_ref` of `1..79`
+            bytes records a matching binding: `get_ref` can return those bytes,
+            and calling `decode_ref` directly on them returns
+            `errc_t::short_object`.
           - If `rec.ref_inode != uint64_t(st.st_ino)`: the record is a
             structurally valid **stale** binding from a previous ref inode (for
             example, when a prior `If-Match` writer crashed or errored after
@@ -1213,7 +1242,7 @@ barrier before reading, creating, or repairing a ref binding:
    - Stage `body` into `tmp_body` under `<lineage_root>/.tmp/` via
      `stage_temp_file` (`write` + `fsync` + `close`), recording
      `tmp_ino = uint64_t(st.st_ino)` via `fstat` prior to `close`. Any staging
-     failure unlinks `tmp_body` and returns
+     failure attempts to unlink `tmp_body` and returns
      `{cas_outcome_t::failed_pre_cas, errc_t::corrupt, "", ...}` if `.tmp/` is
      missing (`ENOENT`, section 3.2) and
      `{cas_outcome_t::failed_pre_cas, errc_t::io_error, "", ...}` otherwise.
@@ -1249,8 +1278,8 @@ barrier before reading, creating, or repairing a ref binding:
           `{cas_outcome_t::failed_pre_cas, err.code, "", err.message}`.
        2. Atomically replace the ref via `rc = rename(tmp_body, "refs/<branch>")`.
           If `rc != 0`, capture `saved_errno = errno`, attempt
-          `unlink(tmp_body)` (ignoring `ENOENT`), release locks, and classify
-          `saved_errno` per section 3.2:
+          `unlink(tmp_body)` without overriding the install error, release
+          locks, and classify `saved_errno` per section 3.2:
           - If `saved_errno` is one of `EACCES`, `EPERM`, `ENOENT`, `ENOTDIR`,
             `EINVAL`, `EROFS`, `EXDEV`, `ENAMETOOLONG`, `ENOSPC`, `EDQUOT`, or
             `EBUSY` (proving `refs/<branch>` was not replaced), return
@@ -2815,12 +2844,16 @@ foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   add_executable(test_${st} tests/store/test_${st}.cpp)
   target_link_libraries(test_${st} PRIVATE objstore_store)
   target_include_directories(test_${st} PRIVATE tests/store)
+  target_compile_definitions(test_${st} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_options(test_${st} PRIVATE -Wall -Wextra)
   add_test(NAME ${st} COMMAND test_${st})
 endforeach()
 foreach(st IN LISTS OBJSTORE_HOOK_TESTS)
   target_compile_definitions(test_${st} PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
 endforeach()
+
+# Use an isolated OpenSSL context to exercise provider failures in the hash test.
+target_link_libraries(test_store_hash PRIVATE OpenSSL::Crypto)
 
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)

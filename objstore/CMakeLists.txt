@@ -14,7 +14,7 @@ enable_testing()
 find_package(OpenSSL REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
-  "Enable test-only hooks in local_store_t and register store_ref_race and store_lineage_hooks" OFF)
+  "Enable test-only hooks in local_store_t" OFF)
 
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
@@ -22,12 +22,17 @@ set(OBJSTORE_STORE_SOURCES
   src/store/hash.cpp
   src/store/object_store.cpp
   src/store/format.cpp
+  src/store/local_store.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
 target_include_directories(objstore_store PUBLIC include PRIVATE src)
 target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
 target_compile_options(objstore_store PRIVATE -Wall -Wextra)
+if(OBJSTORE_ENABLE_TEST_HOOKS)
+  target_sources(objstore_store PRIVATE src/store/test_hooks.cpp)
+  target_compile_definitions(objstore_store PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
+endif()
 
 # Grown step by step in section 8 (Step 1 starts with an empty list).
 set(OBJSTORE_STORE_TESTS
@@ -36,6 +41,8 @@ set(OBJSTORE_STORE_TESTS
   store_codec_node
   store_codec_commit
   store_codec_ref
+  store_local_immutable
+  store_local_refs
 )
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)
