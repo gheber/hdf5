@@ -14,7 +14,7 @@ enable_testing()
 find_package(OpenSSL REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
-  "Enable test-only hooks in local_store_t" OFF)
+  "Enable test-only hooks in local_store_t and register store_ref_race and store_lineage_hooks" OFF)
 
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
@@ -48,7 +48,13 @@ set(OBJSTORE_STORE_TESTS
   store_token_crash
   store_base
   store_integrity
+  store_reopen
 )
+set(OBJSTORE_HOOK_TESTS)
+if(OBJSTORE_ENABLE_TEST_HOOKS)
+  set(OBJSTORE_HOOK_TESTS store_ref_race store_lineage_hooks)
+  list(APPEND OBJSTORE_STORE_TESTS ${OBJSTORE_HOOK_TESTS})
+endif()
 
 foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   add_executable(test_${st} tests/store/test_${st}.cpp)
@@ -57,6 +63,9 @@ foreach(st IN LISTS OBJSTORE_STORE_TESTS)
   target_compile_definitions(test_${st} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_options(test_${st} PRIVATE -Wall -Wextra)
   add_test(NAME ${st} COMMAND test_${st})
+endforeach()
+foreach(st IN LISTS OBJSTORE_HOOK_TESTS)
+  target_compile_definitions(test_${st} PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
 endforeach()
 
 # Use an isolated OpenSSL context to exercise provider failures in the hash test.
