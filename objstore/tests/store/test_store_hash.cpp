@@ -50,7 +50,8 @@ test_hashes()
 {
     check_sha("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     check_sha("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    check_sha(std::string(1'000'000, 'a'), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    check_sha(std::string(1'000'000, 'a'),
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     CHECK(crc32c({}) == 0);
     CHECK(crc32c(bytes("123456789")) == 0xE3069283u);
 
@@ -141,12 +142,13 @@ test_names()
     CHECK(validate_external_key("\xc2\x80\xe0\xa0\x80\xed\x9f\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf"));
     CHECK(validate_external_key(std::string(4094, 'a') + "\xc3\xa9"));
     CHECK(has_error(validate_external_key(std::string(4095, 'a') + "\xc3\xa9")));
-    for (auto bad : {""sv, "/"sv, "/a"sv, "a/"sv, "a//b"sv, "."sv, ".."sv, "./a"sv, "a/.."sv,
-                     "a/./b"sv, "a/../b"sv, "a\\b"sv, "a\0b"sv})
+    for (auto bad : {""sv, "/"sv, "/a"sv, "a/"sv, "a//b"sv, "."sv, ".."sv, "./a"sv, "a/.."sv, "a/./b"sv,
+                     "a/../b"sv, "a\\b"sv, "a\0b"sv})
         CHECK(has_error(validate_external_key(bad)));
     // Stray, truncated, bad continuation, overlong, surrogate and out-of-range UTF-8.
-    for (auto bad : {"\x80", "\xc2", "\xe1\x80", "\xf1\x80\x80", "\xc2x", "\xe1\x80x", "\xc0\xaf",
-                     "\xe0\x9f\xbf", "\xf0\x8f\xbf\xbf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80"})
+    for (auto bad :
+         {"\x80", "\xc2", "\xe1\x80", "\xf1\x80\x80", "\xc2x", "\xe1\x80x", "\xc0\xaf", "\xe0\x9f\xbf",
+          "\xf0\x8f\xbf\xbf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80"})
         CHECK(has_error(validate_external_key(bad)));
 }
 

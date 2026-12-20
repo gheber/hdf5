@@ -94,9 +94,9 @@ class object_store_t {
                                                std::uint64_t offset, std::span<std::byte> out) = 0;
 
     // External objects support metadata and exact range reads only.
-    virtual result_t<object_meta_t> stat_external(const external_ref_t &ext) = 0;
-    virtual result_t<void> get_external_range(const external_ref_t &ext, std::uint64_t offset,
-                                              std::span<std::byte> out) = 0;
+    virtual result_t<object_meta_t> stat_external(const external_ref_t &ext)     = 0;
+    virtual result_t<void>          get_external_range(const external_ref_t &ext, std::uint64_t offset,
+                                                       std::span<std::byte> out) = 0;
 
     // Read body and token atomically. Missing refs are not_found; stored bodies
     // above 80 bytes are corrupt for both get_ref and put_ref.

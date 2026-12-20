@@ -20,7 +20,7 @@ struct failure_t : std::runtime_error {
 #define CHECK(cond)                                                                                          \
     do {                                                                                                     \
         if (!(cond)) {                                                                                       \
-            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);                     \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);                    \
             throw ::objstore_test::failure_t(#cond);                                                         \
         }                                                                                                    \
     } while (false)
