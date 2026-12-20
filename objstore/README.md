@@ -37,5 +37,21 @@ holds code, fixture generators, tests and benchmark commands.
 
 | Milestone | Status |
 | --- | --- |
-| M0: VFD probe | in progress |
+| M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
 | M1 to M7 | not started |
+
+## Building and testing the M0 probe
+
+Build the baseline HDF5 commit as a shared Debug library and install it outside
+this working tree, then point the probe project at that install:
+
+```
+cmake -S objstore -B <build>/object-store-vfd-m0 -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_PREFIX_PATH=<hdf5-install-prefix>
+cmake --build <build>/object-store-vfd-m0 --parallel
+ctest --test-dir <build>/object-store-vfd-m0 --output-on-failure
+```
+
+The probe driver stores bytes in an ordinary local file and records every
+callback HDF5 makes. Tests assert on both the file contents and that trace.
+Cases that can leave HDF5 in a damaged state run in forked child processes.
