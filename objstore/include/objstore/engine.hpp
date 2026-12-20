@@ -18,8 +18,6 @@
 #include "objstore/store_io.hpp"
 
 // M2 storage engine interface (docs/storage-engine.md sections 2, 3, 5 and 6).
-// Only the checked address helpers are implemented so far; the session, genesis, fork and export
-// members are declared for the later M2 steps and have no definition yet.
 namespace objstore {
 
 enum class reason_t : std::uint8_t {

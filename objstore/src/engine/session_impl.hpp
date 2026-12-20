@@ -1,0 +1,72 @@
+#pragma once
+
+#include <map>
+#include <utility>
+#include <vector>
+
+#include "radix.hpp"
+
+namespace objstore {
+
+inline engine_error_t
+argument_error(reason_t reason)
+{
+    return {errc_t::invalid_argument, reason, std::string(to_string(reason))};
+}
+
+inline engine_error_t
+store_error(error_t error)
+{
+    return {error.code, reason_t::none, std::move(error.message)};
+}
+
+inline engine_error_t
+upload_error(error_t error)
+{
+    const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
+    return {error.code, reason, std::move(error.message)};
+}
+
+struct session_impl_t {
+    using bytes_t = std::vector<std::byte>;
+    using pages_t = std::map<std::uint64_t, bytes_t>;
+    using slots_t = std::map<std::uint64_t, node_slot_t>;
+
+    session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id, commit_t commit,
+                   page_geometry_t geometry);
+
+    object_store_t       &store;
+    const engine_config_t config;
+    const sha256_t        pin;
+    const commit_t        snapshot;
+    const page_geometry_t geometry;
+    radix_t               radix;
+    pack_header_cache_t   headers;
+    base_verify_state_t   verification;
+
+    // Only writers have a conditional token. The target branch need not be snapshot.branch.
+    std::optional<loaded_ref_t>   prior;
+    std::string                   branch;
+    std::size_t                   pack_capacity = 0;
+    session_state_t               state         = session_state_t::open;
+    std::optional<engine_error_t> sticky;
+    std::uint64_t                 eoa = 0, eof, base_limit, mask_from;
+    std::size_t                   packs_uploaded = 0;
+
+    // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
+    pages_t dirty;
+    slots_t staged;
+
+    radix_root_t root() const { return {snapshot.root_node_id, snapshot.height}; }
+    eresult_t<void> inspectable() const;
+    eresult_t<void> writable() const;
+    eresult_t<checked_range_t> range(std::uint64_t addr, std::size_t size) const;
+    eresult_t<void> fail(engine_error_t error);
+
+    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out);
+    eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out);
+    eresult_t<void> prepare_boundary(std::uint64_t end, pages_t &pending);
+    void            install(pages_t &pending);
+};
+
+} // namespace objstore

@@ -1,0 +1,343 @@
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+#include "session_impl.hpp"
+
+namespace objstore {
+
+session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id,
+                               commit_t commit, page_geometry_t geometry)
+    : store(store), config(config), pin(id), snapshot(std::move(commit)), geometry(geometry),
+      radix(store, geometry, config.node_cache_max), eof(snapshot.eof), base_limit(snapshot.base_limit),
+      mask_from(geometry.ceil_page(eof))
+{
+}
+
+session_t::session_t() = default;
+session_t::~session_t() = default;
+
+session_t::opened_t
+session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_config_t &config)
+{
+    auto commit = read_commit(store, format_hex64(id));
+    if (!commit)
+        return std::unexpected(store_error(std::move(commit.error())));
+    const auto geometry = page_geometry_t::make(commit->page_log2);
+    if (!geometry)
+        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "invalid page geometry"});
+    auto session = std::unique_ptr<session_t>(new session_t);
+    session->impl_ = std::make_unique<session_impl_t>(store, config, id, std::move(*commit), *geometry);
+    return session;
+}
+
+session_t::opened_t
+session_t::open_branch_read(object_store_t &store, std::string_view branch, const engine_config_t &config)
+{
+    auto ref = read_ref(store, branch);
+    if (!ref)
+        return std::unexpected(store_error(std::move(ref.error())));
+    return open_commit(store, ref->head.tip_commit_id, config);
+}
+
+session_t::opened_t
+session_t::open_branch_write(object_store_t &store, std::string_view branch, const engine_config_t &config)
+{
+    auto ref = read_ref(store, branch);
+    if (!ref)
+        return std::unexpected(store_error(std::move(ref.error())));
+    auto session = open_commit(store, ref->head.tip_commit_id, config);
+    if (!session)
+        return session;
+    auto      &s = *(*session)->impl_;
+    const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
+    if (!capacity)
+        return std::unexpected(argument_error(capacity.error()));
+    // M1 caps the entire payload at 256 MiB, including on 32-bit hosts.
+    static_assert(k_max_pack_payload_bytes <= std::numeric_limits<std::size_t>::max());
+    s.pack_capacity = static_cast<std::size_t>(*capacity);
+    s.branch        = branch;
+    s.prior         = std::move(*ref);
+    return session;
+}
+
+session_state_t session_t::state() const noexcept { return impl_->state; }
+std::optional<engine_error_t> session_t::sticky_error() const { return impl_->sticky; }
+std::uint64_t session_t::eoa() const noexcept { return impl_->eoa; }
+std::uint64_t session_t::eof() const noexcept { return impl_->eof; }
+std::uint64_t session_t::base_limit() const noexcept { return impl_->base_limit; }
+const sha256_t &session_t::pinned_commit() const noexcept { return impl_->pin; }
+
+session_t::stats_t
+session_t::stats() const
+{
+    return {impl_->dirty.size(), impl_->staged.size(), impl_->mask_from, impl_->packs_uploaded};
+}
+
+eresult_t<void>
+session_impl_t::inspectable() const
+{
+    if (state != session_state_t::open && state != session_state_t::refused)
+        return std::unexpected(argument_error(reason_t::bad_state));
+    return {};
+}
+
+eresult_t<void>
+session_impl_t::writable() const
+{
+    if (state != session_state_t::open)
+        return std::unexpected(argument_error(reason_t::bad_state));
+    if (!prior)
+        return std::unexpected(argument_error(reason_t::read_only));
+    return {};
+}
+
+eresult_t<checked_range_t>
+session_impl_t::range(std::uint64_t addr, std::size_t size) const
+{
+    auto len = checked_length(size);
+    if (!len)
+        return std::unexpected(argument_error(len.error()));
+    auto checked = check_range(addr, *len, eoa);
+    if (!checked)
+        return std::unexpected(argument_error(checked.error()));
+    if (size > bytes_t{}.max_size())
+        return std::unexpected(argument_error(reason_t::overflow));
+    return *checked;
+}
+
+eresult_t<void>
+session_impl_t::fail(engine_error_t error)
+{
+    if (!sticky)
+        sticky = error;
+    return std::unexpected(std::move(error));
+}
+
+eresult_t<void>
+session_t::abort()
+{
+    auto &s = *impl_;
+    if (auto allowed = s.inspectable(); !allowed)
+        return allowed;
+    s.dirty.clear();
+    s.staged.clear();
+    s.eof        = s.snapshot.eof;
+    s.base_limit = s.snapshot.base_limit;
+    s.mask_from  = s.geometry.ceil_page(s.eof);
+    s.state      = session_state_t::aborted;
+    return {};
+}
+
+eresult_t<void>
+session_t::set_eoa(std::uint64_t eoa)
+{
+    if (auto allowed = impl_->inspectable(); !allowed)
+        return allowed;
+    impl_->eoa = eoa;
+    return {};
+}
+
+// One visible piece of a page. Only a successful false allows falling back to the base.
+eresult_t<bool>
+session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
+{
+    const auto page   = geometry.page_of(addr);
+    const auto offset = geometry.offset_of(addr);
+    if (auto it = dirty.find(page); it != dirty.end()) {
+        std::ranges::copy(std::span(it->second).subspan(offset, out.size()), out.begin());
+        return true;
+    }
+    node_slot_t slot;
+    if (auto it = staged.find(page); it != staged.end())
+        slot = it->second;
+    else {
+        if (page >= mask_from)
+            return false;
+        auto inherited = radix.lookup(root(), page);
+        if (!inherited)
+            return std::unexpected(std::move(inherited.error()));
+        if (!*inherited)
+            return false;
+        slot = **inherited;
+    }
+    bytes_t partial;
+    if (out.size() != geometry.size())
+        partial.resize(geometry.size());
+    auto target = partial.empty() ? out : std::span(partial);
+    auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(),
+                               target, &headers);
+    if (!read)
+        return std::unexpected(store_error(std::move(read.error())));
+    if (!partial.empty())
+        std::ranges::copy(target.subspan(offset, out.size()), out.begin());
+    return true;
+}
+
+// The destination starts zeroed. Clip by logical EOF, never by the caller's current EOA:
+// a partial overwrite must preserve any temporarily inaccessible suffix of its page.
+eresult_t<void>
+session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out)
+{
+    if (addr >= eof)
+        return {};
+    out = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
+    auto mapped = copy_mapped(addr, out);
+    if (!mapped)
+        return std::unexpected(std::move(mapped.error()));
+    if (!*mapped && addr < base_limit) {
+        auto prefix = out.first(std::min<std::uint64_t>(out.size(), base_limit - addr));
+        auto read = read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &verification);
+        if (!read)
+            return std::unexpected(store_error(std::move(read.error())));
+    }
+    return {};
+}
+
+eresult_t<void>
+session_t::read(std::uint64_t addr, std::span<std::byte> out)
+{
+    auto &s = *impl_;
+    if (auto allowed = s.inspectable(); !allowed)
+        return allowed;
+    auto range = s.range(addr, out.size());
+    if (!range)
+        return std::unexpected(std::move(range.error()));
+    if (out.empty())
+        return {};
+    session_impl_t::bytes_t scratch(out.size());
+    auto remaining = std::span(scratch);
+    while (!remaining.empty() && addr < s.eof) {
+        const auto n = s.geometry.piece_len(s.geometry.offset_of(addr), remaining.size());
+        if (auto read = s.resolve(addr, remaining.first(n)); !read)
+            return read;
+        addr += n;
+        remaining = remaining.subspan(n);
+    }
+    std::ranges::copy(scratch, out.begin());
+    return {};
+}
+
+eresult_t<void>
+session_impl_t::prepare_boundary(std::uint64_t end, pages_t &pending)
+{
+    const auto prefix = geometry.offset_of(end);
+    if (!prefix)
+        return {};
+    bytes_t bytes(geometry.size());
+    auto mapped = copy_mapped(end - prefix, std::span(bytes).first(prefix));
+    if (!mapped)
+        return std::unexpected(std::move(mapped.error()));
+    if (*mapped)
+        pending.emplace(geometry.page_of(end), std::move(bytes));
+    return {};
+}
+
+// All I/O and allocations precede replacement. Transfer prepared map nodes, not the rest
+// of the overlay, so a small edit stays small even after many sparse writes.
+void
+session_impl_t::install(pages_t &pending)
+{
+    for (const auto &[page, bytes] : pending) {
+        dirty.erase(page);
+        staged.erase(page);
+    }
+    dirty.merge(pending);
+}
+
+eresult_t<void>
+session_t::write(std::uint64_t addr, std::span<const std::byte> in)
+{
+    auto &s = *impl_;
+    if (auto allowed = s.writable(); !allowed)
+        return allowed;
+    auto range = s.range(addr, in.size());
+    if (!range)
+        return std::unexpected(std::move(range.error()));
+    if (in.empty())
+        return {};
+
+    session_impl_t::pages_t pending;
+    const auto &g = s.geometry;
+    // A touched EOF page is handled by resolve (or completely overwritten). A gap can
+    // leave that page untouched, in which case its old pack slack must not become visible.
+    if (g.page_of(addr) > g.page_of(s.eof)) {
+        if (auto prepared = s.prepare_boundary(s.eof, pending); !prepared)
+            return s.fail(std::move(prepared.error()));
+    }
+    while (!in.empty()) {
+        const auto offset = g.offset_of(addr);
+        const auto n      = g.piece_len(offset, in.size());
+        session_impl_t::bytes_t bytes(g.size());
+        if (n != g.size()) {
+            if (auto read = s.resolve(addr - offset, bytes); !read)
+                return s.fail(std::move(read.error()));
+        }
+        std::ranges::copy(in.first(n), bytes.begin() + offset);
+        pending.emplace_hint(pending.end(), g.page_of(addr), std::move(bytes));
+        addr += n;
+        in = in.subspan(n);
+    }
+    s.install(pending);
+    s.eof = std::max(s.eof, range->end);
+    return {};
+}
+
+eresult_t<void>
+session_t::truncate()
+{
+    auto &s = *impl_;
+    if (auto allowed = s.writable(); !allowed)
+        return allowed;
+    if (s.eoa == s.eof)
+        return {};
+    session_impl_t::pages_t pending;
+    if (auto prepared = s.prepare_boundary(std::min(s.eoa, s.eof), pending); !prepared)
+        return s.fail(std::move(prepared.error()));
+    if (s.eoa < s.eof) {
+        const auto cutoff = s.geometry.ceil_page(s.eoa);
+        s.dirty.erase(s.dirty.lower_bound(cutoff), s.dirty.end());
+        s.staged.erase(s.staged.lower_bound(cutoff), s.staged.end());
+        s.mask_from  = std::min(s.mask_from, cutoff);
+        s.base_limit = std::min(s.base_limit, s.eoa);
+    }
+    s.install(pending);
+    s.eof = s.eoa;
+    return {};
+}
+
+eresult_t<void>
+session_t::flush()
+{
+    auto &s = *impl_;
+    if (auto allowed = s.writable(); !allowed)
+        return allowed;
+    session_impl_t::bytes_t payload;
+    while (!s.dirty.empty()) {
+        const auto count = std::min(s.pack_capacity, s.dirty.size());
+        if (count > payload.max_size() / s.geometry.size())
+            return s.fail(argument_error(reason_t::overflow));
+        payload.clear();
+        payload.reserve(count * s.geometry.size());
+        session_impl_t::slots_t group;
+        auto it = s.dirty.begin();
+        for (std::size_t i = 0; i < count; ++i, ++it) {
+            auto offset = pack_page_offset(s.geometry, i);
+            if (!offset)
+                return s.fail(argument_error(offset.error()));
+            group.emplace_hint(group.end(), it->first, node_slot_t{slot_kind_t::page, {}, *offset});
+            payload.insert(payload.end(), it->second.begin(), it->second.end());
+        }
+        auto written = write_pack(s.store, s.geometry.log2(), payload);
+        if (!written)
+            return s.fail(upload_error(std::move(written.error())));
+        for (auto &[page, slot] : group)
+            slot.object_id = written->id;
+        s.dirty.erase(s.dirty.begin(), it);
+        s.staged.merge(group);
+        ++s.packs_uploaded;
+    }
+    return {};
+}
+
+} // namespace objstore
