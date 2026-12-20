@@ -20,6 +20,18 @@ constexpr auto crc32c_table = [] {
     return table;
 }();
 
+// A diagnostic allocation must not turn a noexcept failure into termination.
+std::unexpected<error_t>
+hash_error(errc_t code, const char *message) noexcept
+{
+    try {
+        return std::unexpected(error_t{code, message});
+    }
+    catch (...) {
+        return std::unexpected(error_t{code, {}});
+    }
+}
+
 int
 hex_digit(char c) noexcept
 {
@@ -36,12 +48,12 @@ parse_hex(std::string_view hex) noexcept
 {
     Bytes bytes{};
     if (hex.size() != 2 * bytes.size())
-        return std::unexpected(error_t{errc_t::invalid_argument, "wrong hex length"});
+        return hash_error(errc_t::invalid_argument, "wrong hex length");
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const int hi = hex_digit(hex[2 * i]);
         const int lo = hex_digit(hex[2 * i + 1]);
         if (hi < 0 || lo < 0)
-            return std::unexpected(error_t{errc_t::invalid_argument, "expected lowercase hex"});
+            return hash_error(errc_t::invalid_argument, "expected lowercase hex");
         bytes[i] = static_cast<std::uint8_t>((hi << 4) | lo);
     }
     return bytes;
@@ -75,7 +87,7 @@ sha256(std::span<const std::byte> data) noexcept
     const EVP_MD *md   = EVP_sha256();
     if (!md || EVP_Digest(data.data(), data.size(), digest.data(), &size, md, nullptr) != 1 ||
         size != digest.size())
-        return std::unexpected(error_t{errc_t::io_error, "OpenSSL SHA-256 failed"});
+        return hash_error(errc_t::io_error, "OpenSSL SHA-256 failed");
     return digest;
 }
 
@@ -124,7 +136,7 @@ mint_id128() noexcept
     id128_t id{};
     do {
         if (RAND_bytes(id.data(), static_cast<int>(id.size())) != 1)
-            return std::unexpected(error_t{errc_t::io_error, "OpenSSL RAND_bytes failed"});
+            return hash_error(errc_t::io_error, "OpenSSL RAND_bytes failed");
     } while (is_all_zero(id));
     return id;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -80,15 +81,28 @@ class scratch_dir_t {
     static std::filesystem::path
     make_root(std::string_view test)
     {
-        const auto  name = "objstore_m1_" + std::string(test) + "_XXXXXX";
-        const char *tmp  = std::getenv("TMPDIR");
-        // Fall back to the build tree even when run manually from a source directory.
+        if (test.contains('/') || test.contains('\0'))
+            throw std::invalid_argument("scratch test name must be a single path component");
+        const auto      name = "objstore_m1_" + std::string(test) + "_XXXXXX";
+        const char     *tmp  = std::getenv("TMPDIR");
+        std::error_code ec;
         for (const char *base : {tmp && *tmp ? tmp : "/tmp", OBJSTORE_TEST_DIR}) {
-            auto path = (std::filesystem::path(base) / name).string();
+            // Resolve relative paths and symlinks before checking either candidate.
+            const auto dir = std::filesystem::canonical(base, ec);
+            if (ec)
+                continue;
+            if (std::ranges::any_of(dir, [](const auto &part) {
+                    return part == "repos" || part == "worktrees";
+                })) {
+                ec = std::make_error_code(std::errc::permission_denied);
+                continue;
+            }
+            auto path = (dir / name).string();
             if (::mkdtemp(path.data()))
                 return path;
+            ec = std::error_code(errno, std::generic_category());
         }
-        throw std::system_error(errno, std::generic_category(), "mkdtemp");
+        throw std::system_error(ec, "cannot create scratch directory");
     }
 
     void

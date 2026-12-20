@@ -3,6 +3,18 @@
 namespace objstore {
 namespace {
 
+// Validation must still return invalid_argument if the diagnostic cannot be allocated.
+result_t<void>
+invalid_argument(const char *message) noexcept
+{
+    try {
+        return std::unexpected(error_t{errc_t::invalid_argument, message});
+    }
+    catch (...) {
+        return std::unexpected(error_t{errc_t::invalid_argument, {}});
+    }
+}
+
 // Validate UTF-8 independently of the process locale. The first continuation
 // byte rules exclude overlong encodings, surrogates and values above U+10FFFF.
 bool
@@ -49,7 +61,7 @@ result_t<void>
 validate_object_id(std::string_view id) noexcept
 {
     if (!is_lower_hex64(id))
-        return std::unexpected(error_t{errc_t::invalid_argument, "invalid object ID"});
+        return invalid_argument("invalid object ID");
     return {};
 }
 
@@ -57,12 +69,12 @@ result_t<void>
 validate_branch_name(std::string_view branch) noexcept
 {
     if (branch.empty() || branch.size() > 255 || branch.front() == '.')
-        return std::unexpected(error_t{errc_t::invalid_argument, "invalid branch name"});
+        return invalid_argument("invalid branch name");
     for (char c : branch) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
             c == '_' || c == '-')
             continue;
-        return std::unexpected(error_t{errc_t::invalid_argument, "invalid branch character"});
+        return invalid_argument("invalid branch character");
     }
     return {};
 }
@@ -71,14 +83,14 @@ result_t<void>
 validate_external_key(std::string_view key) noexcept
 {
     if (key.empty() || key.size() > 4096 || key.contains('\0') || key.contains('\\') || !valid_utf8(key))
-        return std::unexpected(error_t{errc_t::invalid_argument, "invalid external key"});
+        return invalid_argument("invalid external key");
 
     // Leading, trailing and doubled slashes all yield an empty segment.
     for (;;) {
         const auto slash   = key.find('/');
         const auto segment = key.substr(0, slash);
         if (segment.empty() || segment == "." || segment == "..")
-            return std::unexpected(error_t{errc_t::invalid_argument, "invalid external key segment"});
+            return invalid_argument("invalid external key segment");
         if (slash == std::string_view::npos)
             return {};
         key.remove_prefix(slash + 1);

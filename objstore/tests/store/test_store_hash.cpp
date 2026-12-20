@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -33,7 +34,7 @@ template <class T>
 bool
 has_error(const result_t<T> &result, errc_t code = errc_t::invalid_argument)
 {
-    return !result && result.error().code == code;
+    return !result && result.error().code == code && !result.error().message.empty();
 }
 
 void
@@ -161,6 +162,25 @@ test_scratch_dir()
         CHECK(dir.external_root() == root / "external");
         CHECK(!std::filesystem::exists(dir.lineage_root()));
         CHECK(std::filesystem::is_directory(dir.external_root()));
+
+        // Use stand-ins under our own scratch root, never a real checkout.
+        namespace fs = std::filesystem;
+        fs::create_directory(root / "repos");
+        fs::create_directory(root / "worktrees");
+        fs::create_directory_symlink(root / "worktrees", root / "alias");
+        const char       *tmp     = std::getenv("TMPDIR");
+        const bool        was_set = tmp != nullptr;
+        const std::string saved   = tmp ? tmp : "";
+        const auto check_base = [](const fs::path &base, const fs::path &expected) {
+            CHECK(::setenv("TMPDIR", base.c_str(), 1) == 0);
+            objstore_test::scratch_dir_t nested("store_hash");
+            CHECK(nested.lineage_root().parent_path().parent_path() == expected);
+        };
+        const auto build = fs::canonical(OBJSTORE_TEST_DIR);
+        check_base(root, root);
+        check_base(fs::relative(root / "repos"), build);
+        check_base(root / "alias", build);
+        CHECK((was_set ? ::setenv("TMPDIR", saved.c_str(), 1) : ::unsetenv("TMPDIR")) == 0);
     }
     CHECK(!std::filesystem::exists(root));
 }
