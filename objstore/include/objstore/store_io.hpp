@@ -65,12 +65,16 @@ result_t<write_object_result_t> write_pack(object_store_t &store, std::uint8_t p
 result_t<pack_object_t>         read_pack(object_store_t &store, std::string_view pack_id_hex);
 
 // Verify just this page's CRC, not the whole pack's SHA-256. On failure out is unchanged.
+// For an extent, require the selected page and its entire remaining suffix to fit the payload.
 result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                               std::size_t page_size, std::span<std::byte> out,
-                              pack_header_cache_t *hdr_cache = nullptr);
+                              pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1);
 
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);
+// Only readers with the commit geometry may interpret extent slots.
+result_t<node_t> read_node_with_extents(object_store_t &store, std::string_view node_id_hex,
+                                        std::uint8_t page_log2);
 
 result_t<write_object_result_t> write_commit(object_store_t &store, const commit_t &commit);
 result_t<commit_t>              read_commit(object_store_t &store, std::string_view commit_id_hex);

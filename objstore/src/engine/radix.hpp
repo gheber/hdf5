@@ -41,6 +41,7 @@ class radix_t {
     {
     }
 
+    // Return the terminal slot as stored (extent offsets name the first page).
     // Only a successful nullopt denotes a hole. No pack I/O.
     eresult_t<std::optional<node_slot_t>> lookup(radix_root_t root, std::uint64_t page);
 

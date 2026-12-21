@@ -84,7 +84,7 @@ add_library(objstore_engine STATIC
 target_link_libraries(objstore_engine PUBLIC objstore_store)
 target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
 
-foreach(t engine_address engine_radix engine_session engine_model_t1 engine_replay
+foreach(t engine_address engine_radix engine_session engine_extents engine_model_t1 engine_replay
           engine_differential engine_restart engine_isolation engine_publication engine_damage
           engine_boundaries engine_preparation engine_qualification)
   add_executable(test_${t} tests/engine/test_${t}.cpp)
@@ -97,6 +97,7 @@ target_link_libraries(test_engine_address PRIVATE objstore_engine)
 target_include_directories(test_engine_radix PRIVATE src/engine)
 target_link_libraries(test_engine_radix PRIVATE objstore_engine)
 target_link_libraries(test_engine_session PRIVATE objstore_engine)
+target_link_libraries(test_engine_extents PRIVATE objstore_engine)
 target_link_libraries(test_engine_differential PRIVATE objstore_engine)
 target_link_libraries(test_engine_restart PRIVATE objstore_engine)
 target_link_libraries(test_engine_isolation PRIVATE objstore_engine)

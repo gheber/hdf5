@@ -186,12 +186,13 @@ read_pack(object_store_t &store, std::string_view pack_id_hex)
 
 result_t<void>
 read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
-               std::size_t page_size, std::span<std::byte> out, pack_header_cache_t *hdr_cache)
+               std::size_t page_size, std::span<std::byte> out, pack_header_cache_t *hdr_cache,
+               std::size_t required_pages)
 {
     if (auto valid = validate_object_id(pack_id_hex); !valid)
         return valid;
     if (!std::has_single_bit(page_size) || page_size < (1ULL << k_min_page_log2) ||
-        page_size > (1ULL << k_max_page_log2) || out.size() != page_size)
+        page_size > (1ULL << k_max_page_log2) || out.size() != page_size || !required_pages)
         return fail(errc_t::invalid_argument, "invalid page or output size");
 
     auto header = read_header(store, pack_id_hex, hdr_cache);
@@ -212,8 +213,8 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
     if (byte_offset < k_pack_header_bytes || (byte_offset - k_pack_header_bytes) % page_size != 0)
         return fail(errc_t::corrupt, "misaligned pack page offset");
     const auto index = (byte_offset - k_pack_header_bytes) / page_size;
-    if (index >= header->page_count)
-        return fail(errc_t::corrupt, "pack page index out of range");
+    if (index >= header->page_count || required_pages > header->page_count - index)
+        return fail(errc_t::corrupt, "pack page range outside payload");
 
     std::vector<std::byte>   page(page_size);
     std::array<std::byte, 4> crc;
@@ -237,11 +238,17 @@ write_node(object_store_t &store, const node_t &node)
 result_t<node_t>
 read_node(object_store_t &store, std::string_view node_id_hex)
 {
+    return read_node_with_extents(store, node_id_hex, 0);
+}
+
+result_t<node_t>
+read_node_with_extents(object_store_t &store, std::string_view node_id_hex, std::uint8_t page_log2)
+{
     auto bytes =
         read_object(store, immutable_kind_t::node, node_id_hex, k_max_node_bytes, format_detail::node_size);
     if (!bytes)
         return std::unexpected(std::move(bytes.error()));
-    return decode_node(*bytes);
+    return decode_node_with_extents(*bytes, page_log2);
 }
 
 result_t<write_object_result_t>

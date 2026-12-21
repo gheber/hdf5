@@ -10,6 +10,12 @@ namespace objstore {
 namespace {
 
 bool
+is_extent(slot_kind_t kind)
+{
+    return kind == slot_kind_t::native_extent || kind == slot_kind_t::external_extent;
+}
+
+bool
 valid_root(const radix_root_t &root)
 {
     return root.height <= k_max_tree_height && (root.height == 0) == is_all_zero(root.root_node_id);
@@ -52,7 +58,7 @@ radix_t::load(const sha256_t &id, std::uint8_t level)
         return found->second;
     }
 
-    auto node = read_node(store_, format_hex64(id));
+    auto node = read_node_with_extents(store_, format_hex64(id), geometry_.log2());
     if (!node)
         return std::unexpected(engine_error_t{node.error().code, reason_t::none, node.error().message});
     if (node->level != level)
@@ -68,6 +74,10 @@ radix_t::load(const sha256_t &id, std::uint8_t level)
             return corrupt("radix prefix outside page domain");
         if (level == 0 && !valid_page(slot))
             return corrupt("invalid radix page binding or offset");
+        if (slot.kind == slot_kind_t::external_extent &&
+            (!binding_ || slot.object_id != binding_->id || slot.byte_offset > binding_->size ||
+             k_extent_bytes > binding_->size - slot.byte_offset))
+            return corrupt("invalid radix extent binding or offset");
     }
 
     // Do not expose references into a cache that the next descent may evict.
@@ -109,7 +119,7 @@ radix_t::lookup(radix_root_t root, std::uint64_t page)
         const auto &slot = (*node)->slots[(page >> (8 * level)) & 255];
         if (slot.kind == slot_kind_t::empty)
             return std::nullopt;
-        if (!level)
+        if (slot.kind != slot_kind_t::child)
             return slot;
         id = slot.object_id;
     }
@@ -198,6 +208,15 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             else if (start < mask_from)
                 next = slot;
         }
+        else if (is_extent(slot.kind)) {
+            // A retained extent is terminal, even in root slot zero. Never rebuild
+            // its leaf from just the edited pages.
+            if (!group.empty() || (start < mask_from && mask_from - start < k_node_fanout_m1))
+                return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::none,
+                                                      "editing a radix extent requires demotion"});
+            if (start < mask_from)
+                next = slot;
+        }
         else {
             radix_root_t child;
             if (slot.kind == slot_kind_t::child)
@@ -241,7 +260,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (!id)
             return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
         // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
-        auto existing = read_node(store_, format_hex64(*id));
+        auto existing = read_node_with_extents(store_, format_hex64(*id), geometry_.log2());
         if (existing)
             return reuse(*id);
         const auto &error = existing.error();

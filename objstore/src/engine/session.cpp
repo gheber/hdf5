@@ -287,7 +287,15 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
             return false;
         slot = **inherited;
     }
-    if (slot.kind == slot_kind_t::external_page) {
+    std::size_t required_pages = 1;
+    if (slot.kind == slot_kind_t::native_extent || slot.kind == slot_kind_t::external_extent) {
+        // The codec bounds the entire span before this addition. The pack reader
+        // must check through the last page even when we only need the first byte.
+        const auto within = page % k_node_fanout_m1;
+        slot.byte_offset += within * geometry.size();
+        required_pages = k_node_fanout_m1 - within;
+    }
+    if (slot.kind == slot_kind_t::external_page || slot.kind == slot_kind_t::external_extent) {
         // The radix checked the binding and the entire slice, even for a partial EOF.
         auto read = read_base_range(store, *snapshot.onion_v1, slot.byte_offset + offset, out,
                                     config.base_verify, &sidecar_verification);
@@ -300,7 +308,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
     auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(), target,
-                               &headers);
+                               &headers, required_pages);
     if (!read) {
         if (prior)
             suspect_packs.insert(slot.object_id);
