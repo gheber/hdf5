@@ -32,7 +32,8 @@ struct onion_import_spec_t {
     std::optional<commit_base_binding_t> base;
     std::uint64_t public_revision = 0; // Zero selects the canonical file, never latest.
     std::string   branch;              // Commit label only. No ref is read or written.
-    base_verify_t verify = base_verify_t::off;
+    base_verify_t verify     = base_verify_t::off;
+    map_policy_t  map_policy = map_policy_t::fixed; // Only hybrid may promote adjacent sidecar pages.
 };
 
 // Borrows both arguments. Use fork_branch separately to publish a ref to the result.

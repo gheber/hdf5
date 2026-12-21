@@ -389,7 +389,7 @@ growth(store_t &fixture, const sha256_t &id, const fixture_t &f)
 }
 
 void
-m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered)
+m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered, onion_import_spec_t s)
 {
     objstore_test::test_journal_t owner;
     const auto                    c = read_commit(store, format_hex64(id)).value();
@@ -402,6 +402,34 @@ m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered
         if (i)
             CHECK((slot.byte_offset == leaf.slots[i - 1].byte_offset + 4096) == !scattered);
     }
+    s.map_policy = map_policy_t::hybrid;
+    counted_store_t traffic(store);
+    const auto      hybrid = import_onion(traffic, s).value();
+    CHECK(traffic.nodes == 1 && traffic.commits == 1 && traffic.puts.size() == 2);
+    CHECK(!traffic.packs && !traffic.refs && !traffic.ref_reads && !traffic.ranges.empty());
+    for (const auto &r : traffic.ranges)
+        CHECK(r.source.key == side_key && (r.offset + r.length <= 40 || r.offset >= 4096 + 1048576));
+    const auto mapped = read_commit(store, format_hex64(hybrid)).value();
+    const auto root   = read_node_with_extents(store, format_hex64(mapped.root_node_id), 12).value();
+    CHECK(mapped.page_log2 == 12 && mapped.eof == f.expected.size());
+    if (scattered) {
+        CHECK(mapped.height == 1 && root.level == 0);
+        for (size_t i = 0; i < 256; ++i) {
+            const auto &slot = root.slots[i];
+            CHECK(slot.kind == slot_kind_t::external_page && slot.object_id == binding);
+            CHECK(slot.byte_offset == leaf.slots[i].byte_offset);
+        }
+    }
+    else {
+        CHECK(mapped.height == 2 && root.level == 1);
+        const auto &extent = root.slots[0];
+        CHECK(extent.kind == slot_kind_t::external_extent && extent.object_id == binding);
+        CHECK(extent.byte_offset == 4096);
+        for (size_t i = 1; i < 256; ++i)
+            CHECK(root.slots[i].kind == slot_kind_t::empty);
+    }
+    compare(store, hybrid, f.expected);
+
     counted_store_t calls(store);
     CHECK(fork_branch(calls, *owner.journal, id, "edit").status == publish_status_t::published);
     CHECK(calls.refs == 1 && calls.writes() == 1);
@@ -496,7 +524,7 @@ hdf5_images()
                 adjacent_image = f.expected;
             else
                 CHECK(adjacent_image == f.expected);
-            m6(*store.local, id, f, layout == scattered);
+            m6(*store.local, id, f, layout == scattered, s);
         }
         else
             growth(store, id, f);

@@ -51,6 +51,8 @@ try {
         return failure(std::move(valid.error()));
     if (spec.verify != base_verify_t::off && spec.verify != base_verify_t::on)
         return failure(error_t{errc_t::invalid_argument, "invalid verification mode"});
+    if (spec.map_policy != map_policy_t::fixed && spec.map_policy != map_policy_t::hybrid)
+        return failure(error_t{errc_t::invalid_argument, "invalid map policy"});
     const auto &sidecar = spec.sidecar;
     if ((spec.verify == base_verify_t::on && !sidecar.sha256) ||
         (spec.base && spec.base->sha256.has_value() != sidecar.sha256.has_value()))
@@ -109,7 +111,7 @@ try {
     }
     // The selected archival index is cumulative. Neither ancestors nor refs participate.
     radix_t radix(store, geometry, 0, radix_binding_t{*binding, sidecar.size});
-    auto    root = radix.rebuild({}, geometry.page_limit(), edits);
+    auto    root = radix.rebuild({}, geometry.page_limit(), edits, nullptr, spec.map_policy);
     if (!root)
         return failure(std::move(root.error()));
     commit.height       = root->height;

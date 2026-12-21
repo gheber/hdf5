@@ -96,7 +96,7 @@ struct import_store_t : counted_store_t {
 };
 
 void
-trusted_imports()
+trusted_imports(map_policy_t policy)
 {
     fixture_t          f;
     std::bitset<24995> allowed;
@@ -112,7 +112,9 @@ trusted_imports()
     constexpr std::array parents{"none", "0", "0", "1", "2", "3", "4"};
     for (unsigned n = 0; n <= 6; ++n) {
         import_store_t calls(*f.store);
-        const auto     id = import_onion(calls, spec(n)).value();
+        auto           s = spec(n);
+        s.map_policy     = policy;
+        const auto id    = import_onion(calls, s).value();
         CHECK(calls.ref_reads == 0 && calls.refs == 0 && calls.packs == 0);
         CHECK(calls.reads == calls.external_reads && calls.nodes == (n ? 3u : 0u) && calls.commits == 1);
         CHECK(calls.puts.back().kind == immutable_kind_t::commit && calls.puts.back().id == format_hex64(id));
@@ -127,6 +129,16 @@ trusted_imports()
         CHECK(seen == allowed);
         const auto c = read_commit(*f.store, format_hex64(id)).value();
         CHECK(!c.parent_id && c.branch == "label" && c.page_log2 == 5 && c.height == (n ? 2 : 0));
+        if (n) {
+            const auto root = read_node(*f.store, format_hex64(c.root_node_id)).value();
+            for (unsigned i : {0, 1}) {
+                CHECK(root.slots[i].kind == slot_kind_t::child);
+                const auto leaf = read_node(*f.store, format_hex64(root.slots[i].object_id)).value();
+                CHECK(leaf.level == 0);
+                for (const auto &slot : leaf.slots)
+                    CHECK(slot.kind == slot_kind_t::empty || slot.kind == slot_kind_t::external_page);
+            }
+        }
         CHECK(c.base_limit == 6064 && c.eof == (n ? 9016 : 6064));
         CHECK(c.base && c.base->sha256 == spec().base->sha256 && c.onion_v1 &&
               c.onion_v1->sha256 == spec().sidecar.sha256);
@@ -159,7 +171,11 @@ rejections()
             CHECK(std::get<onion_rejection_t>(result.error().cause) == reason);
         return result.error().where;
     };
-    auto s = spec();
+    auto s       = spec();
+    s.map_policy = static_cast<map_policy_t>(255);
+    reject(s, errc_t::invalid_argument);
+    CHECK(!calls.reads);
+    s = spec();
     s.base.reset();
     reject(s, onion_rejection_t::inconsistent);
     reject(spec(7), onion_rejection_t::inconsistent);
@@ -532,7 +548,8 @@ main(int argc, char **argv)
             return;
         }
         CHECK(argc == 1);
-        trusted_imports();
+        trusted_imports(map_policy_t::fixed);
+        trusted_imports(map_policy_t::hybrid);
         rejections();
         receipts();
         verification();
