@@ -13,15 +13,15 @@
 
 namespace objstore {
 
-inline constexpr std::uint16_t k_format_version_v1      = 1;
-inline constexpr std::uint16_t k_format_version_v2      = 2;
-inline constexpr std::uint8_t  k_min_page_log2          = 5;
-inline constexpr std::uint8_t  k_max_page_log2          = 16;
-inline constexpr std::uint8_t  k_max_tree_height        = 8;
-inline constexpr std::uint16_t k_node_fanout_m1         = 256;
-inline constexpr std::uint8_t  k_extent_page_log2       = 12;
-inline constexpr std::uint64_t k_extent_bytes = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
-inline constexpr std::uint64_t k_default_pack_target    = 16ULL << 20;
+inline constexpr std::uint16_t k_format_version_v1   = 1;
+inline constexpr std::uint16_t k_format_version_v2   = 2;
+inline constexpr std::uint8_t  k_min_page_log2       = 5;
+inline constexpr std::uint8_t  k_max_page_log2       = 16;
+inline constexpr std::uint8_t  k_max_tree_height     = 8;
+inline constexpr std::uint16_t k_node_fanout_m1      = 256;
+inline constexpr std::uint8_t  k_extent_page_log2    = 12;
+inline constexpr std::uint64_t k_extent_bytes        = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
+inline constexpr std::uint64_t k_default_pack_target = 16ULL << 20;
 inline constexpr std::uint64_t k_max_pack_payload_bytes = 256ULL << 20;
 
 inline constexpr std::size_t k_pack_header_bytes = 64;
@@ -51,11 +51,11 @@ struct pack_header_t {
 };
 
 enum class slot_kind_t : std::uint8_t {
-    empty         = 0,
-    child         = 1, // Interior nodes only.
-    page          = 2, // Leaves only.
-    extent        = 3, // Reserved.
-    external_page = 4, // Leaves only, bound to an Onion v1 sidecar.
+    empty           = 0,
+    child           = 1, // Interior nodes only.
+    page            = 2, // Leaves only.
+    extent          = 3, // Reserved.
+    external_page   = 4, // Leaves only, bound to an Onion v1 sidecar.
     external_extent = 5, // Level 1 only, pinned by the Onion binding ID.
     native_extent   = 6  // In memory only: level 1 reuses wire tag 4.
 };

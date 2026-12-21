@@ -59,10 +59,12 @@ struct fixture_t : base_fixture_t {
         check_error(reader->read(addr, out), code);
         CHECK(out == bytes_t(2, std::byte{0xbc}));
         bool sent = false;
-        check_error(export_commit(*store, pin, config, [&](auto) -> result_t<void> {
-            sent = true;
-            return {};
-        }), code);
+        check_error(export_commit(*store, pin, config,
+                                  [&](auto) -> result_t<void> {
+                                      sent = true;
+                                      return {};
+                                  }),
+                    code);
         CHECK(!sent);
     }
 };
@@ -133,7 +135,7 @@ native()
     // Page zero fits but the last page is outside the declared payload.
     slot.byte_offset += page;
     f.failure(f.save(), errc_t::corrupt);
-    slot.byte_offset      = 64;
+    slot.byte_offset     = 64;
     f.snapshot.page_log2 = 5;
     f.failure(f.save(), errc_t::corrupt);
     const auto path = f.dir.lineage_root() / "packs" / pack.id_hex;
@@ -158,10 +160,10 @@ sidecar()
     file.write(reinterpret_cast<const char *>(data.data()), data.size());
     file.close();
     CHECK(file);
-    f.snapshot.onion_v1 = commit_base_binding_t{"sidecar", {}, data.size(), sha256(data).value()};
+    f.snapshot.onion_v1            = commit_base_binding_t{"sidecar", {}, data.size(), sha256(data).value()};
     f.snapshot.external_pack_count = 1;
-    auto &slot = f.root.slots[0];
-    slot = {slot_kind_t::external_extent, onion_binding_id(*f.snapshot.onion_v1).value(), 53};
+    auto &slot                     = f.root.slots[0];
+    slot           = {slot_kind_t::external_extent, onion_binding_id(*f.snapshot.onion_v1).value(), 53};
     const auto pin = f.save();
     check_writer(f, pin);
 
@@ -190,14 +192,14 @@ mixed_versions()
     node_t     leaf;
     leaf.slots[255] = {slot_kind_t::page, pack.id, 64};
     node_t middle;
-    middle.level    = 1;
-    middle.slots[0] = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
-    middle.slots[1] = {slot_kind_t::native_extent, pack.id, 64 + page};
-    f.root.level    = 2;
-    f.root.slots[1] = {slot_kind_t::child, write_node(*f.store, middle).value().id, 0};
+    middle.level         = 1;
+    middle.slots[0]      = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
+    middle.slots[1]      = {slot_kind_t::native_extent, pack.id, 64 + page};
+    f.root.level         = 2;
+    f.root.slots[1]      = {slot_kind_t::child, write_node(*f.store, middle).value().id, 0};
     constexpr auto start = 65536 * page + span_bytes;
-    f.snapshot.eof = start + span_bytes;
-    auto reader = session_t::open_commit(*f.store, f.save(), {.node_cache_max = 1}).value();
+    f.snapshot.eof       = start + span_bytes;
+    auto reader          = session_t::open_commit(*f.store, f.save(), {.node_cache_max = 1}).value();
     CHECK(reader->set_eoa(f.snapshot.eof));
     check_bytes(*reader, start - page, payload);
     check_bytes(*reader, start - 2 * page, bytes_t(page));
