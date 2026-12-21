@@ -1,0 +1,364 @@
+#include <fstream>
+#include <set>
+
+#include "objstore/local_store.hpp"
+#include "restart.hpp"
+#include "store_test_process.hpp"
+
+namespace restart {
+namespace fs = std::filesystem;
+using namespace objstore_test;
+namespace {
+os_info_t info(os_txn_t *t)
+{
+    os_info_t i;
+    CHECK(os_info(t, &i) == OS_OK && i.serial);
+    return i;
+}
+
+os_txn_t *begin(os_store_t *store, os_mode_t mode, const char *selector, const char *branch = nullptr)
+{
+    os_txn_t *t{};
+    CHECK(os_begin(store, mode, selector, branch, branch ? nullptr : "logical.h5", 0, &t) == OS_OK);
+    CHECK(info(t).state == OS_READY);
+    return t;
+}
+
+// Use a fresh pin's observed GET rather than opening another local store or reaching
+// through the opaque adapter handle. The token belongs to this exact ref body.
+loaded_ref_t snapshot(os_store_t *store, const char *branch)
+{
+    trace().phase = "snapshot";
+    auto t = begin(store, OS_BRANCH, branch);
+    auto i = info(t);
+    loaded_ref_t result;
+    for (const auto &r : trace().requests)
+        if (r.serial == i.serial && r.op == "get_ref") {
+            CHECK(result.version_token.empty() && r.key == branch && !r.version.empty());
+            result = {decode_ref(r.bytes).value(), r.version};
+        }
+    CHECK(!result.version_token.empty() && format_hex64(result.head.tip_commit_id) == i.pin);
+    CHECK(os_abort(t) == OS_OK && os_free(&t) == OS_OK);
+    return result;
+}
+
+void unchanged(const loaded_ref_t &before, const loaded_ref_t &after)
+{
+    CHECK(before.head == after.head && before.version_token == after.version_token);
+}
+
+os_info_t publish(os_txn_t *&t, const char *branch, bool fork, bool lost)
+{
+    trace().phase = "decide";
+    CHECK(os_decide(t, 1) == OS_OK);
+    trace().phase = "publish";
+    CHECK(os_publish(t) == (lost ? OS_LOST : OS_OK));
+    auto i = info(t);
+    CHECK(i.state == (lost ? OS_DEFEATED : OS_PUBLISHED));
+    auto count = trace().requests.size();
+    CHECK(os_publish(t) == OS_REFUSED && trace().requests.size() == count);
+    CHECK(os_free(&t) == OS_OK && !t);
+    check_publication(i, branch, fork, lost);
+    return i;
+}
+
+void fork_at(os_store_t *store, const fixture_t &s, const char *branch, bool duplicate = false)
+{
+    trace().phase = "fork";
+    auto t = begin(store, OS_FORK, s.id().c_str(), branch);
+    CHECK(info(t).pin == s.id());
+    publish(t, branch, true, duplicate);
+}
+
+struct file_t {
+    os_txn_t *txn;
+    hid_t file, data;
+    uint64_t serial;
+    file_t(os_store_t *store, os_mode_t mode, const char *selector, const std::string &pin)
+    {
+        trace().phase = "begin";
+        txn = begin(store, mode, selector);
+        serial = info(txn).serial;
+        CHECK(info(txn).pin == pin);
+        trace().phase = "open";
+        auto p = H5Pcreate(H5P_FILE_ACCESS);
+        CHECK(p >= 0 && H5Pset_cache(p, 0, 0, 0, 0.0) >= 0 && H5Pset_page_buffer_size(p, 0, 0, 0) >= 0);
+        CHECK(H5Pset_fapl_objstore(p, txn) >= 0 && os_open(txn, p, &file) == OS_OK);
+        CHECK(H5Pclose(p) >= 0 && info(txn).attachments == 1);
+        data = H5Dopen2(file, "data", H5P_DEFAULT);
+        CHECK(data >= 0);
+    }
+    file_t(const file_t &) = delete;
+    file_t &operator=(const file_t &) = delete;
+
+    void close()
+    {
+        trace().phase = "close";
+        CHECK(H5Dclose(data) >= 0 && os_close(txn) == OS_OK);
+        CHECK(info(txn).state == OS_CLOSED && !info(txn).attachments);
+    }
+    void finish_reader(int32_t expected)
+    {
+        trace().phase = "verify";
+        verify_dataset(data, expected);
+        close();
+        CHECK(os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
+        for (const auto &r : trace().requests)
+            if (r.serial == serial)
+                CHECK(!r.op.starts_with("put_"));
+    }
+    edit_t finish_edit(const char *branch, int32_t value, string_view test, bool lost = false)
+    {
+        close();
+        return {publish(txn, branch, false, lost), branch, value, test};
+    }
+};
+
+void stage(os_store_t *store, const fixture_t &s, file_t &file, const char *branch, int32_t value)
+{
+    const auto before = snapshot(store, branch);
+    CHECK(before.head.tip_commit_id == s.root.head.tip_commit_id);
+    const auto checkpoint = trace().requests.size();
+    trace().phase = "stage";
+    CHECK(H5Fflush(file.file, H5F_SCOPE_GLOBAL) >= 0);
+    check_stage(file.serial, s, value);
+    unchanged(before, snapshot(store, branch));
+    check_read(file.serial, file.data, s, value, true);
+    unchanged(before, snapshot(store, branch));
+    CHECK(info(file.txn).state == OS_ACTIVE);
+    for (size_t j = checkpoint; j < trace().requests.size(); ++j)
+        CHECK(trace().requests[j].op != "put_ref");
+}
+
+using edits_t = std::vector<edit_t>;
+edits_t isolation(os_store_t *store, const fixture_t &s, string_view test, fd_t ready, fd_t resume)
+{
+    auto id = s.id();
+    file_t root(store, OS_COMMIT, id.c_str(), id);
+    check_read(root.serial, root.data, s, original);
+    fork_at(store, s, "left");
+    fork_at(store, s, "right");
+    auto prior = snapshot(store, "left");
+    const auto other = snapshot(store, "right");
+    CHECK(prior.head.incarnation != other.head.incarnation && prior.head.incarnation != s.root.head.incarnation);
+    CHECK(other.head.incarnation != s.root.head.incarnation);
+    fork_at(store, s, "left", true);
+    unchanged(prior, snapshot(store, "left"));
+    file_t held(store, OS_BRANCH, "left", id);
+    check_read(held.serial, held.data, s, original);
+    file_t left(store, OS_UPDATE, "left", id), right(store, OS_UPDATE, "right", id);
+    file_t stale(store, OS_UPDATE, "left", id);
+    std::set<uint64_t> live{root.serial, held.serial, left.serial, right.serial, stale.serial};
+    CHECK(live.size() == 5);
+    if (test == "n1_flush") {
+        trace().phase = "interim";
+        write_value(left.data, interim);
+        write_value(right.data, interim);
+        stage(store, s, left, "left", interim);
+        stage(store, s, right, "right", interim);
+    }
+    trace().phase = "edit";
+    write_value(left.data, left_value);
+    write_value(right.data, right_value);
+    write_value(stale.data, -404);
+    CHECK(read_value(left.data) == left_value && read_value(right.data) == right_value);
+    edits_t edits;
+    edits.push_back(left.finish_edit("left", left_value, test));
+    unchanged(other, snapshot(store, "right"));
+    edits.push_back(right.finish_edit("right", right_value, test));
+    const auto winner = snapshot(store, "left");
+    const auto right_tip = snapshot(store, "right");
+    CHECK(right_tip.version_token != other.version_token && right_tip.head.incarnation == other.head.incarnation);
+    CHECK(winner.version_token != prior.version_token && winner.head.incarnation == prior.head.incarnation);
+    edits.push_back(stale.finish_edit("left", -404, "n1_strict", true));
+    unchanged(winner, snapshot(store, "left"));
+    unchanged(s.root, snapshot(store, "main"));
+    check_read(root.serial, root.data, s, original);
+    check_read(held.serial, held.data, s, original);
+    file_t fresh(store, OS_BRANCH, "left", edits[0].info.attempted);
+    fresh.finish_reader(left_value);
+    // Both old readers are still attached during the other executable's entire run.
+    ready.send('R');
+    CHECK(resume.receive<char>(steady_clock::now() + std::chrono::seconds(15)) == 'D');
+    held.finish_reader(original);
+    root.finish_reader(original);
+    return edits;
+}
+
+edits_t staging(os_store_t *store, const fixture_t &s, string_view test, const char *self)
+{
+    const bool abandon = test == "n3_exit";
+    const char *branch = abandon ? "main" : "left";
+    if (!abandon)
+        fork_at(store, s, branch);
+    file_t writer(store, OS_UPDATE, branch, s.id());
+    trace().phase = "edit";
+    write_value(writer.data, interim);
+    write_value(writer.data, left_value);
+    stage(store, s, writer, branch, left_value);
+    if (abandon) {
+        // No HDF5 atexit handler, close, abort, or publication.
+        CHECK(!trace().lost);
+        std::fflush(stdout);
+        execl(self, self, "discard", nullptr);
+        CHECK(false);
+    }
+    return {writer.finish_edit(branch, left_value, test)};
+}
+
+nt::bytes_t exported(object_store_t &store, const sha256_t &id)
+{
+    nt::bytes_t bytes;
+    CHECK(export_commit(store, id, {.base_verify = base_verify_t::on}, [&](auto block) -> result_t<void> {
+        bytes.insert(bytes.end(), block.begin(), block.end());
+        return {};
+    }));
+    return bytes;
+}
+
+// The native store has been freed. Keep the complete process trace through publish,
+// even for interleaved sessions and the defeated writer's unreachable child.
+void inspect(const fixture_t &s, const edits_t &edits, string_view test, bool restart)
+{
+    auto store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external"), false}).value();
+    unchanged(s.root, read_ref(*store, "main").value());
+    const auto parent = contents(base_path);
+    const auto root = read_commit(*store, s.id()).value();
+    CHECK(root.base && root.base->size == s.length && parent.size() == s.length);
+    CHECK(root.base->sha256 == sha256(parent).value() && exported(*store, s.root.head.tip_commit_id) == parent);
+    for (const auto &edit : edits) {
+        const auto id = parse_hex64(edit.info.attempted).value();
+        const auto child = read_commit(*store, edit.info.attempted).value();
+        CHECK(child.parent_id == s.root.head.tip_commit_id && child.branch == edit.branch);
+        CHECK(child.eof == s.length && child.base_limit == s.length);
+        const auto output = exported(*store, id);
+        CHECK(output.size() == s.length);
+        check_edit(trace(), edit, *store, s, parent, output);
+        const auto tip = read_ref(*store, edit.branch).value().head.tip_commit_id;
+        CHECK((tip == id) == (edit.info.state == OS_PUBLISHED));
+        if (edit.info.state == OS_PUBLISHED) {
+            std::ofstream record(edit.branch + ".published");
+            record << edit.info.attempted << ' ' << sha256_hex(output).value() << '\n';
+            record.close();
+            CHECK(record);
+        }
+    }
+    if (restart)
+        std::printf("verified root id=%s SHA-256=%s size=%zu and original ref token\n",
+                    s.id().c_str(), sha256_hex(parent).value().c_str(), parent.size());
+    if (!restart || test == "n3_exit")
+        return;
+    for (const char *branch : {"left", "right"}) {
+        if (test == "n3_staged" && string_view(branch) == "right")
+            break;
+        std::string id, digest;
+        std::ifstream record(std::string(branch) + ".published");
+        CHECK(record >> id >> digest);
+        const auto tip = read_ref(*store, branch).value().head.tip_commit_id;
+        CHECK(format_hex64(tip) == id && read_commit(*store, id).value().parent_id == s.root.head.tip_commit_id);
+        auto output = exported(*store, tip);
+        CHECK(output.size() == s.length && sha256_hex(output).value() == digest);
+        auto path = std::string(branch) + "-export.h5";
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(output.data()), output.size());
+        out.close();
+        CHECK(out);
+        const auto expected = string_view(branch) == "left" ? left_value : right_value;
+        verify_sec2(path.c_str(), expected);
+        reference_edit(branch, expected, test);
+        std::printf("verified %s id=%s export=%s sec2 value=%d\n", branch, id.c_str(), digest.c_str(), int(expected));
+    }
+}
+
+void verify(os_store_t *store, const fixture_t &s, string_view test, bool concurrent)
+{
+    file_t root(store, OS_COMMIT, s.id().c_str(), s.id());
+    check_read(root.serial, root.data, s, original);
+    root.finish_reader(original);
+    unchanged(s.root, snapshot(store, "main"));
+    if (concurrent || test == "n3_exit") {
+        file_t main(store, OS_BRANCH, "main", s.id());
+        main.finish_reader(original);
+        return;
+    }
+    for (const char *branch : {"left", "right"}) {
+        if (test == "n3_staged" && string_view(branch) == "right")
+            break;
+        const auto tip = snapshot(store, branch).head.tip_commit_id;
+        CHECK(tip != s.root.head.tip_commit_id);
+        file_t reader(store, OS_BRANCH, branch, format_hex64(tip));
+        int32_t expected = string_view(branch) == "left" ? left_value : right_value;
+        reader.finish_reader(expected);
+    }
+}
+
+void coordinate(const char *self, const char *test)
+{
+    scratch_dir_t dir(test);
+    auto path = dir.external_root().parent_path();
+    children_t children;
+    pipe_t ready, resume;
+    const bool sync = string_view(test).starts_with("n1_");
+    auto run = [&](const char *role, bool writer = false) {
+        children.start([&] {
+            if (writer && sync) {
+                CHECK(fcntl(ready.writer.fd, F_SETFD, 0) == 0 && fcntl(resume.reader.fd, F_SETFD, 0) == 0);
+                execl(self, self, test, role, path.c_str(), std::to_string(ready.writer.fd).c_str(),
+                      std::to_string(resume.reader.fd).c_str(), nullptr);
+            }
+            else
+                execl(self, self, test, role, path.c_str(), nullptr);
+            CHECK(false);
+        });
+    };
+    run("writer", true);
+    if (sync) {
+        auto message = ready.take_reader(), release = resume.take_writer();
+        CHECK(message.receive<char>(children.deadline) == 'R');
+        run("concurrent");
+        children.wait_last();
+        release.send('D');
+    }
+    children.wait_last();
+    run("restart");
+    children.wait_last();
+}
+} // namespace
+} // namespace restart
+
+int main(int argc, char **argv)
+{
+    using namespace restart;
+    return run_test_main([&] {
+        CHECK(argc == 2 || argc == 4 || argc == 6);
+        string_view test = argv[1];
+        if (test == "discard")
+            return;
+        CHECK(test == "n1_strict" || test == "n1_flush" || test == "n3_staged" || test == "n3_exit");
+        if (argc == 2)
+            return coordinate(fs::absolute(argv[0]).c_str(), argv[1]);
+        fs::current_path(argv[3]);
+        string_view role = argv[2];
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        std::printf("%s %s pid=%d\n", argv[1], argv[2], int(getpid()));
+        CHECK(H5open() >= 0);
+        auto s = role == "writer" ? setup() : load();
+        os_store_t *store{};
+        CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) == OS_OK);
+        trace().enabled = true;
+        edits_t edits;
+        if (role == "writer" && test.starts_with("n1_")) {
+            CHECK(argc == 6);
+            edits = isolation(store, s, test, fd_t(std::stoi(argv[4])), fd_t(std::stoi(argv[5])));
+        }
+        else if (role == "writer")
+            edits = staging(store, s, test, argv[0]);
+        else {
+            CHECK(role == "restart" || role == "concurrent");
+            verify(store, s, test, role == "concurrent");
+        }
+        CHECK(os_store_free(&store) == OS_OK && !trace().lost);
+        inspect(s, edits, test, role == "restart");
+        CHECK(H5close() >= 0);
+    });
+}
