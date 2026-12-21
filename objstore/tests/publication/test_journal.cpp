@@ -7,7 +7,7 @@
 
 #include "journal_test_hooks.hpp"
 #include "objstore/local_store.hpp"
-#include "objstore/publication_journal.hpp"
+#include "objstore/publication_recovery.hpp"
 #include "store_test_process.hpp"
 
 namespace {
@@ -368,8 +368,47 @@ fault(step at) noexcept
 }
 
 void
+retirement_failure(step point, bool crash)
+{
+    scratch_dir_t     scratch("journal_retire");
+    auto              root    = setup(scratch);
+    auto              request = prepare_create_ref("fork", stage(root).request.head().tip_commit_id);
+    constexpr id128_t fork_op{3};
+    CHECK(request && open_journal(root)->persist(fork_op, publication_kind_t::fork, *request, {}));
+    CHECK(submit_ref(*open_store(root), *request).outcome == cas_outcome_t::ok);
+    const auto child = ::fork();
+    CHECK(child >= 0);
+    if (!child) {
+        auto journal        = open_journal(root);
+        auto store          = open_store(root);
+        stop                = crash;
+        fault_at            = point;
+        journal_test::fault = fault;
+        auto result         = retire(*store, binding, *journal, fork_op, 0);
+        CHECK(result.proof.outcome == recovery_outcome_t::ok && result.cleanup == cleanup_t::failed);
+        CHECK(!journal->scan().complete());
+        CHECK(retire(*store, binding, *journal, fork_op, 0).cleanup == cleanup_t::refused);
+        ::_exit(0);
+    }
+    int status;
+    CHECK(::waitpid(child, &status, 0) == child);
+    CHECK(crash ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL
+                : WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    auto journal = open_journal(root);
+    auto scan    = journal->scan();
+    CHECK(scan.complete() && scan.intents.size() == (point == step::retire_unlink ? 1u : 0u));
+    if (!scan.intents.empty()) {
+        auto result = retire(*open_store(root), binding, *journal, fork_op, 0);
+        CHECK(result.proof.outcome == recovery_outcome_t::ok && result.cleanup == cleanup_t::retired);
+    }
+    CHECK(!fs::exists(root / "journal" / final_name(fork_op)));
+}
+
+void
 failures()
 {
+    for (auto point : {step::retire_unlink, step::retire_sync})
+        retirement_failure(point, false);
     for (auto at : {step::write, step::file_sync, step::close, step::install, step::install_after_rename,
                     step::directory_sync, step::rollback_unlink, step::rollback_sync}) {
         scratch_dir_t scratch("journal_failure");
@@ -432,6 +471,8 @@ failures()
 void
 crash()
 {
+    for (auto point : {step::retire_unlink, step::retire_sync})
+        retirement_failure(point, true);
     for (auto at : {step::write, step::file_sync, step::close, step::install, step::directory_sync,
                     step::rollback_unlink, step::rollback_sync, step::durable}) {
         scratch_dir_t scratch("journal_crash");

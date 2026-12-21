@@ -60,6 +60,8 @@ struct journal_scan_t {
     }
 };
 
+struct retirement_result_t;
+
 // Caller supplies a pre-existing durable private directory on a local filesystem.
 // The directory inode is locked for this object's lifetime. Do not move, replace
 // or edit the directory while owned. Serialize calls; do not inherit ownership across fork.
@@ -89,6 +91,9 @@ class local_journal_t {
     result_t<journal_intent_t> load(const id128_t &op) const;
 
   private:
+    friend retirement_result_t retire(object_store_t &, const journal_binding_t &, local_journal_t &, id128_t,
+                                      std::size_t) noexcept;
+    bool                       remove_resolved(const id128_t &op);
     explicit local_journal_t(journal_binding_t binding);
     journal_binding_t binding_;
     int               fd_        = -1;

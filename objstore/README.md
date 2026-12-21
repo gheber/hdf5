@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) store checkpoint: journal recovery and exact retry |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) store checkpoint: journal recovery, exact retry and retirement |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -184,8 +184,11 @@ independent store binding and a locked journal. `reconcile` reads the branch
 without writing it. Calling `retry_exact` authorizes one conditional submission,
 not a rebase. Both reload the record and sync its file and directory. The retry
 tests compare wire requests and exercise refusal and a delayed original that
-wins against its retry. Engine and native publication do not yet use the journal.
-Detach and retirement remain outside this checkpoint.
+wins against its retry.
+
+`retire` checks the outcome again and removes the record only if it can prove
+that publication won or lost. Cleanup errors do not change that verdict.
+Engine and native publication do not yet use the journal or support detach.
 
 ## Testing the M0 probe
 

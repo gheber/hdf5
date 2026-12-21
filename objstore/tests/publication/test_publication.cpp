@@ -183,6 +183,13 @@ recover(const fs::path &root, std::string_view head, std::string_view token)
         CHECK(backend.writes == 0 && backend.ref_reads == 1 && backend.commit_reads == 1 + limit);
         CHECK(!retry_exact(backend, binding, *journal, our_op).attempted && backend.writes == 0);
     }
+    oracle::read_only_view_t cleanup(**local);
+    auto                     limited_result = retire(cleanup, binding, *journal, our_op, 1);
+    CHECK(limited_result.cleanup == cleanup_t::refused && journal->load(our_op));
+    auto result = retire(cleanup, binding, *journal, our_op, 2);
+    CHECK(result.proof.outcome == (verdict == oracle::verdict_t::ok ? verdict_t::ok : verdict_t::lost));
+    CHECK(result.cleanup == cleanup_t::retired && !journal->load(our_op));
+    CHECK(cleanup.ref_reads == 2 && cleanup.commit_reads == 5 && cleanup.writes == 0);
     std::ofstream out(root / "verdict");
     out << (verdict == oracle::verdict_t::ok ? "ok" : "lost") << '\n';
     out.close();
@@ -208,6 +215,7 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
     journal = open_journal(root);
     auto first = reconcile(store, binding, *journal, our_op, 1);
     CHECK(first.outcome == verdict_t::unknown && first.retryable);
+    CHECK(retire(store, binding, *journal, our_op, 1).cleanup == cleanup_t::refused);
     auto retry = [&] { return retry_exact(store, binding, *journal, our_op); };
     if (scenario == "retry_refusal") {
         CHECK(!retry_exact(store, {"other", binding.lineage}, *journal, our_op).attempted);
@@ -228,6 +236,10 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
         CHECK(submit_ref(store, *request).outcome == cas_outcome_t::ok);
         auto mismatch = reconcile(store, binding, *journal, {4}, 2);
         CHECK(mismatch.outcome == verdict_t::unknown && !mismatch.retryable && !mismatch.attempted);
+        CHECK(retire(store, binding, *journal, our_op, 2).cleanup == cleanup_t::refused);
+        CHECK(fs::file_size(file) == 1);
+        CHECK(retire(store, binding, *journal, {4}, 2).cleanup == cleanup_t::refused);
+        CHECK(journal->load({4}));
         CHECK(load_trace(root / "trace").requests.size() == 3);
         return;
     }
@@ -263,6 +275,10 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
     CHECK(reconcile(store, binding, *journal, {6}, 0).outcome == verdict_t::ok);
     CHECK(reconcile(store, binding, *journal, {7}, 0).outcome == verdict_t::lost);
     CHECK(!retry_exact(store, binding, *journal, {7}).attempted);
+    CHECK(retire(store, {"other", binding.lineage}, *journal, {6}, 0).cleanup == cleanup_t::refused);
+    CHECK(retire(store, binding, *journal, {6}, 0).cleanup == cleanup_t::retired);
+    CHECK(retire(store, binding, *journal, {7}, 0).cleanup == cleanup_t::retired);
+    CHECK(journal->load(our_op) && !journal->load({6}) && !journal->load({7}));
     trace = load_trace(root / "trace");
     const auto &create = trace.ref_request(race ? 4 : 3);
     CHECK(create.branch == "fork" && std::ranges::equal(create.body, fork->body()));

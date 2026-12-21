@@ -453,7 +453,7 @@ local_journal_t::persist(const id128_t &op, publication_kind_t kind, const froze
                          const staged_ledger_t &ledger)
 {
     if (uncertain_)
-        return fail(errc_t::uncertain, "journal fenced by an uncertain intent install or rollback");
+        return fail(errc_t::uncertain, "journal fenced by an uncertain directory update");
     if (ledger.error_)
         return std::unexpected(*ledger.error_);
     journal_intent_t intent{op, kind, request, {}};
@@ -531,8 +531,22 @@ result_t<journal_intent_t>
 local_journal_t::load(const id128_t &op) const
 {
     if (uncertain_)
-        return fail(errc_t::uncertain, "journal fenced by an uncertain intent install or rollback");
+        return fail(errc_t::uncertain, "journal fenced by an uncertain directory update");
     return read_record(fd_, final_name(binding_, op).c_str(), binding_, true);
+}
+
+bool
+local_journal_t::remove_resolved(const id128_t &op)
+{
+    if (uncertain_)
+        return false;
+    const auto name = final_name(binding_, op);
+    if (JOURNAL_FAIL(retire_unlink) || ::unlinkat(fd_, name.c_str(), 0) != 0) {
+        uncertain_ = errno == EIO;
+        return false;
+    }
+    uncertain_ = JOURNAL_FAIL(retire_sync) || ::fsync(fd_) != 0;
+    return !uncertain_;
 }
 
 journal_scan_t
@@ -540,8 +554,7 @@ local_journal_t::scan() const
 {
     journal_scan_t result;
     if (uncertain_)
-        result.issues.push_back(
-            {{}, {errc_t::uncertain, "journal fenced by an uncertain intent install or rollback"}});
+        result.issues.push_back({{}, {errc_t::uncertain, "journal fenced by an uncertain directory update"}});
     // A new open file description gives each scan its own directory offset.
     fd_t fd(::openat(fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.value < 0) {

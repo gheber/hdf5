@@ -21,4 +21,15 @@ recovery_result_t reconcile(object_store_t &store, const journal_binding_t &bind
 recovery_result_t retry_exact(object_store_t &store, const journal_binding_t &binding,
                               const local_journal_t &journal, const id128_t &op) noexcept;
 
+enum class cleanup_t { refused, failed, retired };
+
+struct retirement_result_t {
+    recovery_result_t proof;
+    cleanup_t         cleanup = cleanup_t::refused;
+};
+
+// Serialize with all journal operations. Only a fresh terminal proof permits removal.
+retirement_result_t retire(object_store_t &store, const journal_binding_t &binding, local_journal_t &journal,
+                           id128_t op, std::size_t walk_limit) noexcept;
+
 } // namespace objstore

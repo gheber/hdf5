@@ -159,7 +159,11 @@ unknown. `retryable` describes the observed ref, not a reusable authorization.
 when entering the sender. A refusal is unknown, not a loss. Use `reconcile`
 for ancestry proofs. Neither operation retires records. The caller still
 retains the full graph; the store does not audit every page or external base.
-Engine and adapter integration and retirement below remain design work.
+`retire` runs `reconcile` again, never sends, and reports cleanup separately:
+`refused` without proof, `retired` after durable removal, or `failed` with the
+original verdict intact. An ambiguous unlink or failed directory sync fences
+this owner. Reopen and scan before releasing retention; retire any surviving
+record only after fresh proof. Engine and adapter integration remain design work.
 
 ## Implementation checkpoints and acceptance
 

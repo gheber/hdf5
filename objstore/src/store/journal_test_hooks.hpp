@@ -16,7 +16,9 @@ enum class step {
     durable,
     scan_sync,
     load_file_sync,
-    load_dir_sync
+    load_dir_sync,
+    retire_unlink,
+    retire_sync
 };
 // Return an errno to fail the selected step, or stop the child in the callback.
 // install_after_rename runs only after a successful rename and can simulate an ambiguous EIO.

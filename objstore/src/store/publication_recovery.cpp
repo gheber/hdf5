@@ -82,6 +82,23 @@ reconcile(object_store_t &store, const journal_binding_t &binding, const local_j
     }
 }
 
+retirement_result_t
+retire(object_store_t &store, const journal_binding_t &binding, local_journal_t &journal, id128_t op,
+       std::size_t walk_limit) noexcept
+{
+    const auto proof = reconcile(store, binding, journal, op, walk_limit);
+    if (proof.outcome != outcome::ok && proof.outcome != outcome::lost)
+        return {proof};
+    try {
+        if (journal.remove_resolved(op))
+            return {proof, cleanup_t::retired};
+    }
+    catch (...) {
+        // Failure to construct the local filename cannot change the proof.
+    }
+    return {proof, cleanup_t::failed};
+}
+
 recovery_result_t
 retry_exact(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
             const id128_t &op) noexcept
