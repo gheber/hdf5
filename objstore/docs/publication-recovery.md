@@ -110,6 +110,11 @@ reply resolves the live handle, not the journal cleanup obligation.
 
 ## Recovery decision table
 
+Before reading the branch, `reconcile` validates the frozen request against
+its retained target using the same rules as `retry_exact`. A missing or
+inconsistent target gives `UNKNOWN` without retry. This target read does
+not count against the ancestry walk limit.
+
 Read the named branch once per `reconcile`, without mutation. Validate the
 head and token together. Apply the first matching rule. No cached head,
 object listing or journal timestamp is proof.
@@ -142,6 +147,19 @@ Retire explicitly only after `reconcile` proves `OK` or `LOST`, including after
 successful retry. Unlink under lock and sync the directory. Report cleanup
 failure separately from publication; repeat reconciliation if the file returns
 after restart. Never expire unresolved entries or drop their retention fences.
+
+## Store checkpoint
+
+[Recovery API](../include/objstore/publication_recovery.hpp) callers supply the
+store namespace and lineage independently of the locked journal. The backend
+cannot discover that binding. Each call loads the named record from disk and
+syncs the validated file and directory. A failed check leaves the outcome
+unknown. `retryable` describes the observed ref, not a reusable authorization.
+`retry_exact` reads again, validates the target commit, and sets `attempted`
+when entering the sender. A refusal is unknown, not a loss. Use `reconcile`
+for ancestry proofs. Neither operation retires records. The caller still
+retains the full graph; the store does not audit every page or external base.
+Engine and adapter integration and retirement below remain design work.
 
 ## Implementation checkpoints and acceptance
 

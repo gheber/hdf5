@@ -317,10 +317,12 @@ decode(bytes_t bytes, const journal_binding_t &binding, std::string_view name)
     return journal_intent_t{op, kind, std::move(*request), std::move(objects)};
 }
 
-result_t<std::vector<std::byte>>
-read_record(int directory, const char *name)
+result_t<journal_intent_t>
+read_record(int directory, const char *name, const journal_binding_t &binding, bool resync)
 {
     fd_t file(::openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (file.value < 0 && errno == ENOENT)
+        return fail(errc_t::not_found, "journal record absent");
     if (file.value < 0)
         return std::unexpected(os_error("open journal record"));
     struct stat st {};
@@ -349,9 +351,16 @@ read_record(int directory, const char *name)
         return std::unexpected(os_error("check journal record end"));
     if (n != 0)
         return fail(errc_t::corrupt, "journal record grew during read");
+    auto record = decode(bytes, binding, name);
+    if (!record)
+        return record;
+    if (resync && (JOURNAL_FAIL(load_file_sync) || ::fsync(file.value) != 0))
+        return std::unexpected(os_error("sync journal record"));
     if (::close(file.release()) != 0)
-        return std::unexpected(os_error("close scanned journal record"));
-    return bytes;
+        return std::unexpected(os_error("close journal record"));
+    if (resync && (JOURNAL_FAIL(load_dir_sync) || ::fsync(directory) != 0))
+        return std::unexpected(os_error("sync journal directory"));
+    return record;
 }
 
 } // namespace
@@ -518,6 +527,14 @@ local_journal_t::persist(const id128_t &op, publication_kind_t kind, const froze
     return std::unexpected(os_error("sync installed journal intent (rolled back)", sync_error));
 }
 
+result_t<journal_intent_t>
+local_journal_t::load(const id128_t &op) const
+{
+    if (uncertain_)
+        return fail(errc_t::uncertain, "journal fenced by an uncertain intent install or rollback");
+    return read_record(fd_, final_name(binding_, op).c_str(), binding_, true);
+}
+
 journal_scan_t
 local_journal_t::scan() const
 {
@@ -549,8 +566,7 @@ local_journal_t::scan() const
         const std::string_view name(entry->d_name);
         if (!name.starts_with(prefix))
             continue;
-        auto bytes  = read_record(fd_, entry->d_name);
-        auto record = bytes ? decode(*bytes, binding_, name) : std::unexpected(std::move(bytes.error()));
+        auto record = read_record(fd_, entry->d_name, binding_, false);
         if (record)
             result.intents.push_back(std::move(*record));
         else

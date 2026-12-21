@@ -25,6 +25,7 @@ set(OBJSTORE_STORE_SOURCES
   src/store/local_store.cpp
   src/store/store_io.cpp
   src/store/publication_journal.cpp
+  src/store/publication_recovery.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
@@ -112,7 +113,7 @@ target_link_libraries(test_publication PRIVATE objstore_store Threads::Threads)
 target_include_directories(test_publication PRIVATE tests/store)
 target_compile_definitions(test_publication PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_options(test_publication PRIVATE -Wall -Wextra)
-foreach(case hold_release hidden_win sibling_win)
+foreach(case hold_release hidden_win sibling_win retry_exact retry_refusal retry_race)
   add_test(NAME publication_${case} COMMAND test_publication ${case})
 endforeach()
 

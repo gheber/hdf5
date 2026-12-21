@@ -1,0 +1,118 @@
+#include <set>
+
+#include "objstore/publication_recovery.hpp"
+
+namespace objstore {
+namespace {
+using outcome = recovery_outcome_t;
+
+recovery_result_t
+observe(object_store_t &store, const journal_intent_t &intent, std::size_t limit)
+{
+    const auto &request = intent.request;
+    const auto &prior   = request.prior();
+    auto current = read_ref(store, request.branch());
+    if (!current)
+        return {.retryable = !prior && current.error().code == errc_t::not_found};
+    const auto &head = current->head;
+    if (!prior)
+        return {head.incarnation == request.head().incarnation ? outcome::ok : outcome::lost};
+
+    const bool same_token = current->version_token == prior->version_token;
+    if (head.incarnation != prior->head.incarnation || same_token != (head == prior->head))
+        return {.backend_violation = true};
+    if (same_token)
+        return {.retryable = true};
+    if (head.generation == prior->head.generation || head.tip_commit_id == prior->head.tip_commit_id)
+        return {.backend_violation = true};
+
+    std::set<sha256_t> seen;
+    auto tip = head.tip_commit_id;
+    for (std::size_t depth = 0; depth < limit; ++depth) {
+        if (!seen.insert(tip).second)
+            return {};
+        auto commit = read_commit(store, format_hex64(tip));
+        if (!commit)
+            return {};
+        if (commit->op_id == intent.op && commit->branch == request.branch())
+            return {outcome::ok};
+        if (tip == prior->head.tip_commit_id)
+            return {outcome::lost};
+        if (!commit->parent_id)
+            return {};
+        tip = *commit->parent_id;
+    }
+    return {};
+}
+
+bool
+valid_target(object_store_t &store, const journal_intent_t &intent)
+{
+    const auto &request = intent.request;
+    auto target = read_commit(store, format_hex64(request.head().tip_commit_id));
+    if (!target)
+        return false;
+    // A fork names an existing commit with its own branch and operation.
+    if (intent.kind == publication_kind_t::fork)
+        return target->op_id != intent.op;
+    if (target->op_id != intent.op || target->branch != request.branch())
+        return false;
+    if (intent.kind == publication_kind_t::genesis)
+        return !target->parent_id;
+    return target->parent_id == request.prior()->head.tip_commit_id;
+}
+} // namespace
+
+recovery_result_t
+reconcile(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+          const id128_t &op, std::size_t walk_limit) noexcept
+{
+    try {
+        if (binding != journal.binding())
+            return {};
+        auto intent = journal.load(op);
+        if (!intent || !store.capabilities().non_reusable_tokens || !valid_target(store, *intent))
+            return {};
+        auto result = observe(store, *intent, walk_limit);
+        result.retryable &= store.capabilities().writable_refs;
+        return result;
+    }
+    catch (...) {
+        return {};
+    }
+}
+
+recovery_result_t
+retry_exact(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+            const id128_t &op) noexcept
+{
+    recovery_result_t result;
+    try {
+        const auto caps = store.capabilities();
+        if (binding != journal.binding() || !caps.writable_refs || !caps.non_reusable_tokens)
+            return {};
+        auto intent = journal.load(op);
+        if (!intent)
+            return {};
+        // A changed token already precludes retry. Leave ancestry proofs to reconcile.
+        auto observation = observe(store, *intent, 0);
+        if (!observation.retryable)
+            return {.backend_violation = observation.backend_violation};
+        if (!valid_target(store, *intent))
+            return {};
+        result.attempted = true;
+        auto reply = submit_ref(store, intent->request);
+        if (reply.outcome == cas_outcome_t::ok && reply.err == errc_t::ok) {
+            const auto &prior = intent->request.prior();
+            if (reply.version_token.empty() || (prior && reply.version_token == prior->version_token))
+                result.backend_violation = true;
+            else
+                result.outcome = outcome::ok;
+        }
+    }
+    catch (...) {
+        // Even a thrown send or a retry 412 can hide a successful original.
+    }
+    return result;
+}
+} // namespace objstore

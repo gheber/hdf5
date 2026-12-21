@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) checkpoint 2: frozen requests and local journal storage |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) store checkpoint: journal recovery and exact retry |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -159,8 +159,8 @@ request is parked. The client again sees an unknown outcome.
 After the writer exits, a new process opens the persistent local store. The
 [test oracle](tests/publication/recovery_oracle.hpp) uses the original branch,
 operation and pinned head with its token, not the trace. It reads the current
-head and walks validated parents without writing. These tests do not implement
-retry or production recovery.
+head and walks validated parents without writing. The restart tests compare
+`reconcile` with this oracle at walk limits one and two.
 
 Checkpoint 2 adds the standalone [publication journal](include/objstore/publication_journal.hpp).
 A caller prepares one ref body and condition, checks staged receipts in a ledger,
@@ -177,9 +177,15 @@ wrong bindings. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for crash and syscall fault
 injection. Temporary files never count as intents. A rollback that cannot be
 proved durable fences the owner; incomplete inventory must block cleanup.
 Scanning syncs the directory before reporting a complete inventory. It does
-not send or certify an intent for replay. Engine and native publication do not
-yet use the journal; detach, reconciliation, retry and retirement are outside
-this checkpoint.
+not send or certify an intent for replay.
+
+[Store recovery](include/objstore/publication_recovery.hpp) requires the caller's
+independent store binding and a locked journal. `reconcile` reads the branch
+without writing it. Calling `retry_exact` authorizes one conditional submission,
+not a rebase. Both reload the record and sync its file and directory. The retry
+tests compare wire requests and exercise refusal and a delayed original that
+wins against its retry. Engine and native publication do not yet use the journal.
+Detach and retirement remain outside this checkpoint.
 
 ## Testing the M0 probe
 

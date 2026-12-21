@@ -78,6 +78,16 @@ class local_journal_t {
     // Discovery only: preserve invalid records and report an incomplete inventory.
     journal_scan_t scan() const;
 
+    const journal_binding_t &
+    binding() const noexcept
+    {
+        return binding_;
+    }
+    // Fresh read of one final record. Validates it exactly as scan does, then syncs the file and
+    // the directory so that a replay never rests on a record that is only visible, not durable.
+    // A fenced owner refuses. Absence is not_found. Never sends.
+    result_t<journal_intent_t> load(const id128_t &op) const;
+
   private:
     explicit local_journal_t(journal_binding_t binding);
     journal_binding_t binding_;

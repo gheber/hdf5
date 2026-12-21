@@ -260,6 +260,7 @@ corruption()
         auto scan = journal->scan();
         CHECK(!scan.complete() && scan.issues.size() == 1 && scan.issues.front().name == final_name());
         CHECK(scan.intents.size() == 1 && scan.intents.front().op == id128_t{3});
+        CHECK(!journal->load(op));
         CHECK(read_file(file) == damaged);
     };
     auto bytes = original;
@@ -396,11 +397,22 @@ failures()
         CHECK(fs::exists(root / "journal" / final_name({7})));
         if (uncertain) {
             CHECK(scan.issues.size() == 1 && scan.issues.front().error.code == errc_t::uncertain);
+            CHECK(!journal->load({7}));
             auto blocked = journal->persist({4}, publication_kind_t::fork, *request, {});
             CHECK(!blocked && blocked.error().code == errc_t::uncertain);
         }
         journal.reset();
         journal             = open_journal(root);
+        for (auto point : {step::load_file_sync, step::load_dir_sync}) {
+            fault_at = point;
+            journal_test::fault = fault;
+            auto failed = journal->load({7});
+            journal_test::fault = nullptr;
+            CHECK(!failed && failed.error().code == errc_t::io_error);
+            CHECK(journal->load({7}));
+        }
+        auto missing = journal->load({9});
+        CHECK(!missing && missing.error().code == errc_t::not_found);
         fault_at            = step::scan_sync;
         journal_test::fault = fault;
         scan                = journal->scan();
