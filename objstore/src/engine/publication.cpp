@@ -126,7 +126,7 @@ session_t::publish()
         s.headers.by_pack_id.clear();
     // Only the final overlay determines which physical slices still need verification.
     std::set<std::pair<sha256_t, std::uint64_t>> checked;
-    session_impl_t::bytes_t                     scratch;
+    session_impl_t::bytes_t                      scratch;
     for (const auto &[page, slot] : s.staged) {
         if (s.suspect_packs.contains(slot.object_id) &&
             checked.emplace(slot.object_id, slot.byte_offset).second) {

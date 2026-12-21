@@ -152,7 +152,7 @@ identical_leaf(errc_t code, bool warm, std::size_t cutoff)
     const bool restore = cutoff == 0 && code == errc_t::not_found;
     if (code == errc_t::ok || restore) {
         CHECK(result.status == publish_status_t::published && calls.refs == 1);
-        auto reader = session_t::open_branch_read(*store, "main", {}).value();
+        auto                   reader = session_t::open_branch_read(*store, "main", {}).value();
         std::vector<std::byte> expected(8192);
         std::ranges::copy(page, expected.begin() + 4096);
         check_reader(*reader, result.commit_id, expected, 0);
@@ -229,7 +229,7 @@ staged_damage(staged_case_t action)
         check_refusal(*writer, result, errc_t::corrupt, calls, prior);
     else {
         CHECK(result.status == publish_status_t::published && calls.refs == 1);
-        auto reader = session_t::open_branch_read(*f.store, "main", {}).value();
+        auto           reader    = session_t::open_branch_read(*f.store, "main", {}).value();
         const unsigned surviving = action == staged_case_t::restored ? 2 : 1;
         CHECK(calls.pack_stats == before + surviving && !writer->sticky_error());
         check_reader(*reader, result.commit_id, expected, action == staged_case_t::trimmed ? 4096 : 5000);
@@ -349,7 +349,7 @@ shared_damage(layout_t layout, staged_case_t action, errc_t code)
     if (!recheck)
         calls.allowed.clear();
     calls.headers = calls.pages = 0;
-    const auto result = writer->publish();
+    const auto result           = writer->publish();
     CHECK(calls.headers == static_cast<unsigned>(recheck));
     if (recheck && action != staged_case_t::restored)
         check_refusal(*writer, result, code, calls, prior);

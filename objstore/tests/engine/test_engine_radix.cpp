@@ -371,8 +371,8 @@ test_cache_and_errors()
     store.reset_counts();
     auto bad_trim = warm.rebuild(malformed, 65537, {});
     CHECK(!bad_trim && bad_trim.error().code == errc_t::corrupt);
-    CHECK((store.reads == std::vector<std::string>{format_hex64(malformed.root_node_id),
-                                                   format_hex64(a.root_node_id)}));
+    CHECK((store.reads ==
+           std::vector<std::string>{format_hex64(malformed.root_node_id), format_hex64(a.root_node_id)}));
     CHECK(store.writes.empty());
 
     for (auto log2 : {5, 12}) {
