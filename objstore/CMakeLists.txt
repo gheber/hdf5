@@ -259,6 +259,13 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_definitions(native_replay PUBLIC OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_options(native_replay PRIVATE -Wall -Wextra)
 
+    add_executable(test_native_mixed_types tests/native/mixed_types.cpp)
+    target_link_libraries(test_native_mixed_types PRIVATE native_replay)
+    target_compile_options(test_native_mixed_types PRIVATE -Wall -Wextra)
+    foreach(policy fixed hybrid)
+      add_test(NAME native_mixed_types_${policy} COMMAND test_native_mixed_types ${policy})
+    endforeach()
+
     add_executable(test_native_restart tests/native/restart.cpp tests/native/aligned.cpp
                                        tests/native/traffic.cpp tests/native/synthetic.cpp)
     target_link_libraries(test_native_restart PRIVATE native_replay)
