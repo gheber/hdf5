@@ -39,8 +39,9 @@ holds code, fixture generators, tests and benchmark commands.
 | --- | --- |
 | M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
 | M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
-| M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence pending |
-| M3 to M7 | not started |
+| M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
+| M3: Native integration | [Native VFD](docs/native-vfd.md) specified, not implemented |
+| M4 to M7 | not started |
 
 ## Building and testing M2 without HDF5
 
