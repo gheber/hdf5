@@ -365,7 +365,12 @@ os_publish(os_txn_t *t)
             case publish_status_t::refused:
                 return t->fail(OS_REFUSED);
             case publish_status_t::journal_uncertain:
+                break;
             case publish_status_t::unknown:
+                if (t->mode == OS_FORK) {
+                    t->fork_op     = r.op;
+                    t->fork_digest = r.intent_digest;
+                }
                 break;
         }
     }
@@ -374,6 +379,29 @@ os_publish(os_txn_t *t)
     }
     t->info.state = OS_UNRESOLVED;
     return OS_UNKNOWN;
+}
+
+os_result_t
+os_detach(os_txn_t *t)
+try {
+    if (!t)
+        return OS_INVALID;
+    if (t->attached() || t->info.borrows)
+        return OS_BUSY;
+    if (t->info.state != OS_UNRESOLVED)
+        return OS_REFUSED;
+    if (t->mode == OS_FORK) {
+        if (!t->fork_digest || !t->store->journal->matches(t->fork_op, *t->fork_digest))
+            return OS_BUSY;
+    }
+    else if (t->mode != OS_UPDATE || !t->session || !t->session->detach())
+        return OS_BUSY;
+    t->session.reset();
+    t->info.state = OS_DETACHED;
+    return OS_OK;
+}
+catch (...) {
+    return OS_BUSY;
 }
 
 os_result_t
@@ -438,7 +466,8 @@ os_free(os_txn_t **handle)
     if (!t)
         return OS_OK;
     if (t->attached() || t->info.borrows ||
-        (t->info.state != OS_ABORTED && t->info.state != OS_PUBLISHED && t->info.state != OS_DEFEATED))
+        (t->info.state != OS_ABORTED && t->info.state != OS_PUBLISHED && t->info.state != OS_DEFEATED &&
+         t->info.state != OS_DETACHED))
         return OS_BUSY;
     --t->store->users;
     delete t;

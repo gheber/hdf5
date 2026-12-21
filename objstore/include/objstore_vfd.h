@@ -23,7 +23,8 @@ typedef enum {
     OS_ABORTED,
     OS_PUBLISHED,
     OS_DEFEATED,
-    OS_UNRESOLVED
+    OS_UNRESOLVED,
+    OS_DETACHED
 } os_state_t;
 typedef struct {
     os_state_t state;
@@ -50,9 +51,12 @@ os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file);
 os_result_t os_close(os_txn_t *t);
 /* Close never publishes. Approve explicitly or veto with app_ok=0. */
 os_result_t os_decide(os_txn_t *t, int app_ok);
-/* OS_UNKNOWN retains the transaction and store for inspection only. A reason of
+/* OS_UNKNOWN retains the transaction and store. A reason of
  * "journal_uncertain" means no send, but an intent may survive. Do not discard it. */
 os_result_t os_publish(os_txn_t *t);
+/* Transfer unknown delivery to the original durable journal. Close all borrows first.
+ * Success permits os_free but does not resolve publication or retire the intent. */
+os_result_t os_detach(os_txn_t *t);
 os_result_t os_release(os_txn_t *t);
 os_result_t os_abort(os_txn_t *t);
 os_result_t os_info(const os_txn_t *t, os_info_t *out);

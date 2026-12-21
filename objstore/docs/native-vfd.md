@@ -35,15 +35,18 @@ typedef enum { OS_OK, OS_INVALID, OS_BUSY, OS_ERROR, OS_REFUSED,
                OS_LOST, OS_UNKNOWN } os_result_t;
 typedef enum { OS_READY, OS_OPENING, OS_ACTIVE, OS_CLOSING, OS_CLOSED,
                OS_ELIGIBLE, OS_FAILED, OS_RELEASED, OS_ABORTED, OS_PUBLISHED,
-               OS_DEFEATED, OS_UNRESOLVED } os_state_t;
+               OS_DEFEATED, OS_UNRESOLVED, OS_DETACHED } os_state_t;
 typedef struct {
     os_state_t state;
     uint64_t serial, borrows, attachments, eoa, eof, first_failure;
     int owns_file, veto;
     char pin[65], attempted[65], callback[16], code[32], reason[32];
+    char operation[33];
 } os_info_t;
 
 os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out);
+os_result_t os_store_bind_journal(os_store_t *store, const char *directory,
+                                  const char *store_namespace, const char *lineage_id);
 os_result_t os_store_free(os_store_t **store);
 os_result_t os_begin(os_store_t *store, int mode, const char *selector,
                      const char *new_branch, const char *name, int verify, os_txn_t **out);
@@ -52,6 +55,7 @@ os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file);
 os_result_t os_close(os_txn_t *t);
 os_result_t os_decide(os_txn_t *t, int app_ok);
 os_result_t os_publish(os_txn_t *t);
+os_result_t os_detach(os_txn_t *t);
 os_result_t os_release(os_txn_t *t);
 os_result_t os_abort(os_txn_t *t);
 os_result_t os_info(const os_txn_t *t, os_info_t *out);
@@ -74,7 +78,7 @@ an enum; negative values and values above `OS_FORK` return `OS_INVALID` with a n
 Only forks take `new_branch`; pass NULL otherwise. Bind one nonempty logical name exactly at begin
 (NULL for forks), never a path lookup. `verify` enables M2 base checks (0 default, 1 on).
 Begin pins once. Writers save head and opaque token from that same read, never refresh. Updates
-and forks require writable refs with non-reusable tokens. Missing inputs fail.
+and forks require a bound journal and writable refs with non-reusable tokens. Missing inputs fail.
 
 `os_info` snapshots any live state: preserve pin, last sizes, first sticky callback and sequence
 (0 absent), terminated error code and reason through cleanup. Save M2 attempted head if returned;
@@ -118,6 +122,7 @@ commits. Hold no lock over HDF5 calls. Finish before `H5close`.
 | CLOSED (update), READY (fork) | `os_decide(t,1)` | ELIGIBLE if all gates hold |
 | Any prepublication state outside an operation | `os_decide(t,0)` | FAILED; irrevocable veto, including after approval |
 | ELIGIBLE | Explicit publish | PUBLISHED, DEFEATED, FAILED or UNRESOLVED |
+| UNRESOLVED after unknown delivery | `os_detach` with no borrows or attachments | DETACHED only after verifying the installed intent |
 | Prepublication, including FAILED | Release | Veto first; FAILED while cleanup pending, RELEASED when complete |
 | Detached prepublication, including RELEASED | Abort | ABORTED; discard private state |
 
@@ -177,7 +182,7 @@ are gone discard session and stages, keeping diagnostics. Repeat release succeed
 
 Test repeat release and publish refusal, then abort and free. Abort is BUSY with attachment or
 primary; otherwise discard once (M2 abort if usable). Repeat abort or release after abort succeeds.
-Free only ABORTED, PUBLISHED or DEFEATED with no borrow, attachment, id or operation; else BUSY.
+Free only ABORTED, PUBLISHED, DEFEATED or DETACHED with no borrow, attachment, id or operation; else BUSY.
 Null freed handles; repeated null free succeeds. Stale aliases invalid.
 
 ### Publication and errors
@@ -213,8 +218,9 @@ Even if `H5Fclose` succeeds, `os_close` fails and neither approval nor publicati
 Catch all exceptions at C entries and callbacks. Fail, allow teardown and destroy damaged sessions
 without further engine calls. If a ref write is possible (including exceptions escaping either
 publication call) or M2 reports unknown, return UNKNOWN, state UNRESOLVED. Retain store and handle;
-inspection only. Release, abort, free and publish return BUSY. No cleanup or restart recovery.
-Journal, detach, reconciliation and exact retry await M5.
+release, abort, free and publish return BUSY. After unknown delivery,
+[detach](publication-recovery.md#e3-detach-unknown-delivery) permits free without resolving
+publication or retiring evidence. Uncertain installation cannot detach.
 
 ## 4. Driver contract
 
@@ -418,7 +424,7 @@ a library rejection before dispatch with caller veto, and both closing faults. I
 commit upload errors and bad receipt length or digest. Test a thrown engine exception before publish
 and ambiguity at ref submission. For each prepublication gate require zero ref attempts, unchanged
 head **and token**, release as necessary, abort and free. For UNKNOWN require no second attempt and
-no cleanup; do not assert an unchanged ref. Isolate hazardous cases in subprocesses; check status,
+no destructive cleanup; do not assert an unchanged ref. Isolate hazardous cases in subprocesses; check status,
 counts and traces, not merely absence of a crash. RFC 7–9 coverage stops before durable intent.
 
 ## 7. Work and evidence order

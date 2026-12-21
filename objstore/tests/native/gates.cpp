@@ -204,8 +204,16 @@ main(int argc, char **argv)
         do {
             waited = waitpid(pid, &status, 0);
         } while (waited < 0 && errno == EINTR);
-        fs::remove_all(dir);
         CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        if (test.starts_with("n7_ref_") || test.starts_with("n7_fork_")) {
+            auto scan = objstore_test::native_journal(dir)->scan();
+            CHECK(scan.complete() && scan.intents.size() == 2); // Genesis and detached operation.
+            const bool forked = test.starts_with("n7_fork_");
+            const auto kind   = forked ? publication_kind_t::fork : publication_kind_t::advance;
+            auto intent = std::ranges::find(scan.intents, kind, &journal_intent_t::kind);
+            CHECK(intent != scan.intents.end() && intent->staged.empty() == forked);
+        }
+        fs::remove_all(dir);
         return 0;
     }
     fs::current_path(argv[2]);

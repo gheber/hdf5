@@ -162,6 +162,26 @@ session_impl_t::fail(engine_error_t error)
 }
 
 eresult_t<void>
+session_t::detach()
+{
+    auto &s = *impl_;
+    if (s.state != session_state_t::unknown || !s.intent_digest || !s.journal)
+        return std::unexpected(argument_error(reason_t::bad_state));
+    if (!s.journal->matches(s.pending_op, *s.intent_digest))
+        return std::unexpected(engine_error_t{errc_t::uncertain, reason_t::bad_state,
+                                              "cannot verify durable intent"});
+    s.dirty.clear();
+    s.staged.clear();
+    s.ledger = {};
+    s.suspect_packs.clear();
+    s.headers.by_pack_id.clear();
+    s.prior.reset();
+    s.journal = nullptr;
+    s.state   = session_state_t::detached;
+    return {};
+}
+
+eresult_t<void>
 session_t::abort()
 {
     auto &s = *impl_;

@@ -20,7 +20,7 @@ clean close or durable intent is not evidence that the branch changed.
 * Put the protocol below the [native adapter](native-vfd.md). The engine owns
   preparation and outcomes; the caller supplies the journal and store binding
   before publishing. At E2 the adapter adds eligibility checks and reports the
-  operation id and outcome. Native detach, scan, reconcile, retry and retirement
+  operation id and outcome. E3 adds detach. Native scan, reconcile, retry and retirement
   are future work. Keep close, decision and explicit publish calls distinct.
 * Require strongly consistent head reads (body and token together), atomic
   conditional create and replace, and permanent invalidation of old tokens.
@@ -203,8 +203,25 @@ recovery and retirement.
 The native caller binds a journal with `os_store_bind_journal` before starting
 an update or fork. `os_info` reports `operation` and `reason`. Both uncertain
 installation and unknown delivery return `OS_UNKNOWN` and leave the handle
-`OS_UNRESOLVED`. Publish, release, abort and free stay busy. The native API
-has no detach or recovery path at E2; the lifetime table describes the target.
+`OS_UNRESOLVED`. Publish, release, abort and free stay busy.
+
+## E3: detach unknown delivery
+
+After the sender returns an unknown outcome (including a caught exception),
+`session_t::detach()` or `os_detach` can transfer responsibility to the original
+locked journal. Close all file identifiers, attachments and FAPL borrows first.
+Neither an in-flight publication nor `journal_uncertain` qualifies. The writer
+or native fork keeps the checksum from the successful install. Detach rereads
+and syncs the named record under the same binding and compares that checksum,
+including the exact request and every staged entry. A fenced owner, missing,
+corrupt or substituted record, or sync failure leaves the handle unresolved
+and busy. No transfer sends, resolves, retires or aborts anything.
+
+Success releases live writer state and marks the session `detached` or the
+transaction `OS_DETACHED`. Inspect the original diagnostics with `os_info`
+before `os_free`. Keep the journal and target graph after freeing the store;
+reopen with the same binding for store recovery. Native recovery is not part
+of this checkpoint.
 
 With test hooks enabled, [engine publication](../tests/engine/test_engine_publication.cpp)
 injects installation and rollback faults in the local journal. It checks for

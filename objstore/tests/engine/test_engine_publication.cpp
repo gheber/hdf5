@@ -17,7 +17,8 @@ enum class fault_t { none, second_pack, conflict, upload, lookup, pre_cas, unkno
 // Count attempts outside this decorator, including calls which never reach the local store.
 struct faults_t : observed_store_t {
     using observed_store_t::observed_store_t;
-    fault_t fault = fault_t::none;
+    session_t *publishing = nullptr;
+    fault_t    fault      = fault_t::none;
 
     result_t<put_receipt_t>
     put_immutable(immutable_kind_t kind, std::string_view id, std::span<const std::byte> data) override
@@ -42,6 +43,11 @@ struct faults_t : observed_store_t {
     put_ref_result_t
     put_ref(std::string_view name, std::span<const std::byte> body, const ref_condition_t &cond) override
     {
+        if (publishing) {
+            CHECK(publishing->state() == session_state_t::unknown);
+            CHECK(!publishing->detach() && !publishing->abort());
+            publishing = nullptr;
+        }
         if (fault == fault_t::pre_cas)
             return {cas_outcome_t::failed_pre_cas, errc_t::unsupported, {}, "before CAS"};
         if (fault != fault_t::unknown_before) {
@@ -206,6 +212,34 @@ journal_fault(step at) noexcept
 }
 
 void
+detach_faults()
+{
+    test_journal_t owner;
+    fixture_t      f;
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    CHECK(writer->set_eoa(writer->eof()));
+    f.faults.fault = fault_t::unknown_before;
+    auto result    = writer->publish();
+    CHECK(result.status == publish_status_t::unknown && result.intent_digest);
+    for (auto fault : {step::load_file_sync, step::load_dir_sync}) {
+        fail_at             = fault;
+        injected            = false;
+        journal_test::fault = journal_fault;
+        CHECK(!writer->detach() && injected);
+        journal_test::fault = nullptr;
+        terminal(*writer, session_state_t::unknown, f.calls);
+    }
+    // Fence this owner with a different operation after the original send.
+    fail_at             = step::install_after_rename;
+    journal_test::fault = journal_fault;
+    auto other          = fork_branch(f.calls, *owner.journal, f.c1, "other");
+    journal_test::fault = nullptr;
+    CHECK(other.status == publish_status_t::journal_uncertain && owner.journal->fenced());
+    CHECK(!writer->detach() && f.calls.refs == 1);
+    terminal(*writer, session_state_t::unknown, f.calls);
+}
+
+void
 installation(step fault)
 {
     test_journal_t owner;
@@ -230,6 +264,7 @@ installation(step fault)
     else {
         CHECK(result.status == publish_status_t::journal_uncertain && result.error.code == errc_t::uncertain);
         CHECK(result.error.reason == reason_t::journal_uncertain && owner.journal->fenced());
+        CHECK(!writer->detach() && !result.intent_digest);
         CHECK(!owner.journal->scan().complete());
         terminal(*writer, session_state_t::unknown, f.calls);
     }
@@ -298,8 +333,36 @@ unknown(operation_t op, fault_t fault)
     if (op == operation_t::advance) {
         auto writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
         CHECK(writer->set_eoa(16384) && writer->write(0, t1_write_payload(3, 32)));
-        result = writer->publish();
+        CHECK(!writer->detach());
+        f.faults.publishing = writer.get();
+        result              = writer->publish();
+        CHECK(!f.faults.publishing && result.intent_digest);
         terminal(*writer, session_state_t::unknown, f.calls);
+        const auto reads = f.calls.reads, writes = f.calls.writes();
+        const auto saved = owner.journal->load(result.op).value();
+        CHECK(saved.staged.size() > 1 && writer->stats().staged);
+        const auto binding = owner.journal->binding();
+        const auto dir     = owner.scratch.lineage_root().parent_path();
+        const auto path    = dir / ("intent-" + format_hex32(binding.lineage) + "-" + format_hex32(result.op));
+        std::filesystem::rename(path, dir / "saved");
+        CHECK(!writer->detach() && writer->stats().staged);
+        // Same valid request and operation, but omit the pack and node evidence.
+        staged_ledger_t reduced;
+        for (const auto &entry : saved.staged)
+            if (entry.kind == immutable_kind_t::commit)
+                CHECK(reduced.record_reuse(*f.store, entry.kind, entry.id, entry.size));
+        CHECK(owner.journal->persist(result.op, saved.kind, saved.request, reduced));
+        CHECK(owner.journal->load(result.op).value().staged.size() == 1);
+        CHECK(!writer->detach() && writer->stats().staged);
+        terminal(*writer, session_state_t::unknown, f.calls);
+        std::filesystem::rename(dir / "saved", path);
+        CHECK(writer->detach() && !writer->stats().staged && writer->pinned_commit() == f.c1);
+        terminal(*writer, session_state_t::detached, f.calls);
+        CHECK(f.calls.reads == reads && f.calls.writes() == writes);
+        writer.reset();
+        owner.journal.reset();
+        owner.journal = local_journal_t::open(dir, binding).value();
+        CHECK(owner.journal->load(result.op).value().staged == saved.staged);
         CHECK(std::get<if_match_t>(f.calls.last_condition).expected_token == f.prior.version_token);
         CHECK(read_commit(*f.store, format_hex64(result.commit_id)).value().parent_id == f.c1);
     }
@@ -348,6 +411,7 @@ main()
         publication_error(fault_t::upload, reason_t::upload_failed, errc_t::io_error, "node upload", 2);
         publication_error(fault_t::pre_cas, reason_t::ref_pre_cas, errc_t::unsupported, "before CAS", 4);
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
+        detach_faults();
         for (auto fault : {step::install, step::directory_sync, step::install_after_rename,
                            step::rollback_unlink, step::rollback_sync})
             installation(fault);

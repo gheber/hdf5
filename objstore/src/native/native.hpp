@@ -45,6 +45,8 @@ struct os_txn {
 #endif
     }
     std::unique_ptr<objstore::session_t> session;
+    objstore::id128_t                    fork_op{};
+    std::optional<objstore::sha256_t>    fork_digest;
     os_info_t                            info{};
     hid_t                                primary  = H5I_INVALID_HID;
     uint64_t                             sequence = 0;

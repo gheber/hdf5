@@ -56,7 +56,7 @@ struct engine_config_t {
     std::size_t   node_cache_max    = 1024; // Decoded nodes; zero disables caching.
 };
 
-enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted };
+enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };
 // journal_uncertain: the local journal could not prove that the intent is present or absent and no
 // conditional write was sent. The operation stays unresolved; it is never an abort.
 enum class publish_status_t : std::uint8_t { published, lost, unknown, refused, journal_uncertain };
@@ -67,6 +67,7 @@ struct publish_result_t {
     ref_head_t       head      = {};
     engine_error_t   error;
     id128_t          op = {}; // Journal operation id; zero when nothing was prepared.
+    std::optional<sha256_t> intent_digest = {}; // Only after unknown delivery.
 };
 
 struct genesis_spec_t {
@@ -112,6 +113,7 @@ class session_t {
     eresult_t<void>  flush();
     publish_result_t publish();
     eresult_t<void>  abort();
+    eresult_t<void>  detach();
 
     session_state_t               state() const noexcept;
     std::optional<engine_error_t> sticky_error() const;

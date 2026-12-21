@@ -193,9 +193,10 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
     if (journal.fenced())
         return stop(publish_status_t::refused, errc_t::uncertain, reason_t::journal_failed,
                     "journal fenced by an earlier uncertain directory update");
+    sha256_t       digest;
     result_t<void> persisted;
     try {
-        persisted = journal.persist(op, publication.kind, publication.request, publication.ledger);
+        persisted = journal.persist(op, publication.kind, publication.request, publication.ledger, &digest);
     }
     catch (...) {
         // The record may exist. Nothing was sent, but this is not an abort.
@@ -219,10 +220,14 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
             result.commit_id = head.tip_commit_id;
             result.head      = head;
         }
+        if (result.status == publish_status_t::unknown)
+            result.intent_digest = digest;
         return result;
     }
     catch (...) {
-        return stop(publish_status_t::unknown, errc_t::uncertain, reason_t::exception, {});
+        auto result = stop(publish_status_t::unknown, errc_t::uncertain, reason_t::exception, {});
+        result.intent_digest = digest;
+        return result;
     }
 }
 
@@ -267,7 +272,11 @@ session_t::publish()
             s.state = session_state_t::lost;
             break;
         case publish_status_t::journal_uncertain:
+            break;
         case publish_status_t::unknown:
+            // State alone also covers the in-flight sender. Arm detach only on return.
+            s.pending_op    = result.op;
+            s.intent_digest = result.intent_digest;
             break;
         case publish_status_t::refused:
             s.state = session_state_t::refused;

@@ -1,6 +1,8 @@
 #include <unistd.h>
 
 #include "gates.hpp"
+#include "native.hpp"
+#include "test_binding.hpp"
 
 namespace gates {
 namespace {
@@ -196,12 +198,15 @@ mismatch(const fixture_t &s, bool high)
 }
 
 os_txn_t *
-eligible(const fixture_t &s, bool fork)
+eligible(const fixture_t &s, bool fork, hid_t *borrow = nullptr)
 {
     auto t = s.begin(fork ? OS_FORK : OS_UPDATE);
     CHECK(os_publish(t) == OS_REFUSED && info(t).state == OS_READY);
     if (!fork) {
+        if (borrow)
+            *borrow = fapl(t);
         open_file(t);
+        CHECK(os_detach(t) == OS_BUSY);
         barred(t);
         CHECK(os_close(t) == OS_OK && info(t).state == OS_CLOSED);
         auto i = info(t);
@@ -257,7 +262,9 @@ void
 attempt(const fixture_t &s, string_view test, const char *self)
 {
     bool fork    = test.starts_with("n7_fork");
-    auto t       = eligible(s, fork);
+    hid_t borrow = H5I_INVALID_HID;
+    auto t       = eligible(s, fork, test == "n7_ref_unknown" ? &borrow : nullptr);
+    CHECK(os_detach(t) != OS_OK);
     bool success = test == "n7_publish";
     bool throws  = test.ends_with("throw");
     if (!success)
@@ -304,7 +311,35 @@ attempt(const fixture_t &s, string_view test, const char *self)
     CHECK(info(t).state == OS_UNRESOLVED && info(t).serial == i.serial &&
           string_view(info(t).attempted) == i.attempted && string_view(info(t).operation) == i.operation);
     CHECK(trace().enabled && trace().requests.size() == requests && traffic().refs == 1);
-    // Do not run cleanup or infer the ref outcome. Exec drops only CLOEXEC descriptors.
+    if (borrow >= 0) {
+        CHECK(info(t).borrows && os_detach(t) == OS_BUSY && os_free(&t) == OS_BUSY);
+        CHECK(H5Pclose(borrow) >= 0 && !info(t).borrows);
+    }
+    auto saved = store->journal->load(*op).value();
+    CHECK(saved.staged.empty() == fork && saved.request.head() == *sent);
+    const auto path = std::filesystem::path("journal") /
+                      ("intent-" + format_hex32(store->journal->binding().lineage) + "-" + i.operation);
+    std::filesystem::rename(path, "saved");
+    CHECK(os_detach(t) == OS_BUSY && os_free(&t) == OS_BUSY);
+    std::filesystem::copy_file("saved", path);
+    std::filesystem::resize_file(path, 1);
+    CHECK(os_detach(t) == OS_BUSY && os_abort(t) == OS_BUSY && os_release(t) == OS_BUSY);
+    CHECK(info(t).state == OS_UNRESOLVED && os_free(&t) == OS_BUSY);
+    std::filesystem::rename("saved", path);
+    CHECK(os_detach(t) == OS_OK && !t->session);
+    auto after = info(t);
+    CHECK(after.state == OS_DETACHED && after.serial == i.serial && string_view(after.pin) == i.pin);
+    CHECK(string_view(after.operation) == i.operation && string_view(after.attempted) == i.attempted);
+    CHECK(string_view(after.reason) == i.reason && string_view(after.code) == i.code);
+    CHECK(os_abort(t) == OS_INVALID && os_publish(t) == OS_REFUSED && os_release(t) == OS_INVALID);
+    CHECK(os_free(&t) == OS_OK && !t && os_store_free(&store) == OS_OK);
+    auto reopened = objstore_test::native_journal(".");
+    auto retained = reopened->load(*op).value();
+    CHECK(reopened->scan().complete() && retained.staged == saved.staged);
+    CHECK(retained.kind == saved.kind && std::ranges::equal(retained.request.body(), r.bytes));
+    CHECK(trace().requests.size() == requests && traffic().refs == 1);
+    reopened.reset();
+    CHECK(H5close() >= 0);
     execl(self, self, "discard", nullptr);
     _exit(127);
 }

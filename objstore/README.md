@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E2: engine publication requires durable intent; recovery remains at the store layer |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E3: detach unknown delivery to the durable journal; recovery remains at the store layer |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -198,7 +198,8 @@ ledger. Keep the record and target graph until explicit store retirement.
 The engine returns the operation ID in `publish_result_t::op`. Native callers
 can read `os_info_t.operation` and `reason` with `os_info`. `journal_uncertain`
 means no send, but an intent may survive. Like unknown delivery, this returns
-`OS_UNKNOWN` and blocks abort and free. Native detach is not implemented.
+`OS_UNKNOWN` and blocks abort and free. Only unknown delivery permits `os_detach`
+after closing all borrows. Success permits free, not journal cleanup.
 
 Run `ctest --test-dir "$b" -R '^engine_(preparation|publication)$' --output-on-failure`
 to check the engine gate. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for installation

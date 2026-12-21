@@ -318,7 +318,8 @@ decode(bytes_t bytes, const journal_binding_t &binding, std::string_view name)
 }
 
 result_t<journal_intent_t>
-read_record(int directory, const char *name, const journal_binding_t &binding, bool resync)
+read_record(int directory, const char *name, const journal_binding_t &binding, bool resync,
+            const sha256_t *expected = nullptr)
 {
     fd_t file(::openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (file.value < 0 && errno == ENOENT)
@@ -354,6 +355,9 @@ read_record(int directory, const char *name, const journal_binding_t &binding, b
     auto record = decode(bytes, binding, name);
     if (!record)
         return record;
+    if (expected && !std::ranges::equal(std::as_bytes(std::span(*expected)),
+                                        std::span(bytes).last(expected->size())))
+        return fail(errc_t::corrupt, "installed journal intent changed");
     if (resync && (JOURNAL_FAIL(load_file_sync) || ::fsync(file.value) != 0))
         return std::unexpected(os_error("sync journal record"));
     if (::close(file.release()) != 0)
@@ -466,7 +470,7 @@ local_journal_t::open(const std::filesystem::path &directory, journal_binding_t 
 
 result_t<void>
 local_journal_t::persist(const id128_t &op, publication_kind_t kind, const frozen_ref_request_t &request,
-                         const staged_ledger_t &ledger)
+                         const staged_ledger_t &ledger, sha256_t *digest)
 {
     if (uncertain_)
         return fail(errc_t::uncertain, "journal fenced by an uncertain directory update");
@@ -528,6 +532,8 @@ local_journal_t::persist(const id128_t &op, publication_kind_t kind, const froze
     temp.linked = false;
     if (!JOURNAL_FAIL(directory_sync) && ::fsync(fd_) == 0) {
         (void)JOURNAL_FAIL(durable);
+        if (digest)
+            std::memcpy(digest->data(), bytes->data() + bytes->size() - digest->size(), digest->size());
         return {};
     }
 
@@ -549,6 +555,15 @@ local_journal_t::load(const id128_t &op) const
     if (uncertain_)
         return fail(errc_t::uncertain, "journal fenced by an uncertain directory update");
     return read_record(fd_, final_name(binding_, op).c_str(), binding_, true);
+}
+
+bool
+local_journal_t::matches(const id128_t &op, const sha256_t &digest) const noexcept
+try {
+    return !uncertain_ && read_record(fd_, final_name(binding_, op).c_str(), binding_, true, &digest);
+}
+catch (...) {
+    return false;
 }
 
 bool

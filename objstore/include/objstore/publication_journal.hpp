@@ -81,7 +81,7 @@ class local_journal_t {
     // Success requires sync of both file and directory. An uncertain error fences
     // this owner; destructive cleanup is not safe. No calls to an object store.
     result_t<void> persist(const id128_t &op, publication_kind_t kind, const frozen_ref_request_t &request,
-                           const staged_ledger_t &ledger);
+                           const staged_ledger_t &ledger, sha256_t *digest = nullptr);
     // Discovery only: preserve invalid records and report an incomplete inventory.
     journal_scan_t scan() const;
 
@@ -100,6 +100,8 @@ class local_journal_t {
     // the directory so that a replay never rests on a record that is only visible, not durable.
     // A fenced owner refuses. Absence is not_found. Never sends.
     result_t<journal_intent_t> load(const id128_t &op) const;
+    // Compare a fresh, durable record with the complete encoding installed by persist.
+    bool matches(const id128_t &op, const sha256_t &digest) const noexcept;
 
   private:
     friend retirement_result_t retire(object_store_t &, const journal_binding_t &, local_journal_t &, id128_t,
