@@ -17,8 +17,8 @@ void
 test_session()
 {
     objstore_test::test_journal_t owner;
-    scratch_dir_t scratch("engine_session");
-    auto          expected = t1_base();
+    scratch_dir_t                 scratch("engine_session");
+    auto                          expected = t1_base();
     {
         std::ofstream base(scratch.external_root() / "base", std::ios::binary);
         base.write(reinterpret_cast<const char *>(expected.data()), expected.size());

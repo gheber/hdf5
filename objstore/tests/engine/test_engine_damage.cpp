@@ -68,7 +68,7 @@ void
 commit_damage(errc_t code)
 {
     objstore_test::test_journal_t owner;
-    c1_fixture_t f;
+    c1_fixture_t                  f;
     damage(f.dir.lineage_root() / "commits" / format_hex64(f.c1), code, k_commit_header_bytes);
     counted_store_t calls(*f.store);
     check_error(session_t::open_branch_read(calls, "main", {}), code);
@@ -128,7 +128,7 @@ void
 identical_leaf(errc_t code, bool warm, std::size_t cutoff)
 {
     objstore_test::test_journal_t owner;
-    scratch_dir_t  dir{"masked_leaf"};
+    scratch_dir_t                 dir{"masked_leaf"};
     auto           store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     genesis_spec_t spec;
     spec.branch = "main";
@@ -195,12 +195,12 @@ void
 staged_damage(staged_case_t action)
 {
     objstore_test::test_journal_t owner;
-    c1_fixture_t    f;
-    const auto      prior = read_ref(*f.store, "main").value();
-    counted_store_t calls(*f.store);
-    auto            writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
-    auto            expected = reference_snapshots().front();
-    const auto      first = t1_write_payload(3, 4096), second = t1_write_payload(4, 4096);
+    c1_fixture_t                  f;
+    const auto                    prior = read_ref(*f.store, "main").value();
+    counted_store_t               calls(*f.store);
+    auto       writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
+    auto       expected = reference_snapshots().front();
+    const auto first = t1_write_payload(3, 4096), second = t1_write_payload(4, 4096);
     std::ranges::copy(first, expected.begin());
     std::ranges::copy(second, expected.begin() + 4096);
     const auto pages = std::span(expected).first(8192);
@@ -245,10 +245,10 @@ void
 two_suspect_packs()
 {
     objstore_test::test_journal_t owner;
-    base_fixture_t  f;
-    const auto      prior = read_ref(*f.store, "main").value();
-    counted_store_t calls(*f.store);
-    auto            writer = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
+    base_fixture_t                f;
+    const auto                    prior = read_ref(*f.store, "main").value();
+    counted_store_t               calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(writer->eof()));
     // Separate flushes put both pages at the same offset in distinct packs.
     auto stage_damaged = [&](std::uint64_t addr, const auto &page) {
@@ -326,13 +326,13 @@ void
 shared_damage(layout_t layout, staged_case_t action, errc_t code)
 {
     objstore_test::test_journal_t owner;
-    base_fixture_t f;
-    const auto     prior = read_ref(*f.store, "main").value();
-    pack_reads_t   calls(*f.store);
-    auto           writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
-    auto           expected = t1_base();
-    const auto     p = t1_write_payload(3, 4096), q = t1_write_payload(4, 4096);
-    const auto     r = t1_write_payload(5, 4096);
+    base_fixture_t                f;
+    const auto                    prior = read_ref(*f.store, "main").value();
+    pack_reads_t                  calls(*f.store);
+    auto       writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
+    auto       expected = t1_base();
+    const auto p = t1_write_payload(3, 4096), q = t1_write_payload(4, 4096);
+    const auto r = t1_write_payload(5, 4096);
     CHECK(writer->set_eoa(expected.size()));
     auto stage = [&](std::size_t addr, const auto &data) {
         CHECK(writer->write(addr, data) && writer->flush());
@@ -392,10 +392,10 @@ void
 export_failures()
 {
     objstore_test::test_journal_t owner;
-    base_fixture_t        f;
-    constexpr std::size_t chunk  = 1U << 20;
-    const auto            tail   = t1_write_payload(3, 4096);
-    auto                  writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+    base_fixture_t                f;
+    constexpr std::size_t         chunk = 1U << 20;
+    const auto                    tail  = t1_write_payload(3, 4096);
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(chunk + 8192) && writer->write(chunk + 4096, tail));
     const auto result = writer->publish();
     CHECK(result.status == publish_status_t::published);
@@ -424,10 +424,10 @@ void
 failed_resolution(bool shrink)
 {
     objstore_test::test_journal_t owner;
-    c1_fixture_t f;
-    auto         writer   = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
-    auto         expected = reference_snapshots().front();
-    const auto   staged = t1_write_payload(3, 4096), dirty = t1_write_payload(4, 4096);
+    c1_fixture_t                  f;
+    auto       writer   = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+    auto       expected = reference_snapshots().front();
+    const auto staged = t1_write_payload(3, 4096), dirty = t1_write_payload(4, 4096);
     CHECK(writer->set_eoa(16384) && writer->write(8192, staged) && writer->flush());
     CHECK(writer->write(12288, dirty));
     std::ranges::copy(staged, expected.begin() + 8192);

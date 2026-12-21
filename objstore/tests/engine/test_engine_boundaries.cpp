@@ -8,7 +8,7 @@ using namespace objstore_test;
 namespace {
 
 struct empty_fixture_t {
-    test_journal_t owner;
+    test_journal_t                 owner;
     scratch_dir_t                  dir{"engine_boundaries"};
     std::unique_ptr<local_store_t> store =
         local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
@@ -39,13 +39,13 @@ void
 ranges()
 {
     objstore_test::test_journal_t owner;
-    base_fixture_t  f;
-    counted_store_t calls(*f.store);
-    auto            writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
-    auto            expected = t1_base();
-    const auto      reads    = calls.reads;
-    const auto      patch    = t1_write_payload(1, 8);
-    auto            out      = patch;
+    base_fixture_t                f;
+    counted_store_t               calls(*f.store);
+    auto       writer   = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
+    auto       expected = t1_base();
+    const auto reads    = calls.reads;
+    const auto patch    = t1_write_payload(1, 8);
+    auto       out      = patch;
     CHECK(writer->set_eoa(4096));
     check_error(writer->read(UINT64_MAX - 3, out), errc_t::invalid_argument, reason_t::overflow);
     CHECK(out == patch);
@@ -70,9 +70,9 @@ void
 slack(bool extend_by_write)
 {
     objstore_test::test_journal_t owner;
-    empty_fixture_t f;
-    auto            data = t1_write_payload(1, 4096);
-    node_t          leaf;
+    empty_fixture_t               f;
+    auto                          data = t1_write_payload(1, 4096);
+    node_t                        leaf;
     leaf.slots[0] = {slot_kind_t::page, write_pack(*f.store, 12, data).value().id, 64};
     commit_t input;
     input.branch       = "main";
@@ -106,8 +106,8 @@ void
 config_and_empty()
 {
     objstore_test::test_journal_t owner;
-    empty_fixture_t f;
-    counted_store_t calls(*f.store);
+    empty_fixture_t               f;
+    counted_store_t               calls(*f.store);
     for (std::uint8_t log2 : {4, 17, 64}) {
         const auto bad = create_genesis(calls, *owner.journal, {"main", log2, {}, {}});
         CHECK(bad.status == publish_status_t::refused && bad.error.reason == reason_t::bad_config);
@@ -135,7 +135,7 @@ void
 beyond_tree()
 {
     objstore_test::test_journal_t owner;
-    empty_fixture_t f;
+    empty_fixture_t               f;
     f.genesis(5);
     auto       writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
     const auto page   = t1_write_payload(1, 32);
@@ -159,7 +159,7 @@ void
 packing(engine_config_t cfg, std::size_t pages, const std::vector<std::size_t> &sizes)
 {
     objstore_test::test_journal_t owner;
-    empty_fixture_t f;
+    empty_fixture_t               f;
     f.genesis();
     counted_store_t calls(*f.store);
     auto            writer = session_t::open_branch_write(calls, *owner.journal, "main", cfg).value();
@@ -178,8 +178,8 @@ void
 base_cutoff()
 {
     objstore_test::test_journal_t owner;
-    base_fixture_t f;
-    auto           writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+    base_fixture_t                f;
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(5000) && writer->truncate());
     CHECK(writer->set_eoa(16384) && writer->truncate());
     CHECK(!writer->stats().dirty && !writer->stats().staged);
@@ -194,8 +194,8 @@ void
 masked_rewrite()
 {
     objstore_test::test_journal_t owner;
-    c1_fixture_t f;
-    auto         writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+    c1_fixture_t                  f;
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(8192) && writer->truncate());
     CHECK(writer->set_eoa(16384) && writer->truncate());
     auto expected = reference_snapshots().front();

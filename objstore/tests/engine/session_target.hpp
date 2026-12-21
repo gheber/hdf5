@@ -23,7 +23,7 @@ init_trace(objstore::object_store_t &store, const std::filesystem::path &externa
             "base", {}, t.initial.size(), objstore::sha256(t.initial).value()};
     }
     test_journal_t owner;
-    const auto genesis = objstore::create_genesis(store, *owner.journal, spec);
+    const auto     genesis = objstore::create_genesis(store, *owner.journal, spec);
     CHECK(genesis.status == objstore::publish_status_t::published);
     return genesis.commit_id;
 }

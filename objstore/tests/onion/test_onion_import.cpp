@@ -351,9 +351,9 @@ void
 damage()
 {
     objstore_test::test_journal_t owner;
-    fixture_t  f;
-    const auto id     = import_onion(*f.store, spec()).value();
-    auto       reader = session_t::open_commit(*f.store, id, verified).value();
+    fixture_t                     f;
+    const auto                    id     = import_onion(*f.store, spec()).value();
+    auto                          reader = session_t::open_commit(*f.store, id, verified).value();
     CHECK(reader->set_eoa(reader->eof()));
     for (const auto key : {canonical, onion}) {
         const bool base = std::string_view(key) == canonical;
@@ -421,7 +421,7 @@ void
 restart(object_store_t &store, const sha256_t &parent, const sha256_t &child)
 {
     objstore_test::test_journal_t owner;
-    auto expected = image(store, parent, verified);
+    auto                          expected = image(store, parent, verified);
     CHECK(sha256_hex(expected).value() == hashes[6]);
     expected[1] = std::byte{0x35};
     expected.resize(865);
@@ -453,10 +453,10 @@ void
 fork_edits(char *exe)
 {
     objstore_test::test_journal_t owner;
-    fixture_t       f;
-    const auto      id       = import_onion(*f.store, spec()).value();
-    auto            original = image(*f.store, id);
-    counted_store_t calls(*f.store);
+    fixture_t                     f;
+    const auto                    id       = import_onion(*f.store, spec()).value();
+    auto                          original = image(*f.store, id);
+    counted_store_t               calls(*f.store);
     CHECK(fork_branch(calls, *owner.journal, id, "edit").status == publish_status_t::published);
     CHECK(calls.writes() == 1 && calls.refs == 1 && !calls.external_reads);
     auto pin    = session_t::open_branch_read(calls, "edit", {}).value();
@@ -494,7 +494,7 @@ void
 hidden_slack()
 {
     objstore_test::test_journal_t owner;
-    fixture_t f;
+    fixture_t                     f;
     f.change(onion, 149); // First invisible byte of the last slice (125 + 24).
     auto s = spec();
     s.sidecar.sha256.reset();

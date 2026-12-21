@@ -11,12 +11,12 @@ void
 race(object_store_t &store, const sha256_t &c1)
 {
     objstore_test::test_journal_t owner;
-    const auto       expected = reference_snapshots();
-    const auto       prior    = read_ref(store, "main").value();
-    observed_store_t losing_calls(store);
-    auto             reader = session_t::open_branch_read(store, "main", {}).value();
-    auto             first  = session_t::open_branch_write(store, *owner.journal, "main", {}).value();
-    auto             second = session_t::open_branch_write(losing_calls, *owner.journal, "main", {}).value();
+    const auto                    expected = reference_snapshots();
+    const auto                    prior    = read_ref(store, "main").value();
+    observed_store_t              losing_calls(store);
+    auto                          reader = session_t::open_branch_read(store, "main", {}).value();
+    auto first  = session_t::open_branch_write(store, *owner.journal, "main", {}).value();
+    auto second = session_t::open_branch_write(losing_calls, *owner.journal, "main", {}).value();
     CHECK(reader->pinned_commit() == c1 && first->pinned_commit() == c1 && second->pinned_commit() == c1);
     CHECK(second->set_eoa(16384) && second->write(0, t1_write_payload(3, 17)));
 
@@ -42,10 +42,10 @@ void
 fork_isolation(object_store_t &store, const sha256_t &c1)
 {
     objstore_test::test_journal_t owner;
-    const auto      main     = read_ref(store, "main").value();
-    const auto      expected = reference_snapshots();
-    counted_store_t create(store);
-    const auto      forked = fork_branch(create, *owner.journal, c1, "side");
+    const auto                    main     = read_ref(store, "main").value();
+    const auto                    expected = reference_snapshots();
+    counted_store_t               create(store);
+    const auto                    forked = fork_branch(create, *owner.journal, c1, "side");
     CHECK(create.writes() == 1 && create.refs == 1);
     CHECK(std::holds_alternative<if_none_match_star_t>(create.last_condition));
     CHECK(decode_ref(create.last_body).value() == forked.head);

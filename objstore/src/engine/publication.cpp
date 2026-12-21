@@ -215,7 +215,7 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
         result.op   = op;
         // A refusal before the conditional write still leaves a replayable record behind.
         if (result.status == publish_status_t::refused) {
-            result.status = publish_status_t::unknown;
+            result.status    = publish_status_t::unknown;
             result.commit_id = head.tip_commit_id;
             result.head      = head;
         }

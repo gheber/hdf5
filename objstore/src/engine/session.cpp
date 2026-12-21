@@ -60,11 +60,11 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
 {
     const auto caps = store.capabilities();
     if (!caps.writable_refs || !caps.non_reusable_tokens)
-        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::ref_pre_cas,
-                                              "unsafe conditional ref semantics"});
+        return std::unexpected(
+            engine_error_t{errc_t::unsupported, reason_t::ref_pre_cas, "unsafe conditional ref semantics"});
     if (journal.fenced())
-        return std::unexpected(engine_error_t{errc_t::uncertain, reason_t::journal_failed,
-                                              "journal requires recovery"});
+        return std::unexpected(
+            engine_error_t{errc_t::uncertain, reason_t::journal_failed, "journal requires recovery"});
     auto ref = read_ref(store, branch);
     if (!ref)
         return std::unexpected(store_error(std::move(ref.error())));

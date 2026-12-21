@@ -66,7 +66,7 @@ struct witness_t : counted_store_t, test_journal_t {
         CHECK(!intent && refs == 0);
         auto scan = journal->scan();
         CHECK(scan.complete() && scan.intents.size() == 1);
-        intent = journal->load(scan.intents.front().op).value();
+        intent              = journal->load(scan.intents.front().op).value();
         const auto &request = intent->request;
         CHECK(name == request.branch() && std::ranges::equal(body, request.body()));
         CHECK(condition.index() == request.condition().index());
@@ -81,7 +81,8 @@ struct witness_t : counted_store_t, test_journal_t {
     check(publication_kind_t kind, const publish_result_t &result, std::vector<staged_object_t> expected)
     {
         CHECK(result.status == publish_status_t::published && refs == 1);
-        CHECK(intent && intent->op == result.op && intent->kind == kind && intent->request.head() == result.head);
+        CHECK(intent && intent->op == result.op && intent->kind == kind &&
+              intent->request.head() == result.head);
         CHECK(ref_reads == static_cast<unsigned>(kind == publication_kind_t::advance));
         CHECK(std::ranges::is_permutation(intent->staged, expected));
         auto commit = read_commit(*this, format_hex64(result.commit_id)).value();
@@ -135,9 +136,9 @@ reuse(bool replace, bool drift)
 {
     base_fixture_t f;
     // End at a leaf boundary so the unedited sibling needs no cutoff inspection.
-    constexpr auto end  = 2 * k_node_fanout_m1 * page;
+    constexpr auto end = 2 * k_node_fanout_m1 * page;
     test_journal_t seed_owner;
-    auto seed = session_t::open_branch_write(*f.store, *seed_owner.journal, "main", {4164}).value();
+    auto           seed = session_t::open_branch_write(*f.store, *seed_owner.journal, "main", {4164}).value();
     CHECK(seed->set_eoa(end) && seed->write(0, a) && seed->write(end - page, b));
     auto pin = seed->publish();
     CHECK(pin.status == publish_status_t::published);

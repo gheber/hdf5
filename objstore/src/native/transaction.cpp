@@ -236,9 +236,10 @@ try {
         t->name = name;
         engine_config_t cfg;
         cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
-        auto opened     = mode == OS_COMMIT   ? session_t::open_commit(backend, t->pin, cfg)
-                          : mode == OS_BRANCH ? session_t::open_branch_read(backend, selector, cfg)
-                                              : session_t::open_branch_write(backend, *store->journal, selector, cfg);
+        auto opened     = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
+                          : mode == OS_BRANCH
+                              ? session_t::open_branch_read(backend, selector, cfg)
+                              : session_t::open_branch_write(backend, *store->journal, selector, cfg);
         if (!opened)
             return OS_ERROR;
         t->session = std::move(*opened);

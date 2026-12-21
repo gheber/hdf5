@@ -24,7 +24,7 @@ try {
     auto store  = local_store_t::open({root, external, true});
     if (!digest || !store)
         return -1;
-    auto journal = objstore_test::native_journal(std::filesystem::path(root).parent_path());
+    auto           journal = objstore_test::native_journal(std::filesystem::path(root).parent_path());
     genesis_spec_t spec;
     spec.branch = "main";
     spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), *digest};

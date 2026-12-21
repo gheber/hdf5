@@ -113,8 +113,8 @@ void
 mismatch(std::uint64_t eoa, bool dirty = false)
 {
     test_journal_t owner;
-    fixture_t f;
-    auto      writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    fixture_t      f;
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(eoa));
     auto expected = reference_snapshots().front();
     if (dirty) {
@@ -130,8 +130,8 @@ void
 sticky_flush(bool mismatch)
 {
     test_journal_t owner;
-    fixture_t              f;
-    auto                   writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {4164}).value();
+    fixture_t      f;
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {4164}).value();
     std::vector<std::byte> data;
     for (unsigned k : {3, 4, 5}) {
         const auto page = t1_write_payload(k, 4096);
@@ -168,9 +168,9 @@ void
 publication_error(fault_t fault, reason_t reason, errc_t code, std::string_view message, unsigned writes)
 {
     test_journal_t owner;
-    fixture_t  f;
-    auto       writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
-    const auto data   = t1_write_payload(3, 4096);
+    fixture_t      f;
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    const auto     data   = t1_write_payload(3, 4096);
     CHECK(writer->set_eoa(16384) && writer->write(0, data));
     f.faults.fault    = fault;
     const auto result = writer->publish();
@@ -263,8 +263,8 @@ void
 reader_and_cas_states()
 {
     test_journal_t owner;
-    fixture_t f;
-    auto      reader = session_t::open_commit(f.calls, f.c1, {}).value();
+    fixture_t      f;
+    auto           reader = session_t::open_commit(f.calls, f.c1, {}).value();
     CHECK(reader->set_eoa(16384));
     no_mutation(*reader, reason_t::read_only);
     check_bytes(*reader, 0, reference_snapshots().front());
@@ -292,7 +292,7 @@ void
 unknown(operation_t op, fault_t fault)
 {
     test_journal_t owner;
-    fixture_t f;
+    fixture_t      f;
     f.faults.fault = fault;
     publish_result_t result;
     if (op == operation_t::advance) {
@@ -319,7 +319,8 @@ unknown(operation_t op, fault_t fault)
           result.commit_id == result.head.tip_commit_id);
     CHECK(f.calls.refs == 1 && f.calls.ref_reads == (op == operation_t::advance ? 1u : 0u));
     auto record = owner.journal->load(result.op).value();
-    CHECK(record.request.head() == result.head && std::ranges::equal(record.request.body(), f.calls.last_body));
+    CHECK(record.request.head() == result.head &&
+          std::ranges::equal(record.request.body(), f.calls.last_body));
     // Inspect only through the underlying store, after destruction. Both outcomes must remain possible.
     if (fault == fault_t::unknown_after)
         CHECK(read_ref(*f.store, op == operation_t::advance ? "main" : "side").value().head == result.head);

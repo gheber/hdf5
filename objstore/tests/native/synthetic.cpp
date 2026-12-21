@@ -70,10 +70,10 @@ struct fixture_bytes_t {
         const auto pack = write_pack(*store, 12, payload).value();
         for (size_t i = 0; i < indices.size(); ++i)
             leaf.slots[indices[i]] = {slot_kind_t::page, pack.id, k_pack_header_bytes + i * page};
-        c.height       = 1;
-        c.root_node_id = write_node(*store, leaf).value().id;
-        const auto id  = write_commit(*store, c).value().id;
-        auto journal = objstore_test::native_journal(".");
+        c.height           = 1;
+        c.root_node_id     = write_node(*store, leaf).value().id;
+        const auto id      = write_commit(*store, c).value().id;
+        auto       journal = objstore_test::native_journal(".");
         CHECK(fork_branch(*store, *journal, id, "main").status == publish_status_t::published);
         CHECK(replay::exported(*store, id) == parent);
         return id;

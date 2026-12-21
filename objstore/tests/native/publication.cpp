@@ -268,7 +268,7 @@ attempt(const fixture_t &s, string_view test, const char *self)
     const auto &r = trace().requests.back();
     CHECK(r.op == "put_ref" && r.serial == i.serial && r.condition && r.threw == throws);
     auto sent = decode_ref(r.bytes);
-    auto op = parse_hex32(i.operation);
+    auto op   = parse_hex32(i.operation);
     CHECK(sent && op && !is_all_zero(*op) && format_hex64(sent->tip_commit_id) == i.attempted);
     if (fork) {
         CHECK(r.key == "new" && std::holds_alternative<if_none_match_star_t>(*r.condition));

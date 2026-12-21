@@ -26,11 +26,11 @@ setup(const scratch_dir_t &dir, bytes_t &base)
     base = restart::contents(path.c_str());
     CHECK(!base.empty());
     genesis_spec_t spec;
-    spec.branch = "main";
-    spec.base   = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
-    auto store  = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    spec.branch  = "main";
+    spec.base    = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
+    auto store   = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     auto journal = objstore_test::native_journal(dir.lineage_root().parent_path());
-    auto result = create_genesis(*store, *journal, spec);
+    auto result  = create_genesis(*store, *journal, spec);
     CHECK(result.status == publish_status_t::published);
     const auto id = result.head.tip_commit_id;
     CHECK(replay::exported(*store, id) == base &&
