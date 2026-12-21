@@ -1,3 +1,4 @@
+#include "test_binding.hpp"
 #include "objstore/local_store.hpp"
 #include "replay.hpp"
 #include "reuse.hpp"
@@ -28,7 +29,8 @@ setup(const scratch_dir_t &dir, bytes_t &base)
     spec.branch = "main";
     spec.base   = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
     auto store  = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-    auto result = create_genesis(*store, spec);
+    auto journal = objstore_test::native_journal(dir.lineage_root().parent_path());
+    auto result = create_genesis(*store, *journal, spec);
     CHECK(result.status == publish_status_t::published);
     const auto id = result.head.tip_commit_id;
     CHECK(replay::exported(*store, id) == base &&
@@ -227,6 +229,7 @@ run(recipe_t recipe, bool control)
     trace().dichotomy   = control;
     os_store_t *store{};
     CHECK(os_store_open(dir.lineage_root().c_str(), dir.external_root().c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir.lineage_root().parent_path()) == OS_OK);
     session_t  writer(store, OS_UPDATE, root);
     const auto loc  = recipe.edit(writer.file);
     const auto edit = writer.publish(recipe.raw_first ? 128 * 4 + 4 : 36 * 4);
@@ -243,6 +246,7 @@ run(recipe_t recipe, bool control)
         CHECK(loc.element % page + 4 <= page);
     }
     CHECK(os_store_open(dir.lineage_root().c_str(), dir.external_root().c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir.lineage_root().parent_path()) == OS_OK);
     session_t pin(store, OS_COMMIT, id);
     trace().phase = "verify-parent";
     CHECK(recipe.verify(pin.file, false) == expected);

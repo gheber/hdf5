@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "test_journal.hpp"
 #include "counted_store.hpp"
 #include "objstore/local_store.hpp"
 #include "objstore/onion.hpp"
@@ -349,6 +350,7 @@ verification()
 void
 damage()
 {
+    objstore_test::test_journal_t owner;
     fixture_t  f;
     const auto id     = import_onion(*f.store, spec()).value();
     auto       reader = session_t::open_commit(*f.store, id, verified).value();
@@ -374,8 +376,8 @@ damage()
               !calls.writes());
         f.restore(key);
     }
-    CHECK(fork_branch(*f.store, id, "damage").status == publish_status_t::published);
-    auto writer = session_t::open_branch_write(*f.store, "damage", {}).value();
+    CHECK(fork_branch(*f.store, *owner.journal, id, "damage").status == publish_status_t::published);
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "damage", {}).value();
     CHECK(writer->set_eoa(writer->eof()) && fs::remove(f.path(onion)));
     CHECK(writer->write(0, bytes_t(32))); // No old bytes needed for full overwrite.
     CHECK(!writer->write(33, bytes_t(1)) && writer->sticky_error());
@@ -418,6 +420,7 @@ check_session(session_t &session, const bytes_t &expected)
 void
 restart(object_store_t &store, const sha256_t &parent, const sha256_t &child)
 {
+    objstore_test::test_journal_t owner;
     auto expected = image(store, parent, verified);
     CHECK(sha256_hex(expected).value() == hashes[6]);
     expected[1] = std::byte{0x35};
@@ -432,7 +435,7 @@ restart(object_store_t &store, const sha256_t &parent, const sha256_t &child)
     CHECK(c.provenance == read_commit(store, format_hex64(parent)).value().provenance);
     const auto leaf = read_node(store, format_hex64(c.root_node_id)).value();
     CHECK(leaf.slots[0].kind == slot_kind_t::page && leaf.slots[1].kind == slot_kind_t::external_page);
-    auto writer = session_t::open_branch_write(store, "edit", {}).value();
+    auto writer = session_t::open_branch_write(store, *owner.journal, "edit", {}).value();
     CHECK(writer->set_eoa(9016) && writer->write(0, bytes_t(800)));
     const auto last = writer->publish();
     CHECK(last.status == publish_status_t::published);
@@ -449,14 +452,15 @@ restart(object_store_t &store, const sha256_t &parent, const sha256_t &child)
 void
 fork_edits(char *exe)
 {
+    objstore_test::test_journal_t owner;
     fixture_t       f;
     const auto      id       = import_onion(*f.store, spec()).value();
     auto            original = image(*f.store, id);
     counted_store_t calls(*f.store);
-    CHECK(fork_branch(calls, id, "edit").status == publish_status_t::published);
+    CHECK(fork_branch(calls, *owner.journal, id, "edit").status == publish_status_t::published);
     CHECK(calls.writes() == 1 && calls.refs == 1 && !calls.external_reads);
     auto pin    = session_t::open_branch_read(calls, "edit", {}).value();
-    auto writer = session_t::open_branch_write(calls, "edit", {}).value();
+    auto writer = session_t::open_branch_write(calls, *owner.journal, "edit", {}).value();
     CHECK(writer->set_eoa(9016) && pin->set_eoa(9016));
     auto expected = original;
     expected[1]   = std::byte{0x35};
@@ -489,6 +493,7 @@ fork_edits(char *exe)
 void
 hidden_slack()
 {
+    objstore_test::test_journal_t owner;
     fixture_t f;
     f.change(onion, 149); // First invisible byte of the last slice (125 + 24).
     auto s = spec();
@@ -499,8 +504,8 @@ hidden_slack()
         auto expected = image(*f.store, id);
         CHECK(sha256_hex(expected).value() == hashes[6]);
         const auto name = "grow" + std::to_string(start);
-        CHECK(fork_branch(*f.store, id, name).status == publish_status_t::published);
-        auto writer = session_t::open_branch_write(*f.store, name, {}).value();
+        CHECK(fork_branch(*f.store, *owner.journal, id, name).status == publish_status_t::published);
+        auto writer = session_t::open_branch_write(*f.store, *owner.journal, name, {}).value();
         expected.resize(start ? start + 1 : 9057);
         CHECK(writer->set_eoa(expected.size()));
         if (start) {

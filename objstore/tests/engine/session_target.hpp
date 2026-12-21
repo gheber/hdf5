@@ -6,7 +6,7 @@
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #include "runner.hpp"
-#include "store_test_common.hpp"
+#include "test_journal.hpp"
 
 namespace objstore_test {
 
@@ -22,7 +22,8 @@ init_trace(objstore::object_store_t &store, const std::filesystem::path &externa
         spec.base = objstore::commit_base_binding_t{
             "base", {}, t.initial.size(), objstore::sha256(t.initial).value()};
     }
-    const auto genesis = objstore::create_genesis(store, spec);
+    test_journal_t owner;
+    const auto genesis = objstore::create_genesis(store, *owner.journal, spec);
     CHECK(genesis.status == objstore::publish_status_t::published);
     return genesis.commit_id;
 }
@@ -114,7 +115,7 @@ class session_target_t final : public target_t {
         if (writer_ && writer_->state() != session_state_t::published &&
             writer_->state() != session_state_t::aborted)
             return status_t::bad_state;
-        auto next = session_t::open_branch_write(store_, "main", {});
+        auto next = session_t::open_branch_write(store_, *owner_.journal, "main", {});
         if (!next || (*next)->pinned_commit() != tip_ || (*next)->state() != session_state_t::open)
             return status_t::failed;
         writer_ = std::move(*next);
@@ -162,6 +163,7 @@ class session_target_t final : public target_t {
 
     objstore::object_store_t            &store_;
     objstore::sha256_t                   tip_;
+    test_journal_t                       owner_;
     std::unique_ptr<objstore::session_t> writer_;
     std::vector<objstore::sha256_t>      commits_;
 };

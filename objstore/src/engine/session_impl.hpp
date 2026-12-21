@@ -41,6 +41,7 @@ struct session_impl_t {
 
     // Only writers have a conditional token. The target branch need not be snapshot.branch.
     std::optional<loaded_ref_t>   prior;
+    local_journal_t              *journal = nullptr; // Borrowed; set for writers only.
     std::string                   branch;
     std::size_t                   pack_capacity = 0;
     session_state_t               state         = session_state_t::open;

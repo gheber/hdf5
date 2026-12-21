@@ -32,6 +32,12 @@ to_string(reason_t reason) noexcept
             return "cas_lost";
         case reason_t::cas_unknown:
             return "cas_unknown";
+        case reason_t::journal_failed:
+            return "journal_failed";
+        case reason_t::journal_uncertain:
+            return "journal_uncertain";
+        case reason_t::exception:
+            return "exception";
     }
     return "unknown";
 }

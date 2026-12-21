@@ -1,3 +1,4 @@
+#include "test_journal.hpp"
 #include "counted_store.hpp"
 #include "engine_fixture.hpp"
 
@@ -9,12 +10,13 @@ namespace {
 void
 race(object_store_t &store, const sha256_t &c1)
 {
+    objstore_test::test_journal_t owner;
     const auto       expected = reference_snapshots();
     const auto       prior    = read_ref(store, "main").value();
     observed_store_t losing_calls(store);
     auto             reader = session_t::open_branch_read(store, "main", {}).value();
-    auto             first  = session_t::open_branch_write(store, "main", {}).value();
-    auto             second = session_t::open_branch_write(losing_calls, "main", {}).value();
+    auto             first  = session_t::open_branch_write(store, *owner.journal, "main", {}).value();
+    auto             second = session_t::open_branch_write(losing_calls, *owner.journal, "main", {}).value();
     CHECK(reader->pinned_commit() == c1 && first->pinned_commit() == c1 && second->pinned_commit() == c1);
     CHECK(second->set_eoa(16384) && second->write(0, t1_write_payload(3, 17)));
 
@@ -39,10 +41,11 @@ race(object_store_t &store, const sha256_t &c1)
 void
 fork_isolation(object_store_t &store, const sha256_t &c1)
 {
+    objstore_test::test_journal_t owner;
     const auto      main     = read_ref(store, "main").value();
     const auto      expected = reference_snapshots();
     counted_store_t create(store);
-    const auto      forked = fork_branch(create, c1, "side");
+    const auto      forked = fork_branch(create, *owner.journal, c1, "side");
     CHECK(create.writes() == 1 && create.refs == 1);
     CHECK(std::holds_alternative<if_none_match_star_t>(create.last_condition));
     CHECK(decode_ref(create.last_body).value() == forked.head);
@@ -51,7 +54,7 @@ fork_isolation(object_store_t &store, const sha256_t &c1)
     CHECK(side.head == forked.head && side.head.tip_commit_id == c1);
     check_reader(*session_t::open_branch_read(store, "side", {}).value(), c1, expected[0]);
     counted_store_t retry(store);
-    const auto      duplicate = fork_branch(retry, c1, "side");
+    const auto      duplicate = fork_branch(retry, *owner.journal, c1, "side");
     CHECK(retry.writes() == 1 && retry.refs == 1);
     CHECK(std::holds_alternative<if_none_match_star_t>(retry.last_condition));
     CHECK(duplicate.commit_id == c1 && decode_ref(retry.last_body).value() == duplicate.head);
@@ -59,7 +62,7 @@ fork_isolation(object_store_t &store, const sha256_t &c1)
     CHECK(duplicate.status == publish_status_t::lost && duplicate.error.reason == reason_t::cas_lost);
     check_ref(store, "side", side);
 
-    auto writer = session_t::open_branch_write(store, "side", {}).value();
+    auto writer = session_t::open_branch_write(store, *owner.journal, "side", {}).value();
     CHECK(writer->pinned_commit() == c1 && writer->set_eoa(16384));
     const auto patch = t1_write_payload(3, 32);
     CHECK(writer->write(4090, patch));

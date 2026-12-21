@@ -3,13 +3,14 @@
 #include <fstream>
 #include <vector>
 
+#include "test_binding.hpp"
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
 #include "native_hooks.hpp"
 #endif
 
-extern "C" int smoke_run(const char *root, const char *external, const char *path);
+extern "C" int smoke_run(const char *root, const char *external, const char *path, const char *journal);
 
 extern "C" int
 smoke_genesis(const char *root, const char *external, const char *path)
@@ -23,14 +24,15 @@ try {
     auto store  = local_store_t::open({root, external, true});
     if (!digest || !store)
         return -1;
+    auto journal = objstore_test::native_journal(std::filesystem::path(root).parent_path());
     genesis_spec_t spec;
     spec.branch = "main";
     spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), *digest};
-    if (create_genesis(**store, spec).status != publish_status_t::published)
+    if (create_genesis(**store, *journal, spec).status != publish_status_t::published)
         return -1;
     spec.branch = "empty";
     spec.base.reset();
-    return create_genesis(**store, spec).status == publish_status_t::published ? 0 : -1;
+    return create_genesis(**store, *journal, spec).status == publish_status_t::published ? 0 : -1;
 }
 catch (...) {
     return -1;
@@ -51,7 +53,8 @@ main()
     trace.enabled = true;
     trace.phase   = "smoke";
 #endif
-    int status = smoke_run((root / "store").c_str(), external.c_str(), (external / "base.h5").c_str());
+    int status = smoke_run((root / "store").c_str(), external.c_str(), (external / "base.h5").c_str(),
+                           (root / "journal").c_str());
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     bool pack = false, write = false, ref = false;
     for (const auto &r : trace.requests) {

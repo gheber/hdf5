@@ -6,7 +6,9 @@
 using namespace objstore;
 
 using branch_open_t = session_t::opened_t (*)(object_store_t &, std::string_view, const engine_config_t &);
-static_assert(std::is_same_v<decltype(&session_t::open_branch_write), branch_open_t>);
+using writer_open_t = session_t::opened_t (*)(object_store_t &, local_journal_t &, std::string_view,
+                                              const engine_config_t &);
+static_assert(std::is_same_v<decltype(&session_t::open_branch_write), writer_open_t>);
 static_assert(std::is_same_v<decltype(&session_t::open_branch_read), branch_open_t>);
 static_assert(std::is_same_v<decltype(&session_t::read),
                              eresult_t<void> (session_t::*)(std::uint64_t, std::span<std::byte>)>);

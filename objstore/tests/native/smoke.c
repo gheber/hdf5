@@ -27,7 +27,7 @@ read_view(os_store_t *store, os_mode_t mode, const char *selector, int edited)
 }
 
 int
-smoke_run(const char *root, const char *external, const char *path)
+smoke_run(const char *root, const char *external, const char *path, const char *journal)
 {
     os_store_t *s = NULL;
     os_txn_t   *t = NULL;
@@ -38,6 +38,9 @@ smoke_run(const char *root, const char *external, const char *path)
     CHECK(f >= 0 && H5Fclose(f) >= 0);
     CHECK(smoke_genesis(root, external, path) == 0);
     CHECK(os_store_open(root, external, &s) == OS_OK);
+    CHECK(os_begin(s, OS_UPDATE, "main", NULL, "logical.h5", 1, &t) == OS_REFUSED && !t);
+    CHECK(read_view(s, OS_BRANCH, "main", 0) == 0);
+    CHECK(os_store_bind_journal(s, journal, "native", "01000000000000000000000000000000") == OS_OK);
     CHECK(os_begin(s, 4, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
     CHECK(os_begin(s, -1, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
     CHECK(os_begin(s, OS_UPDATE, "empty", NULL, "logical.h5", 0, &t) == OS_OK);
@@ -67,7 +70,8 @@ smoke_run(const char *root, const char *external, const char *path)
           after.eof == after.eoa && after.borrows == 1);
     CHECK(read_view(s, OS_BRANCH, "main", 0) == 0);
     CHECK(os_decide(t, 1) == OS_OK && os_publish(t) == OS_OK);
-    CHECK(os_info(t, &after) == OS_OK && after.state == OS_PUBLISHED && strlen(after.attempted) == 64);
+    CHECK(os_info(t, &after) == OS_OK && after.state == OS_PUBLISHED && strlen(after.attempted) == 64 &&
+          strlen(after.operation) == 32);
     CHECK(os_free(&t) == OS_BUSY && H5Pclose(retained) >= 0 && os_free(&t) == OS_OK);
     CHECK(read_view(s, OS_BRANCH, "main", 1) == 0);
     CHECK(read_view(s, OS_COMMIT, before.pin, 0) == 0);

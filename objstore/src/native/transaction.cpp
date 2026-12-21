@@ -6,8 +6,9 @@ using namespace objstore;
 // Serialized by the caller. Never recycle a serial, including across H5close.
 uint64_t last_serial;
 
+template <size_t N>
 void
-save_id(char (&dest)[65], const sha256_t &id) noexcept
+save_id(char (&dest)[2 * N + 1], const std::array<uint8_t, N> &id) noexcept
 {
     // Do not allocate after a conditional write.
     constexpr char hex[] = "0123456789abcdef";
@@ -148,7 +149,28 @@ try {
     auto backend = objstore::local_store_t::open({lineage, external, false});
     if (!backend)
         return backend.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
-    *out = new os_store{std::move(*backend)};
+    *out = new os_store{std::move(*backend), nullptr};
+    return OS_OK;
+}
+catch (...) {
+    return OS_ERROR;
+}
+
+os_result_t
+os_store_bind_journal(os_store_t *store, const char *directory, const char *store_namespace,
+                      const char *lineage_id)
+try {
+    if (!store || !directory || !store_namespace || !lineage_id)
+        return OS_INVALID;
+    if (store->users || store->journal)
+        return OS_BUSY;
+    auto id = objstore::parse_hex32(lineage_id);
+    if (!id)
+        return OS_INVALID;
+    auto journal = objstore::local_journal_t::open(directory, {store_namespace, *id});
+    if (!journal)
+        return journal.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
+    store->journal = std::move(*journal);
     return OS_OK;
 }
 catch (...) {
@@ -184,7 +206,8 @@ try {
     if (last_serial == UINT64_MAX || store->users == UINT64_MAX)
         return OS_ERROR;
     auto caps = store->backend->capabilities();
-    if ((mode == OS_UPDATE || mode == OS_FORK) && (!caps.writable_refs || !caps.non_reusable_tokens))
+    if ((mode == OS_UPDATE || mode == OS_FORK) &&
+        (!store->journal || store->journal->fenced() || !caps.writable_refs || !caps.non_reusable_tokens))
         return OS_REFUSED;
     auto t   = std::make_unique<os_txn>();
     t->store = store;
@@ -215,7 +238,7 @@ try {
         cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
         auto opened     = mode == OS_COMMIT   ? session_t::open_commit(backend, t->pin, cfg)
                           : mode == OS_BRANCH ? session_t::open_branch_read(backend, selector, cfg)
-                                              : session_t::open_branch_write(backend, selector, cfg);
+                                              : session_t::open_branch_write(backend, *store->journal, selector, cfg);
         if (!opened)
             return OS_ERROR;
         t->session = std::move(*opened);
@@ -321,8 +344,12 @@ os_publish(os_txn_t *t)
     auto rc = gate(*t);
     if (rc != OS_OK)
         return rc;
+    t->info.state = OS_UNRESOLVED;
     try {
-        auto r = t->mode == OS_FORK ? fork_branch(t->backend(), t->pin, t->branch) : t->session->publish();
+        auto r = t->mode == OS_FORK ? fork_branch(t->backend(), *t->store->journal, t->pin, t->branch)
+                                    : t->session->publish();
+        if (!is_all_zero(r.op))
+            save_id(t->info.operation, r.op);
         if (r.commit_id != sha256_t{})
             save_id(t->info.attempted, r.commit_id);
         if (r.status != publish_status_t::published)
@@ -336,6 +363,7 @@ os_publish(os_txn_t *t)
                 return OS_LOST;
             case publish_status_t::refused:
                 return t->fail(OS_REFUSED);
+            case publish_status_t::journal_uncertain:
             case publish_status_t::unknown:
                 break;
         }

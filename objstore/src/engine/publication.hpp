@@ -32,11 +32,4 @@ struct prepared_publication_t {
     staged_ledger_t      ledger;
 };
 
-#ifdef OBJSTORE_ENABLE_TEST_HOOKS
-struct publication_observer_t {
-    virtual ~publication_observer_t()                                = default;
-    virtual void prepared(const prepared_publication_t &publication) = 0;
-};
-#endif
-
 } // namespace objstore

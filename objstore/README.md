@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) store checkpoint: journal recovery, exact retry and retirement |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E2: engine publication requires durable intent; recovery remains at the store layer |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -68,9 +68,12 @@ The [native VFD specification](docs/native-vfd.md) covers existing, self-contain
 HDF5 files on a local filesystem. Start with a cleanly closed, immutable `sec2`
 file and use M2 `create_genesis` to initialize the lineage. The adapter can read
 pinned commits and branches, update a branch or fork from a commit. Flush only
-stages data. To publish an update, call `os_close`, approve the successful close
-with `os_decide`, then call `os_publish`. M3 does not support `H5Fcreate`,
-durable recovery or remote stores.
+stages data. Before `OS_UPDATE` or `OS_FORK`, call `os_store_bind_journal` with
+an existing private journal directory outside the store, a stable namespace
+and a nonzero lineage ID (32 hex digits). The store holds the lock until free.
+Readers need no journal. To publish an update, call `os_close`, approve the
+successful close with `os_decide`, then call `os_publish`. The adapter does
+not support `H5Fcreate`, native recovery or remote stores.
 
 Install the baseline HDF5 shared C library (Debug) outside the working tree.
 These commands use Linux with `pidfd_open` for restart tests, C and C++23
@@ -188,7 +191,18 @@ wins against its retry.
 
 `retire` checks the outcome again and removes the record only if it can prove
 that publication won or lost. Cleanup errors do not change that verdict.
-Engine and native publication do not yet use the journal or support detach.
+At E2, `create_genesis`, `fork_branch` and `session_t::open_branch_write` borrow
+an open, bound `local_journal_t`. Keep it alive through the call or session.
+The engine sends only after it durably installs the frozen request and staging
+ledger. Keep the record and target graph until explicit store retirement.
+The engine returns the operation ID in `publish_result_t::op`. Native callers
+can read `os_info_t.operation` and `reason` with `os_info`. `journal_uncertain`
+means no send, but an intent may survive. Like unknown delivery, this returns
+`OS_UNKNOWN` and blocks abort and free. Native detach is not implemented.
+
+Run `ctest --test-dir "$b" -R '^engine_(preparation|publication)$' --output-on-failure`
+to check the engine gate. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for installation
+and rollback faults.
 
 ## Testing the M0 probe
 

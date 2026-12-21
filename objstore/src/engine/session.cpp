@@ -55,8 +55,16 @@ session_t::open_branch_read(object_store_t &store, std::string_view branch, cons
 }
 
 session_t::opened_t
-session_t::open_branch_write(object_store_t &store, std::string_view branch, const engine_config_t &config)
+session_t::open_branch_write(object_store_t &store, local_journal_t &journal, std::string_view branch,
+                             const engine_config_t &config)
 {
+    const auto caps = store.capabilities();
+    if (!caps.writable_refs || !caps.non_reusable_tokens)
+        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::ref_pre_cas,
+                                              "unsafe conditional ref semantics"});
+    if (journal.fenced())
+        return std::unexpected(engine_error_t{errc_t::uncertain, reason_t::journal_failed,
+                                              "journal requires recovery"});
     auto ref = read_ref(store, branch);
     if (!ref)
         return std::unexpected(store_error(std::move(ref.error())));
@@ -72,6 +80,7 @@ session_t::open_branch_write(object_store_t &store, std::string_view branch, con
     s.pack_capacity = static_cast<std::size_t>(*capacity);
     s.branch        = branch;
     s.prior         = std::move(*ref);
+    s.journal       = &journal;
     return session;
 }
 

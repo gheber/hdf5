@@ -5,6 +5,7 @@
 #include <sstream>
 #include <string_view>
 
+#include "test_journal.hpp"
 #include "counted_store.hpp"
 #include "objstore/local_store.hpp"
 #include "objstore/onion.hpp"
@@ -354,11 +355,12 @@ wide()
 void
 growth(store_t &fixture, const sha256_t &id, const fixture_t &f)
 {
+    objstore_test::test_journal_t owner;
     auto &store = *fixture.local;
     for (size_t delta : {3, 1024, 0}) {
         const auto branch = "grow" + std::to_string(delta);
-        CHECK(fork_branch(store, id, branch).status == publish_status_t::published);
-        auto writer   = session_t::open_branch_write(store, branch, {}).value();
+        CHECK(fork_branch(store, *owner.journal, id, branch).status == publish_status_t::published);
+        auto writer   = session_t::open_branch_write(store, *owner.journal, branch, {}).value();
         auto expected = f.expected;
         expected.resize(expected.size() + (delta ? delta + 1 : 2048));
         CHECK(writer->set_eoa(expected.size()));
@@ -389,6 +391,7 @@ growth(store_t &fixture, const sha256_t &id, const fixture_t &f)
 void
 m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered)
 {
+    objstore_test::test_journal_t owner;
     const auto c = read_commit(store, format_hex64(id)).value();
     CHECK(c.page_log2 == 12 && c.height == 1 && c.eof == 1048576);
     const auto leaf    = read_node(store, format_hex64(c.root_node_id)).value();
@@ -400,9 +403,9 @@ m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered
             CHECK((slot.byte_offset == leaf.slots[i - 1].byte_offset + 4096) == !scattered);
     }
     counted_store_t calls(store);
-    CHECK(fork_branch(calls, id, "edit").status == publish_status_t::published);
+    CHECK(fork_branch(calls, *owner.journal, id, "edit").status == publish_status_t::published);
     CHECK(calls.refs == 1 && calls.writes() == 1);
-    auto             writer   = session_t::open_branch_write(calls, "edit", {}).value();
+    auto             writer   = session_t::open_branch_write(calls, *owner.journal, "edit", {}).value();
     auto             expected = f.expected;
     constexpr size_t pos      = 137 * 4096 + 9;
     expected[pos] ^= byte{1};

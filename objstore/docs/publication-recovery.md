@@ -19,9 +19,9 @@ clean close or durable intent is not evidence that the branch changed.
   Import alone remains immutable-only. No unjournaled fallback for writers.
 * Put the protocol below the [native adapter](native-vfd.md). The engine owns
   preparation and outcomes; the caller supplies the journal and store binding
-  before publishing. The adapter adds eligibility checks and exposes detach,
-  scan, reconcile, retry and retirement without needing a live file on restart.
-  Keep the existing close, decision and explicit publish calls distinct.
+  before publishing. At E2 the adapter adds eligibility checks and reports the
+  operation id and outcome. Native detach, scan, reconcile, retry and retirement
+  are future work. Keep close, decision and explicit publish calls distinct.
 * Require strongly consistent head reads (body and token together), atomic
   conditional create and replace, and permanent invalidation of old tokens.
   Branches never rewind, disappear or reuse names. Reject unknown or reusable
@@ -165,9 +165,9 @@ original verdict intact. An ambiguous unlink or failed directory sync fences
 this owner. Reopen and scan before releasing retention; retire any surviving
 record only after fresh proof.
 
-## Engine checkpoint E1 and migration to E2
+## Engine checkpoint E2: durable intent before submission
 
-E1 preserves the M2 engine and M3 adapter calls. Preparation may write
+Preparation may write
 immutable objects but never changes a ref. The private publication owns the
 operation id, kind, frozen request and ledger. Genesis and advance use the
 new commit's operation id. A fork reads and verifies the source commit, then
@@ -181,15 +181,34 @@ between matching metadata reads, including unchanged and replacement nodes
 on edited paths that needed no PUT. This adds I/O. Inherited subtrees are
 not inventoried. The ledger does not replace suspect slice checks or graph
 retention. [The preparation test](../tests/engine/test_engine_preparation.cpp)
-uses a test-only observer to persist and reload the evidence before sending.
+loads the engine's actual record inside `put_ref` and compares the request,
+condition and retained evidence for all three publication kinds.
 
-**E1 does not persist engine intent or support restart after an unknown send.**
-E2 must migrate all publishing callers, including the adapter, to supply a
-locked caller-owned journal and stable namespace and lineage binding. Gate
-that same sender on durable installation of the exact prepared publication;
-never fall back to a direct send. Keep unresolved ownership and retention
-until recovery or verified transfer. The lifecycle rules above describe the
-target, not guarantees of E1.
+`create_genesis`, `fork_branch` and `session_t::open_branch_write` require a
+caller-owned `local_journal_t` opened with a stable store namespace and lineage.
+The journal must outlive the call or writer session. Readers need no journal.
+The engine persists the frozen request and ledger before its only send. It
+returns the operation id in `publish_result_t::op` once prepared. It never
+retires a record, even after a definitive reply. Use the store API above for
+recovery and retirement.
+
+* A failed installation with proven absence returns `refused` with reason
+  `journal_failed`. Nothing was sent and the writer can abort.
+* `journal_uncertain` means nothing was sent but the intent may survive.
+  The session stays `unknown`. Do not abort or republish. Retain the journal
+  and graph. Reopen and scan a fenced journal before recovery.
+* Once installed, even a sender failure before the conditional write leaves
+  a replayable intent. It returns `unknown`, not an abortable refusal.
+
+The native caller binds a journal with `os_store_bind_journal` before starting
+an update or fork. `os_info` reports `operation` and `reason`. Both uncertain
+installation and unknown delivery return `OS_UNKNOWN` and leave the handle
+`OS_UNRESOLVED`. Publish, release, abort and free stay busy. The native API
+has no detach or recovery path at E2; the lifetime table describes the target.
+
+With test hooks enabled, [engine publication](../tests/engine/test_engine_publication.cpp)
+injects installation and rollback faults in the local journal. It checks for
+zero ref submissions, abort eligibility and surviving evidence after reopen.
 
 ## Implementation checkpoints and acceptance
 

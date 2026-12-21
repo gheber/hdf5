@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "test_binding.hpp"
 #include "gates.hpp"
 #include "native.hpp" // Read the actual ref through the single open store, outside the observer.
 
@@ -136,9 +137,11 @@ fixture_t::fixture_t(string_view test)
     }
     {
         auto backend = local_store_t::open({root, external, true});
-        CHECK(backend && create_genesis(**backend, spec).status == publish_status_t::published);
+        auto journal = objstore_test::native_journal(".");
+        CHECK(backend && create_genesis(**backend, *journal, spec).status == publish_status_t::published);
     }
     CHECK(os_store_open(root.c_str(), external.c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, ".") == OS_OK);
     original        = current();
     pin             = format_hex64(original.head.tip_commit_id);
     trace().enabled = true;

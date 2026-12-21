@@ -15,6 +15,7 @@
 #include "objstore/format.hpp"
 #include "objstore/hash.hpp"
 #include "objstore/object_store.hpp"
+#include "objstore/publication_journal.hpp"
 #include "objstore/store_io.hpp"
 
 // M2 storage engine interface (docs/storage-engine.md sections 2, 3, 5 and 6).
@@ -33,7 +34,10 @@ enum class reason_t : std::uint8_t {
     conflict,
     ref_pre_cas,
     cas_lost,
-    cas_unknown
+    cas_unknown,
+    journal_failed,    // The intent was proven absent. Nothing was sent.
+    journal_uncertain, // The intent may exist. Nothing was sent. Recover from the journal.
+    exception          // An exception crossed the sender. Outcome unknown.
 };
 
 std::string_view to_string(reason_t reason) noexcept;
@@ -53,13 +57,16 @@ struct engine_config_t {
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted };
-enum class publish_status_t : std::uint8_t { published, lost, unknown, refused };
+// journal_uncertain: the local journal could not prove that the intent is present or absent and no
+// conditional write was sent. The operation stays unresolved; it is never an abort.
+enum class publish_status_t : std::uint8_t { published, lost, unknown, refused, journal_uncertain };
 
 struct publish_result_t {
     publish_status_t status    = publish_status_t::refused;
     sha256_t         commit_id = {};
     ref_head_t       head      = {};
     engine_error_t   error;
+    id128_t          op = {}; // Journal operation id; zero when nothing was prepared.
 };
 
 struct genesis_spec_t {
@@ -71,8 +78,12 @@ struct genesis_spec_t {
 
 using sink_t = std::function<result_t<void>(std::span<const std::byte>)>;
 
-publish_result_t create_genesis(object_store_t &store, const genesis_spec_t &spec);
-publish_result_t fork_branch(object_store_t &store, const sha256_t &commit, std::string_view new_branch);
+// Every publishing call persists the exact prepared request in the caller's locked journal, then
+// sends it once. There is no unjournaled path. The journal is borrowed and must outlive the call
+// (and, for open_branch_write, the session). Serialize all calls that share one journal.
+publish_result_t create_genesis(object_store_t &store, local_journal_t &journal, const genesis_spec_t &spec);
+publish_result_t fork_branch(object_store_t &store, local_journal_t &journal, const sha256_t &commit,
+                             std::string_view new_branch);
 eresult_t<void>  export_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config,
                                const sink_t &sink);
 
@@ -91,8 +102,8 @@ class session_t {
     static opened_t open_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config);
     static opened_t open_branch_read(object_store_t &store, std::string_view branch,
                                      const engine_config_t &config);
-    static opened_t open_branch_write(object_store_t &store, std::string_view branch,
-                                      const engine_config_t &config);
+    static opened_t open_branch_write(object_store_t &store, local_journal_t &journal,
+                                      std::string_view branch, const engine_config_t &config);
 
     eresult_t<void>  set_eoa(std::uint64_t eoa);
     eresult_t<void>  read(std::uint64_t addr, std::span<std::byte> out);

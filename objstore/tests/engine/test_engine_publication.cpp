@@ -1,3 +1,9 @@
+#include <cerrno>
+
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+#include "journal_test_hooks.hpp"
+#endif
+#include "test_journal.hpp"
 #include "counted_store.hpp"
 #include "engine_fixture.hpp"
 
@@ -106,8 +112,9 @@ inspect_and_abort(fixture_t &f, session_t &writer, std::span<const std::byte> ex
 void
 mismatch(std::uint64_t eoa, bool dirty = false)
 {
+    test_journal_t owner;
     fixture_t f;
-    auto      writer = session_t::open_branch_write(f.calls, "main", {}).value();
+    auto      writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
     CHECK(writer->set_eoa(eoa));
     auto expected = reference_snapshots().front();
     if (dirty) {
@@ -122,8 +129,9 @@ mismatch(std::uint64_t eoa, bool dirty = false)
 void
 sticky_flush(bool mismatch)
 {
+    test_journal_t owner;
     fixture_t              f;
-    auto                   writer = session_t::open_branch_write(f.calls, "main", {4164}).value();
+    auto                   writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {4164}).value();
     std::vector<std::byte> data;
     for (unsigned k : {3, 4, 5}) {
         const auto page = t1_write_payload(k, 4096);
@@ -159,22 +167,102 @@ sticky_flush(bool mismatch)
 void
 publication_error(fault_t fault, reason_t reason, errc_t code, std::string_view message, unsigned writes)
 {
+    test_journal_t owner;
     fixture_t  f;
-    auto       writer = session_t::open_branch_write(f.calls, "main", {}).value();
+    auto       writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
     const auto data   = t1_write_payload(3, 4096);
     CHECK(writer->set_eoa(16384) && writer->write(0, data));
     f.faults.fault    = fault;
     const auto result = writer->publish();
-    refused(result, reason, code);
     CHECK(result.error.message == message && f.calls.writes() == writes);
-    CHECK(f.calls.refs == (fault == fault_t::pre_cas ? 1u : 0u));
+    if (fault == fault_t::pre_cas) {
+        CHECK(result.status == publish_status_t::unknown && result.error.reason == reason &&
+              result.error.code == code && f.calls.refs == 1);
+        CHECK(owner.journal->load(result.op).value().request.head() == result.head);
+        terminal(*writer, session_state_t::unknown, f.calls);
+        check_ref(*f.store, "main", f.prior);
+        return;
+    }
+    refused(result, reason, code);
+    CHECK(!f.calls.refs);
     CHECK(writer->sticky_error().has_value() == (fault == fault_t::conflict));
     inspect_and_abort(f, *writer, data);
 }
 
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+using journal_test::step;
+step fail_at;
+bool injected;
+
+int
+journal_fault(step at) noexcept
+{
+    if (at == step::directory_sync && (fail_at == step::rollback_unlink || fail_at == step::rollback_sync))
+        return EIO; // Enter rollback after a successful rename.
+    if (at != fail_at)
+        return 0;
+    injected = true;
+    return at == step::install ? ENOSPC : EIO;
+}
+
+void
+installation(step fault)
+{
+    test_journal_t owner;
+    fixture_t      f;
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    const auto     data   = t1_write_payload(3, 4096);
+    CHECK(writer->set_eoa(16384) && writer->write(0, data) && writer->flush());
+    fail_at             = fault;
+    injected            = false;
+    journal_test::fault = journal_fault;
+    const auto result   = writer->publish();
+    journal_test::fault = nullptr;
+    CHECK(injected && !is_all_zero(result.op));
+    CHECK(f.calls.packs == 1 && f.calls.nodes == 1 && f.calls.commits == 1 && !f.calls.refs);
+    check_ref(*f.store, "main", f.prior);
+
+    if (fault == step::install || fault == step::directory_sync) {
+        refused(result, reason_t::journal_failed, errc_t::io_error);
+        CHECK(!owner.journal->fenced());
+        inspect_and_abort(f, *writer, data);
+    }
+    else {
+        CHECK(result.status == publish_status_t::journal_uncertain && result.error.code == errc_t::uncertain);
+        CHECK(result.error.reason == reason_t::journal_uncertain && owner.journal->fenced());
+        CHECK(!owner.journal->scan().complete());
+        terminal(*writer, session_state_t::unknown, f.calls);
+    }
+    writer.reset();
+    auto binding = owner.journal->binding();
+    owner.journal.reset();
+    auto reopened = local_journal_t::open(owner.scratch.lineage_root().parent_path(), binding).value();
+    auto scan     = reopened->scan();
+    CHECK(scan.complete() && !f.calls.refs);
+    if (fault != step::install_after_rename && fault != step::rollback_unlink) {
+        // Failed rollback sync leaves no visible name, but could not justify abort above.
+        CHECK(scan.intents.empty());
+        return;
+    }
+    CHECK(scan.intents.size() == 1 && scan.intents.front().op == result.op);
+    auto record = reopened->load(result.op).value();
+    CHECK(record.kind == publication_kind_t::advance && record.request.branch() == "main");
+    CHECK(record.request.head() == result.head && result.head.tip_commit_id == result.commit_id);
+    CHECK(record.request.prior() && record.request.prior()->head == f.prior.head &&
+          record.request.prior()->version_token == f.prior.version_token);
+    CHECK(read_commit(*f.store, format_hex64(result.commit_id)).value().op_id == result.op);
+    CHECK(record.staged.size() == f.calls.puts.size());
+    for (const auto &put : f.calls.puts)
+        CHECK(std::ranges::any_of(record.staged, [&](const auto &object) {
+            return object.kind == put.kind && format_hex64(object.id) == put.id;
+        }));
+}
+#endif
+
 void
 reader_and_cas_states()
 {
+    test_journal_t owner;
     fixture_t f;
     auto      reader = session_t::open_commit(f.calls, f.c1, {}).value();
     CHECK(reader->set_eoa(16384));
@@ -183,8 +271,8 @@ reader_and_cas_states()
     CHECK(reader->abort() && !f.calls.writes());
     terminal(*reader, session_state_t::aborted, f.calls);
 
-    auto stale  = session_t::open_branch_write(f.calls, "main", {}).value();
-    auto winner = session_t::open_branch_write(f.calls, "main", {}).value();
+    auto stale  = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    auto winner = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
     CHECK(winner->set_eoa(16384) && stale->set_eoa(16384));
     const auto ok = winner->publish();
     CHECK(ok.status == publish_status_t::published && ok.error.reason == reason_t::none &&
@@ -203,11 +291,12 @@ enum class operation_t { fork, genesis, advance };
 void
 unknown(operation_t op, fault_t fault)
 {
+    test_journal_t owner;
     fixture_t f;
     f.faults.fault = fault;
     publish_result_t result;
     if (op == operation_t::advance) {
-        auto writer = session_t::open_branch_write(f.calls, "main", {}).value();
+        auto writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
         CHECK(writer->set_eoa(16384) && writer->write(0, t1_write_payload(3, 32)));
         result = writer->publish();
         terminal(*writer, session_state_t::unknown, f.calls);
@@ -215,8 +304,8 @@ unknown(operation_t op, fault_t fault)
         CHECK(read_commit(*f.store, format_hex64(result.commit_id)).value().parent_id == f.c1);
     }
     else {
-        result = op == operation_t::fork ? fork_branch(f.calls, f.c1, "side")
-                                         : create_genesis(f.calls, {"side", 12, {}, {}});
+        result = op == operation_t::fork ? fork_branch(f.calls, *owner.journal, f.c1, "side")
+                                         : create_genesis(f.calls, *owner.journal, {"side", 12, {}, {}});
         CHECK(std::holds_alternative<if_none_match_star_t>(f.calls.last_condition));
         if (op == operation_t::fork)
             CHECK(f.calls.writes() == 1 && result.commit_id == f.c1);
@@ -229,6 +318,8 @@ unknown(operation_t op, fault_t fault)
     CHECK(result.head == decode_ref(f.calls.last_body).value() &&
           result.commit_id == result.head.tip_commit_id);
     CHECK(f.calls.refs == 1 && f.calls.ref_reads == (op == operation_t::advance ? 1u : 0u));
+    auto record = owner.journal->load(result.op).value();
+    CHECK(record.request.head() == result.head && std::ranges::equal(record.request.body(), f.calls.last_body));
     // Inspect only through the underlying store, after destruction. Both outcomes must remain possible.
     if (fault == fault_t::unknown_after)
         CHECK(read_ref(*f.store, op == operation_t::advance ? "main" : "side").value().head == result.head);
@@ -255,6 +346,11 @@ main()
         publication_error(fault_t::lookup, reason_t::none, errc_t::not_found, "missing leaf", 1);
         publication_error(fault_t::upload, reason_t::upload_failed, errc_t::io_error, "node upload", 2);
         publication_error(fault_t::pre_cas, reason_t::ref_pre_cas, errc_t::unsupported, "before CAS", 4);
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+        for (auto fault : {step::install, step::directory_sync, step::install_after_rename,
+                           step::rollback_unlink, step::rollback_sync})
+            installation(fault);
+#endif
         reader_and_cas_states();
         for (auto op : {operation_t::fork, operation_t::genesis, operation_t::advance}) {
             unknown(op, fault_t::unknown_before);

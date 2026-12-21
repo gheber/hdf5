@@ -268,7 +268,8 @@ attempt(const fixture_t &s, string_view test, const char *self)
     const auto &r = trace().requests.back();
     CHECK(r.op == "put_ref" && r.serial == i.serial && r.condition && r.threw == throws);
     auto sent = decode_ref(r.bytes);
-    CHECK(sent && (throws ? !*i.attempted : format_hex64(sent->tip_commit_id) == i.attempted));
+    auto op = parse_hex32(i.operation);
+    CHECK(sent && op && !is_all_zero(*op) && format_hex64(sent->tip_commit_id) == i.attempted);
     if (fork) {
         CHECK(r.key == "new" && std::holds_alternative<if_none_match_star_t>(*r.condition));
         CHECK(sent->tip_commit_id == s.original.head.tip_commit_id && traffic().puts == traffic_t{}.puts);
@@ -289,7 +290,7 @@ attempt(const fixture_t &s, string_view test, const char *self)
         for (const auto &put : trace().requests)
             if (put.op == "put_immutable" && put.kind == kind_t::commit && put.key == i.attempted) {
                 auto commit = decode_commit(put.bytes);
-                child       = commit && commit->parent_id == s.original.head.tip_commit_id;
+                child = commit && commit->op_id == *op && commit->parent_id == s.original.head.tip_commit_id;
             }
         CHECK(child && os_publish(t) == OS_REFUSED && os_free(&t) == OS_OK && !t);
         CHECK(trace().requests.size() == requests && s.current().version_token == ref.version_token);
@@ -301,7 +302,7 @@ attempt(const fixture_t &s, string_view test, const char *self)
     CHECK(os_publish(t) == OS_BUSY && os_release(t) == OS_BUSY && os_abort(t) == OS_BUSY);
     CHECK(os_free(&t) == OS_BUSY && t && os_store_free(&store) == OS_BUSY && store == s.store);
     CHECK(info(t).state == OS_UNRESOLVED && info(t).serial == i.serial &&
-          string_view(info(t).attempted) == i.attempted);
+          string_view(info(t).attempted) == i.attempted && string_view(info(t).operation) == i.operation);
     CHECK(trace().enabled && trace().requests.size() == requests && traffic().refs == 1);
     // Do not run cleanup or infer the ref outcome. Exec drops only CLOEXEC descriptors.
     execl(self, self, "discard", nullptr);

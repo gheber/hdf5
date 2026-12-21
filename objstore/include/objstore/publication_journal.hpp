@@ -90,6 +90,12 @@ class local_journal_t {
     {
         return binding_;
     }
+    // True once a directory update was uncertain. Every later call refuses; reopen and scan.
+    bool
+    fenced() const noexcept
+    {
+        return uncertain_;
+    }
     // Fresh read of one final record. Validates it exactly as scan does, then syncs the file and
     // the directory so that a replay never rests on a record that is only visible, not durable.
     // A fenced owner refuses. Absence is not_found. Never sends.

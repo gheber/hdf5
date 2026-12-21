@@ -10,8 +10,9 @@
 #include "native_hooks.hpp"
 
 struct os_store {
-    std::unique_ptr<objstore::local_store_t> backend;
-    uint64_t                                 users = 0;
+    std::unique_ptr<objstore::local_store_t>   backend;
+    std::unique_ptr<objstore::local_journal_t> journal;
+    uint64_t                                   users = 0;
 };
 
 template <size_t N>

@@ -169,31 +169,78 @@ prepare_advance(session_impl_t &s)
                   std::move(s.ledger));
 }
 
-// Sole engine send boundary. E2 must persist this exact publication here before sending.
+// Sole engine send boundary. The exact prepared request is made durable in the caller's locked
+// journal first; only then is it sent, once. There is no path around the journal. After persist
+// succeeds nothing may be reported as cancelled: recovery can replay the record.
 publish_result_t
-submit(object_store_t &store, const prepared_publication_t &publication)
+submit(object_store_t &store, local_journal_t &journal, const prepared_publication_t &publication)
 {
-#ifdef OBJSTORE_ENABLE_TEST_HOOKS
-    if (auto observer = dynamic_cast<publication_observer_t *>(&store))
-        observer->prepared(publication);
-#endif
-    return ref_result(submit_ref(store, publication.request));
+    const auto &head = publication.request.head();
+    const auto &op   = publication.op;
+    auto        stop = [&](publish_status_t status, errc_t code, reason_t reason, std::string message) {
+        const bool keep_target = status != publish_status_t::refused;
+        return publish_result_t{status,
+                                keep_target ? head.tip_commit_id : sha256_t{},
+                                keep_target ? head : ref_head_t{},
+                                {code, reason, std::move(message)},
+                                op};
+    };
+    const auto caps = store.capabilities();
+    if (!caps.writable_refs || !caps.non_reusable_tokens)
+        return stop(publish_status_t::refused, errc_t::unsupported, reason_t::ref_pre_cas,
+                    "unsafe conditional ref semantics");
+    // A fenced journal refuses before touching the directory, so this intent cannot exist.
+    if (journal.fenced())
+        return stop(publish_status_t::refused, errc_t::uncertain, reason_t::journal_failed,
+                    "journal fenced by an earlier uncertain directory update");
+    result_t<void> persisted;
+    try {
+        persisted = journal.persist(op, publication.kind, publication.request, publication.ledger);
+    }
+    catch (...) {
+        // The record may exist. Nothing was sent, but this is not an abort.
+        return stop(publish_status_t::journal_uncertain, errc_t::uncertain, reason_t::journal_uncertain, {});
+    }
+    if (!persisted) {
+        auto &error = persisted.error();
+        // The journal proves absence for every failure except an uncertain one.
+        if (error.code == errc_t::uncertain)
+            return stop(publish_status_t::journal_uncertain, error.code, reason_t::journal_uncertain,
+                        std::move(error.message));
+        return stop(publish_status_t::refused, error.code, reason_t::journal_failed,
+                    std::move(error.message));
+    }
+    try {
+        auto result = ref_result(submit_ref(store, publication.request));
+        result.op   = op;
+        // A refusal before the conditional write still leaves a replayable record behind.
+        if (result.status == publish_status_t::refused) {
+            result.status = publish_status_t::unknown;
+            result.commit_id = head.tip_commit_id;
+            result.head      = head;
+        }
+        return result;
+    }
+    catch (...) {
+        return stop(publish_status_t::unknown, errc_t::uncertain, reason_t::exception, {});
+    }
 }
 
 } // namespace
 
 publish_result_t
-create_genesis(object_store_t &store, const genesis_spec_t &spec)
+create_genesis(object_store_t &store, local_journal_t &journal, const genesis_spec_t &spec)
 {
     auto prepared = prepare_genesis(store, spec);
-    return prepared ? submit(store, *prepared) : refused(std::move(prepared.error()));
+    return prepared ? submit(store, journal, *prepared) : refused(std::move(prepared.error()));
 }
 
 publish_result_t
-fork_branch(object_store_t &store, const sha256_t &commit, std::string_view new_branch)
+fork_branch(object_store_t &store, local_journal_t &journal, const sha256_t &commit,
+            std::string_view new_branch)
 {
     auto prepared = prepare_fork(store, commit, new_branch);
-    return prepared ? submit(store, *prepared) : refused(std::move(prepared.error()));
+    return prepared ? submit(store, journal, *prepared) : refused(std::move(prepared.error()));
 }
 
 publish_result_t
@@ -202,13 +249,16 @@ session_t::publish()
     auto &s = *impl_;
     if (auto allowed = s.writable(); !allowed)
         return refused(std::move(allowed.error()));
+    if (!s.journal)
+        return refused(argument_error(reason_t::read_only));
     s.state       = session_state_t::refused;
     auto prepared = prepare_advance(s);
     if (!prepared)
         return refused(std::move(prepared.error()));
-    // A throwing sender may have changed the ref. Never let it reopen preparation.
+    // From here the intent may be durable and the sender may have changed the ref. Never let an
+    // exception or a failure reopen preparation: only a proven absent intent returns to refused.
     s.state     = session_state_t::unknown;
-    auto result = submit(s.store, *prepared);
+    auto result = submit(s.store, *s.journal, *prepared);
     switch (result.status) {
         case publish_status_t::published:
             s.state = session_state_t::published;
@@ -216,8 +266,8 @@ session_t::publish()
         case publish_status_t::lost:
             s.state = session_state_t::lost;
             break;
+        case publish_status_t::journal_uncertain:
         case publish_status_t::unknown:
-            s.state = session_state_t::unknown;
             break;
         case publish_status_t::refused:
             s.state = session_state_t::refused;

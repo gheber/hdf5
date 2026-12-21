@@ -3,18 +3,16 @@
 
 #include "counted_store.hpp"
 #include "engine_fixture.hpp"
-#include "publication.hpp"
+#include "test_journal.hpp"
 
 namespace {
 using namespace objstore;
 using namespace objstore_test;
 using kind_t = immutable_kind_t;
 
-// Test-only witness: persist the engine's actual ledger before the first ref call.
-// Decode the record independently of the store calls we compare it with.
-struct witness_t : counted_store_t, publication_observer_t {
+// Observe the record installed by the engine, not a copy made by a test hook.
+struct witness_t : counted_store_t, test_journal_t {
     using counted_store_t::counted_store_t;
-    scratch_dir_t                   scratch{"preparation"};
     std::optional<journal_intent_t> intent;
     std::vector<staged_object_t>    uploads;
     std::string                     forbidden_node;
@@ -62,21 +60,13 @@ struct witness_t : counted_store_t, publication_observer_t {
         return bytes;
     }
 
-    void
-    prepared(const prepared_publication_t &p) override
-    {
-        CHECK(!intent && refs == 0);
-        auto dir = scratch.lineage_root().parent_path() / "journal";
-        CHECK(::mkdir(dir.c_str(), 0700) == 0);
-        auto journal = local_journal_t::open(dir, {"engine", {1}}).value();
-        CHECK(journal->persist(p.op, p.kind, p.request, p.ledger));
-        intent = journal->load(p.op).value();
-    }
-
     put_ref_result_t
     put_ref(std::string_view name, std::span<const std::byte> body, const ref_condition_t &condition) override
     {
-        CHECK(intent && refs == 0);
+        CHECK(!intent && refs == 0);
+        auto scan = journal->scan();
+        CHECK(scan.complete() && scan.intents.size() == 1);
+        intent = journal->load(scan.intents.front().op).value();
         const auto &request = intent->request;
         CHECK(name == request.branch() && std::ranges::equal(body, request.body()));
         CHECK(condition.index() == request.condition().index());
@@ -91,7 +81,7 @@ struct witness_t : counted_store_t, publication_observer_t {
     check(publication_kind_t kind, const publish_result_t &result, std::vector<staged_object_t> expected)
     {
         CHECK(result.status == publish_status_t::published && refs == 1);
-        CHECK(intent && intent->kind == kind && intent->request.head() == result.head);
+        CHECK(intent && intent->op == result.op && intent->kind == kind && intent->request.head() == result.head);
         CHECK(ref_reads == static_cast<unsigned>(kind == publication_kind_t::advance));
         CHECK(std::ranges::is_permutation(intent->staged, expected));
         auto commit = read_commit(*this, format_hex64(result.commit_id)).value();
@@ -104,15 +94,15 @@ creation()
 {
     base_fixture_t f;
     witness_t      genesis(*f.store);
-    auto           g = create_genesis(genesis, {"empty", 12, {}, {}});
+    auto           g = create_genesis(genesis, *genesis.journal, {"empty", 12, {}, {}});
     CHECK(genesis.commits == 1);
     genesis.check(publication_kind_t::genesis, g, genesis.uploads);
     witness_t fork(*f.store);
-    auto      side = fork_branch(fork, g.commit_id, "side");
+    auto      side = fork_branch(fork, *fork.journal, g.commit_id, "side");
     CHECK(fork.uploads.empty() && side.commit_id == g.commit_id);
     fork.check(publication_kind_t::fork, side, {});
     witness_t invalid(*f.store);
-    CHECK(fork_branch(invalid, sha256_t{42}, "absent").status == publish_status_t::refused);
+    CHECK(fork_branch(invalid, *invalid.journal, sha256_t{42}, "absent").status == publish_status_t::refused);
     CHECK(!invalid.intent && !invalid.writes());
 }
 
@@ -125,7 +115,7 @@ evidence()
     base_fixture_t f;
     auto           prior = read_ref(*f.store, "main").value();
     witness_t      store(*f.store);
-    auto           writer = session_t::open_branch_write(store, "main", {}).value();
+    auto           writer = session_t::open_branch_write(store, *store.journal, "main", {}).value();
     CHECK(writer->set_eoa(2 * page) && writer->truncate());
     CHECK(writer->write(0, a) && writer->flush());
     CHECK(writer->write(0, a) && writer->flush());
@@ -146,14 +136,15 @@ reuse(bool replace, bool drift)
     base_fixture_t f;
     // End at a leaf boundary so the unedited sibling needs no cutoff inspection.
     constexpr auto end  = 2 * k_node_fanout_m1 * page;
-    auto           seed = session_t::open_branch_write(*f.store, "main", {4164}).value();
+    test_journal_t seed_owner;
+    auto seed = session_t::open_branch_write(*f.store, *seed_owner.journal, "main", {4164}).value();
     CHECK(seed->set_eoa(end) && seed->write(0, a) && seed->write(end - page, b));
     auto pin = seed->publish();
     CHECK(pin.status == publish_status_t::published);
     auto      root = read_commit(*f.store, format_hex64(pin.commit_id)).value().root_node_id;
     auto      node = read_node(*f.store, format_hex64(root)).value();
     witness_t store(*f.store);
-    auto      writer = session_t::open_branch_write(store, "main", {4164}).value();
+    auto      writer = session_t::open_branch_write(store, *store.journal, "main", {4164}).value();
     if (replace)
         CHECK(writer->truncate()); // Mask the whole inherited tree before recreating it.
     else
@@ -186,7 +177,7 @@ veto(kind_t kind, bool corrupt_reuse = false)
     base_fixture_t f;
     auto           prior = read_ref(*f.store, "main").value();
     witness_t      store(*f.store);
-    auto           writer = session_t::open_branch_write(store, "main", {}).value();
+    auto           writer = session_t::open_branch_write(store, *store.journal, "main", {}).value();
     CHECK(writer->set_eoa(2 * page) && writer->truncate());
     if (corrupt_reuse) {
         CHECK(writer->write(0, a) && writer->flush());

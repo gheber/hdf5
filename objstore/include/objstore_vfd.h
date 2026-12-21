@@ -30,10 +30,17 @@ typedef struct {
     uint64_t   serial, borrows, attachments, eoa, eof, first_failure;
     int        owns_file, veto;
     char       pin[65], attempted[65], callback[16], code[32], reason[32];
+    char       operation[33]; /* 32 hex digits when prepared, otherwise empty. Not proof of a send. */
 } os_info_t;
 
 os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out);
+/* Required before OS_UPDATE or OS_FORK. The store holds the directory lock until free.
+ * The directory must be private, durable and outside the store. Supply a stable namespace
+ * and 32 hex digits identifying the lineage. Readers need no journal. */
+os_result_t os_store_bind_journal(os_store_t *store, const char *directory, const char *store_namespace,
+                                  const char *lineage_id);
 os_result_t os_store_free(os_store_t **store);
+
 /* Pass an OS_* mode as an integer so invalid C inputs can be rejected. */
 os_result_t os_begin(os_store_t *store, int mode, const char *selector, const char *new_branch,
                      const char *name, int verify, os_txn_t **out);
@@ -43,7 +50,8 @@ os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file);
 os_result_t os_close(os_txn_t *t);
 /* Close never publishes. Approve explicitly or veto with app_ok=0. */
 os_result_t os_decide(os_txn_t *t, int app_ok);
-/* OS_UNKNOWN retains the transaction and store for inspection only. */
+/* OS_UNKNOWN retains the transaction and store for inspection only. A reason of
+ * "journal_uncertain" means no send, but an intent may survive. Do not discard it. */
 os_result_t os_publish(os_txn_t *t);
 os_result_t os_release(os_txn_t *t);
 os_result_t os_abort(os_txn_t *t);

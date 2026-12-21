@@ -1,6 +1,7 @@
 #include <array>
 #include <fstream>
 
+#include "test_binding.hpp"
 #include "objstore/local_store.hpp"
 #include "restart.hpp"
 
@@ -23,7 +24,8 @@ prepare(string_view object, const fixture_t &s, nt::bytes_t &image)
         return {s.root.head.tip_commit_id, base_path, s.address};
 
     auto store  = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
-    auto writer = session_t::open_branch_write(*store, "main", {}).value();
+    auto journal = objstore_test::native_journal(".");
+    auto writer = session_t::open_branch_write(*store, *journal, "main", {}).value();
     image.at(s.address) ^= std::byte{2};
     CHECK(writer->set_eoa(s.length) && writer->write(s.address, std::span(image).subspan(s.address, 1)));
     auto child = writer->publish();

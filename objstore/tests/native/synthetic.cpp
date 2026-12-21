@@ -1,5 +1,6 @@
 #include <fstream>
 
+#include "test_binding.hpp"
 #include "objstore/local_store.hpp"
 #include "replay.hpp"
 #include "restart.hpp"
@@ -72,7 +73,8 @@ struct fixture_bytes_t {
         c.height       = 1;
         c.root_node_id = write_node(*store, leaf).value().id;
         const auto id  = write_commit(*store, c).value().id;
-        CHECK(create_ref(*store, "main", id).outcome == cas_outcome_t::ok);
+        auto journal = objstore_test::native_journal(".");
+        CHECK(fork_branch(*store, *journal, id, "main").status == publish_status_t::published);
         CHECK(replay::exported(*store, id) == parent);
         return id;
     }
@@ -135,6 +137,7 @@ synthetic(string_view test, bool writer)
     }
     os_store_t *store{};
     CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, ".") == OS_OK);
     trace().enabled = true;
     trace().phase   = "begin";
     os_txn_t  *t{};

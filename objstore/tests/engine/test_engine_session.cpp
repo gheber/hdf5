@@ -2,6 +2,7 @@
 #include <fstream>
 #include <vector>
 
+#include "test_journal.hpp"
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #include "store_test_common.hpp"
@@ -15,6 +16,7 @@ namespace {
 void
 test_session()
 {
+    objstore_test::test_journal_t owner;
     scratch_dir_t scratch("engine_session");
     auto          expected = t1_base();
     {
@@ -29,13 +31,13 @@ test_session()
     auto  digest = sha256(expected);
     CHECK(digest);
     genesis_spec_t spec{"main", 12, commit_base_binding_t{"base", {}, expected.size(), *digest}, "T1"};
-    const auto     genesis = create_genesis(store, spec);
+    const auto     genesis = create_genesis(store, *owner.journal, spec);
     CHECK(genesis.status == publish_status_t::published);
     auto initial = read_commit(store, format_hex64(genesis.commit_id));
     CHECK(initial && !initial->parent_id && initial->height == 0 && initial->provenance == "T1");
     CHECK(initial->base && initial->base->sha256 == *digest && !is_all_zero(initial->op_id));
 
-    auto opened = session_t::open_branch_write(store, spec.branch, {});
+    auto opened = session_t::open_branch_write(store, *owner.journal, spec.branch, {});
     CHECK(opened);
     auto &writer = **opened;
     CHECK(writer.state() == session_state_t::open && writer.pinned_commit() == genesis.commit_id);

@@ -1,3 +1,4 @@
+#include "test_journal.hpp"
 #include "engine_fixture.hpp"
 #include "store_test_process.hpp"
 
@@ -34,11 +35,12 @@ check_leaf(object_store_t &store, const commit_t &commit, std::size_t pages)
 void
 advance(object_store_t &store, const sha256_t &c1)
 {
+    objstore_test::test_journal_t owner;
     const auto expected = reference_snapshots();
     check_reader(*session_t::open_branch_read(store, "main", {}).value(), c1, expected[0]);
     check_export(store, c1, expected[0], k_c1);
     observed_store_t calls(store);
-    auto             writer = session_t::open_branch_write(calls, "main", {}).value();
+    auto             writer = session_t::open_branch_write(calls, *owner.journal, "main", {}).value();
     CHECK(writer->pinned_commit() == c1);
     const auto c2 = write_c2(*writer);
     CHECK(calls.packs == 1 && calls.nodes == 1 && calls.commits == 1 && calls.refs == 1);

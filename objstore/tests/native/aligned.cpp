@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <numeric>
 
+#include "test_binding.hpp"
 #include "objstore/local_store.hpp"
 #include "restart.hpp"
 
@@ -180,7 +181,8 @@ setup()
     spec.branch = "main";
     spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
     auto store  = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
-    auto result = create_genesis(*store, spec);
+    auto journal = objstore_test::native_journal(".");
+    auto result = create_genesis(*store, *journal, spec);
     CHECK(result.status == publish_status_t::published);
     fixture_t s{read_ref(*store, "main").value(), address, bytes.size()};
     CHECK(s.root.head == result.head && !s.root.version_token.empty());

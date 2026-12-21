@@ -9,6 +9,7 @@ extern "C" {
 #include "objstore/local_store.hpp"
 #include "replay.hpp"
 #include "restart.hpp"
+#include "test_binding.hpp"
 #include "store_test_process.hpp"
 
 namespace restart {
@@ -432,6 +433,8 @@ main(int argc, char **argv)
         os_store_t *store{};
         CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) ==
               OS_OK);
+        if (role == "writer")
+            CHECK(objstore_test::bind_native(store, ".") == OS_OK);
         trace().enabled = true;
         edits_t edits;
         if (role == "writer" && test.starts_with("n1_")) {

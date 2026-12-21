@@ -86,7 +86,7 @@ target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
 
 foreach(t engine_address engine_radix engine_session engine_model_t1 engine_replay
           engine_differential engine_restart engine_isolation engine_publication engine_damage
-          engine_boundaries)
+          engine_boundaries engine_preparation)
   add_executable(test_${t} tests/engine/test_${t}.cpp)
   target_include_directories(test_${t} PRIVATE tests/store)
   target_compile_definitions(test_${t} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -105,16 +105,12 @@ target_link_libraries(test_engine_damage PRIVATE objstore_engine)
 target_link_libraries(test_engine_boundaries PRIVATE objstore_engine)
 target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
 target_link_libraries(test_engine_replay PRIVATE objstore_store)
+target_link_libraries(test_engine_preparation PRIVATE objstore_engine)
 
 if(OBJSTORE_ENABLE_TEST_HOOKS)
   target_compile_definitions(objstore_engine PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
-  add_executable(test_engine_preparation tests/engine/test_engine_preparation.cpp)
-  target_include_directories(test_engine_preparation PRIVATE src/engine tests/store)
-  target_link_libraries(test_engine_preparation PRIVATE objstore_engine)
-  target_compile_definitions(test_engine_preparation PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1
-    OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_options(test_engine_preparation PRIVATE -Wall -Wextra)
-  add_test(NAME engine_preparation COMMAND test_engine_preparation)
+  target_compile_definitions(test_engine_publication PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
+  target_include_directories(test_engine_publication PRIVATE src/store)
 endif()
 
 # M5 checkpoint 1: test-only emulator and ancestry oracle, independent of HDF5.
