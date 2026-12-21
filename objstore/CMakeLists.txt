@@ -183,6 +183,15 @@ if(OBJSTORE_BUILD_PROBE)
       add_test(NAME native_${case} COMMAND test_native_restart ${case})
     endforeach()
 
+    add_executable(test_native_n2 tests/native/reuse.cpp tests/native/aligned.cpp tests/native/traffic.cpp)
+    target_link_libraries(test_native_n2 PRIVATE native_replay)
+    target_compile_options(test_native_n2 PRIVATE -Wall -Wextra)
+    foreach(direction raw_to_meta meta_to_raw)
+      foreach(map single dichotomy)
+        add_test(NAME native_n2_${direction}_${map} COMMAND test_native_n2 ${direction} ${map})
+      endforeach()
+    endforeach()
+
     add_executable(test_native_gates tests/native/gates.cpp tests/native/lifetime.cpp
                                      tests/native/publication.cpp)
     target_link_libraries(test_native_gates PRIVATE objstore_vfd objstore_engine)
