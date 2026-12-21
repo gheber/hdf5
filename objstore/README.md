@@ -41,7 +41,8 @@ holds code, fixture generators, tests and benchmark commands.
 | M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
-| M4 to M7 | not started |
+| M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) metadata parser only (checkpoint 1); no import yet |
+| M5 to M7 | not started |
 
 ## Building and testing M2 without HDF5
 
@@ -115,7 +116,7 @@ to the adapter.
 To select only the probe tests in the M3 build, run:
 
 ```sh
-ctest --test-dir "$b" -E '^(store_|engine_|native_)' --output-on-failure
+ctest --test-dir "$b" -E '^(store_|engine_|native_|onion_)' --output-on-failure
 ```
 
 The probe driver stores bytes in an ordinary local file and records every
