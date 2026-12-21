@@ -114,7 +114,14 @@ target_include_directories(objstore_onion PRIVATE src/engine)
 target_link_libraries(objstore_onion PUBLIC objstore_engine objstore_onion_parser)
 target_compile_options(objstore_onion PRIVATE -Wall -Wextra)
 
-foreach(t onion_parser onion_import)
+# The wire writer and flat byte oracles have no parser, engine or HDF5 dependency.
+add_library(objstore_onion_fixtures STATIC tests/onion/onion_fixtures.cpp)
+target_include_directories(objstore_onion_fixtures PUBLIC tests/onion)
+target_compile_definitions(objstore_onion_fixtures PRIVATE
+  ONION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles")
+target_compile_options(objstore_onion_fixtures PRIVATE -Wall -Wextra)
+
+foreach(t onion_parser onion_import onion_corpus)
   add_executable(test_${t} tests/onion/test_${t}.cpp)
   target_include_directories(test_${t} PRIVATE tests/store)
   target_compile_definitions(test_${t} PRIVATE
@@ -126,6 +133,10 @@ endforeach()
 target_link_libraries(test_onion_parser PRIVATE objstore_onion_parser objstore_store)
 target_include_directories(test_onion_import PRIVATE tests/engine src/engine)
 target_link_libraries(test_onion_import PRIVATE objstore_onion)
+target_include_directories(test_onion_corpus PRIVATE tests/engine)
+target_compile_definitions(test_onion_corpus PRIVATE
+  ONION_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/tests/onion/corpus.sha256")
+target_link_libraries(test_onion_corpus PRIVATE objstore_onion objstore_onion_fixtures)
 
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
