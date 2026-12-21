@@ -431,3 +431,27 @@ counts and traces, not merely absence of a crash. RFC 7–9 coverage stops befor
    repetitions, commands, logs and replay inputs. Report deviations and contrary evidence in the
    experiment repository. Mark each ID, requirement and RFC case passed, failed or untested.
    Missing evidence or failure blocks success for that scope.
+
+### Instrumented restart tests
+
+`test_native_restart` (N1 and N3, HDF5 and hooks ON) gives all child roles together
+15 seconds by default. For direct instrumented runs only, set
+`OBJSTORE_NATIVE_RESTART_INSTRUMENTED=1` on the command to allow 120 seconds instead.
+The N1 writer inherits the same limit for its resume message. The coordinator never
+resets its deadline between roles. Leave the variable unset for normal CTest runs;
+other values fail the test. The coordinator polls Linux process descriptors (`pidfd_open`).
+
+From the build directory, run each case serially with separate process logs:
+
+```sh
+logs=$(mktemp -d "$PWD/restart-vg.XXXXXXXX") || exit 1
+for case_name in n1_strict n1_flush n3_staged n3_exit n3_shrink_mapped n3_shrink_base \
+                 n3_slack_truncate n3_slack_write; do
+    dir="$logs/native_$case_name"
+    mkdir "$dir" || exit 1
+    OBJSTORE_NATIVE_RESTART_INSTRUMENTED=1 valgrind --trace-children=yes --track-fds=yes \
+        --leak-check=full --errors-for-leak-kinds=definite,indirect --error-exitcode=77 \
+        --default-suppressions=no --log-file="$dir/vg.%p.log" \
+        ./test_native_restart "$case_name" || exit $?
+done
+```

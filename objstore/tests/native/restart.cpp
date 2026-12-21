@@ -1,5 +1,10 @@
+#include <cstdlib>
 #include <fstream>
 #include <set>
+
+extern "C" {
+#include <sys/pidfd.h>
+}
 
 #include "objstore/local_store.hpp"
 #include "replay.hpp"
@@ -131,6 +136,15 @@ void stage(os_store_t *store, const fixture_t &s, file_t &file, const char *bran
         CHECK(trace().requests[j].op != "put_ref");
 }
 
+std::chrono::seconds child_timeout()
+{
+    const char *instrumented = std::getenv("OBJSTORE_NATIVE_RESTART_INSTRUMENTED");
+    if (!instrumented)
+        return std::chrono::seconds(15);
+    CHECK(string_view(instrumented) == "1");
+    return std::chrono::seconds(120);
+}
+
 using edits_t = std::vector<edit_t>;
 edits_t isolation(os_store_t *store, const fixture_t &s, string_view test, fd_t ready, fd_t resume)
 {
@@ -180,7 +194,7 @@ edits_t isolation(os_store_t *store, const fixture_t &s, string_view test, fd_t 
     fresh.finish_reader(left_value);
     // Both old readers are still attached during the other executable's entire run.
     ready.send('R');
-    CHECK(resume.receive<char>(steady_clock::now() + std::chrono::seconds(15)) == 'D');
+    CHECK(resume.receive<char>(steady_clock::now() + child_timeout()) == 'D');
     held.finish_reader(original);
     root.finish_reader(original);
     return edits;
@@ -286,15 +300,63 @@ void verify(os_store_t *store, const fixture_t &s, string_view test, bool concur
     }
 }
 
+// The store tests' children_t has a fixed deadline. Keep the instrumented budget
+// local to this executable and wait for exit events without delaying the protocol.
+class child_t {
+    pid_t pid;
+
+  public:
+    explicit child_t(auto fn) : pid(fork())
+    {
+        CHECK(pid >= 0);
+        if (pid == 0)
+            _exit(run_test_main(fn));
+    }
+    child_t(const child_t &) = delete;
+    child_t &operator=(const child_t &) = delete;
+    ~child_t()
+    {
+        if (pid > 0) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+            }
+        }
+    }
+
+    void wait(deadline_t deadline)
+    {
+        fd_t exited(pidfd_open(pid, 0));
+        pollfd event{exited.fd, POLLIN, 0};
+        for (;;) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - steady_clock::now());
+            CHECK(left.count() > 0);
+            const int rc = poll(&event, 1, static_cast<int>(left.count()));
+            if (rc < 0 && errno == EINTR)
+                continue;
+            CHECK(rc > 0 && (event.revents & POLLIN));
+            CHECK(steady_clock::now() < deadline);
+            int status = 0;
+            const auto result = waitpid(pid, &status, WNOHANG);
+            if (result < 0 && errno == EINTR)
+                continue;
+            if (result == pid || (result < 0 && errno == ECHILD))
+                pid = 0;
+            CHECK(result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            return;
+        }
+    }
+};
+
 void coordinate(const char *self, const char *test)
 {
     scratch_dir_t dir(test);
     auto path = dir.external_root().parent_path();
-    children_t children;
+    const auto deadline = steady_clock::now() + child_timeout();
+    CHECK(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR);
     pipe_t ready, resume;
     const bool sync = string_view(test).starts_with("n1_");
     auto run = [&](const char *role, bool writer = false) {
-        children.start([&] {
+        return child_t([&] {
             if (writer && sync) {
                 CHECK(fcntl(ready.writer.fd, F_SETFD, 0) == 0 && fcntl(resume.reader.fd, F_SETFD, 0) == 0);
                 execl(self, self, test, role, path.c_str(), std::to_string(ready.writer.fd).c_str(),
@@ -305,17 +367,15 @@ void coordinate(const char *self, const char *test)
             CHECK(false);
         });
     };
-    run("writer", true);
+    auto writer = run("writer", true);
     if (sync) {
         auto message = ready.take_reader(), release = resume.take_writer();
-        CHECK(message.receive<char>(children.deadline) == 'R');
-        run("concurrent");
-        children.wait_last();
+        CHECK(message.receive<char>(deadline) == 'R');
+        run("concurrent").wait(deadline);
         release.send('D');
     }
-    children.wait_last();
-    run("restart");
-    children.wait_last();
+    writer.wait(deadline);
+    run("restart").wait(deadline);
 }
 } // namespace
 } // namespace restart
