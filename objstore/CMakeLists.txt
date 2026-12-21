@@ -86,7 +86,7 @@ target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
 
 foreach(t engine_address engine_radix engine_session engine_model_t1 engine_replay
           engine_differential engine_restart engine_isolation engine_publication engine_damage
-          engine_boundaries engine_preparation)
+          engine_boundaries engine_preparation engine_qualification)
   add_executable(test_${t} tests/engine/test_${t}.cpp)
   target_include_directories(test_${t} PRIVATE tests/store)
   target_compile_definitions(test_${t} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -113,8 +113,11 @@ if(OBJSTORE_ENABLE_TEST_HOOKS)
   target_include_directories(test_engine_publication PRIVATE src/store)
 endif()
 
-# M5 checkpoint 1: test-only emulator and ancestry oracle, independent of HDF5.
 find_package(Threads REQUIRED)
+target_link_libraries(test_engine_qualification PRIVATE objstore_engine Threads::Threads)
+set_tests_properties(engine_qualification PROPERTIES TIMEOUT 30)
+
+# M5 checkpoint 1: test-only emulator and ancestry oracle, independent of HDF5.
 add_executable(test_publication tests/publication/test_publication.cpp)
 target_link_libraries(test_publication PRIVATE objstore_store Threads::Threads)
 target_include_directories(test_publication PRIVATE tests/store)

@@ -1,3 +1,4 @@
+#include "objstore/publication_recovery.hpp"
 #include "test_journal.hpp"
 #include "engine_fixture.hpp"
 #include "store_test_process.hpp"
@@ -146,6 +147,111 @@ struct restart_t {
     }
 };
 
+struct interrupted_store_t : observed_store_t {
+    const fd_t &uploads;
+    bool        deliver;
+
+    interrupted_store_t(object_store_t &store, const fd_t &out, bool send)
+        : observed_store_t(store), uploads(out), deliver(send)
+    {
+    }
+
+    result_t<put_receipt_t>
+    put_immutable(immutable_kind_t kind, std::string_view id, std::span<const std::byte> data) override
+    {
+        auto put = observed_store_t::put_immutable(kind, id, data);
+        CHECK(put);
+        uploads.send(kind);
+        uploads.send(parse_hex64(id).value());
+        uploads.send(put->size);
+        uploads.send_token(put->version);
+        return put;
+    }
+
+    put_ref_result_t
+    put_ref(std::string_view name, std::span<const std::byte> body, const ref_condition_t &cond) override
+    {
+        CHECK(packs == 2 && nodes == 1 && commits == 1 && refs == 0);
+        if (!deliver)
+            ::_exit(0); // The engine installed the intent. Do not send or unwind the live writer.
+        CHECK(observed_store_t::put_ref(name, body, cond).outcome == cas_outcome_t::ok);
+        return {cas_outcome_t::unknown, errc_t::uncertain, {}, "lost reply"};
+    }
+};
+
+void
+restart_intent(char *exe, bool deliver)
+{
+    const restart_t         fixture(exe);
+    const auto              prior = read_ref(*fixture.open(), "main").value();
+    scratch_dir_t           scratch("restart_intent", false);
+    const journal_binding_t binding{"test", {1}};
+    auto open_journal = [&] {
+        return local_journal_t::open(scratch.lineage_root().parent_path(), binding).value();
+    };
+    pipe_t     uploads;
+    children_t children;
+    children.start([&] {
+        auto                out     = uploads.take_writer();
+        auto                store   = fixture.open();
+        auto                journal = open_journal();
+        interrupted_store_t calls(*store, out, deliver);
+        auto writer = session_t::open_branch_write(calls, *journal, "main", {}).value();
+        CHECK(writer->set_eoa(t1_base_size));
+        for (auto value : {std::byte{1}, std::byte{2}}) {
+            std::vector<std::byte> page(4096, value);
+            CHECK(writer->write(0, page) && writer->flush());
+        }
+        const auto result = writer->publish();
+        CHECK(deliver && calls.refs == 1 && result.status == publish_status_t::unknown);
+        CHECK(writer->detach() && writer->state() == session_state_t::detached);
+    });
+    auto in = uploads.take_reader();
+    children.wait_last();
+
+    // The upload stream includes the superseded pack, which a walk from the new tip would miss.
+    std::vector<staged_object_t> uploaded;
+    const auto deadline = children.deadline;
+    for (unsigned i = 0; i < 4; ++i)
+        uploaded.push_back({in.receive<immutable_kind_t>(deadline), in.receive<sha256_t>(deadline),
+                            in.receive<std::uint64_t>(deadline), in.receive_token(deadline)});
+    in.wait_release(deadline);
+    auto journal = open_journal();
+    auto retained = [&] {
+        auto scan = journal->scan();
+        CHECK(scan.complete() && scan.intents.size() == 1);
+        CHECK(std::ranges::is_permutation(scan.intents.front().staged, uploaded));
+        return scan.intents.front();
+    };
+    const auto       intent = retained();
+    const auto      &request = intent.request;
+    auto             store = fixture.open();
+    observed_store_t calls(*store);
+    CHECK(intent.kind == publication_kind_t::advance && request.branch() == "main");
+    CHECK(request.prior() && request.prior()->version_token == prior.version_token);
+    auto proof = reconcile(calls, binding, *journal, intent.op, 8);
+    CHECK(!proof.attempted && calls.refs == 0 && retained().op == intent.op);
+    if (!deliver) {
+        check_ref(calls, "main", prior);
+        CHECK(proof.outcome == recovery_outcome_t::unknown && proof.retryable);
+        proof = retry_exact(calls, binding, *journal, intent.op);
+        CHECK(proof.attempted && calls.refs == 1);
+        CHECK(std::get<if_match_t>(calls.last_condition).expected_token == prior.version_token);
+    }
+    CHECK(proof.outcome == recovery_outcome_t::ok && retained().op == intent.op);
+    CHECK(std::ranges::equal(calls.get_ref("main").value().body, request.body()));
+    CHECK(retire(calls, binding, *journal, intent.op, 8).cleanup == cleanup_t::retired);
+    const auto empty = journal->scan();
+    CHECK(empty.complete() && empty.intents.empty());
+    CHECK(calls.refs == (deliver ? 0u : 1u) && !calls.packs && !calls.nodes && !calls.commits);
+
+    auto expected = t1_base();
+    std::fill_n(expected.begin(), 4096, std::byte{2});
+    auto reopened = fixture.open();
+    check_reader(*session_t::open_branch_read(*reopened, "main", {}).value(), request.head().tip_commit_id,
+                 expected, t1_base_size);
+}
+
 } // namespace
 
 int
@@ -153,6 +259,8 @@ main(int argc, char **argv)
 {
     return run_test_main([&] {
         if (argc == 1) {
+            restart_intent(argv[0], false);
+            restart_intent(argv[0], true);
             const auto first = restart_t(argv[0]).published();
             CHECK(restart_t(argv[0]).published() == first);
             const restart_t staged(argv[0]);

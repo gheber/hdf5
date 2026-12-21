@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E4: reconcile or explicitly retry a live update or fork; detach remains available |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5

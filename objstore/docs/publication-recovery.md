@@ -247,6 +247,36 @@ Serialize publication, recovery and detach; nested calls cannot start another
 operation. Once detached or resolved, use the store interface for any further
 proof and explicit retirement, even after a successful retry.
 
+## E5: engine qualification
+
+Rerun E5 and the E4 reentry regression in an existing build:
+
+```sh
+ctest --test-dir "$b" -R '^engine_(qualification|restart|publication)$' --no-tests=error --output-on-failure
+```
+
+[Engine qualification](../tests/engine/test_engine_qualification.cpp) races two
+updates on one token and two forks from one commit after both intents are in
+place. Each race requires one winner and one precondition failure. The test
+checks the reopened winner's bytes and verifies that the pinned reader and
+reopened original remain unchanged.
+
+An exact retry must repeat the branch, body and token. Whether a delayed
+original beats the retry or the retry succeeds but loses its reply, the caller
+sees `UNKNOWN`. Reconciliation must prove success without a third send.
+
+[Engine restart](../tests/engine/test_engine_restart.cpp) compares the scanned
+ledger with four independently recorded uploads, including a superseded pack.
+After writer exit before send, recovery uses one explicit retry. After a lost
+success reply and detach, reconciliation needs no send. Neither path uploads
+objects again. Both check the frozen ref bytes, explicit retirement, an empty
+scan and the reopened snapshot.
+
+[Engine publication](../tests/engine/test_engine_publication.cpp) retains the E4
+reentry regression: a callback during publication cannot start reconciliation
+or an exact retry. These local emulator and process recovery checks do not
+establish remote store semantics or durability under power loss.
+
 ## Implementation checkpoints and acceptance
 
 1. Add a scripted emulator behind [object store I/O](../include/objstore/object_store.hpp).
