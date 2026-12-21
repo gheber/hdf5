@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -30,11 +31,7 @@ upload_error(error_t error)
 struct session_impl_t {
     using bytes_t = std::vector<std::byte>;
     using pages_t = std::map<std::uint64_t, bytes_t>;
-    struct staged_slot_t {
-        node_slot_t slot;
-        bool        recheck = false; // Discarded with this slot on replacement or trim.
-    };
-    using slots_t = std::map<std::uint64_t, staged_slot_t>;
+    using slots_t = std::map<std::uint64_t, node_slot_t>;
 
     session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id, commit_t commit,
                    page_geometry_t geometry);
@@ -60,6 +57,9 @@ struct session_impl_t {
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
     pages_t dirty;
     slots_t staged;
+
+    // A failed read can implicate aliases and siblings even after the logical page is gone.
+    std::set<sha256_t> suspect_packs;
 
     radix_root_t
     root() const

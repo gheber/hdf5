@@ -129,6 +129,10 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     }
     if (!height)
         return radix_root_t{};
+    // Reuse an unchanged id on an edited path only after a verified read in this rebuild.
+    // Start cold; copy_path still skips untouched and discarded subtrees.
+    cache_.clear();
+    fifo_.clear();
     return copy_path(root, height, 0, mask_from, edits, true);
 }
 

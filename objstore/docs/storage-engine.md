@@ -145,9 +145,13 @@ height zero and all-zero root id. Never encode an all-empty node.
   when encountered. An empty slot means unmapped. A node error is not an empty slot.
 - **Rebuild.** Apply a suffix trim at `mask_from` first, then install the sorted staged page slots.
   Drop fully trimmed subtrees without following their old child ids and keep wholly unaffected ids.
-  If edits replace a fully trimmed subtree, verify each reconstructed node bottom-up with `read_node`
-  at its computed id, bypassing the cache. A matching parent does not prove its children exist.
-  Reuse verified nodes, write missing ones (`not_found`) and fail on any other read error.
+  Start with an empty node cache. Verify inherited nodes visited on edit and trim paths through
+  `read_node` in this rebuild, even when the edit reproduces an identical id. An unchanged parent
+  does not prove that an edited child exists. Refuse if a required inherited node cannot be read.
+  For fully trimmed subtrees, reconstruct complete canonical nodes from edits alone and check each
+  computed id bottom-up with `read_node`. Only in this case may `not_found` lead to restoration
+  from the reconstructed bytes. Reuse intact nodes without a PUT; refuse short or corrupt nodes.
+  Neither check descends into unrelated branches.
   The trim itself follows at most one boundary path. Group edits by prefix. Grow by wrapping the
   old nonempty root in slot zero of higher parents when needed. Prune empty children. Apply all
   edits before persisting: write changed reachable nodes bottom-up with `write_node` once per
@@ -261,13 +265,17 @@ not invalidate the rest of its pack. Never reclaim orphan objects in M2.
 
 ## 7. Publication, fork and export
 
-After the section 5 checks, stage any remaining dirty pages as in `flush`. A failed plain read of a
-staged page is not sticky, but marks that slot for rechecking. Before rebuilding the tree, reread
-each marked slot still in the overlay with `read_pack_page` and a fresh header. A later successful
-read does not cancel this check. If the recheck fails, refuse publication with the underlying code
-and reason `none`, without attempting a ref update. Replacing or trimming the slot discards its mark.
-This is not a snapshot integrity scan: do not reread other staged slots or verify inherited data
-just for publication.
+A failed plain pack read is not sticky. The writer remembers the suspect pack id until the
+transaction ends, even after a successful read, replacement or trim. After the section 5 checks,
+stage any remaining dirty pages as in `flush`. Before rebuilding the tree, use `read_pack_page`
+with a fresh header cache to check each distinct `(pack_id, byte_offset)` still staged for a
+suspect pack. This includes aliases from separate flushes and other offsets in the same pack.
+A missing, short or malformed pack fails the check for any surviving slice. An isolated payload
+fault in a discarded slice does not prevent reuse of a verified sibling. On failure refuse with
+the underlying code and reason `none`, without attempting a ref update.
+
+This bounded check reads no unrelated packs and does not scan inherited mappings. It cannot
+exclude inherited aliases of damaged bytes or certify the integrity of the whole snapshot.
 
 Rebuild from the pinned root as in section 4. Use `write_commit` with `parent_id` equal to the pin,
 a fresh nonzero `op_id`, the writer's branch, inherited page size and base binding,

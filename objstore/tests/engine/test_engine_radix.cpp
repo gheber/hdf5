@@ -274,6 +274,40 @@ test_masked_replacement()
 }
 
 void
+test_identical_child(bool warm, bool trim, errc_t code)
+{
+    nodes_t            store;
+    const auto         g = page_geometry_t::make(12).value();
+    radix_t            tree(store, g, 3);
+    const radix_edit_t edit{65537, page(2)};
+    const auto         old = apply(tree, {}, g.page_limit(), {{0, page(1)}, edit});
+    CHECK(old.height == 3);
+    const auto root   = format_hex64(old.root_node_id);
+    const auto parent = format_hex64(read_node(store, root).value().slots[1].object_id);
+    const auto leaf   = format_hex64(read_node(store, parent).value().slots[0].object_id);
+    if (warm)
+        CHECK(tree.lookup(old, edit.page).value());
+    if (code == errc_t::not_found)
+        CHECK(store.objects.erase(leaf) == 1);
+    else if (code == errc_t::short_object)
+        store.objects.at(leaf).pop_back();
+    else if (code == errc_t::corrupt)
+        store.objects.at(leaf).back() ^= std::byte{1};
+
+    // Both ancestors keep their ids. The boundary cuts through the leaf, not before it.
+    store.reset_counts();
+    auto result = tree.rebuild(old, trim ? edit.page : g.page_limit(), {&edit, 1});
+    CHECK((store.reads == std::vector<std::string>{root, parent, leaf})); // Skip the page-zero branch.
+    CHECK(store.writes.empty());
+    if (code == errc_t::ok) {
+        CHECK(result && *result == old);
+        check_map(store, g, *result, {{0, {{1}, 64}}, {edit.page, {{2}, 64}}}, {0, 65536, edit.page});
+    }
+    else
+        CHECK(!result && result.error().code == code && result.error().reason == reason_t::none);
+}
+
+void
 test_pruning()
 {
     nodes_t    store;
@@ -333,9 +367,13 @@ test_cache_and_errors()
     store.reset_counts();
     auto descendant = warm.lookup(malformed, 65536);
     CHECK(!descendant && descendant.error().code == errc_t::corrupt);
+    CHECK(store.reads.size() == 1 && store.writes.empty());
+    store.reset_counts();
     auto bad_trim = warm.rebuild(malformed, 65537, {});
     CHECK(!bad_trim && bad_trim.error().code == errc_t::corrupt);
-    CHECK(store.reads.size() == 1 && store.writes.empty());
+    CHECK((store.reads == std::vector<std::string>{format_hex64(malformed.root_node_id),
+                                                   format_hex64(a.root_node_id)}));
+    CHECK(store.writes.empty());
 
     for (auto log2 : {5, 12}) {
         const auto geometry = page_geometry_t::make(log2).value();
@@ -388,6 +426,10 @@ main()
 {
     return objstore_test::run_test_main([] {
         test_masked_replacement();
+        for (bool warm : {false, true})
+            for (bool trim : {false, true})
+                for (auto code : {errc_t::ok, errc_t::not_found, errc_t::short_object, errc_t::corrupt})
+                    test_identical_child(warm, trim, code);
         test_model(5, 8);
         test_model(12, 7);
         test_model(16, 6);

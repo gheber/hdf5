@@ -146,6 +146,7 @@ session_t::abort()
         return allowed;
     s.dirty.clear();
     s.staged.clear();
+    s.suspect_packs.clear();
     s.eof        = s.snapshot.eof;
     s.base_limit = s.snapshot.base_limit;
     s.mask_from  = s.geometry.ceil_page(s.eof);
@@ -173,9 +174,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
         return true;
     }
     node_slot_t slot;
-    auto        current = staged.find(page);
-    if (current != staged.end())
-        slot = current->second.slot;
+    if (auto current = staged.find(page); current != staged.end())
+        slot = current->second;
     else {
         if (page >= mask_from)
             return false;
@@ -193,8 +193,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
     auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(), target,
                                &headers);
     if (!read) {
-        if (current != staged.end())
-            current->second.recheck = true;
+        if (prior)
+            suspect_packs.insert(slot.object_id);
         return std::unexpected(store_error(std::move(read.error())));
     }
     if (!partial.empty())
@@ -353,15 +353,14 @@ session_t::flush()
             auto offset = pack_page_offset(s.geometry, i);
             if (!offset)
                 return s.fail(argument_error(offset.error()));
-            group.emplace_hint(group.end(), it->first,
-                               session_impl_t::staged_slot_t{{slot_kind_t::page, {}, *offset}});
+            group.emplace_hint(group.end(), it->first, node_slot_t{slot_kind_t::page, {}, *offset});
             payload.insert(payload.end(), it->second.begin(), it->second.end());
         }
         auto written = write_pack(s.store, s.geometry.log2(), payload);
         if (!written)
             return s.fail(upload_error(std::move(written.error())));
-        for (auto &[page, entry] : group)
-            entry.slot.object_id = written->id;
+        for (auto &[page, slot] : group)
+            slot.object_id = written->id;
         s.dirty.erase(s.dirty.begin(), it);
         s.staged.merge(group);
         ++s.packs_uploaded;

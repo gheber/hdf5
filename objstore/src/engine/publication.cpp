@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -120,14 +121,18 @@ session_t::publish()
     if (s.staged.size() > edits.max_size())
         return reject(argument_error(reason_t::overflow));
     edits.reserve(s.staged.size());
-    session_impl_t::bytes_t scratch;
-    for (const auto &[page, entry] : s.staged) {
-        const auto &slot = entry.slot;
-        if (entry.recheck) {
-            // Revalidate only suspect slots, without trusting the session's cached header.
+    // A refused session remains inspectable; do not leave stale headers behind.
+    if (!s.suspect_packs.empty())
+        s.headers.by_pack_id.clear();
+    // Only the final overlay determines which physical slices still need verification.
+    std::set<std::pair<sha256_t, std::uint64_t>> checked;
+    session_impl_t::bytes_t                     scratch;
+    for (const auto &[page, slot] : s.staged) {
+        if (s.suspect_packs.contains(slot.object_id) &&
+            checked.emplace(slot.object_id, slot.byte_offset).second) {
             scratch.resize(s.geometry.size());
             auto read = read_pack_page(s.store, format_hex64(slot.object_id), slot.byte_offset,
-                                       s.geometry.size(), scratch);
+                                       s.geometry.size(), scratch, &s.headers);
             if (!read)
                 return reject(store_error(std::move(read.error())));
         }
