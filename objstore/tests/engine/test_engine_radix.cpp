@@ -202,6 +202,60 @@ test_model(std::uint8_t log2, std::uint8_t max_height)
 }
 
 void
+test_promotion(bool external)
+{
+    nodes_t store; // Rejects all payload I/O.
+    const auto g = page_geometry_t::make(12).value();
+    radix_t tree(store, g, 0, radix_binding_t{{1}, 2 * k_extent_bytes});
+    const auto kind = external ? slot_kind_t::external_page : slot_kind_t::page;
+    const auto extent = external ? slot_kind_t::external_extent : slot_kind_t::native_extent;
+    const std::uint64_t offset = external ? 53 : 64;
+    std::vector<radix_edit_t> run;
+    for (std::uint64_t i = 0; i < 256; ++i)
+        run.push_back({i, {kind, {1}, offset + i * g.size()}});
+    auto build = [&](const auto &batch, radix_root_t old = {}) {
+        return tree.rebuild(old, g.page_limit(), batch, nullptr, map_policy_t::hybrid).value();
+    };
+    const auto fixed = tree.rebuild({}, g.page_limit(), run).value();
+    CHECK(fixed.height == 1);
+    store.reset_counts();
+    const auto dense = build(run);
+    CHECK(dense.height == 2 && store.writes.size() == 1);
+    CHECK(tree.lookup(dense, 255).value().value().kind == extent);
+    CHECK(build(std::span(run).first(255), fixed) == fixed); // No inherited last page.
+    auto edits = run;
+    edits.erase(edits.begin() + 42);
+    CHECK(build(edits).height == 1);
+    edits = run;
+    edits.back().slot.byte_offset += g.size();
+    CHECK(build(edits).height == 1);
+    edits = run;
+    std::swap(edits[41].slot, edits[42].slot);
+    CHECK(build(edits).height == 1);
+    if (!external) {
+        edits = run;
+        edits[42].slot.object_id = {2};
+        CHECK(build(edits).height == 1);
+    }
+    edits = run;
+    for (auto &edit : edits)
+        ++edit.page;
+    const auto shifted = build(edits);
+    CHECK(tree.lookup(shifted, 1).value().value().kind == kind);
+    CHECK(tree.lookup(shifted, 256).value().value().kind == kind);
+    for (auto &edit : edits)
+        edit.page += 255;
+    const auto two = build(edits, dense);
+    CHECK(tree.lookup(two, 256).value().value().kind == extent);
+    store.reset_counts();
+    const auto mixed = apply(tree, two, 500, {{257, page(3)}, {299, page(4)}});
+    CHECK(store.writes.size() == 2); // One demoted leaf and its parent.
+    CHECK(tree.lookup(mixed, 499).value().value().byte_offset == offset + 243 * g.size());
+    CHECK(!tree.lookup(mixed, 500).value());
+    CHECK(apply(tree, two, 256, {}) == dense);
+}
+
+void
 test_sharing()
 {
     nodes_t    store;
@@ -433,6 +487,8 @@ main()
         test_model(5, 8);
         test_model(12, 7);
         test_model(16, 6);
+        test_promotion(false);
+        test_promotion(true);
         test_sharing();
         test_pruning();
         test_cache_and_errors();

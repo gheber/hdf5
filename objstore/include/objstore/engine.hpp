@@ -51,10 +51,13 @@ struct engine_error_t {
 
 template <class T> using eresult_t = std::expected<T, engine_error_t>;
 
+enum class map_policy_t : std::uint8_t { fixed, hybrid };
+
 struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;
     base_verify_t base_verify       = base_verify_t::off;
     std::size_t   node_cache_max    = 1024; // Decoded nodes; zero disables caching.
+    map_policy_t  map_policy        = map_policy_t::fixed; // Promotion only. Readers follow stored slots.
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };

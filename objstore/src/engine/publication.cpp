@@ -144,7 +144,7 @@ prepare_advance(session_impl_t &s)
         }
         edits.push_back({page, slot});
     }
-    auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger);
+    auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger, s.config.map_policy);
     if (!root)
         return std::unexpected(std::move(root.error()));
 

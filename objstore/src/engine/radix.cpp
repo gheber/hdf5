@@ -15,6 +15,24 @@ is_extent(slot_kind_t kind)
     return kind == slot_kind_t::native_extent || kind == slot_kind_t::external_extent;
 }
 
+// A full level-one group of sorted unique edits covers every logical page.
+// Only final replacements participate, never inherited neighbours.
+bool
+contiguous(std::span<const radix_edit_t> group)
+{
+    if (group.size() != k_node_fanout_m1)
+        return false;
+    const auto &first = group.front().slot;
+    for (std::size_t i = 1; i < group.size(); ++i) {
+        const auto &slot = group[i].slot;
+        if (slot.kind != first.kind || slot.object_id != first.object_id ||
+            slot.byte_offset < first.byte_offset ||
+            slot.byte_offset - first.byte_offset != (i << k_extent_page_log2))
+            return false;
+    }
+    return true;
+}
+
 bool
 valid_root(const radix_root_t &root)
 {
@@ -127,7 +145,7 @@ radix_t::lookup(radix_root_t root, std::uint64_t page)
 
 eresult_t<radix_root_t>
 radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
-                 staged_ledger_t *ledger)
+                 staged_ledger_t *ledger, map_policy_t policy)
 {
     if (!valid_root(root))
         return corrupt("invalid radix root");
@@ -149,20 +167,25 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
         const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
         height          = std::max<std::uint8_t>(height, (bits + 7) / 8);
     }
+    if (geometry_.log2() != k_extent_page_log2)
+        policy = map_policy_t::fixed;
+    if (height == 1 && policy == map_policy_t::hybrid && edits.size() == k_node_fanout_m1)
+        height = 2; // Try promotion before writing the first leaf.
     if (!height)
         return radix_root_t{};
     // Reuse an unchanged id on an edited path only after a verified read in this rebuild.
     // Start cold; copy_path still skips untouched and discarded subtrees.
     cache_.clear();
     fifo_.clear();
-    return copy_path(root, height, 0, mask_from, edits, ledger, true);
+    return copy_path(root, height, 0, mask_from, edits, ledger, policy, true);
 }
 
 eresult_t<radix_root_t>
 radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
-                   std::span<const radix_edit_t> edits, staged_ledger_t *ledger, bool at_root, bool replacing)
+                   std::span<const radix_edit_t> edits, staged_ledger_t *ledger, map_policy_t policy,
+                   bool at_root, bool replacing, const node_slot_t *extent)
 {
-    if (edits.empty() && (!old.height || base >= mask_from))
+    if (edits.empty() && ((!old.height && !extent) || base >= mask_from))
         return radix_root_t{};
 
     // Rebuild a fully masked subtree from edits alone. Propagate the integrity check to
@@ -205,28 +228,35 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (!node.level) {
             if (!group.empty())
                 next = group.front().slot;
+            else if (start < mask_from && extent) {
+                // load() validated the full slice. Derive only surviving references.
+                const auto kind = extent->kind == slot_kind_t::native_extent ? slot_kind_t::page
+                                                                            : slot_kind_t::external_page;
+                next = {kind, extent->object_id, extent->byte_offset + i * geometry_.size()};
+            }
             else if (start < mask_from)
                 next = slot;
         }
-        else if (is_extent(slot.kind)) {
-            // A retained extent is terminal, even in root slot zero. Never rebuild
-            // its leaf from just the edited pages.
-            if (!group.empty() || (start < mask_from && mask_from - start < k_node_fanout_m1))
-                return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::none,
-                                                      "editing a radix extent requires demotion"});
-            if (start < mask_from)
-                next = slot;
+        else if (node.level == 1 && policy == map_policy_t::hybrid && contiguous(group)) {
+            next      = group.front().slot;
+            next.kind = next.kind == slot_kind_t::page ? slot_kind_t::native_extent
+                                                       : slot_kind_t::external_extent;
         }
+        else if (is_extent(slot.kind) && group.empty() && start < mask_from &&
+                 mask_from - start >= k_node_fanout_m1)
+            next = slot;
         else {
             radix_root_t child;
             if (slot.kind == slot_kind_t::child)
                 child = {slot.object_id, node.level};
             else if (i == 0 && !inherited)
                 child = old; // Virtual growth: a shorter old tree lives under digit zero.
-            if (!child.height && group.empty())
+            const auto *source = is_extent(slot.kind) ? &slot : nullptr;
+            if (!child.height && group.empty() && !source)
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
-            auto result = copy_path(child, node.level, start, mask_from, group, ledger, collapse, replacing);
+            auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
+                                    replacing, source);
             if (!result || collapse)
                 return result;
             if (result->height)
