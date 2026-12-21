@@ -69,7 +69,9 @@ herr_t close_primary(os_txn &t) noexcept
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     nt::event_scope_t event(&t, "H5Fclose");
 #endif
+    t.closing_primary = true;
     auto rc = H5Fclose(t.primary);
+    t.closing_primary = false;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     event.finish(rc);
 #endif

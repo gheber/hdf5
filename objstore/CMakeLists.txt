@@ -167,6 +167,24 @@ if(OBJSTORE_BUILD_PROBE)
   target_compile_options(test_native_smoke PRIVATE -Wall -Wextra)
   add_test(NAME native_smoke COMMAND test_native_smoke)
 
+  if(OBJSTORE_ENABLE_TEST_HOOKS)
+    add_executable(test_native_gates tests/native/gates.cpp tests/native/lifetime.cpp
+                                     tests/native/publication.cpp)
+    target_link_libraries(test_native_gates PRIVATE objstore_vfd objstore_engine)
+    target_compile_options(test_native_gates PRIVATE -Wall -Wextra)
+    foreach(case n5_bounds n5_reader n5_short n5_short_update
+                 n6_zero_commit n6_zero_branch n6_zero_update n6_fapl n6_admission
+                 n6_degree n6_binding n6_group n6_reopen n6_ref n6_file_id
+                 n6_swmr n6_intent_open n6_intent_close n6_veto n6_fork_veto
+                 n5_n7_low n5_n7_high n7_write n7_flush n7_truncate n7_range
+                 n7_write_untraced n7_flush_untraced n7_truncate_untraced
+                 n7_closing_flush n7_closing_truncate n7_library n7_engine_throw
+                 n7_pack n7_node n7_commit n7_receipt_size n7_receipt_digest
+                 n7_ref_throw n7_ref_unknown n7_fork_throw n7_fork_unknown n7_publish)
+      add_test(NAME native_${case} COMMAND test_native_gates ${case})
+    endforeach()
+  endif()
+
   option(OBJSTORE_PROBE_FSYNC "flush callback calls fsync" OFF)
   set(OBJSTORE_PROBE_DEFAULT_FLMAP "DICHOTOMY" CACHE STRING "default fl_map: DICHOTOMY or SINGLE")
   set_property(CACHE OBJSTORE_PROBE_DEFAULT_FLMAP PROPERTY STRINGS DICHOTOMY SINGLE)

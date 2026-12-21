@@ -46,7 +46,7 @@ struct os_txn {
     hid_t primary = H5I_INVALID_HID;
     uint64_t sequence = 0;
     bool armed = false, damaged = false, detached_cleanly = false;
-    bool validity_pending = false;
+    bool validity_pending = false, closing_primary = false;
     std::optional<herr_t> first_close;
 
     unsigned flags() const noexcept { return mode == OS_UPDATE ? H5F_ACC_RDWR : H5F_ACC_RDONLY; }

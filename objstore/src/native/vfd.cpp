@@ -139,7 +139,7 @@ herr_t close_file(H5FD_t *file) noexcept
 
 // One exception boundary for all callbacks which can enter M2. Keep failure
 // storage independent of allocation, HDF5 diagnostics and optional tracing.
-template <class Op>
+template <bool Writing = false, class Op>
 herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
               [[maybe_unused]] H5FD_mem_t type = H5FD_MEM_DEFAULT, [[maybe_unused]] haddr_t addr = 0,
               [[maybe_unused]] size_t n = 0, [[maybe_unused]] const std::byte *buf = nullptr,
@@ -170,7 +170,11 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
         (op_name == "truncate" && (inject(fault_t::truncate) || (closing && inject(fault_t::closing_truncate)))))
         return fail("io_error", "injected");
 #endif
-    if (t.damaged)
+    // A failed late metadata write strands the HDF5 cache during destruction
+    // (Debug H5SL_term_package aborts). Only during our own H5Fclose, drain
+    // validated writes into the already vetoed discard path. Never enter the
+    // damaged engine. Reads, flush and truncate still fail, as does os_close.
+    if (t.damaged && !(Writing && t.closing_primary && t.info.veto))
         return fail("exception", "exception");
     try {
         auto result = op(t);
@@ -207,14 +211,14 @@ template <class Byte>
 herr_t transfer(H5FD_t *file, H5FD_mem_t type, haddr_t addr, size_t n, Byte *buf) noexcept
 {
     constexpr bool writing = std::is_const_v<Byte>;
-    return invoke(file, writing ? "write" : "read", writing, [=](os_txn &t) -> result_t {
+    return invoke<writing>(file, writing ? "write" : "read", writing, [=](os_txn &t) -> result_t {
         if (writing && t.mode != OS_UPDATE)
             return invalid(objstore::reason_t::read_only);
         if ((!buf && n) || addr > instance(file).maxaddr || !objstore::checked_length(n))
             return invalid(objstore::reason_t::overflow);
         if (addr > t.info.eoa || t.info.eoa > instance(file).maxaddr || n > t.info.eoa - addr)
             return invalid(objstore::reason_t::beyond_eoa);
-        if (!n)
+        if (!n || (writing && t.damaged))
             return {};
         if constexpr (writing)
             return t.session->write(addr, {buf, n});
