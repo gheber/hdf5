@@ -49,8 +49,8 @@ struct session_impl_t {
     std::size_t                   packs_uploaded = 0;
 
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
-    pages_t dirty;
-    slots_t staged;
+    pages_t         dirty;
+    slots_t         staged;
     staged_ledger_t ledger; // Independent of slot replacement and suffix trims.
 
     // A failed read can implicate aliases and siblings even after the logical page is gone.

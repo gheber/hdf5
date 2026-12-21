@@ -18,7 +18,7 @@ namespace objstore {
 struct write_object_result_t {
     sha256_t      id = {};
     std::string   id_hex;
-    put_receipt_t receipt = {}; // Verified key, size and SHA-256.
+    put_receipt_t receipt      = {}; // Verified key, size and SHA-256.
     std::uint64_t encoded_size = 0;  // From the encoder, not the backend.
 };
 

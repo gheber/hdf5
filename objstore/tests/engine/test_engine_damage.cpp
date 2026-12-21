@@ -229,8 +229,8 @@ staged_damage(staged_case_t action)
         check_refusal(*writer, result, errc_t::corrupt, calls, prior);
     else {
         CHECK(result.status == publish_status_t::published && calls.refs == 1);
-        auto           reader    = session_t::open_branch_read(*f.store, "main", {}).value();
-        const unsigned surviving = action == staged_case_t::restored ? 2 : 1;
+        auto           reader     = session_t::open_branch_read(*f.store, "main", {}).value();
+        const unsigned surviving  = action == staged_case_t::restored ? 2 : 1;
         const unsigned final_puts = action == staged_case_t::replaced;
         CHECK(calls.pack_stats == before + final_puts + surviving && !writer->sticky_error());
         check_reader(*reader, result.commit_id, expected, action == staged_case_t::trimmed ? 4096 : 5000);
