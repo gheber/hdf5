@@ -24,11 +24,18 @@ struct radix_edit_t {
     node_slot_t   slot;
 };
 
+// A cache belongs to one immutable binding and geometry, never to the store at large.
+struct radix_binding_t {
+    sha256_t      id;
+    std::uint64_t size;
+};
+
 // One per session. The store outlives the index; roots are values, not mutable index state.
 class radix_t {
   public:
-    radix_t(object_store_t &store, page_geometry_t geometry, std::size_t node_cache_max)
-        : store_(store), geometry_(geometry), capacity_(node_cache_max)
+    radix_t(object_store_t &store, page_geometry_t geometry, std::size_t node_cache_max,
+            std::optional<radix_binding_t> binding = {})
+        : store_(store), geometry_(geometry), capacity_(node_cache_max), binding_(binding)
     {
     }
 
@@ -41,17 +48,19 @@ class radix_t {
                                     std::span<const radix_edit_t> edits);
 
   private:
+    bool valid_page(const node_slot_t &slot) const;
     using node_ptr_t = std::shared_ptr<const node_t>;
     eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       bool at_root, bool replacing = false);
 
-    object_store_t                &store_;
-    page_geometry_t                geometry_;
-    std::size_t                    capacity_;
-    std::map<sha256_t, node_ptr_t> cache_;
-    std::deque<sha256_t>           fifo_;
+    object_store_t                      &store_;
+    page_geometry_t                      geometry_;
+    std::size_t                          capacity_;
+    const std::optional<radix_binding_t> binding_;
+    std::map<sha256_t, node_ptr_t>       cache_;
+    std::deque<sha256_t>                 fifo_;
 };
 
 } // namespace objstore

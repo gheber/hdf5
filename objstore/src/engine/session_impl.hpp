@@ -34,7 +34,7 @@ struct session_impl_t {
     using slots_t = std::map<std::uint64_t, node_slot_t>;
 
     session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id, commit_t commit,
-                   page_geometry_t geometry);
+                   page_geometry_t geometry, std::optional<radix_binding_t> binding);
 
     object_store_t       &store;
     const engine_config_t config;
@@ -43,7 +43,7 @@ struct session_impl_t {
     const page_geometry_t geometry;
     radix_t               radix;
     pack_header_cache_t   headers;
-    base_verify_state_t   verification;
+    base_verify_state_t   base_verification, sidecar_verification;
 
     // Only writers have a conditional token. The target branch need not be snapshot.branch.
     std::optional<loaded_ref_t>   prior;

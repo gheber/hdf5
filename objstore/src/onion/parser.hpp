@@ -6,27 +6,11 @@
 #include <functional>
 #include <optional>
 #include <span>
-#include <variant>
 #include <vector>
 
-#include "objstore/error.hpp"
+#include "objstore/onion.hpp"
 
 namespace objstore {
-
-enum class onion_rejection_t { malformed, unsupported, locked, inconsistent };
-enum class onion_structure_t { header, history, pointer, record, entry };
-
-struct onion_location_t {
-    onion_structure_t            structure;
-    std::uint64_t                offset; // Absolute sidecar byte offset.
-    std::optional<std::uint64_t> slot  = {};
-    std::optional<std::uint64_t> entry = {};
-};
-
-struct onion_import_error_t {
-    onion_location_t                         where;
-    std::variant<onion_rejection_t, error_t> cause;
-};
 
 struct onion_entry_t {
     std::uint64_t logical_address;

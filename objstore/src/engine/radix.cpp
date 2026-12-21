@@ -13,15 +13,6 @@ valid_root(const radix_root_t &root)
     return root.height <= k_max_tree_height && (root.height == 0) == is_all_zero(root.root_node_id);
 }
 
-bool
-valid_page(const node_slot_t &slot, page_geometry_t geometry)
-{
-    return slot.kind == slot_kind_t::page && !is_all_zero(slot.object_id) &&
-           slot.byte_offset >= k_pack_header_bytes &&
-           slot.byte_offset <= k_pack_header_bytes + k_max_pack_payload_bytes - geometry.size() &&
-           (slot.byte_offset - k_pack_header_bytes) % geometry.size() == 0;
-}
-
 std::unexpected<engine_error_t>
 corrupt(const char *message)
 {
@@ -35,6 +26,20 @@ invalid(const char *message)
 }
 
 } // namespace
+
+bool
+radix_t::valid_page(const node_slot_t &slot) const
+{
+    if (is_all_zero(slot.object_id))
+        return false;
+    const auto offset = slot.byte_offset;
+    if (slot.kind == slot_kind_t::external_page)
+        return binding_ && slot.object_id == binding_->id && offset >= 40 && offset <= binding_->size &&
+               geometry_.size() <= binding_->size - offset;
+    return slot.kind == slot_kind_t::page && offset >= k_pack_header_bytes &&
+           offset <= k_pack_header_bytes + k_max_pack_payload_bytes - geometry_.size() &&
+           (offset - k_pack_header_bytes) % geometry_.size() == 0;
+}
 
 eresult_t<radix_t::node_ptr_t>
 radix_t::load(const sha256_t &id, std::uint8_t level)
@@ -59,8 +64,8 @@ radix_t::load(const sha256_t &id, std::uint8_t level)
             continue;
         if ((i << (8 * level)) >= geometry_.page_limit())
             return corrupt("radix prefix outside page domain");
-        if (level == 0 && !valid_page(slot, geometry_))
-            return corrupt("invalid radix page offset");
+        if (level == 0 && !valid_page(slot))
+            return corrupt("invalid radix page binding or offset");
     }
 
     // Do not expose references into a cache that the next descent may evict.
@@ -117,9 +122,13 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
         return invalid("mask outside radix domain");
     for (std::size_t i = 0; i < edits.size(); ++i) {
         const auto &edit = edits[i];
-        if (edit.page >= geometry_.page_limit() || (i && edits[i - 1].page >= edit.page) ||
-            !valid_page(edit.slot, geometry_))
+        if (edit.page >= geometry_.page_limit() || (i && edits[i - 1].page >= edit.page))
             return invalid("expected sorted unique radix page slots");
+        if (!valid_page(edit.slot)) {
+            if (edit.slot.kind == slot_kind_t::external_page)
+                return corrupt("invalid external page binding or offset");
+            return invalid("invalid radix page slot");
+        }
     }
 
     auto height = root.height;

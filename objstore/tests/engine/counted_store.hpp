@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "observed_store.hpp"
 
 namespace objstore_test {
@@ -7,7 +10,18 @@ namespace objstore_test {
 // Record read traffic, encoded pack lengths and the actual conditional request body.
 struct counted_store_t : observed_store_t {
     using observed_store_t::observed_store_t;
-    unsigned                 reads = 0, ref_reads = 0, external_reads = 0, pack_stats = 0;
+    unsigned reads = 0, ref_reads = 0, external_reads = 0, pack_stats = 0;
+    struct range_t {
+        objstore::external_ref_t source;
+        std::uint64_t            offset;
+        std::size_t              length;
+    };
+    struct put_t {
+        objstore::immutable_kind_t kind;
+        std::string                id;
+    };
+    std::vector<range_t>     ranges;
+    std::vector<put_t>       puts;
     std::vector<std::size_t> pack_sizes;
     std::vector<std::byte>   last_body;
 
@@ -21,6 +35,7 @@ struct counted_store_t : observed_store_t {
     put_immutable(objstore::immutable_kind_t kind, std::string_view id,
                   std::span<const std::byte> data) override
     {
+        puts.push_back({kind, std::string(id)});
         if (kind == objstore::immutable_kind_t::pack)
             pack_sizes.push_back(data.size());
         return observed_store_t::put_immutable(kind, id, data);
@@ -75,6 +90,7 @@ struct counted_store_t : observed_store_t {
     {
         ++reads;
         ++external_reads;
+        ranges.push_back({ext, offset, out.size()});
         return observed_store_t::get_external_range(ext, offset, out);
     }
 };

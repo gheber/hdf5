@@ -104,19 +104,28 @@ target_link_libraries(test_engine_boundaries PRIVATE objstore_engine)
 target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
 target_link_libraries(test_engine_replay PRIVATE objstore_store)
 
-# M4 checkpoint 1: only the test needs the store's SHA-256 helper.
-add_library(objstore_onion STATIC src/onion/parser.cpp)
-target_include_directories(objstore_onion PUBLIC src/onion include)
+# M4: keep the range parser independently linkable without the byte engine.
+add_library(objstore_onion_parser STATIC src/onion/parser.cpp)
+target_include_directories(objstore_onion_parser PUBLIC src/onion include)
+target_compile_options(objstore_onion_parser PRIVATE -Wall -Wextra)
+
+add_library(objstore_onion STATIC src/onion/import.cpp)
+target_include_directories(objstore_onion PRIVATE src/engine)
+target_link_libraries(objstore_onion PUBLIC objstore_engine objstore_onion_parser)
 target_compile_options(objstore_onion PRIVATE -Wall -Wextra)
 
-add_executable(test_onion_parser tests/onion/test_onion_parser.cpp)
-target_link_libraries(test_onion_parser PRIVATE objstore_onion objstore_store)
-target_include_directories(test_onion_parser PRIVATE tests/store)
-target_compile_definitions(test_onion_parser PRIVATE
-  OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}"
-  ONION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles")
-target_compile_options(test_onion_parser PRIVATE -Wall -Wextra)
-add_test(NAME onion_parser COMMAND test_onion_parser)
+foreach(t onion_parser onion_import)
+  add_executable(test_${t} tests/onion/test_${t}.cpp)
+  target_include_directories(test_${t} PRIVATE tests/store)
+  target_compile_definitions(test_${t} PRIVATE
+    OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    ONION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles")
+  target_compile_options(test_${t} PRIVATE -Wall -Wextra)
+  add_test(NAME ${t} COMMAND test_${t})
+endforeach()
+target_link_libraries(test_onion_parser PRIVATE objstore_onion_parser objstore_store)
+target_include_directories(test_onion_import PRIVATE tests/engine src/engine)
+target_link_libraries(test_onion_import PRIVATE objstore_onion)
 
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)

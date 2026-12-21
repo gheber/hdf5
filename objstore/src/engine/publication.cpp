@@ -143,10 +143,15 @@ session_t::publish()
         return reject(std::move(root.error()));
 
     commit_t commit;
-    commit.parent_id    = s.pin;
-    commit.branch       = s.branch;
-    commit.page_log2    = s.geometry.log2();
-    commit.base         = s.snapshot.base;
+    commit.parent_id = s.pin;
+    commit.branch    = s.branch;
+    commit.page_log2 = s.geometry.log2();
+    commit.base      = s.snapshot.base;
+    if (s.snapshot.onion_v1) {
+        commit.onion_v1            = s.snapshot.onion_v1;
+        commit.external_pack_count = 1;
+        commit.provenance          = s.snapshot.provenance;
+    }
     commit.base_limit   = s.base_limit;
     commit.eof          = s.eof;
     commit.root_node_id = root->root_node_id;

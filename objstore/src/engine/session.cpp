@@ -8,10 +8,11 @@
 namespace objstore {
 
 session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id,
-                               commit_t commit, page_geometry_t geometry)
+                               commit_t commit, page_geometry_t geometry,
+                               std::optional<radix_binding_t> binding)
     : store(store), config(config), pin(id), snapshot(std::move(commit)), geometry(geometry),
-      radix(store, geometry, config.node_cache_max), eof(snapshot.eof), base_limit(snapshot.base_limit),
-      mask_from(geometry.ceil_page(eof))
+      radix(store, geometry, config.node_cache_max, binding), eof(snapshot.eof),
+      base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
 
@@ -27,8 +28,20 @@ session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_c
     const auto geometry = page_geometry_t::make(commit->page_log2);
     if (!geometry)
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "invalid page geometry"});
-    auto session   = std::unique_ptr<session_t>(new session_t);
-    session->impl_ = std::make_unique<session_impl_t>(store, config, id, std::move(*commit), *geometry);
+    std::optional<radix_binding_t> binding;
+    if (const auto &sidecar = commit->onion_v1) {
+        // The v2 codec already requires paired digests when a base is present.
+        if (config.base_verify != base_verify_t::off &&
+            (config.base_verify != base_verify_t::on || !sidecar->sha256))
+            return std::unexpected(argument_error(reason_t::bad_config));
+        auto binding_id = onion_binding_id(*sidecar);
+        if (!binding_id)
+            return std::unexpected(store_error(std::move(binding_id.error())));
+        binding = radix_binding_t{*binding_id, sidecar->size};
+    }
+    auto session = std::unique_ptr<session_t>(new session_t);
+    session->impl_ =
+        std::make_unique<session_impl_t>(store, config, id, std::move(*commit), *geometry, binding);
     return session;
 }
 
@@ -187,6 +200,14 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
             return false;
         slot = **inherited;
     }
+    if (slot.kind == slot_kind_t::external_page) {
+        // The radix checked the binding and the entire slice, even for a partial EOF.
+        auto read = read_base_range(store, *snapshot.onion_v1, slot.byte_offset + offset, out,
+                                    config.base_verify, &sidecar_verification);
+        if (!read)
+            return std::unexpected(store_error(std::move(read.error())));
+        return true;
+    }
     bytes_t partial;
     if (out.size() != geometry.size())
         partial.resize(geometry.size());
@@ -216,7 +237,8 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out)
         return std::unexpected(std::move(mapped.error()));
     if (!*mapped && addr < base_limit) {
         auto prefix = out.first(std::min<std::uint64_t>(out.size(), base_limit - addr));
-        auto read   = read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &verification);
+        auto read =
+            read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &base_verification);
         if (!read)
             return std::unexpected(store_error(std::move(read.error())));
     }
@@ -289,7 +311,7 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
     session_impl_t::pages_t pending;
     const auto             &g = s.geometry;
     // A touched EOF page is handled by resolve (or completely overwritten). A gap can
-    // leave that page untouched, in which case its old pack slack must not become visible.
+    // leave that page untouched, in which case its hidden slack must not become visible.
     if (g.page_of(addr) > g.page_of(s.eof)) {
         if (auto prepared = s.prepare_boundary(s.eof, pending); !prepared)
             return s.fail(std::move(prepared.error()));
