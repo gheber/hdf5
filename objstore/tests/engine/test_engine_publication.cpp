@@ -123,17 +123,29 @@ sticky_flush(bool mismatch)
 {
     fixture_t f;
     auto writer = session_t::open_branch_write(f.calls, "main", {4164}).value();
-    const auto data = t1_write_payload(3, 3 * 4096);
+    std::vector<std::byte> data;
+    for (unsigned k : {3, 4, 5}) {
+        const auto page = t1_write_payload(k, 4096);
+        data.insert(data.end(), page.begin(), page.end());
+    }
+    auto check_pages = [&](unsigned staged) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto before = f.calls.pack_stats;
+            check_bytes(*writer, i * 4096, std::span(data).subspan(i * 4096, 4096));
+            CHECK(f.calls.pack_stats == before + (i < staged));
+        }
+    };
     CHECK(writer->set_eoa(16384) && writer->write(0, data));
     f.faults.fault = fault_t::second_pack;
     check_error(writer->flush(), errc_t::io_error, reason_t::upload_failed);
     CHECK(f.calls.packs == 2 && writer->stats().dirty == 2 && writer->stats().staged == 1);
     CHECK(writer->state() == session_state_t::open && writer->sticky_error());
-    check_bytes(*writer, 0, data);
+    check_pages(1); // Only the first page may resolve through a pack after the failed group.
     f.faults.fault = fault_t::conflict;
     check_error(writer->flush(), errc_t::conflict, reason_t::conflict);
     f.faults.fault = fault_t::none;
     CHECK(writer->flush() && !writer->stats().dirty && writer->stats().staged == 3);
+    check_pages(3);
     CHECK(writer->sticky_error() && writer->sticky_error()->code == errc_t::io_error);
     CHECK(writer->sticky_error()->message == "second pack");
     if (mismatch)

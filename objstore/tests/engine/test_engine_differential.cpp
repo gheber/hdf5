@@ -24,6 +24,15 @@ replay(const trace_t &t, bool generated = false)
     CHECK(target.commits().size() == r.snapshots.size());
     if (generated) {
         CHECK(r.ops_run == 1024 && r.snapshots.size() == 4);
+        if (t.page_log2 == 5) {
+            CHECK(std::ranges::any_of(target.commits(), [&](const auto &id) {
+                const auto commit = read_commit(*store, format_hex64(id)).value();
+                if (commit.height != 2 || commit.page_log2 != 5)
+                    return false;
+                const auto root = read_node(*store, format_hex64(commit.root_node_id)).value();
+                return std::ranges::count(root.slots, slot_kind_t::child, &node_slot_t::kind) >= 2;
+            }));
+        }
         const auto aborts = std::ranges::count(t.ops, op_kind_t::abort, &op_t::kind);
         CHECK(r.exports.size() == 4 + static_cast<std::size_t>(aborts));
     }
@@ -36,8 +45,9 @@ replay(const trace_t &t, bool generated = false)
             throw std::runtime_error(detail::diff_report(t, t.ops.size() - 1, "immutable snapshot " +
                 std::to_string(i), expected.size(), actual.size(), expected, actual));
     }
-    std::printf("seed %llu: %zu operations, %zu publishes, %zu reopens\n",
-                static_cast<unsigned long long>(t.seed), r.ops_run, r.snapshots.size(), r.exports.size());
+    std::printf("seed %llu, L=%u: %zu operations, %zu publishes, %zu reopens\n",
+                static_cast<unsigned long long>(t.seed), unsigned(t.page_log2), r.ops_run, r.snapshots.size(),
+                r.exports.size());
 }
 
 } // namespace
@@ -67,6 +77,7 @@ main(int argc, char **argv)
         replay(t1_negative_trace());
         replay(parse_trace(serialize_trace(trace_t{}) +
             "E 4\nW 0 deadbeef\nP\nO\nE 9\nW 2 0001020304\nF\nP\nA\nO\nE 4\nR 0 4\n"));
+        replay(generate_trace(1, {.page_log2 = 5}), true);
         for (unsigned seed = 1; seed <= 32; ++seed)
             replay(generate_trace(seed), true);
     });

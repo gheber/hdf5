@@ -116,8 +116,19 @@ session_t::publish()
     if (s.staged.size() > edits.max_size())
         return reject(argument_error(reason_t::overflow));
     edits.reserve(s.staged.size());
-    for (const auto &[page, slot] : s.staged)
+    session_impl_t::bytes_t scratch;
+    for (const auto &[page, entry] : s.staged) {
+        const auto &slot = entry.slot;
+        if (entry.recheck) {
+            // Revalidate only suspect slots, without trusting the session's cached header.
+            scratch.resize(s.geometry.size());
+            auto read = read_pack_page(s.store, format_hex64(slot.object_id), slot.byte_offset,
+                                       s.geometry.size(), scratch);
+            if (!read)
+                return reject(store_error(std::move(read.error())));
+        }
         edits.push_back({page, slot});
+    }
     auto root = s.radix.rebuild(s.root(), s.mask_from, edits);
     if (!root)
         return reject(std::move(root.error()));

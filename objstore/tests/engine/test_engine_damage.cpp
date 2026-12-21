@@ -168,16 +168,86 @@ base_damage(errc_t code)
     }
 }
 
+enum class staged_case_t { damaged, restored, replaced, trimmed };
+
 void
-staged_damage()
+staged_damage(staged_case_t action)
 {
     c1_fixture_t f;
-    auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
-    const auto page = t1_write_payload(3, 4096);
-    CHECK(writer->set_eoa(16384) && writer->write(4096, page) && writer->flush());
-    const auto id = sha256_hex(encode_pack(12, page).value()).value();
-    damage(f.dir.lineage_root() / "packs" / id, errc_t::corrupt, 64);
+    const auto prior = read_ref(*f.store, "main").value();
+    counted_store_t calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, "main", {}).value();
+    auto expected = reference_snapshots().front();
+    const auto first = t1_write_payload(3, 4096), second = t1_write_payload(4, 4096);
+    std::ranges::copy(first, expected.begin());
+    std::ranges::copy(second, expected.begin() + 4096);
+    const auto pages = std::span(expected).first(8192);
+    CHECK(writer->set_eoa(16384) && writer->write(0, pages) && writer->flush());
+    const auto path = f.dir.lineage_root() / "packs" / sha256_hex(encode_pack(12, pages).value()).value();
+    damage(path, errc_t::corrupt, 64 + 4096);
     failed_read(*writer, 4080, errc_t::corrupt); // Neither C1's slot nor the base may substitute.
+    check_bytes(*writer, 0, first); // The other slot in this pack is still good.
+
+    if (action == staged_case_t::restored) {
+        damage(path, errc_t::corrupt, 64 + 4096); // Undo the flip; publication must still recheck.
+        check_bytes(*writer, 4096, second);
+    }
+    else if (action == staged_case_t::replaced) {
+        const auto replacement = t1_write_payload(5, 4096);
+        CHECK(writer->write(4096, replacement));
+        std::ranges::copy(replacement, expected.begin() + 4096);
+    }
+    else if (action == staged_case_t::trimmed) {
+        CHECK(writer->set_eoa(4096) && writer->truncate());
+        expected.resize(4096);
+    }
+    const auto before = calls.pack_stats;
+    const auto result = writer->publish();
+    const bool recheck = action == staged_case_t::damaged || action == staged_case_t::restored;
+    CHECK(calls.pack_stats == before + recheck && !writer->sticky_error());
+    if (action == staged_case_t::damaged) {
+        CHECK(result.status == publish_status_t::refused && writer->state() == session_state_t::refused);
+        CHECK(result.error.code == errc_t::corrupt && result.error.reason == reason_t::none);
+        CHECK(is_all_zero(result.commit_id) && result.head == ref_head_t{});
+        CHECK(!calls.nodes && !calls.commits && !calls.refs);
+        check_ref(*f.store, "main", prior);
+        CHECK(writer->abort());
+    }
+    else {
+        CHECK(result.status == publish_status_t::published && calls.refs == 1);
+        auto reader = session_t::open_branch_read(*f.store, "main", {}).value();
+        check_reader(*reader, result.commit_id, expected, action == staged_case_t::trimmed ? 4096 : 5000);
+    }
+}
+
+void
+export_failures()
+{
+    base_fixture_t f;
+    constexpr std::size_t chunk = 1U << 20;
+    const auto tail = t1_write_payload(3, 4096);
+    auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
+    CHECK(writer->set_eoa(chunk + 8192) && writer->write(chunk + 4096, tail));
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    auto prefix = t1_base();
+    prefix.resize(chunk);
+    counted_store_t calls(*f.store);
+    unsigned sent = 0;
+    const auto stopped = export_commit(calls, result.commit_id, {}, [&](auto bytes) -> result_t<void> {
+        ++sent;
+        CHECK(std::ranges::equal(bytes, prefix));
+        return std::unexpected(objstore::error_t{errc_t::io_error, "sink full"});
+    });
+    check_error(stopped, errc_t::io_error);
+    CHECK(stopped.error().message == "sink full" && sent == 1 && calls.pack_stats == 0);
+
+    // The first chunk is intact. Do not emit even the readable part of the second chunk.
+    const auto id = sha256_hex(encode_pack(12, tail).value()).value();
+    damage(f.dir.lineage_root() / "packs" / id, errc_t::corrupt, 64);
+    std::vector<std::byte> emitted;
+    check_error(export_bytes(calls, result.commit_id, emitted), errc_t::corrupt);
+    CHECK(emitted == prefix && calls.pack_stats == 1);
 }
 
 // N10: prepare the first page successfully, then lose the second page during resolution.
@@ -227,7 +297,11 @@ main()
             masked_leaf_damage(code);
             base_damage(code);
         }
-        staged_damage();
+        staged_damage(staged_case_t::damaged);
+        staged_damage(staged_case_t::restored);
+        staged_damage(staged_case_t::replaced);
+        staged_damage(staged_case_t::trimmed);
+        export_failures();
         failed_resolution(false);
         failed_resolution(true);
     });

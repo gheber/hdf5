@@ -7,7 +7,7 @@ namespace objstore_test {
 // Record read traffic, encoded pack lengths and the actual conditional request body.
 struct counted_store_t : observed_store_t {
     using observed_store_t::observed_store_t;
-    unsigned reads = 0, ref_reads = 0, external_reads = 0;
+    unsigned reads = 0, ref_reads = 0, external_reads = 0, pack_stats = 0;
     std::vector<std::size_t> pack_sizes;
     std::vector<std::byte> last_body;
 
@@ -38,6 +38,8 @@ struct counted_store_t : observed_store_t {
     stat_immutable(objstore::immutable_kind_t kind, std::string_view id) override
     {
         ++reads;
+        if (kind == objstore::immutable_kind_t::pack)
+            ++pack_stats;
         return observed_store_t::stat_immutable(kind, id);
     }
     objstore::result_t<std::vector<std::byte>>

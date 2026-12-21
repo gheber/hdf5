@@ -261,10 +261,17 @@ not invalidate the rest of its pack. Never reclaim orphan objects in M2.
 
 ## 7. Publication, fork and export
 
-After the section 5 checks, stage any remaining dirty pages as in `flush`. Rebuild from the pinned
-root as in section 4. Use `write_commit` with `parent_id` equal to the pin, a fresh nonzero `op_id`,
-the writer's branch, inherited page size and base binding, `external_pack_count = 0`, final EOF,
-reduced `base_limit`, root and height. Verify all receipts through M1 before calling
+After the section 5 checks, stage any remaining dirty pages as in `flush`. A failed plain read of a
+staged page is not sticky, but marks that slot for rechecking. Before rebuilding the tree, reread
+each marked slot still in the overlay with `read_pack_page` and a fresh header. A later successful
+read does not cancel this check. If the recheck fails, refuse publication with the underlying code
+and reason `none`, without attempting a ref update. Replacing or trimming the slot discards its mark.
+This is not a snapshot integrity scan: do not reread other staged slots or verify inherited data
+just for publication.
+
+Rebuild from the pinned root as in section 4. Use `write_commit` with `parent_id` equal to the pin,
+a fresh nonzero `op_id`, the writer's branch, inherited page size and base binding,
+`external_pack_count = 0`, final EOF, reduced `base_limit`, root and height. Verify all receipts through M1 before calling
 `advance_ref(branch, loaded_ref, commit_id)` exactly once. There is no branch update on a preparation
 failure. Old roots and old pack slices remain readable.
 
@@ -412,3 +419,8 @@ Dirty memory grows with changed pages until flush. Atomic reads require a scratc
 as the request. Export bounds each request but metadata caches still consume memory. With a digest
 and verification enabled M1 hashes an unversioned base on every range read. Orphan packs accumulate.
 The engine reports an unknown publication outcome but does not resolve it in M2.
+
+The error and atomicity guarantees above apply to returned errors. M2 does not translate C++
+allocation exceptions (such as `std::bad_alloc` or `std::length_error`) into engine errors or
+promise rollback after an exception. Discard the affected session rather than resuming it. If an
+exception escapes a call that can update a ref, treat the outcome as unknown, not as a refusal.

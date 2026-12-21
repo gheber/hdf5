@@ -39,8 +39,25 @@ holds code, fixture generators, tests and benchmark commands.
 | --- | --- |
 | M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
 | M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
-| M2: Storage engine | [Specification and reference traces](docs/storage-engine.md); no engine implementation yet |
+| M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence pending |
 | M3 to M7 | not started |
+
+## Building and testing M2 without HDF5
+
+From the repository root, choose a build directory outside the working tree:
+
+```sh
+b=/path/to/build/object-store-vfd-m2
+cmake -S objstore -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOBJSTORE_WITH_HDF5=OFF
+cmake --build "$b" -j4 && ctest --test-dir "$b" --output-on-failure
+```
+
+To run a single seed or replay a saved failure prefix (starting at `OBJSTORE-TRACE 1`):
+
+```sh
+OBJSTORE_SEED=1 "$b/test_engine_differential"
+"$b/test_engine_differential" /path/to/prefix.trace
+```
 
 ## Building and testing the M0 probe
 

@@ -185,16 +185,28 @@ masked_rewrite()
     auto writer = session_t::open_branch_write(*f.store, "main", {}).value();
     CHECK(writer->set_eoa(8192) && writer->truncate());
     CHECK(writer->set_eoa(16384) && writer->truncate());
-    const auto patch = t1_write_payload(3, 32);
-    CHECK(writer->write(9020, patch) && writer->flush());
-    CHECK(writer->stats().staged == 1 && writer->stats().mask_from == 2);
-    CHECK(writer->set_eoa(9030) && writer->truncate());
-    CHECK(writer->stats().dirty == 1 && !writer->stats().staged);
-    CHECK(writer->set_eoa(16384) && writer->truncate() && writer->flush());
-    CHECK(writer->stats().staged == 1 && writer->stats().packs_uploaded == 2);
     auto expected = reference_snapshots().front();
     std::fill(expected.begin() + 8192, expected.end(), std::byte{});
-    std::copy_n(patch.begin(), 10, expected.begin() + 9020);
+    const auto patch = t1_write_payload(3, 32);
+    CHECK(writer->write(9020, patch) && writer->flush());
+    std::ranges::copy(patch, expected.begin() + 9020);
+    CHECK(writer->stats().staged == 1 && writer->stats().mask_from == 2);
+    check_bytes(*writer, 0, expected);
+
+    // Overwrite the middle of the staged patch. Both original ends must survive until shrink.
+    const auto overlap = t1_write_payload(4, 16);
+    CHECK(writer->write(9026, overlap));
+    std::ranges::copy(overlap, expected.begin() + 9026);
+    CHECK(writer->stats().dirty == 1 && !writer->stats().staged);
+    check_bytes(*writer, 0, expected);
+    CHECK(writer->flush() && writer->stats().staged == 1);
+    check_bytes(*writer, 0, expected);
+    CHECK(writer->set_eoa(9030) && writer->truncate());
+    CHECK(writer->stats().dirty == 1 && !writer->stats().staged);
+    std::fill(expected.begin() + 9030, expected.end(), std::byte{});
+    CHECK(writer->set_eoa(16384) && writer->truncate());
+    check_bytes(*writer, 0, expected);
+    CHECK(writer->flush() && writer->stats().staged == 1 && writer->stats().packs_uploaded == 3);
     publish_and_check(*f.store, *writer, expected, 5000);
 }
 

@@ -30,7 +30,11 @@ upload_error(error_t error)
 struct session_impl_t {
     using bytes_t = std::vector<std::byte>;
     using pages_t = std::map<std::uint64_t, bytes_t>;
-    using slots_t = std::map<std::uint64_t, node_slot_t>;
+    struct staged_slot_t {
+        node_slot_t slot;
+        bool        recheck = false; // Discarded with this slot on replacement or trim.
+    };
+    using slots_t = std::map<std::uint64_t, staged_slot_t>;
 
     session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id, commit_t commit,
                    page_geometry_t geometry);
