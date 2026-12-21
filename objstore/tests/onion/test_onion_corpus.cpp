@@ -54,10 +54,11 @@ struct store_t {
 };
 
 void
-compare(object_store_t &store, const sha256_t &id, const bytes_t &expected)
+compare(object_store_t &store, const sha256_t &id, const bytes_t &expected,
+        const engine_config_t &config = {})
 {
     size_t pos = 0;
-    CHECK(export_commit(store, id, {}, [&](std::span<const byte> part) -> result_t<void> {
+    CHECK(export_commit(store, id, config, [&](std::span<const byte> part) -> result_t<void> {
         CHECK(part.size() <= expected.size() - pos);
         CHECK(std::equal(part.begin(), part.end(), expected.begin() + pos));
         pos += part.size();
@@ -94,6 +95,10 @@ pairing()
         bad.base->size = size;
         reject(*store.local, bad, inconsistent, {header, 12});
         fs::resize_file(store.path, size);
+        bytes_t resized(size);
+        CHECK(fs::file_size(store.path) == size);
+        CHECK(store.local->get_external_range({base_key, {}}, 0, resized));
+        pin("resized-" + std::to_string(size) + ".base", resized);
         reject(*store.local, s, inconsistent, {header, 12});
     }
     CHECK(fs::remove(store.path));
@@ -418,6 +423,34 @@ m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered
 }
 
 void
+verified_scratch()
+{
+    store_t    store;
+    const auto f = make_hdf5(layout_t::scratch);
+    auto       s = store.install(f);
+    CHECK(!s.base && fs::remove(store.path));
+    s.sidecar.sha256 = sha256(f.sidecar).value();
+    s.verify         = base_verify_t::on;
+    constexpr engine_config_t verified{.base_verify = base_verify_t::on};
+    const auto                id = import_onion(*store.local, s).value();
+    compare(*store.local, id, f.expected, verified);
+
+    // Change the first payload byte without touching the wire checksums.
+    std::fstream side(store.dir.external_root() / side_key, std::ios::binary | std::ios::in | std::ios::out);
+    CHECK(side.seekp(61).put(static_cast<char>(f.sidecar[61] ^ byte{1})).flush());
+    counted_store_t calls(*store.local);
+    const auto      imported = import_onion(calls, s);
+    CHECK(!imported && std::get<objstore::error_t>(imported.error().cause).code == errc_t::corrupt);
+    CHECK(calls.puts.empty() && !calls.writes());
+    bool       emitted  = false;
+    const auto exported = export_commit(calls, id, verified, [&](auto) -> result_t<void> {
+        emitted = true;
+        return {};
+    });
+    CHECK(!exported && exported.error().code == errc_t::corrupt && !emitted);
+}
+
+void
 hdf5_images()
 {
     using enum layout_t;
@@ -486,6 +519,7 @@ main(int argc, char **argv)
         mutations();
         streaming();
         wide();
+        verified_scratch();
         hdf5_images();
         if (argc == 2 && std::string_view(argv[1]) == "--manifest") {
             std::cout << manifest.str();
