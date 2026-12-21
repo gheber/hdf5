@@ -16,20 +16,22 @@ struct target_t {
 
 // Change just the low byte of one unfiltered I32LE element. Its page is the only
 // mapping, so a lost node or pack has a valid but wrong HDF5 image beneath it.
-target_t prepare(string_view object, const fixture_t &s, nt::bytes_t &image)
+target_t
+prepare(string_view object, const fixture_t &s, nt::bytes_t &image)
 {
     if (object == "base")
         return {s.root.head.tip_commit_id, base_path, s.address};
 
-    auto store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
+    auto store  = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
     auto writer = session_t::open_branch_write(*store, "main", {}).value();
     image.at(s.address) ^= std::byte{2};
     CHECK(writer->set_eoa(s.length) && writer->write(s.address, std::span(image).subspan(s.address, 1)));
     auto child = writer->publish();
     CHECK(child.status == publish_status_t::published);
-    auto id = child.commit_id;
+    auto id     = child.commit_id;
     auto commit = read_commit(*store, format_hex64(id)).value();
-    CHECK(commit.parent_id == s.root.head.tip_commit_id && commit.height == 1 && commit.base_limit == s.length);
+    CHECK(commit.parent_id == s.root.head.tip_commit_id && commit.height == 1 &&
+          commit.base_limit == s.length);
     if (object == "commit")
         return {id, fs::path("lineage/commits") / format_hex64(id), k_commit_header_bytes};
     auto node = format_hex64(commit.root_node_id);
@@ -37,17 +39,21 @@ target_t prepare(string_view object, const fixture_t &s, nt::bytes_t &image)
     auto slot = leaf.slots.at(s.address / page);
     CHECK(slot.kind == slot_kind_t::page);
     if (object == "node")
-        return {id, fs::path("lineage/nodes") / node, k_node_header_bytes + s.address / page * k_node_slot_bytes};
+        return {id, fs::path("lineage/nodes") / node,
+                k_node_header_bytes + s.address / page * k_node_slot_bytes};
     CHECK(object == "pack");
-    return {id, fs::path("lineage/packs") / format_hex64(slot.object_id), slot.byte_offset + s.address % page};
+    return {id, fs::path("lineage/packs") / format_hex64(slot.object_id),
+            slot.byte_offset + s.address % page};
 }
 
-errc_t damage(const target_t &target, string_view fault)
+errc_t
+damage(const target_t &target, string_view fault)
 {
     const auto &path = target.path;
-    auto size = fs::file_size(path);
+    auto        size = fs::file_size(path);
     CHECK(target.offset < size);
-    std::printf("%s %s offset=%zu size=%zu\n", fault.data(), path.c_str(), size_t(target.offset), size_t(size));
+    std::printf("%s %s offset=%zu size=%zu\n", fault.data(), path.c_str(), size_t(target.offset),
+                size_t(size));
     if (fault == "missing") {
         CHECK(fs::remove(path));
         return errc_t::not_found;
@@ -58,7 +64,7 @@ errc_t damage(const target_t &target, string_view fault)
     }
     CHECK(fault == "corrupt");
     std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-    char byte;
+    char         byte;
     CHECK(file.seekg(target.offset).get(byte) && file.seekp(target.offset).put(byte ^ 1));
     file.close();
     CHECK(file && fs::file_size(path) == size);
@@ -67,12 +73,13 @@ errc_t damage(const target_t &target, string_view fault)
 
 // Require the actual object fetch on each path. Metadata can come from the
 // external file, but a mapped element must never be requested there.
-void check_requests(const target_t &target, uint64_t address)
+void
+check_requests(const target_t &target, uint64_t address)
 {
     CHECK(!trace().lost);
-    const auto key = target.path.filename().string();
-    const auto id = format_hex64(target.id);
-    bool found = false;
+    const auto key   = target.path.filename().string();
+    const auto id    = format_hex64(target.id);
+    bool       found = false;
     for (const auto &r : trace().requests) {
         CHECK(!r.threw);
         if (r.kind == immutable_kind_t::commit)
@@ -87,7 +94,8 @@ void check_requests(const target_t &target, uint64_t address)
 
 // Correlate the negative callback with the damaged object, not an unrelated
 // library error. The raw pack is needed only when H5Dread reaches this chunk.
-void check_failed_read(const target_t &target, bool pack, uint64_t address)
+void
+check_failed_read(const target_t &target, bool pack, uint64_t address)
 {
     const auto key = target.path.filename().string();
     CHECK(std::ranges::any_of(trace().events, [&](const auto &e) {
@@ -101,15 +109,16 @@ void check_failed_read(const target_t &target, bool pack, uint64_t address)
     }));
 }
 
-void native_read(const target_t &target, string_view object, os_mode_t mode, bool verify, bool fail,
-                 int32_t expected)
+void
+native_read(const target_t &target, string_view object, os_mode_t mode, bool verify, bool fail,
+            int32_t expected)
 {
     os_store_t *store = nullptr;
     CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) == OS_OK);
-    os_txn_t *t = nullptr;
-    auto id = format_hex64(target.id);
-    auto selector = mode == OS_COMMIT ? id.c_str() : "main";
-    auto rc = os_begin(store, mode, selector, nullptr, "logical.h5", verify, &t);
+    os_txn_t *t        = nullptr;
+    auto      id       = format_hex64(target.id);
+    auto      selector = mode == OS_COMMIT ? id.c_str() : "main";
+    auto      rc       = os_begin(store, mode, selector, nullptr, "logical.h5", verify, &t);
     if (fail && object == "commit") {
         CHECK(rc == OS_ERROR && !t);
         CHECK(os_store_free(&store) == OS_OK);
@@ -143,12 +152,13 @@ void native_read(const target_t &target, string_view object, os_mode_t mode, boo
     CHECK(os_abort(t) == OS_OK && os_free(&t) == OS_OK && os_store_free(&store) == OS_OK);
 }
 
-void check_both(const target_t &target, string_view object, uint64_t address, bool verify,
-                errc_t code, int32_t expected, const nt::bytes_t &image)
+void
+check_both(const target_t &target, string_view object, uint64_t address, bool verify, errc_t code,
+           int32_t expected, const nt::bytes_t &image)
 {
     std::printf("verify=%d expected=%s value=%d\n", verify, to_string(code).data(), expected);
     for (auto mode : {OS_COMMIT, OS_BRANCH}) {
-        trace() = {};
+        trace()         = {};
         trace().enabled = true;
         native_read(target, object, mode, verify, code != errc_t::ok, expected);
         check_requests(target, address);
@@ -156,14 +166,14 @@ void check_both(const target_t &target, string_view object, uint64_t address, bo
             check_failed_read(target, object == "pack", address);
     }
 
-    trace() = {};
-    trace().enabled = true;
-    auto store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
-    auto observer = nt::observe(*store);
+    trace()               = {};
+    trace().enabled       = true;
+    auto            store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
+    auto            observer = nt::observe(*store);
     engine_config_t cfg;
     cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
     nt::bytes_t out;
-    auto result = export_commit(*observer, target.id, cfg, [&](auto bytes) -> result_t<void> {
+    auto        result = export_commit(*observer, target.id, cfg, [&](auto bytes) -> result_t<void> {
         out.insert(out.end(), bytes.begin(), bytes.end());
         return {};
     });
@@ -176,13 +186,14 @@ void check_both(const target_t &target, string_view object, uint64_t address, bo
     check_requests(target, address);
 }
 
-void run(string_view object, string_view fault)
+void
+run(string_view object, string_view fault)
 {
-    auto s = setup();
-    auto image = contents(base_path);
-    auto target = prepare(object, s, image);
-    const bool base = object == "base";
-    const int32_t value = base ? original : original ^ 2;
+    auto          s      = setup();
+    auto          image  = contents(base_path);
+    auto          target = prepare(object, s, image);
+    const bool    base   = object == "base";
+    const int32_t value  = base ? original : original ^ 2;
     check_both(target, object, s.address, false, errc_t::ok, value, image);
     if (base)
         check_both(target, object, s.address, true, errc_t::ok, value, image);
@@ -199,12 +210,13 @@ void run(string_view object, string_view fault)
 }
 } // namespace
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
     return objstore_test::run_test_main([&] {
         CHECK(argc == 3 && H5open() >= 0 && H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
         objstore_test::scratch_dir_t dir("native_n4");
-        auto cwd = fs::current_path();
+        auto                         cwd = fs::current_path();
         fs::current_path(dir.external_root().parent_path());
         run(argv[1], argv[2]);
         fs::current_path(cwd);

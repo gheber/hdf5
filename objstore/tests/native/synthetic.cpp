@@ -8,19 +8,20 @@ namespace restart {
 namespace {
 namespace fs = std::filesystem;
 using nt::bytes_t;
-constexpr size_t tail = 100, cut = page + tail, length = 4 * page + tail;
+constexpr size_t    tail = 100, cut = page + tail, length = 4 * page + tail;
 constexpr std::byte patch{0xee};
 
 // Build with M1: an M2 writer would sanitize the mapped page's nonzero EOF slack.
 // In the shrink cases page 0 survives, page 1 straddles the cut, page 2 is a
 // committed mapping, page 3 is base-only, and page 4 will have a private stage.
 struct fixture_bytes_t {
-    bool shrink, mapped, write;
-    bytes_t base, payload, parent, expected;
+    bool                shrink, mapped, write;
+    bytes_t             base, payload, parent, expected;
     std::vector<size_t> indices{0};
 
     explicit fixture_bytes_t(string_view test)
-        : shrink(test.starts_with("n3_shrink_")), mapped(test == "n3_shrink_mapped"), write(test == "n3_slack_write")
+        : shrink(test.starts_with("n3_shrink_")), mapped(test == "n3_shrink_mapped"),
+          write(test == "n3_slack_write")
     {
         if (shrink) {
             base.resize(length);
@@ -48,35 +49,37 @@ struct fixture_bytes_t {
             expected.push_back(patch);
     }
 
-    sha256_t setup() const
+    sha256_t
+    setup() const
     {
-        auto store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
+        auto     store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
         commit_t c;
         c.branch = "main";
-        c.op_id = mint_id128().value();
-        c.eof = parent.size();
+        c.op_id  = mint_id128().value();
+        c.eof    = parent.size();
         if (shrink) {
             std::ofstream out(base_path, std::ios::binary);
             out.write(reinterpret_cast<const char *>(base.data()), base.size());
             out.close();
             CHECK(out);
-            c.base = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
+            c.base       = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
             c.base_limit = base.size();
         }
-        node_t leaf;
+        node_t     leaf;
         const auto pack = write_pack(*store, 12, payload).value();
         for (size_t i = 0; i < indices.size(); ++i)
             leaf.slots[indices[i]] = {slot_kind_t::page, pack.id, k_pack_header_bytes + i * page};
-        c.height = 1;
+        c.height       = 1;
         c.root_node_id = write_node(*store, leaf).value().id;
-        const auto id = write_commit(*store, c).value().id;
+        const auto id  = write_commit(*store, c).value().id;
         CHECK(create_ref(*store, "main", id).outcome == cas_outcome_t::ok);
         CHECK(replay::exported(*store, id) == parent);
         return id;
     }
 };
 
-void read_bytes(nt::callbacks_t cb, const bytes_t &expected, size_t extra = 0)
+void
+read_bytes(nt::callbacks_t cb, const bytes_t &expected, size_t extra = 0)
 {
     const auto [cls, file] = cb;
     CHECK(cls->get_eof(file, H5FD_MEM_DEFAULT) == expected.size());
@@ -88,10 +91,11 @@ void read_bytes(nt::callbacks_t cb, const bytes_t &expected, size_t extra = 0)
     CHECK(got == want);
 }
 
-void edit(nt::callbacks_t cb, const fixture_bytes_t &s)
+void
+edit(nt::callbacks_t cb, const fixture_bytes_t &s)
 {
     const auto [cls, file] = cb;
-    trace().phase = "probe";
+    trace().phase          = "probe";
     CHECK(cls->set_eoa(file, H5FD_MEM_DEFAULT, s.parent.size() + 73) == 0);
     read_bytes(cb, s.parent, 73);
     if (s.shrink) {
@@ -117,10 +121,11 @@ void edit(nt::callbacks_t cb, const fixture_bytes_t &s)
 }
 } // namespace
 
-void synthetic(string_view test, bool writer)
+void
+synthetic(string_view test, bool writer)
 {
     const fixture_bytes_t s(test);
-    sha256_t parent{}, child{};
+    sha256_t              parent{}, child{};
     if (writer)
         parent = s.setup();
     else {
@@ -131,10 +136,11 @@ void synthetic(string_view test, bool writer)
     os_store_t *store{};
     CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) == OS_OK);
     trace().enabled = true;
-    trace().phase = "begin";
-    os_txn_t *t{};
+    trace().phase   = "begin";
+    os_txn_t  *t{};
     const auto selector = writer ? "main" : format_hex64(child);
-    CHECK(os_begin(store, writer ? OS_UPDATE : OS_COMMIT, selector.c_str(), nullptr, "bytes", 0, &t) == OS_OK);
+    CHECK(os_begin(store, writer ? OS_UPDATE : OS_COMMIT, selector.c_str(), nullptr, "bytes", 0, &t) ==
+          OS_OK);
     os_info_t info;
     CHECK(os_info(t, &info) == OS_OK && info.pin == format_hex64(writer ? parent : child));
     const auto cb = nt::callbacks(t);
@@ -149,7 +155,7 @@ void synthetic(string_view test, bool writer)
     CHECK(cb.cls->close(cb.file) == 0);
     CHECK(os_info(t, &info) == OS_OK && info.state == OS_FAILED && !info.attachments && !info.first_failure);
     if (writer) {
-        trace().phase = "publish";
+        trace().phase     = "publish";
         const auto result = nt::publish_synthetic(t);
         CHECK(result.status == publish_status_t::published);
         child = result.commit_id;

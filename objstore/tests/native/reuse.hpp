@@ -10,11 +10,12 @@ using namespace objstore;
 namespace nt = objstore::native_test;
 using nt::trace;
 
-constexpr hsize_t chunk = 64;
+constexpr hsize_t chunk       = 64;
 constexpr int32_t replacement = -12345;
-using values_t = std::vector<int32_t>;
+using values_t                = std::vector<int32_t>;
 
-inline hid_t access_list()
+inline hid_t
+access_list()
 {
     auto p = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(p >= 0 && H5Pset_meta_block_size(p, 0) >= 0 && H5Pset_small_data_block_size(p, 0) >= 0);
@@ -22,20 +23,22 @@ inline hid_t access_list()
     return p;
 }
 
-inline haddr_t chunk_address(hid_t d, hsize_t coord)
+inline haddr_t
+chunk_address(hid_t d, hsize_t coord)
 {
-    haddr_t address;
-    hsize_t size;
+    haddr_t  address;
+    hsize_t  size;
     unsigned mask;
     CHECK(H5Dget_chunk_info_by_coord(d, &coord, &mask, &address, &size) >= 0);
     CHECK(address != HADDR_UNDEF && size == chunk * sizeof(int32_t) && !mask);
     return address;
 }
 
-inline haddr_t group_address(hid_t g)
+inline haddr_t
+group_address(hid_t g)
 {
     H5O_info2_t info;
-    haddr_t address;
+    haddr_t     address;
     CHECK(H5Oget_info3(g, &info, H5O_INFO_BASIC) >= 0);
     CHECK(info.type == H5O_TYPE_GROUP && H5VLnative_token_to_addr(g, info.token, &address) >= 0);
     CHECK(address != HADDR_UNDEF);
@@ -44,17 +47,26 @@ inline haddr_t group_address(hid_t g)
 
 struct locations_t {
     haddr_t freed{}, reused{}, element{};
-    size_t before_free{}, after_free{}; // Half-open interval in the native event stream.
+    size_t  before_free{}, after_free{}; // Half-open interval in the native event stream.
 };
 
 // Run the same application operations on a private sec2 copy. Only the native
 // run's addresses and event positions are used to establish reuse.
 struct recipe_t {
     bool raw_first;
-    const char *name() const { return raw_first ? "c" : "d"; }
-    int32_t initial() const { return raw_first ? 0 : 1000; }
+    const char *
+    name() const
+    {
+        return raw_first ? "c" : "d";
+    }
+    int32_t
+    initial() const
+    {
+        return raw_first ? 0 : 1000;
+    }
 
-    locations_t edit(hid_t f) const
+    locations_t
+    edit(hid_t f) const
     {
         locations_t loc;
         trace().phase = "before-free";
@@ -65,8 +77,8 @@ struct recipe_t {
             CHECK(H5Gclose(g) >= 0 && H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
         }
         const hsize_t count = raw_first ? 128 : 36, limit = raw_first ? H5S_UNLIMITED : count;
-        auto space = H5Screate_simple(1, &count, &limit);
-        auto dcpl = H5Pcreate(H5P_DATASET_CREATE);
+        auto          space = H5Screate_simple(1, &count, &limit);
+        auto          dcpl  = H5Pcreate(H5P_DATASET_CREATE);
         CHECK(space >= 0 && dcpl >= 0);
         if (raw_first)
             CHECK(H5Pset_chunk(dcpl, 1, &chunk) >= 0);
@@ -90,25 +102,25 @@ struct recipe_t {
         // Keep the freed block away from EOA, so the allocator cannot just trim it.
         auto sentinel = H5Gcreate2(f, "sentinel", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         CHECK(sentinel >= 0);
-        trace().phase = raw_first ? "shrink-c" : "delete-g1";
+        trace().phase   = raw_first ? "shrink-c" : "delete-g1";
         loc.before_free = trace().events.size();
         if (raw_first)
             CHECK(H5Dset_extent(d, &chunk) >= 0);
         else
             CHECK(H5Ldelete(f, "g1", H5P_DEFAULT) >= 0);
         loc.after_free = trace().events.size();
-        trace().phase = "after-free";
+        trace().phase  = "after-free";
         if (raw_first) {
-            auto g = H5Gcreate2(f, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            auto          g   = H5Gcreate2(f, "g", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             const hsize_t one = 1;
-            auto s = H5Screate_simple(1, &one, nullptr);
+            auto          s   = H5Screate_simple(1, &one, nullptr);
             CHECK(g >= 0 && s >= 0);
-            auto a = H5Acreate2(g, "a", H5T_STD_I32LE, s, H5P_DEFAULT, H5P_DEFAULT);
+            auto          a     = H5Acreate2(g, "a", H5T_STD_I32LE, s, H5P_DEFAULT, H5P_DEFAULT);
             const int32_t value = 4711;
             CHECK(a >= 0 && H5Awrite(a, H5T_NATIVE_INT32, &value) >= 0);
             CHECK(H5Aclose(a) >= 0 && H5Sclose(s) >= 0);
             CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
-            loc.reused = group_address(g);
+            loc.reused  = group_address(g);
             loc.element = chunk_address(d, 0);
             CHECK(H5Gclose(g) >= 0);
         }
@@ -122,12 +134,13 @@ struct recipe_t {
         return loc;
     }
 
-    void update(hid_t f) const
+    void
+    update(hid_t f) const
     {
         trace().phase = "replace-first";
-        auto d = H5Dopen2(f, name(), H5P_DEFAULT);
+        auto d        = H5Dopen2(f, name(), H5P_DEFAULT);
         CHECK(d >= 0);
-        auto file = H5Dget_space(d), mem = H5Screate(H5S_SCALAR);
+        auto          file = H5Dget_space(d), mem = H5Screate(H5S_SCALAR);
         const hsize_t start = 0, count = 1;
         CHECK(file >= 0 && mem >= 0);
         CHECK(H5Sselect_hyperslab(file, H5S_SELECT_SET, &start, nullptr, &count, nullptr) >= 0);
@@ -135,7 +148,8 @@ struct recipe_t {
         CHECK(H5Sclose(mem) >= 0 && H5Sclose(file) >= 0 && H5Dclose(d) >= 0);
     }
 
-    values_t verify(hid_t f, bool child) const
+    values_t
+    verify(hid_t f, bool child) const
     {
         H5G_info_t root;
         CHECK(H5Gget_info(f, &root) >= 0 && root.nlinks == (raw_first ? 3u : 2u));
@@ -143,7 +157,7 @@ struct recipe_t {
         CHECK(sentinel >= 0 && H5Gclose(sentinel) >= 0);
         CHECK(H5Lexists(f, "g1", H5P_DEFAULT) == 0);
         if (raw_first) {
-            auto g = H5Gopen2(f, "g", H5P_DEFAULT);
+            auto        g = H5Gopen2(f, "g", H5P_DEFAULT);
             H5O_info2_t info;
             CHECK(g >= 0 && H5Oget_info3(g, &info, H5O_INFO_NUM_ATTRS) >= 0 && info.num_attrs == 1);
             auto a = H5Aopen(g, "a", H5P_DEFAULT);

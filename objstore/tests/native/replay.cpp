@@ -9,7 +9,8 @@ using nt::bytes_t;
 namespace {
 using view_t = std::span<const std::byte>;
 
-void compare(const char *what, uint64_t start, view_t expected, view_t actual)
+void
+compare(const char *what, uint64_t start, view_t expected, view_t actual)
 {
     const auto [a, b] = std::ranges::mismatch(expected, actual);
     if (a == expected.end() && b == actual.end())
@@ -21,7 +22,8 @@ void compare(const char *what, uint64_t start, view_t expected, view_t actual)
 }
 
 // Walk the stored radix directly, without using the session's lookup or overlay.
-void walk(object_store_t &store, const sha256_t &id, unsigned height, uint64_t prefix, slots_t &slots)
+void
+walk(object_store_t &store, const sha256_t &id, unsigned height, uint64_t prefix, slots_t &slots)
 {
     if (!height) {
         CHECK(is_all_zero(id));
@@ -47,17 +49,18 @@ void walk(object_store_t &store, const sha256_t &id, unsigned height, uint64_t p
 // lookup in the parent after a shrink. A new version has no slot until submitted.
 struct version_t {
     node_slot_t slot;
-    uint64_t event{}, stage{};
+    uint64_t    event{}, stage{};
 };
 
 struct pages_t {
     const size_t size;
-    uint64_t base_limit;
-    bytes_t image;
+    uint64_t     base_limit;
+    bytes_t      image;
     struct traffic_t {
-        bool raw{}, metadata{}, unknown{};
+        bool   raw{}, metadata{}, unknown{};
         size_t submitted{}, stored{};
-        const char *partition() const
+        const char *
+        partition() const
         {
             if (unknown)
                 return "unknown-bearing";
@@ -67,9 +70,9 @@ struct pages_t {
         }
     };
     std::map<uint64_t, traffic_t> traffic;
-    std::map<H5FD_mem_t, size_t> written;
+    std::map<H5FD_mem_t, size_t>  written;
     std::map<uint64_t, version_t> mapped;
-    result_t result;
+    result_t                      result;
 
     pages_t(object_store_t &store, const commit_t &parent, const bytes_t &bytes)
         : size(size_t{1} << parent.page_log2), base_limit(parent.base_limit), image(bytes)
@@ -80,25 +83,30 @@ struct pages_t {
             mapped.emplace(index, version_t{slot});
     }
 
-    void replace(uint64_t index, uint64_t order)
+    void
+    replace(uint64_t index, uint64_t order)
     {
         auto &v = mapped[index];
         if (v.stage)
-            std::printf("superseded page=%zu stage=%zu by event=%zu\n", size_t(index), size_t(v.stage), size_t(order));
+            std::printf("superseded page=%zu stage=%zu by event=%zu\n", size_t(index), size_t(v.stage),
+                        size_t(order));
         v = {{}, order};
     }
 
-    void boundary(uint64_t end, uint64_t order)
+    void
+    boundary(uint64_t end, uint64_t order)
     {
         const auto index = end / size;
         if (end % size && mapped.contains(index)) {
             result.fixups.push_back(index);
             replace(index, order);
-            std::printf("boundary event=%zu page=%zu prefix=%zu\n", size_t(order), size_t(index), size_t(end % size));
+            std::printf("boundary event=%zu page=%zu prefix=%zu\n", size_t(order), size_t(index),
+                        size_t(end % size));
         }
     }
 
-    void apply(const nt::event_t &e, uint64_t eoa)
+    void
+    apply(const nt::event_t &e, uint64_t eoa)
     {
         const uint64_t eof = image.size();
         if (e.op == "write" && e.length) {
@@ -128,7 +136,7 @@ struct pages_t {
             if (eoa != eof)
                 boundary(std::min(eoa, eof), e.order);
             if (eoa < eof) {
-                base_limit = std::min(base_limit, eoa);
+                base_limit  = std::min(base_limit, eoa);
                 auto suffix = mapped.lower_bound(eoa / size + (eoa % size != 0));
                 for (auto it = suffix; it != mapped.end(); ++it)
                     if (it->second.stage)
@@ -140,7 +148,8 @@ struct pages_t {
         }
     }
 
-    void submit(object_store_t &store, const nt::request_t &r)
+    void
+    submit(object_store_t &store, const nt::request_t &r)
     {
         CHECK(!r.threw && r.error == errc_t::ok && r.receipt && r.length == r.bytes.size());
         CHECK(r.receipt->size == r.length && r.receipt->sha256 == sha256(r.bytes).value());
@@ -171,19 +180,21 @@ struct pages_t {
             traffic[slice.page].submitted += size;
             if (r.receipt->created)
                 traffic[slice.page].stored += size;
-            v.slot = {slot_kind_t::page, r.receipt->sha256, offset};
+            v.slot  = {slot_kind_t::page, r.receipt->sha256, offset};
             v.stage = r.order;
             offset += size;
         }
     }
 
-    void flushed() const
+    void
+    flushed() const
     {
         for (const auto &[index, version] : mapped)
             CHECK(!version.event || version.stage);
     }
 
-    void finish(object_store_t &store, const commit_t &child)
+    void
+    finish(object_store_t &store, const commit_t &child)
     {
         CHECK(child.eof == image.size() && child.base_limit == base_limit);
         std::erase_if(result.touched, [&](auto p) { return image.empty() || p > (image.size() - 1) / size; });
@@ -209,46 +220,50 @@ struct pages_t {
     }
 };
 
-void sizes(H5FD_t *file, const os_info_t &observed, uint64_t eoa, uint64_t eof)
+void
+sizes(H5FD_t *file, const os_info_t &observed, uint64_t eoa, uint64_t eof)
 {
     CHECK(observed.eoa == eoa && observed.eof == eof);
     CHECK(H5FDget_eoa(file, H5FD_MEM_DEFAULT) == eoa && H5FDget_eof(file, H5FD_MEM_DEFAULT) == eof);
 }
 } // namespace
 
-nt::bytes_t exported(object_store_t &store, const sha256_t &id)
+nt::bytes_t
+exported(object_store_t &store, const sha256_t &id)
 {
     bytes_t bytes;
-    CHECK(export_commit(store, id, {.base_verify = base_verify_t::on}, [&](auto block) -> objstore::result_t<void> {
-        bytes.insert(bytes.end(), block.begin(), block.end());
-        return {};
-    }));
+    CHECK(export_commit(store, id, {.base_verify = base_verify_t::on},
+                        [&](auto block) -> objstore::result_t<void> {
+                            bytes.insert(bytes.end(), block.begin(), block.end());
+                            return {};
+                        }));
     return bytes;
 }
 
-result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
-               const sha256_t &parent_id, const bytes_t &parent, const sha256_t &child_id)
+result_t
+check(const nt::trace_t &log, uint64_t serial, object_store_t &store, const sha256_t &parent_id,
+      const bytes_t &parent, const sha256_t &child_id)
 {
     CHECK(serial && !log.lost);
     const auto from = read_commit(store, format_hex64(parent_id)).value();
-    const auto to = read_commit(store, format_hex64(child_id)).value();
+    const auto to   = read_commit(store, format_hex64(child_id)).value();
     CHECK(from.eof == parent.size() && to.parent_id == parent_id && from.page_log2 == to.page_log2);
-    pages_t pages(store, from, parent);
+    pages_t                      pages(store, from, parent);
     objstore_test::scratch_dir_t scratch("native_replay", false);
-    const auto path = scratch.lineage_root();
-    std::ofstream out(path, std::ios::binary);
+    const auto                   path = scratch.lineage_root();
+    std::ofstream                out(path, std::ios::binary);
     out.write(reinterpret_cast<const char *>(parent.data()), parent.size());
     out.close();
     CHECK(out);
     auto fapl = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(fapl >= 0 && H5Pset_fapl_sec2(fapl) >= 0);
-    std::unique_ptr<H5FD_t, decltype(&H5FDclose)> file(
-        H5FDopen(path.c_str(), H5F_ACC_RDWR, fapl, INT64_MAX), H5FDclose);
+    std::unique_ptr<H5FD_t, decltype(&H5FDclose)> file(H5FDopen(path.c_str(), H5F_ACC_RDWR, fapl, INT64_MAX),
+                                                       H5FDclose);
     CHECK(H5Pclose(fapl) >= 0 && file);
     uint64_t eoa = 0, eof = parent.size(), order = 0;
-    bool committed = false;
-    auto request = log.requests.begin();
-    auto submit_before = [&](uint64_t limit) {
+    bool     committed     = false;
+    auto     request       = log.requests.begin();
+    auto     submit_before = [&](uint64_t limit) {
         for (; request != log.requests.end() && request->order < limit; ++request) {
             if (request->serial != serial || request->op != "put_immutable")
                 continue;
@@ -261,7 +276,7 @@ result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
             }
         }
     };
-    bool closed = false, flush = false;
+    bool   closed = false, flush = false;
     size_t reads = 0;
     try {
         for (const auto &e : log.events) {
@@ -286,7 +301,8 @@ result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
                 CHECK(!closed && e.result == 0);
                 closed = true;
             }
-            if (e.op == "set_eoa" || e.op == "read" || e.op == "write" || e.op == "flush" || e.op == "truncate") {
+            if (e.op == "set_eoa" || e.op == "read" || e.op == "write" || e.op == "flush" ||
+                e.op == "truncate") {
                 CHECK(!closed && e.result == 0);
                 if (e.op == "set_eoa") {
                     eoa = e.address;
@@ -303,12 +319,14 @@ result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
                     if (e.op == "read") {
                         bytes_t bytes(e.length, std::byte{0xa5});
                         if (e.length)
-                            CHECK(H5FDread(file.get(), e.type, H5P_DEFAULT, e.address, e.length, bytes.data()) >= 0);
+                            CHECK(H5FDread(file.get(), e.type, H5P_DEFAULT, e.address, e.length,
+                                           bytes.data()) >= 0);
                         compare("callback read", e.address, bytes, e.bytes);
                         ++reads;
                     }
                     else if (e.length) {
-                        CHECK(H5FDwrite(file.get(), e.type, H5P_DEFAULT, e.address, e.length, e.bytes.data()) >= 0);
+                        CHECK(H5FDwrite(file.get(), e.type, H5P_DEFAULT, e.address, e.length,
+                                        e.bytes.data()) >= 0);
                         eof = std::max(eof, e.address + e.length);
                     }
                 }
@@ -320,7 +338,7 @@ result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
         submit_before(UINT64_MAX);
         CHECK(committed);
         pages.finish(store, to);
-        bytes_t bytes(std::filesystem::file_size(path));
+        bytes_t       bytes(std::filesystem::file_size(path));
         std::ifstream in(path, std::ios::binary);
         CHECK(in.read(reinterpret_cast<char *>(bytes.data()), bytes.size()));
         compare("sec2 replay", 0, pages.image, bytes);
@@ -336,7 +354,8 @@ result_t check(const nt::trace_t &log, uint64_t serial, object_store_t &store,
         throw;
     }
     std::printf("sec2 serial=%zu reads=%zu EOF=%zu T=%zu fixups=%zu mappings=%zu\n", size_t(serial), reads,
-                size_t(eof), pages.result.touched.size(), pages.result.fixups.size(), pages.result.slots.size());
+                size_t(eof), pages.result.touched.size(), pages.result.fixups.size(),
+                pages.result.slots.size());
     return std::move(pages.result);
 }
 } // namespace replay

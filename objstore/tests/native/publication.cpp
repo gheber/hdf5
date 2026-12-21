@@ -6,25 +6,30 @@ namespace gates {
 namespace {
 using kind_t = immutable_kind_t;
 
-void sticky(const fixture_t &s, string_view test)
+void
+sticky(const fixture_t &s, string_view test)
 {
     auto t = s.begin();
     open_file(t);
     auto [c, f] = nt::callbacks(t);
     CHECK(c && f);
-    unsigned char byte = 0x89;
-    auto flush = [&] { return c->flush(f, H5P_DEFAULT, false); };
-    auto write = [&](haddr_t a) { return c->write(f, H5FD_MEM_SUPER, H5P_DEFAULT, a, 1, &byte); };
-    bool range = test == "n7_range";
-    bool hidden = test.ends_with("_untraced");
-    string_view op = test.starts_with("n7_flush") ? "flush" : test.starts_with("n7_truncate") ? "truncate" : "write";
+    unsigned char byte   = 0x89;
+    auto          flush  = [&] { return c->flush(f, H5P_DEFAULT, false); };
+    auto          write  = [&](haddr_t a) { return c->write(f, H5FD_MEM_SUPER, H5P_DEFAULT, a, 1, &byte); };
+    bool          range  = test == "n7_range";
+    bool          hidden = test.ends_with("_untraced");
+    string_view   op     = test.starts_with("n7_flush")      ? "flush"
+                           : test.starts_with("n7_truncate") ? "truncate"
+                                                             : "write";
     CHECK(flush() >= 0);
-    auto seq = last("flush").sequence + 1;
-    auto events = trace().events.size();
+    auto seq        = last("flush").sequence + 1;
+    auto events     = trace().events.size();
     trace().enabled = !hidden;
     if (!range)
         trace().fault = op == "flush" ? fault_t::flush : op == "write" ? fault_t::write : fault_t::truncate;
-    auto rc = op == "flush" ? flush() : op == "truncate" ? c->truncate(f, 0, false) : write(range ? info(t).eoa : 0);
+    auto rc = op == "flush"      ? flush()
+              : op == "truncate" ? c->truncate(f, 0, false)
+                                 : write(range ? info(t).eoa : 0);
     CHECK(rc < 0 && trace().fault == fault_t::none);
     auto check_first = [&] {
         auto i = info(t);
@@ -51,10 +56,11 @@ void sticky(const fixture_t &s, string_view test)
     cleanup(t);
 }
 
-void closing(const fixture_t &s, bool flush)
+void
+closing(const fixture_t &s, bool flush)
 {
-    auto t = s.begin();
-    auto f = open_file(t);
+    auto t        = s.begin();
+    auto f        = open_file(t);
     trace().fault = flush ? fault_t::closing_flush : fault_t::closing_truncate;
     CHECK(os_close(t) == OS_ERROR && trace().fault == fault_t::none);
     CHECK(count("H5Fclose") == 1 && last("H5Fclose").result < 0 && count("close") == 1);
@@ -71,10 +77,11 @@ void closing(const fixture_t &s, bool flush)
     CHECK(count("H5Fclose") == 2 && last("H5Fclose").result >= 0 && count("close") == 1);
 }
 
-void library(const fixture_t &s)
+void
+library(const fixture_t &s)
 {
-    auto t = s.begin();
-    auto f = open_file(t);
+    auto t      = s.begin();
+    auto f      = open_file(t);
     auto events = trace().events.size();
     CHECK(H5Gopen2(f, "", H5P_DEFAULT) < 0 && trace().events.size() == events);
     CHECK(!info(t).veto && !info(t).first_failure && os_decide(t, 0) == OS_OK);
@@ -84,11 +91,12 @@ void library(const fixture_t &s)
     CHECK(count("close") == 1 && last("H5Fclose").result >= 0);
 }
 
-void engine_exception(const fixture_t &s)
+void
+engine_exception(const fixture_t &s)
 {
     auto t = s.begin();
     open_file(t);
-    auto [c, f] = nt::callbacks(t);
+    auto [c, f]        = nt::callbacks(t);
     unsigned char byte = 0x89;
     CHECK(c && f && c->write(f, H5FD_MEM_SUPER, 0, 0, 1, &byte) >= 0);
     trace().fault = fault_t::engine_throw;
@@ -111,7 +119,8 @@ void engine_exception(const fixture_t &s)
     CHECK(trace().requests.size() == requests);
 }
 
-void late_write(const fixture_t &s, bool throws)
+void
+late_write(const fixture_t &s, bool throws)
 {
     auto t = s.begin();
     open_file(t);
@@ -121,7 +130,7 @@ void late_write(const fixture_t &s, bool throws)
     CHECK(os_close(t) == OS_ERROR && trace().fault == fault_t::none);
     const auto &w = last("write");
     const auto &r = trace().requests.back();
-    auto i = info(t);
+    auto        i = info(t);
     CHECK(last("H5Fclose").order < last("flush").order && last("flush").closing);
     CHECK(last("flush").order < w.order && w.order < r.order && r.order < last("close").order);
     CHECK(w.type == H5FD_MEM_SUPER && !w.address && w.length && w.length < s.length);
@@ -142,9 +151,9 @@ void late_write(const fixture_t &s, bool throws)
     // The same engine failure outside close must return negative.
     t = s.begin();
     open_file(t);
-    auto [c, f] = nt::callbacks(t);
+    auto [c, f]        = nt::callbacks(t);
     unsigned char byte = 0x89;
-    trace().fault = throws ? fault_t::base_throw : fault_t::base_error;
+    trace().fault      = throws ? fault_t::base_throw : fault_t::base_error;
     CHECK(c && f && c->write(f, H5FD_MEM_SUPER, 0, 0, 1, &byte) < 0);
     CHECK(trace().fault == fault_t::none && last("write").result < 0 && !last("write").discarded);
     CHECK(info(t).first_failure == last("write").sequence && string_view(info(t).code) == i.code);
@@ -153,7 +162,8 @@ void late_write(const fixture_t &s, bool throws)
     cleanup(t);
 }
 
-void mismatch(const fixture_t &s, bool high)
+void
+mismatch(const fixture_t &s, bool high)
 {
     auto t = s.begin();
     auto f = open_file(t);
@@ -185,7 +195,8 @@ void mismatch(const fixture_t &s, bool high)
     CHECK(traffic() == staged);
 }
 
-os_txn_t *eligible(const fixture_t &s, bool fork)
+os_txn_t *
+eligible(const fixture_t &s, bool fork)
 {
     auto t = s.begin(fork ? OS_FORK : OS_UPDATE);
     CHECK(os_publish(t) == OS_REFUSED && info(t).state == OS_READY);
@@ -204,16 +215,17 @@ os_txn_t *eligible(const fixture_t &s, bool fork)
     return t;
 }
 
-void upload(const fixture_t &s, string_view test)
+void
+upload(const fixture_t &s, string_view test)
 {
-    auto t = eligible(s, false);
+    auto t    = eligible(s, false);
     auto kind = kind_t::pack;
     if (test == "n7_node") {
-        kind = kind_t::node;
+        kind          = kind_t::node;
         trace().fault = fault_t::node;
     }
     else if (test == "n7_commit") {
-        kind = kind_t::commit;
+        kind          = kind_t::commit;
         trace().fault = fault_t::commit;
     }
     else if (test == "n7_receipt_digest")
@@ -241,17 +253,18 @@ void upload(const fixture_t &s, string_view test)
     cleanup(t);
 }
 
-void attempt(const fixture_t &s, string_view test, const char *self)
+void
+attempt(const fixture_t &s, string_view test, const char *self)
 {
-    bool fork = test.starts_with("n7_fork");
-    auto t = eligible(s, fork);
+    bool fork    = test.starts_with("n7_fork");
+    auto t       = eligible(s, fork);
     bool success = test == "n7_publish";
-    bool throws = test.ends_with("throw");
+    bool throws  = test.ends_with("throw");
     if (!success)
         trace().fault = throws ? fault_t::ref_throw : fault_t::ref_unknown;
     CHECK(os_publish(t) == (success ? OS_OK : OS_UNKNOWN));
     CHECK(trace().fault == fault_t::none && traffic().refs == 1);
-    auto i = info(t);
+    auto        i = info(t);
     const auto &r = trace().requests.back();
     CHECK(r.op == "put_ref" && r.serial == i.serial && r.condition && r.threw == throws);
     auto sent = decode_ref(r.bytes);
@@ -261,8 +274,10 @@ void attempt(const fixture_t &s, string_view test, const char *self)
         CHECK(sent->tip_commit_id == s.original.head.tip_commit_id && traffic().puts == traffic_t{}.puts);
     }
     else {
-        CHECK(r.key == "main" && std::get<if_match_t>(*r.condition).expected_token == s.original.version_token);
-        CHECK(sent->tip_commit_id != s.original.head.tip_commit_id && sent->incarnation == s.original.head.incarnation);
+        CHECK(r.key == "main" &&
+              std::get<if_match_t>(*r.condition).expected_token == s.original.version_token);
+        CHECK(sent->tip_commit_id != s.original.head.tip_commit_id &&
+              sent->incarnation == s.original.head.incarnation);
     }
     auto requests = trace().requests.size();
     if (success) {
@@ -274,7 +289,7 @@ void attempt(const fixture_t &s, string_view test, const char *self)
         for (const auto &put : trace().requests)
             if (put.op == "put_immutable" && put.kind == kind_t::commit && put.key == i.attempted) {
                 auto commit = decode_commit(put.bytes);
-                child = commit && commit->parent_id == s.original.head.tip_commit_id;
+                child       = commit && commit->parent_id == s.original.head.tip_commit_id;
             }
         CHECK(child && os_publish(t) == OS_REFUSED && os_free(&t) == OS_OK && !t);
         CHECK(trace().requests.size() == requests && s.current().version_token == ref.version_token);
@@ -285,7 +300,8 @@ void attempt(const fixture_t &s, string_view test, const char *self)
     CHECK(os_decide(t, 0) == OS_INVALID && os_decide(t, 1) == OS_INVALID);
     CHECK(os_publish(t) == OS_BUSY && os_release(t) == OS_BUSY && os_abort(t) == OS_BUSY);
     CHECK(os_free(&t) == OS_BUSY && t && os_store_free(&store) == OS_BUSY && store == s.store);
-    CHECK(info(t).state == OS_UNRESOLVED && info(t).serial == i.serial && string_view(info(t).attempted) == i.attempted);
+    CHECK(info(t).state == OS_UNRESOLVED && info(t).serial == i.serial &&
+          string_view(info(t).attempted) == i.attempted);
     CHECK(trace().enabled && trace().requests.size() == requests && traffic().refs == 1);
     // Do not run cleanup or infer the ref outcome. Exec drops only CLOEXEC descriptors.
     execl(self, self, "discard", nullptr);
@@ -293,7 +309,8 @@ void attempt(const fixture_t &s, string_view test, const char *self)
 }
 } // namespace
 
-void publication(const fixture_t &s, string_view test, const char *self)
+void
+publication(const fixture_t &s, string_view test, const char *self)
 {
     if (test.starts_with("n5_n7_"))
         mismatch(s, test.ends_with("high"));
@@ -307,7 +324,8 @@ void publication(const fixture_t &s, string_view test, const char *self)
         engine_exception(s);
     else if (test == "n7_publish" || test.starts_with("n7_ref_") || test.starts_with("n7_fork_"))
         attempt(s, test, self);
-    else if (test.starts_with("n7_write") || test.starts_with("n7_flush") || test.starts_with("n7_truncate") || test == "n7_range")
+    else if (test.starts_with("n7_write") || test.starts_with("n7_flush") ||
+             test.starts_with("n7_truncate") || test == "n7_range")
         sticky(s, test);
     else
         upload(s, test);

@@ -11,7 +11,8 @@
 
 namespace fs = std::filesystem;
 namespace gates {
-traffic_t traffic()
+traffic_t
+traffic()
 {
     CHECK(!trace().lost);
     traffic_t totals;
@@ -30,12 +31,14 @@ traffic_t traffic()
     return totals;
 }
 
-size_t count(string_view op)
+size_t
+count(string_view op)
 {
     return std::ranges::count(trace().events, op, &nt::event_t::op);
 }
 
-const nt::event_t &last(string_view op)
+const nt::event_t &
+last(string_view op)
 {
     for (const auto &e : std::views::reverse(trace().events))
         if (e.op == op)
@@ -43,21 +46,24 @@ const nt::event_t &last(string_view op)
     CHECK(false);
 }
 
-os_info_t info(os_txn_t *t)
+os_info_t
+info(os_txn_t *t)
 {
     os_info_t i;
     CHECK(os_info(t, &i) == OS_OK);
     return i;
 }
 
-static hid_t latest()
+static hid_t
+latest()
 {
     auto p = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(p >= 0 && H5Pset_libver_bounds(p, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST) >= 0);
     return p;
 }
 
-hid_t fapl(os_txn_t *t)
+hid_t
+fapl(os_txn_t *t)
 {
     auto p = latest();
     CHECK(H5Pset_fapl_objstore(p, t) >= 0);
@@ -66,9 +72,10 @@ hid_t fapl(os_txn_t *t)
     return p;
 }
 
-hid_t open_file(os_txn_t *t)
+hid_t
+open_file(os_txn_t *t)
 {
-    auto p = fapl(t);
+    auto  p = fapl(t);
     hid_t f;
     CHECK(os_open(t, p, &f) == OS_OK && f >= 0 && H5Pclose(p) >= 0);
     auto i = info(t);
@@ -77,15 +84,17 @@ hid_t open_file(os_txn_t *t)
     return f;
 }
 
-void barred(os_txn_t *t)
+void
+barred(os_txn_t *t)
 {
-    auto state = info(t).state;
+    auto state    = info(t).state;
     auto requests = trace().requests.size();
     CHECK(os_decide(t, 1) == OS_INVALID && os_publish(t) == OS_REFUSED);
     CHECK(info(t).state == state && trace().requests.size() == requests);
 }
 
-void cleanup(os_txn_t *&t)
+void
+cleanup(os_txn_t *&t)
 {
     auto before = info(t);
     CHECK(os_free(&t) == OS_BUSY && t);
@@ -109,7 +118,7 @@ fixture_t::fixture_t(string_view test)
     spec.branch = "main";
     if (!test.starts_with("n6_zero")) {
         auto path = external / "base.h5";
-        auto p = latest();
+        auto p    = latest();
         CHECK(H5Pset_fapl_sec2(p) >= 0);
         auto f = H5Fcreate(path.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, p);
         CHECK(f >= 0 && H5Fclose(f) >= 0 && H5Pclose(p) >= 0);
@@ -118,7 +127,7 @@ fixture_t::fixture_t(string_view test)
         if (test.starts_with("n5_short"))
             fs::resize_file(path, --length);
         std::ifstream in(path, std::ios::binary);
-        nt::bytes_t bytes(length);
+        nt::bytes_t   bytes(length);
         CHECK(in.read(reinterpret_cast<char *>(bytes.data()), length));
         CHECK(bytes[8] == std::byte{3});
         auto digest = sha256(bytes);
@@ -130,30 +139,33 @@ fixture_t::fixture_t(string_view test)
         CHECK(backend && create_genesis(**backend, spec).status == publish_status_t::published);
     }
     CHECK(os_store_open(root.c_str(), external.c_str(), &store) == OS_OK);
-    original = current();
-    pin = format_hex64(original.head.tip_commit_id);
+    original        = current();
+    pin             = format_hex64(original.head.tip_commit_id);
     trace().enabled = true;
-    trace().phase = test;
+    trace().phase   = test;
 }
 
-loaded_ref_t fixture_t::current() const
+loaded_ref_t
+fixture_t::current() const
 {
     auto ref = read_ref(*store->backend, "main");
     CHECK(ref && !ref->version_token.empty());
     return *ref;
 }
 
-void fixture_t::unchanged() const
+void
+fixture_t::unchanged() const
 {
     auto now = current();
     CHECK(now.head == original.head && now.version_token == original.version_token);
     CHECK(traffic().refs == 0);
 }
 
-os_txn_t *fixture_t::begin(os_mode_t mode) const
+os_txn_t *
+fixture_t::begin(os_mode_t mode) const
 {
-    os_txn_t *t = nullptr;
-    auto selector = mode == OS_FORK || mode == OS_COMMIT ? pin.c_str() : "main";
+    os_txn_t *t        = nullptr;
+    auto      selector = mode == OS_FORK || mode == OS_COMMIT ? pin.c_str() : "main";
     CHECK(os_begin(store, mode, selector, mode == OS_FORK ? "new" : nullptr,
                    mode == OS_FORK ? nullptr : "logical.h5", 1, &t) == OS_OK);
     auto i = info(t);
@@ -165,7 +177,8 @@ os_txn_t *fixture_t::begin(os_mode_t mode) const
 }
 } // namespace gates
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
     using namespace gates;
     CHECK(argc == 2 || argc == 3);
@@ -177,15 +190,17 @@ int main(int argc, char **argv)
         char dir[] = "native-gates-XXXXXX";
         CHECK(mkdtemp(dir));
         auto self = fs::absolute(argv[0]);
-        auto pid = fork();
+        auto pid  = fork();
         CHECK(pid >= 0);
         if (!pid) {
             execl(self.c_str(), self.c_str(), argv[1], dir, nullptr);
             _exit(127);
         }
-        int status;
+        int   status;
         pid_t waited;
-        do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         fs::remove_all(dir);
         CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         return 0;

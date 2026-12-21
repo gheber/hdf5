@@ -2,18 +2,19 @@
 
 namespace gates {
 namespace {
-void bounds(const fixture_t &s, bool reader)
+void
+bounds(const fixture_t &s, bool reader)
 {
-    auto t = s.begin(reader ? OS_BRANCH : OS_UPDATE);
+    auto t      = s.begin(reader ? OS_BRANCH : OS_UPDATE);
     auto [c, f] = nt::callbacks(t);
     CHECK(c && f && info(t).attachments == 1 && !info(t).owns_file && !info(t).borrows);
     CHECK(os_free(&t) == OS_BUSY && os_abort(t) == OS_BUSY);
-    auto set = [&](haddr_t a) { return c->set_eoa(f, H5FD_MEM_SUPER, a); };
-    auto eoa = [&] { return c->get_eoa(f, H5FD_MEM_DRAW); };
-    auto eof = [&] { return c->get_eof(f, H5FD_MEM_DEFAULT); };
-    unsigned char b = 42;
-    auto read = [&](haddr_t a, size_t n) { return c->read(f, H5FD_MEM_DRAW, 0, a, n, &b); };
-    auto write = [&](haddr_t a, size_t n) { return c->write(f, H5FD_MEM_DRAW, 0, a, n, &b); };
+    auto          set   = [&](haddr_t a) { return c->set_eoa(f, H5FD_MEM_SUPER, a); };
+    auto          eoa   = [&] { return c->get_eoa(f, H5FD_MEM_DRAW); };
+    auto          eof   = [&] { return c->get_eof(f, H5FD_MEM_DEFAULT); };
+    unsigned char b     = 42;
+    auto          read  = [&](haddr_t a, size_t n) { return c->read(f, H5FD_MEM_DRAW, 0, a, n, &b); };
+    auto          write = [&](haddr_t a, size_t n) { return c->write(f, H5FD_MEM_DRAW, 0, a, n, &b); };
     CHECK(!eoa() && eof() == s.length);
     CHECK(set(8) >= 0 && eoa() == 8 && read(0, 1) >= 0 && b == 0x89);
     CHECK(set(s.length + 10) >= 0 && eof() == s.length);
@@ -51,7 +52,8 @@ void bounds(const fixture_t &s, bool reader)
     cleanup(t);
 }
 
-void failed_open(os_txn_t *t, hid_t p, os_result_t expected)
+void
+failed_open(os_txn_t *t, hid_t p, os_result_t expected)
 {
     hid_t f = 0;
     CHECK(os_open(t, p, &f) == expected && f == H5I_INVALID_HID);
@@ -62,10 +64,11 @@ void failed_open(os_txn_t *t, hid_t p, os_result_t expected)
     barred(t);
 }
 
-void invalid_image(const fixture_t &s, string_view test)
+void
+invalid_image(const fixture_t &s, string_view test)
 {
     auto mode = test.ends_with("commit") ? OS_COMMIT : test.ends_with("update") ? OS_UPDATE : OS_BRANCH;
-    auto t = s.begin(mode);
+    auto t    = s.begin(mode);
     failed_open(t, fapl(t), s.length ? OS_ERROR : OS_REFUSED);
     CHECK(!info(t).owns_file && !info(t).attachments && !count("write"));
     if (!s.length)
@@ -79,7 +82,8 @@ void invalid_image(const fixture_t &s, string_view test)
     CHECK(traffic() == traffic_t{});
 }
 
-void lists(const fixture_t &s)
+void
+lists(const fixture_t &s)
 {
     auto a = s.begin(OS_BRANCH), b = s.begin(OS_COMMIT);
     CHECK(info(a).serial < info(b).serial);
@@ -92,7 +96,7 @@ void lists(const fixture_t &s)
     auto fb = open_file(b);
     CHECK(fa != fb && H5Fget_obj_count(fa, H5F_OBJ_FILE) == 1);
     auto [c, x] = nt::callbacks(a);
-    auto y = nt::callbacks(b).file;
+    auto y      = nt::callbacks(b).file;
     CHECK(x && y && c->cmp(x, x) == 0 && c->cmp(x, y) < 0 && c->cmp(y, x) > 0);
     auto held = H5Fget_access_plist(fa);
     CHECK(held >= 0 && count("fapl_get"));
@@ -107,11 +111,12 @@ void lists(const fixture_t &s)
     CHECK(traffic() == traffic_t{});
 }
 
-void defaults(const fixture_t &s)
+void
+defaults(const fixture_t &s)
 {
-    auto t = s.begin();
-    auto p = H5P_FILE_ACCESS_DEFAULT;
-    auto original = H5Pget_driver(p);
+    auto               t        = s.begin();
+    auto               p        = H5P_FILE_ACCESS_DEFAULT;
+    auto               original = H5Pget_driver(p);
     H5F_close_degree_t before, after;
     CHECK(original >= 0 && H5Pget_fclose_degree(p, &before) >= 0);
     CHECK(H5Pset_fapl_objstore(H5P_DEFAULT, t) < 0 && H5Pset_fapl_objstore(p, t) < 0);
@@ -122,11 +127,12 @@ void defaults(const fixture_t &s)
     cleanup(t);
 }
 
-void reinit(const fixture_t &s)
+void
+reinit(const fixture_t &s)
 {
     auto exercise = [&](bool control) {
         trace().dichotomy = control;
-        auto t = s.begin(OS_BRANCH);
+        auto t            = s.begin(OS_BRANCH);
         open_file(t);
         auto f = nt::callbacks(t).file;
         CHECK(f && f->cls && f->cls->value == (control ? 515 : 514));
@@ -140,19 +146,20 @@ void reinit(const fixture_t &s)
     CHECK(H5close() >= 0 && H5open() >= 0 && H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
     // Occupy the old registration slots with valid but unrelated classes.
     other.terminate = nullptr;
-    other.value = 516;
-    other.name = "reinit_first";
-    auto first = H5FDregister(&other);
-    other.value = 517;
-    other.name = "reinit_second";
-    auto second = H5FDregister(&other);
+    other.value     = 516;
+    other.name      = "reinit_first";
+    auto first      = H5FDregister(&other);
+    other.value     = 517;
+    other.name      = "reinit_second";
+    auto second     = H5FDregister(&other);
     CHECK(first >= 0 && second >= 0);
     exercise(false);
     exercise(true);
     CHECK(H5FDunregister(first) >= 0 && H5FDunregister(second) >= 0);
 }
 
-void admission(const fixture_t &s)
+void
+admission(const fixture_t &s)
 {
     auto t = s.begin();
     auto p = fapl(t);
@@ -189,11 +196,12 @@ void admission(const fixture_t &s)
     cleanup(t);
 }
 
-void blocked(const fixture_t &s, string_view test)
+void
+blocked(const fixture_t &s, string_view test)
 {
-    auto t = s.begin();
-    auto f = open_file(t);
-    bool group = test == "n6_group", reopen = test == "n6_reopen";
+    auto  t     = s.begin();
+    auto  f     = open_file(t);
+    bool  group = test == "n6_group", reopen = test == "n6_reopen";
     hid_t extra = f;
     if (group)
         extra = H5Gopen2(f, "/", H5P_DEFAULT);
@@ -227,7 +235,8 @@ void blocked(const fixture_t &s, string_view test)
     CHECK(count("H5Fclose") == 1 + size_t(group) && last("H5Fclose").result >= 0 && count("close") == 1);
 }
 
-void intent(const fixture_t &s, string_view test)
+void
+intent(const fixture_t &s, string_view test)
 {
     auto t = s.begin();
     if (test == "n6_intent_open") {
@@ -236,7 +245,7 @@ void intent(const fixture_t &s, string_view test)
         CHECK(last("H5Fopen").result == 0 && last("H5Fget_intent").result < 0);
     }
     else {
-        auto f = open_file(t);
+        auto     f = open_file(t);
         unsigned flags;
         CHECK(H5Fget_intent(f, &flags) >= 0 && flags == H5F_ACC_RDWR);
         if (test == "n6_swmr") {
@@ -258,7 +267,8 @@ void intent(const fixture_t &s, string_view test)
 }
 } // namespace
 
-void lifetime(const fixture_t &s, string_view test)
+void
+lifetime(const fixture_t &s, string_view test)
 {
     if (test == "n5_reader" || test == "n5_bounds")
         bounds(s, test == "n5_reader");
@@ -283,13 +293,14 @@ void lifetime(const fixture_t &s, string_view test)
         }
     }
     else if (test.starts_with("n6_armed_")) {
-        auto t = s.begin();
-        bool name = test.ends_with("name");
+        auto t        = s.begin();
+        bool name     = test.ends_with("name");
         trace().fault = name ? fault_t::wrong_name : fault_t::wrong_mode;
         failed_open(t, fapl(t), OS_ERROR);
         const auto &e = last("open");
         CHECK(e.before.state == OS_OPENING && e.result < 0 && !e.after.attachments && !count("close"));
-        CHECK(e.name == (name ? "other.h5" : "logical.h5") && e.flags == (name ? H5F_ACC_RDWR : H5F_ACC_RDONLY));
+        CHECK(e.name == (name ? "other.h5" : "logical.h5") &&
+              e.flags == (name ? H5F_ACC_RDWR : H5F_ACC_RDONLY));
         CHECK(!count("read") && !count("write") && !info(t).owns_file);
         cleanup(t);
     }

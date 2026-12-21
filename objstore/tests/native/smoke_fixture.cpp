@@ -11,20 +11,21 @@
 
 extern "C" int smoke_run(const char *root, const char *external, const char *path);
 
-extern "C" int smoke_genesis(const char *root, const char *external, const char *path)
+extern "C" int
+smoke_genesis(const char *root, const char *external, const char *path)
 try {
     using namespace objstore;
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream          input(path, std::ios::binary);
     std::vector<std::byte> bytes(std::filesystem::file_size(path));
     if (bytes.empty() || !input.read(reinterpret_cast<char *>(bytes.data()), bytes.size()))
         return -1;
     auto digest = sha256(bytes);
-    auto store = local_store_t::open({root, external, true});
+    auto store  = local_store_t::open({root, external, true});
     if (!digest || !store)
         return -1;
     genesis_spec_t spec;
     spec.branch = "main";
-    spec.base = commit_base_binding_t{"base.h5", {}, bytes.size(), *digest};
+    spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), *digest};
     if (create_genesis(**store, spec).status != publish_status_t::published)
         return -1;
     spec.branch = "empty";
@@ -35,19 +36,20 @@ catch (...) {
     return -1;
 }
 
-int main()
+int
+main()
 {
     namespace fs = std::filesystem;
-    char dir[] = "native-smoke-XXXXXX";
+    char dir[]   = "native-smoke-XXXXXX";
     if (!mkdtemp(dir))
         return 1;
-    auto root = fs::absolute(dir);
+    auto root     = fs::absolute(dir);
     auto external = root / "external";
     fs::create_directory(external);
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
-    auto &trace = objstore::native_test::trace();
+    auto &trace   = objstore::native_test::trace();
     trace.enabled = true;
-    trace.phase = "smoke";
+    trace.phase   = "smoke";
 #endif
     int status = smoke_run((root / "store").c_str(), external.c_str(), (external / "base.h5").c_str());
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS

@@ -7,35 +7,38 @@
 #include <H5VLnative.h>
 
 namespace {
-constexpr haddr_t limit = std::min<uint64_t>(HADDR_MAX, INT64_MAX);
-hid_t driver = H5I_INVALID_HID;
+constexpr haddr_t limit  = std::min<uint64_t>(HADDR_MAX, INT64_MAX);
+hid_t             driver = H5I_INVALID_HID;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
 hid_t control = H5I_INVALID_HID;
 #endif
 
 struct binding_t {
-    os_txn *txn;
+    os_txn  *txn;
     uint64_t serial;
 };
 struct instance_t {
-    H5FD_t pub;
+    H5FD_t    pub;
     binding_t binding;
-    haddr_t maxaddr;
+    haddr_t   maxaddr;
 };
 static_assert(std::is_standard_layout_v<instance_t> && offsetof(instance_t, pub) == 0);
 
-const instance_t &instance(const H5FD_t *file) noexcept
+const instance_t &
+instance(const H5FD_t *file) noexcept
 {
     return *reinterpret_cast<const instance_t *>(file);
 }
 
-herr_t error(const char *where, const char *message) noexcept
+herr_t
+error(const char *where, const char *message) noexcept
 {
     H5Epush2(H5E_DEFAULT, __FILE__, where, __LINE__, H5E_ERR_CLS, H5E_VFL, H5E_BADVALUE, "%s", message);
     return -1;
 }
 
-void *acquire_binding(const void *raw, [[maybe_unused]] const char *op) noexcept
+void *
+acquire_binding(const void *raw, [[maybe_unused]] const char *op) noexcept
 {
     auto b = static_cast<const binding_t *>(raw);
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
@@ -54,7 +57,8 @@ void *acquire_binding(const void *raw, [[maybe_unused]] const char *op) noexcept
     return nullptr;
 }
 
-herr_t free_binding(void *raw) noexcept
+herr_t
+free_binding(void *raw) noexcept
 {
     std::unique_ptr<binding_t> b(static_cast<binding_t *>(raw));
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
@@ -66,39 +70,44 @@ herr_t free_binding(void *raw) noexcept
     return 0;
 }
 
-const binding_t *binding(hid_t fapl) noexcept
+const binding_t *
+binding(hid_t fapl) noexcept
 {
     H5F_close_degree_t degree;
-    auto id = H5Pget_driver(fapl);
-    bool ours = id >= 0 && id == driver;
+    auto               id   = H5Pget_driver(fapl);
+    bool               ours = id >= 0 && id == driver;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     ours = ours || (id >= 0 && id == control);
 #endif
-    if (!ours || H5Pget_fclose_degree(fapl, &degree) < 0 ||
-        degree != H5F_CLOSE_SEMI)
+    if (!ours || H5Pget_fclose_degree(fapl, &degree) < 0 || degree != H5F_CLOSE_SEMI)
         return nullptr;
     return static_cast<const binding_t *>(H5Pget_driver_info(fapl));
 }
 
-H5FD_t *open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcept
+H5FD_t *
+open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcept
 {
     const auto b = binding(fapl);
-    auto t = b ? b->txn : nullptr;
+    auto       t = b ? b->txn : nullptr;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     nt::event_scope_t event(t, "open", H5FD_MEM_DEFAULT, maxaddr);
     if (auto entry = event.entry()) {
         entry->flags = flags;
-        try { entry->name = name ? name : ""; }
-        catch (...) { nt::trace().lost = true; }
+        try {
+            entry->name = name ? name : "";
+        }
+        catch (...) {
+            nt::trace().lost = true;
+        }
     }
 #endif
     if (!t || !t->armed || t->info.state != OS_OPENING || t->info.attachments ||
-        b->serial != t->info.serial || !name || t->name != name || flags != t->flags() ||
-        !maxaddr || maxaddr > limit || !t->info.eof || t->info.eof > maxaddr) {
+        b->serial != t->info.serial || !name || t->name != name || flags != t->flags() || !maxaddr ||
+        maxaddr > limit || !t->info.eof || t->info.eof > maxaddr) {
         error(__func__, "open requires matching checked admission");
         return nullptr;
     }
-    t->armed = false;
+    t->armed  = false;
     auto file = new (std::nothrow) instance_t{{}, *b, maxaddr};
     if (!file) {
         error(__func__, "cannot allocate driver instance");
@@ -114,10 +123,11 @@ H5FD_t *open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr)
 
 herr_t set_eoa(H5FD_t *, H5FD_mem_t, haddr_t) noexcept;
 
-herr_t close_file(H5FD_t *file) noexcept
+herr_t
+close_file(H5FD_t *file) noexcept
 {
     std::unique_ptr<instance_t> owner(reinterpret_cast<instance_t *>(file));
-    auto &t = *owner->binding.txn;
+    auto                       &t = *owner->binding.txn;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     if (t.info.state == OS_CLOSING && !t.info.veto) {
         if (nt::take(nt::fault_t::eoa_low, t.info.serial))
@@ -140,12 +150,13 @@ herr_t close_file(H5FD_t *file) noexcept
 // One exception boundary for all callbacks which can enter M2. Keep failure
 // storage independent of allocation, HDF5 diagnostics and optional tracing.
 template <class Op>
-herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
-              [[maybe_unused]] H5FD_mem_t type = H5FD_MEM_DEFAULT, [[maybe_unused]] haddr_t addr = 0,
-              [[maybe_unused]] size_t n = 0, [[maybe_unused]] const std::byte *buf = nullptr,
-              [[maybe_unused]] bool closing = false, bool validated_write = false) noexcept
+herr_t
+invoke(H5FD_t *file, const char *name, bool sticky, Op op,
+       [[maybe_unused]] H5FD_mem_t type = H5FD_MEM_DEFAULT, [[maybe_unused]] haddr_t addr = 0,
+       [[maybe_unused]] size_t n = 0, [[maybe_unused]] const std::byte *buf = nullptr,
+       [[maybe_unused]] bool closing = false, bool validated_write = false) noexcept
 {
-    auto &t = *instance(file).binding.txn;
+    auto      &t         = *instance(file).binding.txn;
     const bool exhausted = t.sequence == UINT64_MAX;
     if (!exhausted)
         ++t.sequence;
@@ -156,7 +167,7 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
         if (sticky && !t.info.first_failure) {
             t.diagnose(code, reason);
             t.info.first_failure = t.sequence;
-            t.info.veto = 1;
+            t.info.veto          = 1;
             save_text(t.info.callback, name);
         }
         // A negative late write strands HDF5's cache (Debug H5SL_term_package
@@ -183,7 +194,8 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
     auto inject = [&](fault_t fault) { return nt::take(fault, t.info.serial); };
     if ((op_name == "write" && inject(fault_t::write)) ||
         (op_name == "flush" && (inject(fault_t::flush) || (closing && inject(fault_t::closing_flush)))) ||
-        (op_name == "truncate" && (inject(fault_t::truncate) || (closing && inject(fault_t::closing_truncate)))))
+        (op_name == "truncate" &&
+         (inject(fault_t::truncate) || (closing && inject(fault_t::closing_truncate)))))
         return fail("io_error", "injected");
 #endif
     if (t.damaged)
@@ -205,67 +217,77 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
 }
 
 using result_t = objstore::eresult_t<void>;
-result_t invalid(objstore::reason_t why)
+result_t
+invalid(objstore::reason_t why)
 {
     return std::unexpected(objstore::engine_error_t{objstore::errc_t::invalid_argument, why, {}});
 }
 
-herr_t set_eoa(H5FD_t *file, H5FD_mem_t type, haddr_t addr) noexcept
+herr_t
+set_eoa(H5FD_t *file, H5FD_mem_t type, haddr_t addr) noexcept
 {
-    return invoke(file, "set_eoa", false, [=](os_txn &t) {
-        if (addr > instance(file).maxaddr)
-            return invalid(objstore::reason_t::overflow);
-        return t.session->set_eoa(addr);
-    }, type, addr);
+    return invoke(
+        file, "set_eoa", false,
+        [=](os_txn &t) {
+            if (addr > instance(file).maxaddr)
+                return invalid(objstore::reason_t::overflow);
+            return t.session->set_eoa(addr);
+        },
+        type, addr);
 }
 
 template <class Byte>
-herr_t transfer(H5FD_t *file, H5FD_mem_t type, haddr_t addr, size_t n, Byte *buf) noexcept
+herr_t
+transfer(H5FD_t *file, H5FD_mem_t type, haddr_t addr, size_t n, Byte *buf) noexcept
 {
     using objstore::reason_t;
     constexpr bool writing = std::is_const_v<Byte>;
-    const auto &f = instance(file);
-    const auto &txn = *f.binding.txn;
-    auto why = reason_t::none;
+    const auto    &f       = instance(file);
+    const auto    &txn     = *f.binding.txn;
+    auto           why     = reason_t::none;
     if (writing && txn.mode != OS_UPDATE)
         why = reason_t::read_only;
     else if ((!buf && n) || addr > f.maxaddr || !objstore::checked_length(n))
         why = reason_t::overflow;
     else if (addr > txn.info.eoa || txn.info.eoa > f.maxaddr || n > txn.info.eoa - addr)
         why = reason_t::beyond_eoa;
-    return invoke(file, writing ? "write" : "read", writing, [=](os_txn &t) -> result_t {
-        if (why != reason_t::none)
-            return invalid(why);
-        if (!n)
-            return {};
-        if constexpr (writing)
-            return t.session->write(addr, {buf, n});
-        else
-            return t.session->read(addr, {buf, n});
-    }, type, addr, n, buf, false, writing && why == reason_t::none);
+    return invoke(
+        file, writing ? "write" : "read", writing,
+        [=](os_txn &t) -> result_t {
+            if (why != reason_t::none)
+                return invalid(why);
+            if (!n)
+                return {};
+            if constexpr (writing)
+                return t.session->write(addr, {buf, n});
+            else
+                return t.session->read(addr, {buf, n});
+        },
+        type, addr, n, buf, false, writing &&why == reason_t::none);
 }
 
-H5FD_class_t make_class() noexcept
+H5FD_class_t
+make_class() noexcept
 {
     H5FD_class_t c{};
-    c.version = H5FD_CLASS_VERSION;
-    c.value = 514;
-    c.name = "objstore_experimental";
+    c.version   = H5FD_CLASS_VERSION;
+    c.value     = 514;
+    c.name      = "objstore_experimental";
     c.terminate = []() noexcept {
         driver = H5I_INVALID_HID;
         return 0;
     };
-    c.maxaddr = limit;
+    c.maxaddr   = limit;
     c.fc_degree = H5F_CLOSE_SEMI;
     c.fapl_size = sizeof(binding_t);
     c.fapl_copy = [](const void *raw) noexcept { return acquire_binding(raw, "fapl_copy"); };
-    c.fapl_get = [](H5FD_t *f) noexcept { return acquire_binding(&instance(f).binding, "fapl_get"); };
+    c.fapl_get  = [](H5FD_t *f) noexcept { return acquire_binding(&instance(f).binding, "fapl_get"); };
     c.fapl_free = free_binding;
-    c.open = open_file;
-    c.close = close_file;
-    c.cmp = [](const H5FD_t *a, const H5FD_t *b) noexcept {
+    c.open      = open_file;
+    c.close     = close_file;
+    c.cmp       = [](const H5FD_t *a, const H5FD_t *b) noexcept {
         auto x = instance(a).binding.serial, y = instance(b).binding.serial;
-        int result = x < y ? -1 : x > y ? 1 : 0;
+        int  result = x < y ? -1 : x > y ? 1 : 0;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
         nt::event_scope_t event(instance(a).binding.txn, "cmp");
         if (auto entry = event.entry())
@@ -307,14 +329,15 @@ H5FD_class_t make_class() noexcept
         return transfer(f, type, a, n, static_cast<const std::byte *>(buf));
     };
     c.flush = [](H5FD_t *f, hid_t, hbool_t closing) noexcept {
-        return invoke(f, "flush", true, [](os_txn &t) {
-            return t.mode == OS_UPDATE ? t.session->flush() : result_t{};
-        }, H5FD_MEM_DEFAULT, 0, 0, nullptr, closing);
+        return invoke(
+            f, "flush", true, [](os_txn &t) { return t.mode == OS_UPDATE ? t.session->flush() : result_t{}; },
+            H5FD_MEM_DEFAULT, 0, 0, nullptr, closing);
     };
     c.truncate = [](H5FD_t *f, hid_t, hbool_t closing) noexcept {
-        return invoke(f, "truncate", true, [](os_txn &t) {
-            return t.mode == OS_UPDATE ? t.session->truncate() : result_t{};
-        }, H5FD_MEM_DEFAULT, 0, 0, nullptr, closing);
+        return invoke(
+            f, "truncate", true,
+            [](os_txn &t) { return t.mode == OS_UPDATE ? t.session->truncate() : result_t{}; },
+            H5FD_MEM_DEFAULT, 0, 0, nullptr, closing);
     };
     c.del = [](const char *, hid_t) noexcept { return error("delete", "deletion unsupported"); };
     // Leave lock and unlock absent: even no-op locks enable superblock status writes.
@@ -324,35 +347,37 @@ H5FD_class_t make_class() noexcept
 }
 } // namespace
 
-bool native_fapl(hid_t fapl, const os_txn *t) noexcept
+bool
+native_fapl(hid_t fapl, const os_txn *t) noexcept
 {
     auto b = binding(fapl);
     // H5FD_open reads both after acquiring the instance, without closing it on failure.
     hsize_t threshold, alignment;
-    hid_t vol;
+    hid_t   vol;
     if (!b || b->txn != t || b->serial != t->info.serial ||
         H5Pget_alignment(fapl, &threshold, &alignment) < 0 || H5Pget_vol_id(fapl, &vol) < 0)
         return false;
-    int cmp = -1;
+    int  cmp    = -1;
     bool native = H5VLcmp_connector_cls(&cmp, vol, H5VL_NATIVE) >= 0 && cmp == 0;
     return H5VLclose(vol) >= 0 && native;
 }
 
-herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
+herr_t
+H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
 {
     if (!t || t->mode == OS_FORK || t->info.state != OS_READY)
         return error(__func__, "expected ready file transaction");
     if (fapl == H5P_DEFAULT || fapl == H5P_FILE_ACCESS_DEFAULT)
         return error(__func__, "expected a caller-owned file access list");
-    static const auto cls = make_class();
-    auto *selected = &driver;
-    auto *definition = &cls;
+    static const auto cls        = make_class();
+    auto             *selected   = &driver;
+    auto             *definition = &cls;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     if (t->dichotomy) {
         static const auto other = [] {
-            auto c = make_class();
-            c.value = 515;
-            c.name = "objstore_dichotomy_test";
+            auto c      = make_class();
+            c.value     = 515;
+            c.name      = "objstore_dichotomy_test";
             c.terminate = []() noexcept {
                 control = H5I_INVALID_HID;
                 return 0;
@@ -361,7 +386,7 @@ herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
             std::memcpy(c.fl_map, map, sizeof map);
             return c;
         }();
-        selected = &control;
+        selected   = &control;
         definition = &other;
     }
 #endif
@@ -375,7 +400,8 @@ herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
 
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
 namespace objstore::native_test {
-callbacks_t callbacks(os_txn_t *t) noexcept
+callbacks_t
+callbacks(os_txn_t *t) noexcept
 {
     static const auto cls = make_class();
     if (!t || !t->session || t->damaged)
@@ -385,7 +411,7 @@ callbacks_t callbacks(os_txn_t *t) noexcept
         if (!file)
             return {};
         t->synthetic = true;
-        t->live = &file->pub;
+        t->live      = &file->pub;
         ++t->info.attachments;
         t->fail(); // No real H5Fopen: native publication must remain impossible.
     }
@@ -394,7 +420,8 @@ callbacks_t callbacks(os_txn_t *t) noexcept
     return {&cls, t->live};
 }
 
-publish_result_t publish_synthetic(os_txn_t *t)
+publish_result_t
+publish_synthetic(os_txn_t *t)
 {
     if (!t || !t->synthetic || t->attached() || t->damaged || !t->session || t->info.first_failure ||
         t->mode != OS_UPDATE || t->info.state != OS_FAILED)

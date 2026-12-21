@@ -10,7 +10,8 @@ namespace restart {
 namespace fs = std::filesystem;
 namespace {
 using values_t = std::array<int32_t, elements>;
-values_t values(int32_t value)
+values_t
+values(int32_t value)
 {
     values_t data;
     std::iota(data.begin(), data.end(), 1);
@@ -18,7 +19,8 @@ values_t values(int32_t value)
     return data;
 }
 
-hid_t sec2()
+hid_t
+sec2()
 {
     auto p = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(p >= 0 && H5Pset_fapl_sec2(p) >= 0);
@@ -26,7 +28,8 @@ hid_t sec2()
     return p;
 }
 
-void attribute(hid_t d, const char *name, int32_t value, bool create)
+void
+attribute(hid_t d, const char *name, int32_t value, bool create)
 {
     if (create) {
         auto space = H5Screate(H5S_SCALAR);
@@ -47,14 +50,15 @@ void attribute(hid_t d, const char *name, int32_t value, bool create)
     }
 }
 
-uint64_t create_base()
+uint64_t
+create_base()
 {
     auto p = sec2();
     CHECK(H5Pset_alignment(p, 1, page) >= 0);
     auto f = H5Fcreate(base_path, H5F_ACC_EXCL, H5P_DEFAULT, p);
     CHECK(f >= 0 && H5Pclose(p) >= 0);
     auto space = H5Screate_simple(1, &elements, &elements);
-    auto dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    auto dcpl  = H5Pcreate(H5P_DATASET_CREATE);
     CHECK(space >= 0 && dcpl >= 0 && H5Pset_chunk(dcpl, 1, &chunk) >= 0);
     CHECK(H5Pset_obj_track_times(dcpl, false) >= 0);
     auto d = H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
@@ -63,9 +67,9 @@ uint64_t create_base()
     attribute(d, "scale", 17, true);
     attribute(d, "bias", -41, true);
     CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
-    haddr_t start;
-    hsize_t size;
-    unsigned mask;
+    haddr_t           start;
+    hsize_t           size;
+    unsigned          mask;
     constexpr hsize_t offset = index / chunk * chunk;
     CHECK(H5Dget_chunk_info_by_coord(d, &offset, &mask, &start, &size) >= 0);
     CHECK(!mask && size == page && start != HADDR_UNDEF && start && start % page == 0);
@@ -73,11 +77,13 @@ uint64_t create_base()
     return start + (index - offset) * sizeof(int32_t);
 }
 
-void transfer(hid_t d, int32_t &value, bool write)
+void
+transfer(hid_t d, int32_t &value, bool write)
 {
-    auto file = H5Dget_space(d), mem = H5Screate(H5S_SCALAR);
+    auto              file = H5Dget_space(d), mem = H5Screate(H5S_SCALAR);
     constexpr hsize_t one = 1;
-    CHECK(file >= 0 && mem >= 0 && H5Sselect_hyperslab(file, H5S_SELECT_SET, &index, nullptr, &one, nullptr) >= 0);
+    CHECK(file >= 0 && mem >= 0 &&
+          H5Sselect_hyperslab(file, H5S_SELECT_SET, &index, nullptr, &one, nullptr) >= 0);
     if (write)
         CHECK(H5Dwrite(d, H5T_NATIVE_INT32, mem, file, H5P_DEFAULT, &value) >= 0);
     else
@@ -86,15 +92,21 @@ void transfer(hid_t d, int32_t &value, bool write)
 }
 } // namespace
 
-void write_value(hid_t d, int32_t value) { transfer(d, value, true); }
-int32_t read_value(hid_t d)
+void
+write_value(hid_t d, int32_t value)
+{
+    transfer(d, value, true);
+}
+int32_t
+read_value(hid_t d)
 {
     int32_t value{};
     transfer(d, value, false);
     return value;
 }
 
-void verify_dataset(hid_t d, int32_t value)
+void
+verify_dataset(hid_t d, int32_t value)
 {
     auto space = H5Dget_space(d), type = H5Dget_type(d), dcpl = H5Dget_create_plist(d);
     CHECK(space >= 0 && type >= 0 && dcpl >= 0);
@@ -113,7 +125,8 @@ void verify_dataset(hid_t d, int32_t value)
     attribute(d, "bias", -41, false);
 }
 
-void verify_sec2(const char *path, int32_t value)
+void
+verify_sec2(const char *path, int32_t value)
 {
     auto p = sec2();
     auto f = H5Fopen(path, H5F_ACC_RDONLY, p);
@@ -124,7 +137,8 @@ void verify_sec2(const char *path, int32_t value)
     CHECK(H5Dclose(d) >= 0 && H5Fclose(f) >= 0);
 }
 
-void reference_edit(const char *branch, int32_t value, string_view test)
+void
+reference_edit(const char *branch, int32_t value, string_view test)
 {
     auto path = std::string(branch) + "-reference.h5";
     CHECK(fs::copy_file(base_path, path));
@@ -146,15 +160,17 @@ void reference_edit(const char *branch, int32_t value, string_view test)
     verify_sec2(path.c_str(), value);
 }
 
-nt::bytes_t contents(const char *path)
+nt::bytes_t
+contents(const char *path)
 {
-    nt::bytes_t bytes(fs::file_size(path));
+    nt::bytes_t   bytes(fs::file_size(path));
     std::ifstream in(path, std::ios::binary);
     CHECK(in.read(reinterpret_cast<char *>(bytes.data()), bytes.size()));
     return bytes;
 }
 
-fixture_t setup()
+fixture_t
+setup()
 {
     const auto address = create_base();
     verify_sec2(base_path, original);
@@ -162,8 +178,8 @@ fixture_t setup()
     CHECK(address + page < bytes.size() && bytes.size() % page == 0);
     genesis_spec_t spec;
     spec.branch = "main";
-    spec.base = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
-    auto store = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
+    spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
+    auto store  = local_store_t::open({fs::absolute("lineage"), fs::absolute("external")}).value();
     auto result = create_genesis(*store, spec);
     CHECK(result.status == publish_status_t::published);
     fixture_t s{read_ref(*store, "main").value(), address, bytes.size()};
@@ -172,19 +188,20 @@ fixture_t setup()
     CHECK(!root.parent_id && !root.height && is_all_zero(root.root_node_id) && root.page_log2 == 12);
     CHECK(root.eof == s.length && root.base_limit == s.length);
     std::ofstream out("genesis", std::ios::binary);
-    const auto body = encode_ref(s.root.head).value();
+    const auto    body = encode_ref(s.root.head).value();
     out.write(reinterpret_cast<const char *>(body.data()), body.size());
     out << std::quoted(s.root.version_token) << ' ' << address << ' ' << s.length << '\n';
     out.close();
     CHECK(out);
-    std::printf("root=%s base=%s length=%zu element=%zu\n", s.id().c_str(),
-                sha256_hex(bytes).value().c_str(), bytes.size(), size_t(address));
+    std::printf("root=%s base=%s length=%zu element=%zu\n", s.id().c_str(), sha256_hex(bytes).value().c_str(),
+                bytes.size(), size_t(address));
     return s;
 }
 
-fixture_t load()
+fixture_t
+load()
 {
-    std::ifstream in("genesis", std::ios::binary);
+    std::ifstream                             in("genesis", std::ios::binary);
     std::array<std::byte, k_ref_encoded_size> body;
     CHECK(in.read(reinterpret_cast<char *>(body.data()), body.size()));
     fixture_t s{};

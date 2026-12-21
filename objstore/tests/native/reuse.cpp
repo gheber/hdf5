@@ -5,11 +5,12 @@
 namespace reuse {
 namespace fs = std::filesystem;
 using nt::bytes_t;
-using restart::page;
 using objstore_test::scratch_dir_t;
+using restart::page;
 
 namespace {
-sha256_t setup(const scratch_dir_t &dir, bytes_t &base)
+sha256_t
+setup(const scratch_dir_t &dir, bytes_t &base)
 {
     auto path = dir.external_root() / "base.h5";
     auto fcpl = H5Pcreate(H5P_FILE_CREATE), p = H5Pcreate(H5P_FILE_ACCESS);
@@ -17,7 +18,7 @@ sha256_t setup(const scratch_dir_t &dir, bytes_t &base)
     hsize_t userblock;
     CHECK(H5Pget_userblock(fcpl, &userblock) >= 0 && !userblock);
     CHECK(p >= 0 && H5Pset_fapl_sec2(p) >= 0);
-    auto f = H5Fcreate(path.c_str(), H5F_ACC_EXCL, fcpl, p);
+    auto       f = H5Fcreate(path.c_str(), H5F_ACC_EXCL, fcpl, p);
     H5G_info_t root;
     CHECK(f >= 0 && H5Gget_info(f, &root) >= 0 && !root.nlinks);
     CHECK(H5Fclose(f) >= 0 && H5Pclose(fcpl) >= 0 && H5Pclose(p) >= 0);
@@ -25,18 +26,20 @@ sha256_t setup(const scratch_dir_t &dir, bytes_t &base)
     CHECK(!base.empty());
     genesis_spec_t spec;
     spec.branch = "main";
-    spec.base = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
-    auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    spec.base   = commit_base_binding_t{"base.h5", {}, base.size(), sha256(base).value()};
+    auto store  = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     auto result = create_genesis(*store, spec);
     CHECK(result.status == publish_status_t::published);
     const auto id = result.head.tip_commit_id;
-    CHECK(replay::exported(*store, id) == base && read_commit(*store, format_hex64(id)).value().page_log2 == 12);
+    CHECK(replay::exported(*store, id) == base &&
+          read_commit(*store, format_hex64(id)).value().page_log2 == 12);
     std::printf("base sec2 bytes=%zu sha256=%s root=%s FSM_AGGR persist=0 threshold=1 userblock=0\n",
                 base.size(), sha256_hex(base).value().c_str(), format_hex64(id).c_str());
     return id;
 }
 
-values_t reference(const fs::path &path, recipe_t recipe, bool child)
+values_t
+reference(const fs::path &path, recipe_t recipe, bool child)
 {
     auto p = access_list();
     CHECK(H5Pset_fapl_sec2(p) >= 0);
@@ -56,9 +59,10 @@ values_t reference(const fs::path &path, recipe_t recipe, bool child)
 
 struct session_t {
     os_txn_t *txn{};
-    hid_t file;
-    uint64_t serial;
-    os_info_t info() const
+    hid_t     file;
+    uint64_t  serial;
+    os_info_t
+    info() const
     {
         os_info_t i;
         CHECK(os_info(txn, &i) == OS_OK && i.serial);
@@ -66,14 +70,14 @@ struct session_t {
     }
     session_t(os_store_t *store, os_mode_t mode, const sha256_t &id)
     {
-        const auto pin = format_hex64(id);
-        trace().phase = "begin";
+        const auto pin       = format_hex64(id);
+        trace().phase        = "begin";
         const auto *selector = mode == OS_COMMIT ? pin.c_str() : "main";
         CHECK(os_begin(store, mode, selector, nullptr, "reuse.h5", 0, &txn) == OS_OK);
         serial = info().serial;
         CHECK(info().pin == pin && info().state == OS_READY);
         trace().phase = "open";
-        auto p = access_list();
+        auto p        = access_list();
         CHECK(H5Pset_fapl_objstore(p, txn) >= 0 && os_open(txn, p, &file) == OS_OK);
         CHECK(H5Pclose(p) >= 0 && info().state == OS_ACTIVE);
         const auto *live = nt::callbacks(txn).file;
@@ -81,15 +85,17 @@ struct session_t {
         const H5FD_mem_t single[] = H5FD_FLMAP_SINGLE, control[] = H5FD_FLMAP_DICHOTOMY;
         CHECK(std::ranges::equal(live->cls->fl_map, trace().dichotomy ? control : single));
     }
-    session_t(const session_t &) = delete;
+    session_t(const session_t &)            = delete;
     session_t &operator=(const session_t &) = delete;
 
-    void close_reader()
+    void
+    close_reader()
     {
         trace().phase = "reader-close";
         CHECK(os_close(txn) == OS_OK && os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
     }
-    os_info_t publish(size_t application)
+    os_info_t
+    publish(size_t application)
     {
         trace().phase = "close";
         CHECK(os_close(txn) == OS_OK && info().state == OS_CLOSED);
@@ -100,20 +106,22 @@ struct session_t {
         const auto i = info();
         CHECK(i.state == OS_PUBLISHED && os_free(&txn) == OS_OK);
         restart::check_publication(i, "main", false, false);
-        std::printf("serial=%zu application=%zu parent=%s published=%s\n", size_t(serial), application,
-                    i.pin, i.attempted);
+        std::printf("serial=%zu application=%zu parent=%s published=%s\n", size_t(serial), application, i.pin,
+                    i.attempted);
         return i;
     }
 };
 
-void check_reuse(uint64_t serial, recipe_t recipe, const locations_t &loc)
+void
+check_reuse(uint64_t serial, recipe_t recipe, const locations_t &loc)
 {
     const auto &events = trace().events;
     CHECK(!trace().lost && loc.before_free && loc.after_free < events.size());
     std::printf("serial=%zu free=%s address=%zu between orders %zu and %zu target=%zu\n", size_t(serial),
                 recipe.raw_first ? "H5Dset_extent(c,64)" : "H5Ldelete(g1)", size_t(loc.freed),
-                size_t(events[loc.before_free - 1].order), size_t(events[loc.after_free].order), size_t(loc.reused));
-    const nt::event_t *first = nullptr, *later = nullptr;
+                size_t(events[loc.before_free - 1].order), size_t(events[loc.after_free].order),
+                size_t(loc.reused));
+    const nt::event_t               *first = nullptr, *later = nullptr;
     std::vector<const nt::event_t *> writes;
     for (size_t i = 0; i < events.size(); ++i) {
         const auto &e = events[i];
@@ -121,8 +129,8 @@ void check_reuse(uint64_t serial, recipe_t recipe, const locations_t &loc)
             continue;
         CHECK(!e.result && !e.discarded && e.type > H5FD_MEM_DEFAULT && e.type < H5FD_MEM_NTYPES);
         writes.push_back(&e);
-        std::printf("write order=%zu sequence=%zu phase=%s type=%d address=%zu length=%zu\n",
-                    size_t(e.order), size_t(e.sequence), e.phase.c_str(), int(e.type), size_t(e.address), e.length);
+        std::printf("write order=%zu sequence=%zu phase=%s type=%d address=%zu length=%zu\n", size_t(e.order),
+                    size_t(e.sequence), e.phase.c_str(), int(e.type), size_t(e.address), e.length);
         if (i < loc.before_free && e.address == loc.freed &&
             e.type == (recipe.raw_first ? H5FD_MEM_DRAW : H5FD_MEM_OHDR))
             first = &e;
@@ -161,15 +169,17 @@ void check_reuse(uint64_t serial, recipe_t recipe, const locations_t &loc)
 
 // Close the opaque adapter before opening the same lineage for independent
 // replay. Never have two local stores open on one lineage at once.
-replay::result_t inspect(const scratch_dir_t &dir, const os_info_t &i, const bytes_t &parent)
+replay::result_t
+inspect(const scratch_dir_t &dir, const os_info_t &i, const bytes_t &parent)
 {
-    auto store = local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value();
-    const auto id = read_ref(*store, "main").value().head.tip_commit_id;
+    auto       store = local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value();
+    const auto id    = read_ref(*store, "main").value().head.tip_commit_id;
     CHECK(format_hex64(id) == i.attempted);
     return replay::check(trace(), i.serial, *store, parse_hex64(i.pin).value(), parent, id);
 }
 
-bytes_t physical(object_store_t &store, const node_slot_t &slot)
+bytes_t
+physical(object_store_t &store, const node_slot_t &slot)
 {
     bytes_t bytes(page);
     CHECK(read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, page, bytes));
@@ -178,7 +188,8 @@ bytes_t physical(object_store_t &store, const node_slot_t &slot)
 
 // Metadata shares this page. A fetch from opening the group or the dataset
 // does not show that the pinned raw read actually used the old pack.
-void check_pin_read(uint64_t serial, haddr_t element, const node_slot_t &slot, const bytes_t &saved)
+void
+check_pin_read(uint64_t serial, haddr_t element, const node_slot_t &slot, const bytes_t &saved)
 {
     for (const auto &e : trace().events) {
         if (e.serial != serial || e.phase != "reread-pin" || e.op != "read" || e.type != H5FD_MEM_DRAW ||
@@ -192,41 +203,43 @@ void check_pin_read(uint64_t serial, haddr_t element, const node_slot_t &slot, c
                 r.key != format_hex64(slot.object_id) || r.offset != slot.byte_offset)
                 continue;
             CHECK(!r.threw && r.error == errc_t::ok && r.length == page && r.bytes == saved);
-            std::printf("pin serial=%zu DRAW sequence=%zu order=%zu range request=%zu pack=%s+%zu bytes=%zu\n",
-                        size_t(serial), size_t(e.sequence), size_t(e.order), size_t(r.order), r.key.c_str(),
-                        size_t(r.offset), r.bytes.size());
+            std::printf(
+                "pin serial=%zu DRAW sequence=%zu order=%zu range request=%zu pack=%s+%zu bytes=%zu\n",
+                size_t(serial), size_t(e.sequence), size_t(e.order), size_t(r.order), r.key.c_str(),
+                size_t(r.offset), r.bytes.size());
             return;
         }
     }
     CHECK(false && "missing pinned DRAW read from saved pack slice");
 }
 
-void run(recipe_t recipe, bool control)
+void
+run(recipe_t recipe, bool control)
 {
     scratch_dir_t dir("native_n2");
-    bytes_t base;
-    const auto root = setup(dir, base);
-    const auto path = dir.external_root() / "base.h5";
-    const auto copy = path.parent_path().parent_path() / "reference.h5";
+    bytes_t       base;
+    const auto    root = setup(dir, base);
+    const auto    path = dir.external_root() / "base.h5";
+    const auto    copy = path.parent_path().parent_path() / "reference.h5";
     CHECK(fs::copy_file(path, copy));
     const auto expected = reference(copy, recipe, false);
-    trace().enabled = true;
-    trace().dichotomy = control;
+    trace().enabled     = true;
+    trace().dichotomy   = control;
     os_store_t *store{};
     CHECK(os_store_open(dir.lineage_root().c_str(), dir.external_root().c_str(), &store) == OS_OK);
-    session_t writer(store, OS_UPDATE, root);
-    const auto loc = recipe.edit(writer.file);
+    session_t  writer(store, OS_UPDATE, root);
+    const auto loc  = recipe.edit(writer.file);
     const auto edit = writer.publish(recipe.raw_first ? 128 * 4 + 4 : 36 * 4);
     CHECK(os_store_free(&store) == OS_OK);
     check_reuse(edit.serial, recipe, loc);
     const auto parent = inspect(dir, edit, base);
-    const auto id = parse_hex64(edit.attempted).value();
-    const auto index = loc.element / page;
-    const auto slot = parent.slots.at(index);
-    bytes_t saved;
+    const auto id     = parse_hex64(edit.attempted).value();
+    const auto index  = loc.element / page;
+    const auto slot   = parent.slots.at(index);
+    bytes_t    saved;
     if (!control) {
         auto backend = local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value();
-        saved = physical(*backend, slot);
+        saved        = physical(*backend, slot);
         CHECK(loc.element % page + 4 <= page);
     }
     CHECK(os_store_open(dir.lineage_root().c_str(), dir.external_root().c_str(), &store) == OS_OK);
@@ -237,10 +250,10 @@ void run(recipe_t recipe, bool control)
                 expected.size(), int(expected.front()), recipe.raw_first ? "g/a=4711" : "g1 absent");
     if (!control) {
         const auto updated = reference(copy, recipe, true);
-        session_t next(store, OS_UPDATE, id);
+        session_t  next(store, OS_UPDATE, id);
         recipe.update(next.file);
         const auto child = next.publish(4);
-        session_t fresh(store, OS_BRANCH, parse_hex64(child.attempted).value());
+        session_t  fresh(store, OS_BRANCH, parse_hex64(child.attempted).value());
         trace().phase = "verify-child";
         CHECK(recipe.verify(fresh.file, true) == updated);
         fresh.close_reader();
@@ -249,17 +262,19 @@ void run(recipe_t recipe, bool control)
         check_pin_read(pin.serial, loc.element, slot, saved);
         pin.close_reader();
         CHECK(os_store_free(&store) == OS_OK);
-        const auto result = inspect(dir, child, parent.image);
+        const auto  result  = inspect(dir, child, parent.image);
         const auto &changed = result.slots.at(index);
         CHECK(changed.object_id != slot.object_id || changed.byte_offset != slot.byte_offset);
         auto backend = local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value();
         CHECK(replay::exported(*backend, id) == parent.image && physical(*backend, slot) == saved);
         std::printf("pin serial=%zu %s[0] address=%zu old=%d child=%d page=%zu old=%s+%zu new=%s+%zu "
                     "unchanged export=%zu sha256=%s unchanged slice=%zu sha256=%s\n",
-                    size_t(pin.serial), recipe.name(), size_t(loc.element), int(expected.front()), int(updated.front()),
-                    size_t(index), format_hex64(slot.object_id).c_str(), size_t(slot.byte_offset),
-                    format_hex64(changed.object_id).c_str(), size_t(changed.byte_offset), parent.image.size(),
-                    sha256_hex(parent.image).value().c_str(), saved.size(), sha256_hex(saved).value().c_str());
+                    size_t(pin.serial), recipe.name(), size_t(loc.element), int(expected.front()),
+                    int(updated.front()), size_t(index), format_hex64(slot.object_id).c_str(),
+                    size_t(slot.byte_offset), format_hex64(changed.object_id).c_str(),
+                    size_t(changed.byte_offset), parent.image.size(),
+                    sha256_hex(parent.image).value().c_str(), saved.size(),
+                    sha256_hex(saved).value().c_str());
     }
     else {
         pin.close_reader();
@@ -270,7 +285,8 @@ void run(recipe_t recipe, bool control)
 } // namespace
 } // namespace reuse
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
     return objstore_test::run_test_main([&] {
         CHECK(argc == 3);
