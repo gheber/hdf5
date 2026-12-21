@@ -225,7 +225,7 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
         return result;
     }
     catch (...) {
-        auto result = stop(publish_status_t::unknown, errc_t::uncertain, reason_t::exception, {});
+        auto result          = stop(publish_status_t::unknown, errc_t::uncertain, reason_t::exception, {});
         result.intent_digest = digest;
         return result;
     }
