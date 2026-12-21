@@ -14,7 +14,7 @@ enable_testing()
 find_package(OpenSSL REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
-  "Enable test-only hooks in local_store_t and register store_ref_race and store_lineage_hooks" OFF)
+  "Enable test hooks and additional store and native VFD tests" OFF)
 
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
@@ -107,7 +107,7 @@ target_link_libraries(test_engine_replay PRIVATE objstore_store)
 # ---------------------------------------------------------------------------
 # M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
 # ---------------------------------------------------------------------------
-set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build HDF5 probe VFD and M0 tests: AUTO, ON, or OFF")
+set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build the M0 probe, M3 native VFD and their tests: AUTO, ON, or OFF")
 set_property(CACHE OBJSTORE_WITH_HDF5 PROPERTY STRINGS AUTO ON OFF)
 
 if(NOT OBJSTORE_WITH_HDF5 MATCHES "^(AUTO|ON|OFF)$")
@@ -128,7 +128,7 @@ if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
     if(HDF5_FOUND)
       set(OBJSTORE_BUILD_PROBE ON)
     else()
-      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping objstore_probe and M0 tests")
+      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping the M0 probe, M3 native VFD and their tests")
     endif()
   endif()
 endif()

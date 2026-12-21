@@ -40,7 +40,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
 | M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
-| M3: Native integration | [Native VFD](docs/native-vfd.md) specified, not implemented |
+| M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -60,16 +60,62 @@ OBJSTORE_SEED=1 "$b/test_engine_differential"
 "$b/test_engine_differential" /path/to/prefix.trace
 ```
 
-## Building and testing the M0 probe
+## Building and testing the M3 native VFD
 
-Build the baseline HDF5 commit as a shared Debug library and install it outside
-this working tree, then point the probe project at that install:
+The [native VFD specification](docs/native-vfd.md) covers existing, self-contained
+HDF5 files on a local filesystem. Start with a cleanly closed, immutable `sec2`
+file and use M2 `create_genesis` to initialize the lineage. The adapter can read
+pinned commits and branches, update a branch or fork from a commit. Flush only
+stages data. To publish an update, call `os_close`, approve the successful close
+with `os_decide`, then call `os_publish`. M3 does not support `H5Fcreate`,
+durable recovery or remote stores.
 
+Install the baseline HDF5 shared C library (Debug) outside the working tree.
+These commands use Linux with `pidfd_open` for restart tests, C and C++23
+compilers, OpenSSL development files, CMake, CTest and Ninja. From the repository
+root, set the paths to the HDF5 installation and a separate build directory:
+
+```sh
+h5=/path/to/hdf5-install
+b=/path/to/build/object-store-vfd-m3
+cmake -S objstore -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_PREFIX_PATH="$h5" -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON
+cmake --build "$b" -j4 && ctest --test-dir "$b" --output-on-failure
 ```
-cmake -S objstore -B <build>/object-store-vfd-m0 -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-      -DCMAKE_PREFIX_PATH=<hdf5-install-prefix>
-cmake --build <build>/object-store-vfd-m0 --parallel
-ctest --test-dir <build>/object-store-vfd-m0 --output-on-failure
+
+`OBJSTORE_WITH_HDF5=ON` requires HDF5. The default `AUTO` skips both the M0
+probe and the M3 adapter if CMake cannot find HDF5. The full suite includes
+store, engine, probe and native tests. Hooks enable the native acceptance cases
+and additional store tests. To run only native tests, add `-R '^native_'` to
+CTest. See [instrumented restart tests](docs/native-vfd.md#instrumented-restart-tests)
+for the separate Valgrind procedure.
+
+### Installing the experimental C adapter
+
+Use a separate build with test hooks disabled (the default). Run the C smoke
+test before installing the shared library and header:
+
+```sh
+plain=/path/to/build/object-store-vfd-m3-plain
+prefix=/path/to/objstore-install
+cmake -S objstore -B "$plain" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_PREFIX_PATH="$h5" -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=OFF
+cmake --build "$plain" -j4 &&
+ctest --test-dir "$plain" -R '^native_smoke$' --output-on-failure --no-tests=error &&
+cmake --install "$plain" --prefix "$prefix"
+```
+
+Include [objstore_vfd.h](include/objstore_vfd.h) and link with `-lobjstore_vfd`
+and `-lhdf5`. Use both installations' include and library paths and make the
+same shared libraries available at run time. The store and engine are private
+to the adapter.
+
+## Testing the M0 probe
+
+To select only the probe tests in the M3 build, run:
+
+```sh
+ctest --test-dir "$b" -E '^(store_|engine_|native_)' --output-on-failure
 ```
 
 The probe driver stores bytes in an ordinary local file and records every

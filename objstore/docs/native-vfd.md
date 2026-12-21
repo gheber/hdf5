@@ -20,11 +20,12 @@ Exclude private APIs, library patches, stable ABI, MPI, SWMR, async or reentrant
 features, file images, merging, signing and collection. Defer sidecars to M4, durable intent and
 recovery to M5, adaptive maps to M6 and remote stores to M7. No backend qualification.
 
-## 2. Proposed C interface
+## 2. Experimental C interface
 
-Install `objstore_vfd.h` with C linkage guards, `<stdint.h>` and `<hdf5.h>`. Use C++23, the
-installed baseline shared C library and public `H5FDdevelop.h`. Link [M2](../include/objstore/engine.hpp)
-privately. These are adapter proposals, not HDF5 APIs.
+The [installed header](../include/objstore_vfd.h) declares the C interface implemented by
+`objstore_vfd`. These functions belong to the adapter, not HDF5. The C++23 implementation
+uses the baseline shared HDF5 C library and public `H5FDdevelop.h`. It links
+[M2](../include/objstore/engine.hpp) privately.
 
 ```c
 typedef struct os_store os_store_t;
