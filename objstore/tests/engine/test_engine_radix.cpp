@@ -153,6 +153,7 @@ test_model(std::uint8_t log2, std::uint8_t max_height)
         batch.push_back({p, slot});
     }
     const auto original = tree.rebuild({}, limit, batch).value();
+    const auto original_nodes = store.writes;
     CHECK(original.height == max_height);
     check_map(store, g, original, model, probes);
     const auto snapshot = model;
@@ -168,7 +169,7 @@ test_model(std::uint8_t log2, std::uint8_t max_height)
     CHECK(store.writes.empty());
     store.reset_counts();
     CHECK(tree.rebuild(original, 0, batch).value() == original);
-    CHECK(store.reads.empty() && store.writes.empty());
+    CHECK(std::ranges::is_permutation(store.reads, original_nodes) && store.writes.empty());
 
     auto root = original;
     for (auto it = probes.rbegin(); it != probes.rend(); ++it) {
@@ -233,6 +234,33 @@ test_sharing()
 }
 
 void
+test_masked_replacement()
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(12).value();
+    radix_t    tree(store, g, 3);
+    const auto old = apply(tree, {}, g.page_limit(), {{0, page(1)}, {256, page(2)}});
+    const auto parent = read_node(store, format_hex64(old.root_node_id)).value();
+    const auto leaf = format_hex64(parent.slots[0].object_id);
+    CHECK(tree.lookup(old, 0).value()); // Cache both levels before removing the leaf.
+
+    // An identical parent is not proof that its children still exist.
+    CHECK(store.objects.erase(leaf) == 1);
+    const radix_edit_t edits[] = {{0, page(1)}, {256, page(2)}};
+    store.reset_counts();
+    CHECK(tree.rebuild(old, 0, edits).value() == old);
+    CHECK(store.writes == std::vector<std::string>{leaf});
+    CHECK(read_node(store, leaf));
+
+    store.reset_counts();
+    const auto changed = apply(tree, old, 0, {{0, page(1)}, {256, page(3)}});
+    CHECK(store.writes.size() == 2);
+    CHECK(std::ranges::find(store.writes, leaf) == store.writes.end());
+    CHECK(store.writes.back() == format_hex64(changed.root_node_id));
+    CHECK(tree.lookup(changed, 256).value().value().object_id == page(3).object_id);
+}
+
+void
 test_pruning()
 {
     nodes_t    store;
@@ -243,15 +271,17 @@ test_pruning()
     const auto parent = read_node(store, id).value();
     store.reset_counts();
     CHECK(apply(tree, old, 512, {{512, page(3)}, {519, page(4)}}) == old);
-    CHECK(store.reads == std::vector<std::string>{id} && store.writes.empty());
-    store.objects.erase(format_hex64(parent.slots[2].object_id));
+    const auto leaf = format_hex64(parent.slots[2].object_id);
+    CHECK((store.reads == std::vector<std::string>{id, leaf}) && store.writes.empty());
+    CHECK(store.objects.erase(leaf) == 1);
     store.reset_counts();
     auto cut = apply(tree, old, 512, {});
     CHECK(store.reads == std::vector<std::string>{id} && store.writes.size() == 1);
     CHECK(tree.lookup(cut, 511).value().has_value() && !tree.lookup(cut, 512).value());
     store.reset_counts();
     auto replaced = apply(tree, old, 512, {{519, page(5)}});
-    CHECK(store.reads == std::vector<std::string>{id} && store.writes.size() == 2);
+    CHECK(store.writes.size() == 2);
+    CHECK((store.reads == std::vector<std::string>{id, store.writes.front()}));
     CHECK(!tree.lookup(replaced, 512).value());
     CHECK(tree.lookup(replaced, 519).value().value().object_id == page(5).object_id);
     auto missing = tree.lookup(old, 512);
@@ -340,6 +370,7 @@ int
 main()
 {
     return objstore_test::run_test_main([] {
+        test_masked_replacement();
         test_model(5, 8);
         test_model(12, 7);
         test_model(16, 6);

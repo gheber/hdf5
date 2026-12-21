@@ -144,7 +144,10 @@ height zero and all-zero root id. Never encode an all-empty node.
   expected level even on hits. Reject occupied prefixes outside the page index domain as corrupt
   when encountered. An empty slot means unmapped. A node error is not an empty slot.
 - **Rebuild.** Apply a suffix trim at `mask_from` first, then install the sorted staged page slots.
-  Drop fully trimmed subtrees without fetching their children and keep wholly unaffected ids.
+  Drop fully trimmed subtrees without following their old child ids and keep wholly unaffected ids.
+  If edits replace a fully trimmed subtree, verify each reconstructed node bottom-up with `read_node`
+  at its computed id, bypassing the cache. A matching parent does not prove its children exist.
+  Reuse verified nodes, write missing ones (`not_found`) and fail on any other read error.
   The trim itself follows at most one boundary path. Group edits by prefix. Grow by wrapping the
   old nonempty root in slot zero of higher parents when needed. Prune empty children. Apply all
   edits before persisting: write changed reachable nodes bottom-up with `write_node` once per

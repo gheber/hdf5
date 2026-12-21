@@ -107,6 +107,44 @@ mapping_damage(errc_t code, bool pack)
 }
 
 void
+masked_leaf_damage(errc_t code)
+{
+    scratch_dir_t dir{"masked_leaf"};
+    auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    genesis_spec_t spec;
+    spec.branch = "main";
+    CHECK(create_genesis(*store, spec).status == publish_status_t::published);
+    const auto page = t1_write_payload(1, 4096);
+    auto first = session_t::open_branch_write(*store, "main", {}).value();
+    CHECK(first->set_eoa(page.size()) && first->write(0, page));
+    const auto original = first->publish();
+    CHECK(original.status == publish_status_t::published);
+    const auto prior = read_ref(*store, "main").value();
+    const auto commit = read_commit(*store, format_hex64(original.commit_id)).value();
+
+    counted_store_t calls(*store);
+    auto writer = session_t::open_branch_write(calls, "main", {}).value();
+    CHECK(writer->set_eoa(page.size()));
+    check_bytes(*writer, 0, page); // Warm the node cache before damaging only the leaf.
+    damage(dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes);
+    CHECK(writer->set_eoa(0) && writer->truncate());
+    CHECK(writer->set_eoa(page.size()) && writer->write(0, page));
+    const auto result = writer->publish();
+    if (code == errc_t::not_found) {
+        CHECK(result.status == publish_status_t::published && calls.refs == 1);
+        auto reader = session_t::open_branch_read(*store, "main", {}).value();
+        check_reader(*reader, result.commit_id, page, 0);
+        CHECK(calls.nodes == 1);
+    }
+    else {
+        CHECK(result.status == publish_status_t::refused && result.error.code == code);
+        CHECK(result.error.reason == reason_t::none);
+        CHECK(calls.nodes == 0 && calls.commits == 0 && calls.refs == 0);
+        check_ref(*store, "main", prior);
+    }
+}
+
+void
 base_damage(errc_t code)
 {
     base_fixture_t f;
@@ -186,6 +224,7 @@ main()
             commit_damage(code);
             mapping_damage(code, false);
             mapping_damage(code, true);
+            masked_leaf_damage(code);
             base_damage(code);
         }
         staged_damage();

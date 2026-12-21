@@ -66,12 +66,18 @@ radix_t::load(const sha256_t &id, std::uint8_t level)
     // Do not expose references into a cache that the next descent may evict.
     auto ptr = std::make_shared<const node_t>(std::move(*node));
     if (capacity_) {
-        if (cache_.size() == capacity_) {
+        const auto entry = cache_.emplace(id, ptr).first;
+        try {
+            fifo_.push_back(id);
+        }
+        catch (...) {
+            cache_.erase(entry);
+            throw;
+        }
+        if (cache_.size() > capacity_) {
             cache_.erase(fifo_.front());
             fifo_.pop_front();
         }
-        cache_.emplace(id, ptr);
-        fifo_.push_back(id);
     }
     return ptr;
 }
@@ -128,18 +134,16 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
 
 eresult_t<radix_root_t>
 radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
-                   std::span<const radix_edit_t> edits, bool at_root, bool hash_only)
+                   std::span<const radix_edit_t> edits, bool at_root, bool replacing)
 {
     if (edits.empty() && (!old.height || base >= mask_from))
         return radix_root_t{};
 
-    // A fully masked subtree can be reconstructed identically. Compare its M1 id without
-    // fetching discarded nodes or buffering a second tree. Only on a mismatch do we emit it.
+    // Rebuild a fully masked subtree from edits alone. Propagate the integrity check to
+    // every replacement child: even an identical root id says nothing about missing leaves.
     if (base >= mask_from && old.height == height) {
-        auto candidate = copy_path({}, height, base, mask_from, edits, at_root, true);
-        if (!candidate || *candidate == old)
-            return candidate;
-        old = {};
+        replacing = true;
+        old       = {};
     }
 
     // Only the boundary subtree straddles the cutoff. Equality at its exclusive end is a full
@@ -187,7 +191,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!child.height && group.empty())
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
-            auto result = copy_path(child, node.level, start, mask_from, group, collapse, hash_only);
+            auto result = copy_path(child, node.level, start, mask_from, group, collapse, replacing);
             if (!result || collapse)
                 return result;
             if (result->height)
@@ -203,14 +207,20 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     if (!changed)
         return old;
 
-    if (hash_only) {
+    if (replacing) {
         auto bytes = encode_node(node);
         if (!bytes)
             return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
         auto id = sha256(*bytes);
         if (!id)
             return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
-        return radix_root_t{*id, height};
+        // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
+        auto existing = read_node(store_, format_hex64(*id));
+        if (existing)
+            return radix_root_t{*id, height};
+        const auto &error = existing.error();
+        if (error.code != errc_t::not_found)
+            return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
     }
     auto written = write_node(store_, node);
     if (!written) {
