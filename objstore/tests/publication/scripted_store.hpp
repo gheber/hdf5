@@ -43,7 +43,7 @@ struct rule_t {
     unsigned    ordinal  = 0;
     delivery_t  delivery = delivery_t::deliver;
     reply_t     reply    = reply_t::real;
-    std::string hold;    // Nonempty: park before delivery until release(hold).
+    std::string hold; // Nonempty: park before delivery until release(hold).
 };
 
 inline std::string
@@ -90,25 +90,25 @@ string_of_hex(std::string_view hex)
 }
 
 struct request_rec_t {
-    std::uint64_t          seq     = 0;
-    bool                   is_ref  = false;
-    unsigned               ordinal = 0;
-    std::string            branch;   // Ref requests.
-    std::vector<std::byte> body;     // Ref requests: the exact bytes sent.
-    objstore::ref_condition_t cond;  // Ref requests.
-    std::string            kind, id; // Immutable requests.
-    std::uint64_t          size = 0;
-    std::string            sha256_hex;
+    std::uint64_t             seq     = 0;
+    bool                      is_ref  = false;
+    unsigned                  ordinal = 0;
+    std::string               branch;   // Ref requests.
+    std::vector<std::byte>    body;     // Ref requests: the exact bytes sent.
+    objstore::ref_condition_t cond;     // Ref requests.
+    std::string               kind, id; // Immutable requests.
+    std::uint64_t             size = 0;
+    std::string               sha256_hex;
 };
 
 struct delivery_rec_t {
-    std::uint64_t seq = 0;
+    std::uint64_t seq     = 0;
     unsigned      ordinal = 0;
     std::string   what; // parked | arrived | dropped
 };
 
 struct mutation_rec_t {
-    std::uint64_t seq = 0;
+    std::uint64_t seq     = 0;
     unsigned      ordinal = 0;
     bool          applied = false;
     std::string   cas;
@@ -116,7 +116,7 @@ struct mutation_rec_t {
 };
 
 struct observation_rec_t {
-    std::uint64_t seq = 0;
+    std::uint64_t seq     = 0;
     unsigned      ordinal = 0;
     std::string   cas, err;
 };
@@ -327,14 +327,16 @@ class scripted_store_t final : public objstore::object_store_t {
     }
 
     objstore::result_t<objstore::put_receipt_t>
-    put_immutable(objstore::immutable_kind_t kind, std::string_view id, std::span<const std::byte> data) override
+    put_immutable(objstore::immutable_kind_t kind, std::string_view id,
+                  std::span<const std::byte> data) override
     {
         const unsigned ordinal = ++imm_calls_;
         auto           digest  = objstore::sha256(data);
         CHECK(digest.has_value());
         trace_.append("requests.log", "imm " + std::to_string(ordinal) + " " +
-                                          std::string(objstore::kind_prefix(kind)) + " " + std::string(id) + " " +
-                                          std::to_string(data.size()) + " " + objstore::format_hex64(*digest));
+                                          std::string(objstore::kind_prefix(kind)) + " " + std::string(id) +
+                                          " " + std::to_string(data.size()) + " " +
+                                          objstore::format_hex64(*digest));
         if (auto it = immutable_faults_.find(ordinal); it != immutable_faults_.end())
             return std::unexpected(objstore::error_t{it->second, "scripted immutable fault"});
         std::lock_guard lock(backend_mu_);
@@ -342,16 +344,17 @@ class scripted_store_t final : public objstore::object_store_t {
     }
 
     objstore::put_ref_result_t
-    put_ref(std::string_view branch, std::span<const std::byte> body, const objstore::ref_condition_t &cond) override
+    put_ref(std::string_view branch, std::span<const std::byte> body,
+            const objstore::ref_condition_t &cond) override
     {
-        const unsigned ordinal = ++ref_calls_;
-        const rule_t   rule    = rule_for(ordinal);
-        const auto     n       = std::to_string(ordinal);
-        const auto     cond_text =
-            std::holds_alternative<objstore::if_none_match_star_t>(cond)
-                ? std::string("*")
-                : "m:" + hex_of(std::get<objstore::if_match_t>(cond).expected_token);
-        trace_.append("requests.log", "ref " + n + " " + std::string(branch) + " " + hex_of(body) + " " + cond_text);
+        const unsigned ordinal   = ++ref_calls_;
+        const rule_t   rule      = rule_for(ordinal);
+        const auto     n         = std::to_string(ordinal);
+        const auto     cond_text = std::holds_alternative<objstore::if_none_match_star_t>(cond)
+                                       ? std::string("*")
+                                       : "m:" + hex_of(std::get<objstore::if_match_t>(cond).expected_token);
+        trace_.append("requests.log",
+                      "ref " + n + " " + std::string(branch) + " " + hex_of(body) + " " + cond_text);
 
         if (!rule.hold.empty()) {
             trace_.append("delivery.log", n + " parked");
@@ -374,7 +377,8 @@ class scripted_store_t final : public objstore::object_store_t {
             CHECK(real.outcome != objstore::cas_outcome_t::unknown);
             trace_.append("mutation.log",
                           n + (real.outcome == objstore::cas_outcome_t::ok ? " applied " : " unchanged ") +
-                              std::string(objstore::to_string(real.outcome)) + " " + hex_of(real.version_token));
+                              std::string(objstore::to_string(real.outcome)) + " " +
+                              hex_of(real.version_token));
         }
 
         objstore::put_ref_result_t seen = real;
@@ -434,7 +438,8 @@ class scripted_store_t final : public objstore::object_store_t {
         return backend_.stat_external(ext);
     }
     objstore::result_t<void>
-    get_external_range(const objstore::external_ref_t &ext, std::uint64_t offset, std::span<std::byte> out) override
+    get_external_range(const objstore::external_ref_t &ext, std::uint64_t offset,
+                       std::span<std::byte> out) override
     {
         std::lock_guard lock(backend_mu_);
         return backend_.get_external_range(ext, offset, out);
@@ -454,14 +459,14 @@ class scripted_store_t final : public objstore::object_store_t {
         return {};
     }
 
-    objstore::object_store_t &backend_;
-    trace_files_t             trace_;
-    std::vector<rule_t>       script_;
+    objstore::object_store_t            &backend_;
+    trace_files_t                        trace_;
+    std::vector<rule_t>                  script_;
     std::map<unsigned, objstore::errc_t> immutable_faults_;
-    std::atomic<unsigned>     ref_calls_{0}, imm_calls_{0};
-    std::mutex                backend_mu_; // The local store is a single-process, not a threaded, backend.
-    std::mutex                bmu_;
-    std::condition_variable   bcv_;
+    std::atomic<unsigned>                ref_calls_{0}, imm_calls_{0};
+    std::mutex              backend_mu_; // The local store is a single-process, not a threaded, backend.
+    std::mutex              bmu_;
+    std::condition_variable bcv_;
     std::map<std::string, barrier_t> barriers_;
 };
 
