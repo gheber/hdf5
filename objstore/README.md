@@ -41,7 +41,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
-| M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) metadata parser only (checkpoint 1); no import yet |
+| M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
 | M5 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -84,11 +84,11 @@ cmake -S objstore -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build "$b" -j4 && ctest --test-dir "$b" --output-on-failure
 ```
 
-`OBJSTORE_WITH_HDF5=ON` requires HDF5. The default `AUTO` skips both the M0
-probe and the M3 adapter if CMake cannot find HDF5. The full suite includes
-store, engine, probe and native tests. Hooks enable the native acceptance cases
-and additional store tests. To run only native tests, add `-R '^native_'` to
-CTest. See [instrumented restart tests](docs/native-vfd.md#instrumented-restart-tests)
+`OBJSTORE_WITH_HDF5=ON` requires HDF5. If CMake cannot find HDF5, the default
+`AUTO` omits the M0 probe, M3 adapter and M4 stock comparison. The full suite
+includes store, engine, probe, native and Onion tests. Hooks enable the native
+acceptance cases and additional store tests. To run only native tests, add
+`-R '^native_'` to CTest. See [instrumented restart tests](docs/native-vfd.md#instrumented-restart-tests)
 for the separate Valgrind procedure.
 
 ### Installing the experimental C adapter
@@ -110,6 +110,40 @@ Include [objstore_vfd.h](include/objstore_vfd.h) and link with `-lobjstore_vfd`
 and `-lhdf5`. Use both installations' include and library paths and make the
 same shared libraries available at run time. The store and engine are private
 to the adapter.
+
+## Testing M4 Onion imports
+
+Use the baseline shared HDF5 installation described above. From the repository
+root, with `h5` set to that installation:
+
+```sh
+b=/path/to/build/object-store-vfd-m4
+cmake -S objstore -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_PREFIX_PATH="$h5" -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON
+cmake --build "$b" -j3 && ctest --test-dir "$b" --output-on-failure
+```
+
+Run `ctest --test-dir "$b" -R '^onion_stock$' -V --no-tests=error` for the
+per-revision comparisons. Each case imports a separate commit and writes its
+`export_commit` stream to a standalone file. Revision 0 must match the canonical
+file. Positive revisions must match a fresh read-only stock Onion VFD stream
+through logical EOF, including gaps and partial pages. A separate `sec2` reopen
+checks the objects, attributes and dataset values, not just file readability.
+
+- `tst_onion_objs.h5`: public revisions 0 through 6, including creation and
+  deletion of `DS2`, `file_attribute` and `new_group`.
+- Generated `unaligned` and `shortened`: revisions 0 and 1, including a sparse
+  extension and an EOF below the canonical size.
+- Generated `scratch`, `adjacent` and `scattered`: revision 1 only. The
+  `ONIONEOF` marker is for stock only. The last two layouts represent the same
+  1 MiB image with different physical ordering of 4 KiB pages.
+
+`onion_parser`, `onion_import` and `onion_corpus` also run without HDF5.
+The corpus checks generated images against flat byte expectations and pins
+sizes and hashes in [corpus.sha256](tests/onion/corpus.sha256). Run
+`"$b/test_onion_corpus" --manifest` to print them. Malformed inputs and sparse
+wire cases above 4 GiB are not sent to stock; its v1 header decoder reads only
+the low 32 bits of the 64-bit fields. No generated binaries are required.
 
 ## Testing the M0 probe
 

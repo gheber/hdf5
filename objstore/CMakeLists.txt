@@ -139,9 +139,9 @@ target_compile_definitions(test_onion_corpus PRIVATE
 target_link_libraries(test_onion_corpus PRIVATE objstore_onion objstore_onion_fixtures)
 
 # ---------------------------------------------------------------------------
-# M0: Optional HDF5 VFD probe and 11 probe tests (AUTO | ON | OFF)
+# Optional HDF5 integration (AUTO | ON | OFF)
 # ---------------------------------------------------------------------------
-set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build the M0 probe, M3 native VFD and their tests: AUTO, ON, or OFF")
+set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build the M0 probe, M3 native VFD and M4 stock comparison: AUTO, ON, or OFF")
 set_property(CACHE OBJSTORE_WITH_HDF5 PROPERTY STRINGS AUTO ON OFF)
 
 if(NOT OBJSTORE_WITH_HDF5 MATCHES "^(AUTO|ON|OFF)$")
@@ -162,7 +162,7 @@ if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
     if(HDF5_FOUND)
       set(OBJSTORE_BUILD_PROBE ON)
     else()
-      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping the M0 probe, M3 native VFD and their tests")
+      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping the M0 probe, M3 native VFD and M4 stock comparison")
     endif()
   endif()
 endif()
@@ -175,6 +175,16 @@ if(OBJSTORE_BUILD_PROBE)
   else()
     message(FATAL_ERROR "no shared HDF5 C target found")
   endif()
+
+  # M4: only this comparison needs stock HDF5, not the importer or wire corpus.
+  add_executable(test_onion_stock tests/onion/test_onion_stock.cpp)
+  target_include_directories(test_onion_stock PRIVATE tests/store)
+  target_compile_definitions(test_onion_stock PRIVATE
+    OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    ONION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles")
+  target_link_libraries(test_onion_stock PRIVATE objstore_onion objstore_onion_fixtures ${OBJSTORE_HDF5_TARGET})
+  target_compile_options(test_onion_stock PRIVATE -Wall -Wextra)
+  add_test(NAME onion_stock COMMAND test_onion_stock)
 
   # M3: keep the storage engine private to the installed C adapter.
   include(GNUInstallDirs)
