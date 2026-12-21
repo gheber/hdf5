@@ -372,8 +372,8 @@ encode_node(const node_t &node)
     write_crc(buffer_t(bytes).first(k_node_header_bytes));
     std::size_t offset = k_node_header_bytes;
     for (const auto &slot : node.slots) {
-        bytes[offset] = slot.kind == slot_kind_t::native_extent ? std::byte{4}
-                                                               : static_cast<std::byte>(slot.kind);
+        bytes[offset] =
+            slot.kind == slot_kind_t::native_extent ? std::byte{4} : static_cast<std::byte>(slot.kind);
         write_id(bytes, offset + 8, slot.object_id);
         write_le(bytes, offset + 40, slot.byte_offset);
         offset += k_node_slot_bytes;
