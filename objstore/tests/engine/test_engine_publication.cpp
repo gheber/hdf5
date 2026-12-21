@@ -337,7 +337,7 @@ live_recovery(bool delivered, bool compete)
 {
     test_journal_t owner;
     fixture_t      f;
-    auto writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    auto           writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
     CHECK(!writer->reconcile(1) && !writer->retry_exact());
     CHECK(writer->set_eoa(16384) && writer->write(0, t1_write_payload(3, 32)));
     f.faults.fault = delivered ? fault_t::unknown_after : fault_t::unknown_before;

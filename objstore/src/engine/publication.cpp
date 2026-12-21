@@ -258,7 +258,7 @@ session_t::publish()
         return refused(argument_error(reason_t::read_only));
     // Upload callbacks must not abort or change EOA. Recovery stays disabled until submit
     // returns an intent digest. Preparation alone cannot leave a durable intent.
-    s.state = session_state_t::unknown;
+    s.state       = session_state_t::unknown;
     auto prepared = [&] {
         try {
             return prepare_advance(s);
