@@ -186,7 +186,7 @@ restart_intent(char *exe, bool deliver)
     const auto              prior = read_ref(*fixture.open(), "main").value();
     scratch_dir_t           scratch("restart_intent", false);
     const journal_binding_t binding{"test", {1}};
-    auto open_journal = [&] {
+    auto                    open_journal = [&] {
         return local_journal_t::open(scratch.lineage_root().parent_path(), binding).value();
     };
     pipe_t     uploads;
@@ -196,7 +196,7 @@ restart_intent(char *exe, bool deliver)
         auto                store   = fixture.open();
         auto                journal = open_journal();
         interrupted_store_t calls(*store, out, deliver);
-        auto writer = session_t::open_branch_write(calls, *journal, "main", {}).value();
+        auto                writer = session_t::open_branch_write(calls, *journal, "main", {}).value();
         CHECK(writer->set_eoa(t1_base_size));
         for (auto value : {std::byte{1}, std::byte{2}}) {
             std::vector<std::byte> page(4096, value);
@@ -211,21 +211,21 @@ restart_intent(char *exe, bool deliver)
 
     // The upload stream includes the superseded pack, which a walk from the new tip would miss.
     std::vector<staged_object_t> uploaded;
-    const auto deadline = children.deadline;
+    const auto                   deadline = children.deadline;
     for (unsigned i = 0; i < 4; ++i)
         uploaded.push_back({in.receive<immutable_kind_t>(deadline), in.receive<sha256_t>(deadline),
                             in.receive<std::uint64_t>(deadline), in.receive_token(deadline)});
     in.wait_release(deadline);
-    auto journal = open_journal();
+    auto journal  = open_journal();
     auto retained = [&] {
         auto scan = journal->scan();
         CHECK(scan.complete() && scan.intents.size() == 1);
         CHECK(std::ranges::is_permutation(scan.intents.front().staged, uploaded));
         return scan.intents.front();
     };
-    const auto       intent = retained();
+    const auto       intent  = retained();
     const auto      &request = intent.request;
-    auto             store = fixture.open();
+    auto             store   = fixture.open();
     observed_store_t calls(*store);
     CHECK(intent.kind == publication_kind_t::advance && request.branch() == "main");
     CHECK(request.prior() && request.prior()->version_token == prior.version_token);
