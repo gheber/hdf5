@@ -22,6 +22,16 @@ recovery_result_t reconcile(object_store_t &store, const journal_binding_t &bind
 recovery_result_t retry_exact(object_store_t &store, const journal_binding_t &binding,
                               const local_journal_t &journal, const id128_t &op) noexcept;
 
+// Live recovery. `installed` is the checksum that persist reported for this operation. The record is
+// loaded once, must carry exactly that checksum, and that same load drives the recovery. A changed,
+// missing or unreadable record gives `unknown` and never reaches the sender.
+recovery_result_t reconcile(object_store_t &store, const journal_binding_t &binding,
+                            const local_journal_t &journal, const id128_t &op, std::size_t walk_limit,
+                            const sha256_t &installed) noexcept;
+recovery_result_t retry_exact(object_store_t &store, const journal_binding_t &binding,
+                              const local_journal_t &journal, const id128_t &op,
+                              const sha256_t &installed) noexcept;
+
 enum class cleanup_t { refused, failed, retired };
 
 struct retirement_result_t {

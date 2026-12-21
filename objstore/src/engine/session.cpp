@@ -161,12 +161,27 @@ session_impl_t::fail(engine_error_t error)
     return std::unexpected(std::move(error));
 }
 
+namespace {
+struct busy_t {
+    bool &flag;
+    explicit busy_t(bool &f) : flag(f)
+    {
+        flag = true;
+    }
+    ~busy_t()
+    {
+        flag = false;
+    }
+};
+} // namespace
+
 eresult_t<void>
 session_t::detach()
 {
     auto &s = *impl_;
-    if (s.state != session_state_t::unknown || !s.intent_digest || !s.journal)
+    if (s.recovering || s.state != session_state_t::unknown || !s.intent_digest || !s.journal)
         return std::unexpected(argument_error(reason_t::bad_state));
+    busy_t busy(s.recovering);
     if (!s.journal->matches(s.pending_op, *s.intent_digest))
         return std::unexpected(engine_error_t{errc_t::uncertain, reason_t::bad_state,
                                               "cannot verify durable intent"});
@@ -179,6 +194,48 @@ session_t::detach()
     s.journal = nullptr;
     s.state   = session_state_t::detached;
     return {};
+}
+
+namespace {
+// Marks the session busy for the one store call, so no callback from the store can detach or start a
+// second recovery. The state changes only after that call returned.
+template <class F>
+eresult_t<recovery_result_t>
+recover(session_impl_t &s, F call)
+{
+    if (s.recovering || s.state != session_state_t::unknown || !s.intent_digest || !s.journal)
+        return std::unexpected(argument_error(reason_t::bad_state));
+    busy_t busy(s.recovering);
+    // The store functions are noexcept, so a failure inside them is already an unknown outcome.
+    const auto result = call(*s.journal, s.pending_op, *s.intent_digest);
+    if (!result.backend_violation) {
+        if (result.outcome == recovery_outcome_t::ok)
+            s.state = session_state_t::published;
+        else if (result.outcome == recovery_outcome_t::lost)
+            s.state = session_state_t::lost;
+    }
+    return result;
+}
+} // namespace
+
+eresult_t<recovery_result_t>
+session_t::reconcile(std::size_t walk_limit)
+{
+    auto &s = *impl_;
+    if (!walk_limit)
+        return std::unexpected(argument_error(reason_t::bad_config));
+    return recover(s, [&](const local_journal_t &journal, const id128_t &op, const sha256_t &installed) {
+        return objstore::reconcile(s.store, journal.binding(), journal, op, walk_limit, installed);
+    });
+}
+
+eresult_t<recovery_result_t>
+session_t::retry_exact()
+{
+    auto &s = *impl_;
+    return recover(s, [&](const local_journal_t &journal, const id128_t &op, const sha256_t &installed) {
+        return objstore::retry_exact(s.store, journal.binding(), journal, op, installed);
+    });
 }
 
 eresult_t<void>

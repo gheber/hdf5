@@ -60,6 +60,7 @@ enum class fault_t {
     base_throw,
     wrong_name,
     wrong_mode,
+    ref_drop,
     ref_unknown,
     ref_throw
 };
@@ -72,6 +73,7 @@ struct trace_t {
     std::string            phase;
     std::vector<event_t>   events;
     std::vector<request_t> requests;
+    void (*before_ref)(os_txn_t *) = nullptr;
 };
 trace_t                        &trace() noexcept;
 std::unique_ptr<object_store_t> observe(object_store_t &backend, uint64_t serial = 0);

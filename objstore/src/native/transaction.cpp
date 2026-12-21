@@ -381,15 +381,89 @@ os_publish(os_txn_t *t)
     return OS_UNKNOWN;
 }
 
+namespace {
+// The initial send also runs in OS_UNRESOLVED. Until it returns, neither the
+// session nor the fork has a digest. Guard later journal and store callbacks.
+struct recovery_guard_t {
+    os_txn &txn;
+    explicit recovery_guard_t(os_txn &t) : txn(t)
+    {
+        txn.recovering = true;
+    }
+    ~recovery_guard_t()
+    {
+        txn.recovering = false;
+    }
+};
+
+os_result_t
+recover(os_txn *t, std::optional<size_t> walk, os_recovery_t *out)
+try {
+    if (!out)
+        return OS_INVALID;
+    *out = {};
+    if (!t || (walk && !*walk))
+        return OS_INVALID;
+    if (t->info.state != OS_UNRESOLVED)
+        return OS_REFUSED;
+    if (t->recovering || t->attached() || t->damaged)
+        return OS_BUSY;
+    recovery_guard_t  guard(*t);
+    recovery_result_t proof;
+    if (t->mode == OS_UPDATE && t->session) {
+        auto result = walk ? t->session->reconcile(*walk) : t->session->retry_exact();
+        if (!result)
+            return OS_BUSY;
+        proof = *result;
+    }
+    else if (t->mode == OS_FORK && t->fork_digest) {
+        auto &journal = *t->store->journal;
+        proof = walk ? reconcile(t->backend(), journal.binding(), journal, t->fork_op, *walk, *t->fork_digest)
+                     : retry_exact(t->backend(), journal.binding(), journal, t->fork_op, *t->fork_digest);
+    }
+    else
+        return OS_BUSY;
+
+    *out = {OS_PROOF_UNKNOWN, proof.retryable, proof.backend_violation, proof.attempted};
+    if (!proof.backend_violation && proof.outcome == recovery_outcome_t::ok) {
+        out->outcome  = OS_PROOF_OK;
+        t->info.state = OS_PUBLISHED;
+        return OS_OK;
+    }
+    if (!proof.backend_violation && proof.outcome == recovery_outcome_t::lost) {
+        out->outcome  = OS_PROOF_LOST;
+        t->info.state = OS_DEFEATED;
+        return OS_LOST;
+    }
+    return OS_UNKNOWN;
+}
+catch (...) {
+    return OS_UNKNOWN;
+}
+} // namespace
+
+os_result_t
+os_reconcile(os_txn_t *t, uint64_t walk_limit, os_recovery_t *out)
+{
+    return recover(t, walk_limit > SIZE_MAX ? 0 : static_cast<size_t>(walk_limit), out);
+}
+
+os_result_t
+os_retry_exact(os_txn_t *t, os_recovery_t *out)
+{
+    return recover(t, std::nullopt, out);
+}
+
 os_result_t
 os_detach(os_txn_t *t)
 try {
     if (!t)
         return OS_INVALID;
-    if (t->attached() || t->info.borrows)
+    if (t->recovering || t->attached() || t->info.borrows)
         return OS_BUSY;
     if (t->info.state != OS_UNRESOLVED)
         return OS_REFUSED;
+    recovery_guard_t guard(*t);
     if (t->mode == OS_FORK) {
         if (!t->fork_digest || !t->store->journal->matches(t->fork_op, *t->fork_digest))
             return OS_BUSY;

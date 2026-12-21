@@ -52,6 +52,7 @@ struct os_txn {
     uint64_t                             sequence = 0;
     bool                                 armed = false, damaged = false, detached_cleanly = false;
     bool                                 validity_pending = false, closing_primary = false;
+    bool                                 recovering = false;
     std::optional<herr_t>                first_close;
 
     unsigned

@@ -20,8 +20,8 @@ clean close or durable intent is not evidence that the branch changed.
 * Put the protocol below the [native adapter](native-vfd.md). The engine owns
   preparation and outcomes; the caller supplies the journal and store binding
   before publishing. At E2 the adapter adds eligibility checks and reports the
-  operation id and outcome. E3 adds detach. Native scan, reconcile, retry and retirement
-  are future work. Keep close, decision and explicit publish calls distinct.
+  operation id and outcome. E3 adds detach. E4 adds live reconciliation and exact
+  retry. Native scan and retirement remain outside this interface. Keep close, decision and explicit publish calls distinct.
 * Require strongly consistent head reads (body and token together), atomic
   conditional create and replace, and permanent invalidation of old tokens.
   Branches never rewind, disappear or reuse names. Reject unknown or reusable
@@ -220,12 +220,32 @@ and busy. No transfer sends, resolves, retires or aborts anything.
 Success releases live writer state and marks the session `detached` or the
 transaction `OS_DETACHED`. Inspect the original diagnostics with `os_info`
 before `os_free`. Keep the journal and target graph after freeing the store;
-reopen with the same binding for store recovery. Native recovery is not part
-of this checkpoint.
+reopen with the same binding for store recovery.
 
 With test hooks enabled, [engine publication](../tests/engine/test_engine_publication.cpp)
 injects installation and rollback faults in the local journal. It checks for
 zero ref submissions, abort eligibility and surviving evidence after reopen.
+
+## E4: live recovery
+
+After an unknown delivery, use `session_t::reconcile(limit)` for a live writer
+or `os_reconcile` for a native update or fork. A positive limit bounds the
+read-only ancestry walk. Apply the decision table above. Only proof of success
+or loss changes state. Native callers receive `OS_OK` or `OS_LOST`; otherwise
+`OS_UNKNOWN` keeps the original diagnostics and permits later reconciliation
+or E3 detach if the evidence still matches.
+
+`session_t::retry_exact()` and `os_retry_exact` explicitly authorize at most
+one send per call. Neither relies on a previous retryable observation. A retry
+412 leaves the operation unresolved: reconcile again. No call stages objects,
+changes the original pin or releases the journal's retention obligation.
+
+Both operations use a single fresh, synced load checked against the checksum
+saved at installation, including the staged list. A changed or unreadable record
+cannot supply proof or a retry. Uncertain installation never arms live recovery.
+Serialize publication, recovery and detach; nested calls cannot start another
+operation. Once detached or resolved, use the store interface for any further
+proof and explicit retirement, even after a successful retry.
 
 ## Implementation checkpoints and acceptance
 

@@ -557,6 +557,14 @@ local_journal_t::load(const id128_t &op) const
     return read_record(fd_, final_name(binding_, op).c_str(), binding_, true);
 }
 
+result_t<journal_intent_t>
+local_journal_t::load(const id128_t &op, const sha256_t &installed) const
+{
+    if (uncertain_)
+        return fail(errc_t::uncertain, "journal fenced by an uncertain directory update");
+    return read_record(fd_, final_name(binding_, op).c_str(), binding_, true, &installed);
+}
+
 bool
 local_journal_t::matches(const id128_t &op, const sha256_t &digest) const noexcept
 try {

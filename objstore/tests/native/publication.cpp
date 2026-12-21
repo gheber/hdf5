@@ -258,6 +258,98 @@ upload(const fixture_t &s, string_view test)
     cleanup(t);
 }
 
+unsigned probes;
+
+void
+check_busy(os_txn_t *t)
+{
+    ++probes;
+    os_recovery_t proof{};
+    CHECK(info(t).state == OS_UNRESOLVED);
+    CHECK(os_reconcile(t, 1, &proof) == OS_BUSY && os_retry_exact(t, &proof) == OS_BUSY);
+    CHECK(os_detach(t) == OS_BUSY && os_free(&t) == OS_BUSY && !proof.attempted);
+}
+
+void
+live(const fixture_t &s, string_view test)
+{
+    bool fork    = test.starts_with("n7_live_fork");
+    bool lost    = test.ends_with("lost");
+    bool retry   = test.ends_with("retry");
+    hid_t borrow = H5I_INVALID_HID;
+    auto t       = eligible(s, fork, retry ? &borrow : nullptr);
+    os_recovery_t proof{};
+    auto before = trace().requests.size();
+    CHECK(os_reconcile(t, 1, &proof) == OS_REFUSED && os_retry_exact(t, &proof) == OS_REFUSED);
+    CHECK(trace().requests.size() == before);
+    trace().before_ref = check_busy;
+    trace().fault      = lost || retry ? fault_t::ref_drop : fault_t::ref_unknown;
+    CHECK(os_publish(t) == OS_UNKNOWN && probes == 1 && traffic().refs == 1);
+    auto first = trace().requests.back();
+    auto i     = info(t);
+    auto op    = parse_hex32(i.operation).value();
+    auto &journal = *s.store->journal;
+    auto saved    = journal.load(op).value();
+    auto puts     = traffic().puts;
+    CHECK(saved.staged.empty() == fork && first.condition && first.op == "put_ref");
+    before = trace().requests.size();
+    CHECK(os_reconcile(t, 0, &proof) == OS_INVALID && os_retry_exact(t, nullptr) == OS_INVALID);
+    CHECK(os_reconcile(nullptr, 1, &proof) == OS_INVALID && os_reconcile(t, 1, nullptr) == OS_INVALID);
+    const auto path = std::filesystem::path("journal") /
+                      ("intent-" + format_hex32(journal.binding().lineage) + "-" + i.operation);
+    std::filesystem::rename(path, "saved");
+    CHECK(os_retry_exact(t, &proof) == OS_UNKNOWN && !proof.attempted);
+    CHECK(os_reconcile(t, 1, &proof) == OS_UNKNOWN && !proof.retryable);
+    CHECK(trace().requests.size() == before && info(t).state == OS_UNRESOLVED);
+    std::filesystem::rename("saved", path);
+    if (lost || retry) {
+        CHECK(os_reconcile(t, 1, &proof) == OS_UNKNOWN && proof.retryable && !proof.attempted);
+        CHECK(proof.outcome == OS_PROOF_UNKNOWN && !proof.backend_violation && probes == 2);
+        CHECK(os_publish(t) == OS_BUSY && os_abort(t) == OS_BUSY && os_release(t) == OS_BUSY);
+    }
+    if (lost) {
+        // Compete outside the observer. Both forks deliberately name the same commit.
+        if (fork)
+            CHECK(fork_branch(*s.store->backend, journal, s.original.head.tip_commit_id, "new").status ==
+                  publish_status_t::published);
+        else {
+            auto other = session_t::open_branch_write(*s.store->backend, journal, "main", {}).value();
+            CHECK(other->set_eoa(other->eof()) && other->publish().status == publish_status_t::published);
+        }
+    }
+    if (retry) {
+        CHECK(os_retry_exact(t, &proof) == OS_OK && proof.attempted && probes == 4);
+        auto &second = trace().requests.back();
+        CHECK(second.op == "put_ref" && second.key == first.key && second.bytes == first.bytes);
+        CHECK(second.condition && first.condition->index() == second.condition->index());
+        if (fork)
+            CHECK(std::holds_alternative<if_none_match_star_t>(*second.condition));
+        else
+            CHECK(std::get<if_match_t>(*second.condition).expected_token == s.original.version_token);
+    }
+    else {
+        CHECK(os_retry_exact(t, &proof) == OS_UNKNOWN && !proof.attempted);
+        CHECK(os_reconcile(t, 2, &proof) == (lost ? OS_LOST : OS_OK) && !proof.attempted);
+    }
+    trace().before_ref = nullptr;
+    CHECK(proof.outcome == (lost ? OS_PROOF_LOST : OS_PROOF_OK));
+    CHECK(!proof.backend_violation && !proof.retryable);
+    auto after = info(t);
+    CHECK(after.state == (lost ? OS_DEFEATED : OS_PUBLISHED));
+    CHECK(after.serial == i.serial && string_view(after.pin) == i.pin && string_view(after.code) == i.code);
+    CHECK(string_view(after.operation) == i.operation && string_view(after.attempted) == i.attempted);
+    CHECK(string_view(after.reason) == i.reason && traffic().puts == puts && traffic().refs == (retry ? 2u : 1u));
+    CHECK((read_ref(*s.store->backend, first.key).value().head == saved.request.head()) == !lost);
+    before = trace().requests.size();
+    CHECK(os_retry_exact(t, &proof) == OS_REFUSED && os_reconcile(t, 1, &proof) == OS_REFUSED);
+    CHECK(trace().requests.size() == before);
+    if (borrow >= 0)
+        CHECK(os_free(&t) == OS_BUSY && H5Pclose(borrow) >= 0);
+    CHECK(os_free(&t) == OS_OK && !t);
+    auto retained = journal.load(op).value();
+    CHECK(retained.staged == saved.staged && std::ranges::equal(retained.request.body(), first.bytes));
+}
+
 void
 attempt(const fixture_t &s, string_view test, const char *self)
 {
@@ -328,6 +420,8 @@ attempt(const fixture_t &s, string_view test, const char *self)
     std::filesystem::rename("saved", path);
     CHECK(os_detach(t) == OS_OK && !t->session);
     auto after = info(t);
+    os_recovery_t proof{};
+    CHECK(os_reconcile(t, 1, &proof) == OS_REFUSED && os_retry_exact(t, &proof) == OS_REFUSED);
     CHECK(after.state == OS_DETACHED && after.serial == i.serial && string_view(after.pin) == i.pin);
     CHECK(string_view(after.operation) == i.operation && string_view(after.attempted) == i.attempted);
     CHECK(string_view(after.reason) == i.reason && string_view(after.code) == i.code);
@@ -348,7 +442,9 @@ attempt(const fixture_t &s, string_view test, const char *self)
 void
 publication(const fixture_t &s, string_view test, const char *self)
 {
-    if (test.starts_with("n5_n7_"))
+    if (test.starts_with("n7_live_"))
+        live(s, test);
+    else if (test.starts_with("n5_n7_"))
         mismatch(s, test.ends_with("high"));
     else if (test.starts_with("n7_closing"))
         closing(s, test.ends_with("flush"));

@@ -16,6 +16,7 @@
 #include "objstore/hash.hpp"
 #include "objstore/object_store.hpp"
 #include "objstore/publication_journal.hpp"
+#include "objstore/publication_recovery.hpp"
 #include "objstore/store_io.hpp"
 
 // M2 storage engine interface (docs/storage-engine.md sections 2, 3, 5 and 6).
@@ -114,6 +115,16 @@ class session_t {
     publish_result_t publish();
     eresult_t<void>  abort();
     eresult_t<void>  detach();
+    // Live recovery of an unknown delivery. Only after publish() returned `unknown` with an intent
+    // digest, never after detach, in flight or after an uncertain installation: bad_state, no I/O.
+    // Both calls load the journal record once, require the installed checksum, and use that same
+    // load. Neither retires the record or sends anything but the one frozen request.
+    // reconcile never writes. A proven `ok` or `lost` resolves the session to published or lost;
+    // `unknown` leaves it unresolved with its original diagnostics. walk_limit must be nonzero.
+    eresult_t<recovery_result_t> reconcile(std::size_t walk_limit);
+    // Calling this is the caller's explicit authorization for at most one identical submission,
+    // and only if a fresh read shows the original condition still holds. A 412 is `unknown`.
+    eresult_t<recovery_result_t> retry_exact();
 
     session_state_t               state() const noexcept;
     std::optional<engine_error_t> sticky_error() const;

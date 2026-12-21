@@ -256,13 +256,22 @@ session_t::publish()
         return refused(std::move(allowed.error()));
     if (!s.journal)
         return refused(argument_error(reason_t::read_only));
-    s.state       = session_state_t::refused;
-    auto prepared = prepare_advance(s);
-    if (!prepared)
+    // Upload callbacks must not abort or change EOA. Recovery stays disabled until submit
+    // returns an intent digest. Preparation alone cannot leave a durable intent.
+    s.state = session_state_t::unknown;
+    auto prepared = [&] {
+        try {
+            return prepare_advance(s);
+        }
+        catch (...) {
+            s.state = session_state_t::refused;
+            throw;
+        }
+    }();
+    if (!prepared) {
+        s.state = session_state_t::refused;
         return refused(std::move(prepared.error()));
-    // From here the intent may be durable and the sender may have changed the ref. Never let an
-    // exception or a failure reopen preparation: only a proven absent intent returns to refused.
-    s.state     = session_state_t::unknown;
+    }
     auto result = submit(s.store, *s.journal, *prepared);
     switch (result.status) {
         case publish_status_t::published:

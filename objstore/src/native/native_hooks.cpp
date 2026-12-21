@@ -232,6 +232,8 @@ class observed_t final : public object_store_t, public stage_observer_t {
     result_t<ref_object_t>
     get_ref(std::string_view branch) override
     {
+        if (trace().before_ref)
+            trace().before_ref(txn);
         auto r = start("get_ref", branch);
         return done(r, backend.get_ref(branch));
     }
@@ -244,7 +246,11 @@ class observed_t final : public object_store_t, public stage_observer_t {
                 r->condition = cond;
                 r->bytes.assign(body.begin(), body.end());
             });
-        auto result = backend.put_ref(branch, body, cond);
+        if (trace().before_ref)
+            trace().before_ref(txn);
+        auto result = take(fault_t::ref_drop, serial)
+                          ? put_ref_result_t{cas_outcome_t::unknown, errc_t::uncertain, {}, {}}
+                          : backend.put_ref(branch, body, cond);
         if (take(fault_t::ref_throw, serial))
             throw std::bad_alloc();
         if (take(fault_t::ref_unknown, serial))

@@ -294,6 +294,8 @@ if(OBJSTORE_BUILD_PROBE)
                  n7_late_error n7_late_throw
                  n7_closing_flush n7_closing_truncate n7_library n7_engine_throw
                  n7_pack n7_node n7_commit n7_receipt_size n7_receipt_digest
+                 n7_live_update_ok n7_live_update_lost n7_live_update_retry
+                 n7_live_fork_ok n7_live_fork_lost n7_live_fork_retry
                  n7_ref_throw n7_ref_unknown n7_fork_throw n7_fork_unknown n7_publish)
       add_test(NAME native_${case} COMMAND test_native_gates ${case})
     endforeach()

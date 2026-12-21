@@ -224,7 +224,7 @@ main(int argc, char **argv)
     else
         lifetime(s, test);
     CHECK(trace().enabled && !trace().lost && trace().fault == fault_t::none);
-    if (test != "n7_publish")
+    if (test != "n7_publish" && !test.starts_with("n7_live_"))
         s.unchanged();
     CHECK(os_store_free(&s.store) == OS_OK && !s.store && os_store_free(&s.store) == OS_OK);
     CHECK(H5close() >= 0);

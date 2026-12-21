@@ -44,6 +44,7 @@ struct session_impl_t {
     local_journal_t              *journal = nullptr; // Borrowed; set for writers only.
     id128_t                       pending_op{};
     std::optional<sha256_t>       intent_digest;
+    bool                          recovering = false; // Serializes detach, reconcile and retry.
     std::string                   branch;
     std::size_t                   pack_capacity = 0;
     session_state_t               state         = session_state_t::open;

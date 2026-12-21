@@ -17,12 +17,18 @@ enum class fault_t { none, second_pack, conflict, upload, lookup, pre_cas, unkno
 // Count attempts outside this decorator, including calls which never reach the local store.
 struct faults_t : observed_store_t {
     using observed_store_t::observed_store_t;
+    session_t *preparing  = nullptr;
     session_t *publishing = nullptr;
     fault_t    fault      = fault_t::none;
 
     result_t<put_receipt_t>
     put_immutable(immutable_kind_t kind, std::string_view id, std::span<const std::byte> data) override
     {
+        if (preparing && kind == immutable_kind_t::pack) {
+            check_error(preparing->abort(), errc_t::invalid_argument, reason_t::bad_state);
+            check_error(preparing->set_eoa(0), errc_t::invalid_argument, reason_t::bad_state);
+            preparing = nullptr;
+        }
         if (fault == fault_t::second_pack && kind == immutable_kind_t::pack && packs == 1)
             return std::unexpected(objstore::error_t{errc_t::io_error, "second pack"});
         if (fault == fault_t::conflict && kind == immutable_kind_t::pack)
@@ -46,6 +52,7 @@ struct faults_t : observed_store_t {
         if (publishing) {
             CHECK(publishing->state() == session_state_t::unknown);
             CHECK(!publishing->detach() && !publishing->abort());
+            CHECK(!publishing->reconcile(1) && !publishing->retry_exact());
             publishing = nullptr;
         }
         if (fault == fault_t::pre_cas)
@@ -95,6 +102,8 @@ terminal(session_t &session, session_state_t state, const counted_store_t &calls
     check_error(session.set_eoa(1), errc_t::invalid_argument, reason_t::bad_state);
     check_error(session.read(0, {&out, 1}), errc_t::invalid_argument, reason_t::bad_state);
     check_error(session.abort(), errc_t::invalid_argument, reason_t::bad_state);
+    if (state != session_state_t::unknown)
+        CHECK(!session.reconcile(1) && !session.retry_exact());
     CHECK(session.state() == state && out == std::byte{0xa5});
     CHECK(calls.reads == reads && calls.writes() == writes);
 }
@@ -265,6 +274,8 @@ installation(step fault)
         CHECK(result.status == publish_status_t::journal_uncertain && result.error.code == errc_t::uncertain);
         CHECK(result.error.reason == reason_t::journal_uncertain && owner.journal->fenced());
         CHECK(!writer->detach() && !result.intent_digest);
+        auto reads = f.calls.reads;
+        CHECK(!writer->reconcile(1) && !writer->retry_exact() && f.calls.reads == reads);
         CHECK(!owner.journal->scan().complete());
         terminal(*writer, session_state_t::unknown, f.calls);
     }
@@ -321,6 +332,51 @@ reader_and_cas_states()
     terminal(*stale, session_state_t::lost, f.calls);
 }
 
+void
+live_recovery(bool delivered, bool compete)
+{
+    test_journal_t owner;
+    fixture_t      f;
+    auto writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
+    CHECK(!writer->reconcile(1) && !writer->retry_exact());
+    CHECK(writer->set_eoa(16384) && writer->write(0, t1_write_payload(3, 32)));
+    f.faults.fault = delivered ? fault_t::unknown_after : fault_t::unknown_before;
+    auto result    = writer->publish();
+    CHECK(result.status == publish_status_t::unknown && result.intent_digest);
+    auto body   = f.calls.last_body;
+    auto writes = f.calls.writes();
+    auto reads  = f.calls.reads;
+    CHECK(!writer->reconcile(0) && f.calls.reads == reads);
+    auto proof = writer->reconcile(1).value();
+    CHECK(!proof.attempted && !proof.backend_violation && proof.retryable == !delivered);
+    CHECK(f.calls.writes() == writes && f.calls.refs == 1);
+    if (delivered)
+        CHECK(proof.outcome == recovery_outcome_t::ok);
+    else {
+        CHECK(proof.outcome == recovery_outcome_t::unknown && writer->stats().staged);
+        if (compete) {
+            auto other = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+            CHECK(other->set_eoa(other->eof()) && other->publish().status == publish_status_t::published);
+            CHECK(!writer->retry_exact().value().attempted);
+            CHECK(writer->reconcile(1).value().outcome == recovery_outcome_t::unknown);
+            CHECK(writer->reconcile(2).value().outcome == recovery_outcome_t::lost);
+            CHECK(f.calls.writes() == writes);
+        }
+        else {
+            f.faults.publishing = writer.get();
+            f.faults.fault      = fault_t::none;
+            proof               = writer->retry_exact().value();
+            CHECK(!f.faults.publishing && proof.attempted && proof.outcome == recovery_outcome_t::ok);
+            CHECK(f.calls.writes() == writes + 1 && f.calls.refs == 2 && f.calls.last_body == body);
+            CHECK(std::get<if_match_t>(f.calls.last_condition).expected_token == f.prior.version_token);
+        }
+    }
+    terminal(*writer, compete ? session_state_t::lost : session_state_t::published, f.calls);
+    CHECK(!writer->detach() && writer->pinned_commit() == f.c1);
+    writer.reset();
+    CHECK(owner.journal->matches(result.op, *result.intent_digest));
+}
+
 enum class operation_t { fork, genesis, advance };
 
 void
@@ -334,9 +390,10 @@ unknown(operation_t op, fault_t fault)
         auto writer = session_t::open_branch_write(f.calls, *owner.journal, "main", {}).value();
         CHECK(writer->set_eoa(16384) && writer->write(0, t1_write_payload(3, 32)));
         CHECK(!writer->detach());
+        f.faults.preparing  = writer.get();
         f.faults.publishing = writer.get();
         result              = writer->publish();
-        CHECK(!f.faults.publishing && result.intent_digest);
+        CHECK(!f.faults.preparing && !f.faults.publishing && result.intent_digest);
         terminal(*writer, session_state_t::unknown, f.calls);
         const auto reads = f.calls.reads, writes = f.calls.writes();
         const auto saved = owner.journal->load(result.op).value();
@@ -353,6 +410,9 @@ unknown(operation_t op, fault_t fault)
                 CHECK(reduced.record_reuse(*f.store, entry.kind, entry.id, entry.size));
         CHECK(owner.journal->persist(result.op, saved.kind, saved.request, reduced));
         CHECK(owner.journal->load(result.op).value().staged.size() == 1);
+        auto proof = writer->reconcile(1).value();
+        CHECK(proof.outcome == recovery_outcome_t::unknown && !proof.retryable);
+        CHECK(!writer->retry_exact().value().attempted);
         CHECK(!writer->detach() && writer->stats().staged);
         terminal(*writer, session_state_t::unknown, f.calls);
         std::filesystem::rename(dir / "saved", path);
@@ -417,6 +477,9 @@ main()
             installation(fault);
 #endif
         reader_and_cas_states();
+        live_recovery(true, false);
+        live_recovery(false, true);
+        live_recovery(false, false);
         for (auto op : {operation_t::fork, operation_t::genesis, operation_t::advance}) {
             unknown(op, fault_t::unknown_before);
             unknown(op, fault_t::unknown_after);

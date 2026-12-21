@@ -100,6 +100,9 @@ class local_journal_t {
     // the directory so that a replay never rests on a record that is only visible, not durable.
     // A fenced owner refuses. Absence is not_found. Never sends.
     result_t<journal_intent_t> load(const id128_t &op) const;
+    // The same fresh, synced read, which also requires the whole encoding to carry the checksum that
+    // persist reported. The caller uses the returned intent itself; it never reloads after a check.
+    result_t<journal_intent_t> load(const id128_t &op, const sha256_t &installed) const;
     // Compare a fresh, durable record with the complete encoding installed by persist.
     bool matches(const id128_t &op, const sha256_t &digest) const noexcept;
 

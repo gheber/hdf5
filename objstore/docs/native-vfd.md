@@ -36,6 +36,11 @@ typedef enum { OS_OK, OS_INVALID, OS_BUSY, OS_ERROR, OS_REFUSED,
 typedef enum { OS_READY, OS_OPENING, OS_ACTIVE, OS_CLOSING, OS_CLOSED,
                OS_ELIGIBLE, OS_FAILED, OS_RELEASED, OS_ABORTED, OS_PUBLISHED,
                OS_DEFEATED, OS_UNRESOLVED, OS_DETACHED } os_state_t;
+typedef enum { OS_PROOF_UNKNOWN, OS_PROOF_OK, OS_PROOF_LOST } os_proof_t;
+typedef struct {
+    os_proof_t outcome;
+    int retryable, backend_violation, attempted;
+} os_recovery_t;
 typedef struct {
     os_state_t state;
     uint64_t serial, borrows, attachments, eoa, eof, first_failure;
@@ -56,6 +61,8 @@ os_result_t os_close(os_txn_t *t);
 os_result_t os_decide(os_txn_t *t, int app_ok);
 os_result_t os_publish(os_txn_t *t);
 os_result_t os_detach(os_txn_t *t);
+os_result_t os_reconcile(os_txn_t *t, uint64_t walk_limit, os_recovery_t *out);
+os_result_t os_retry_exact(os_txn_t *t, os_recovery_t *out);
 os_result_t os_release(os_txn_t *t);
 os_result_t os_abort(os_txn_t *t);
 os_result_t os_info(const os_txn_t *t, os_info_t *out);
@@ -122,6 +129,7 @@ commits. Hold no lock over HDF5 calls. Finish before `H5close`.
 | CLOSED (update), READY (fork) | `os_decide(t,1)` | ELIGIBLE if all gates hold |
 | Any prepublication state outside an operation | `os_decide(t,0)` | FAILED; irrevocable veto, including after approval |
 | ELIGIBLE | Explicit publish | PUBLISHED, DEFEATED, FAILED or UNRESOLVED |
+| UNRESOLVED after unknown delivery | `os_reconcile` or `os_retry_exact` | PUBLISHED on OK, DEFEATED on proven loss, otherwise UNRESOLVED |
 | UNRESOLVED after unknown delivery | `os_detach` with no borrows or attachments | DETACHED only after verifying the installed intent |
 | Prepublication, including FAILED | Release | Veto first; FAILED while cleanup pending, RELEASED when complete |
 | Detached prepublication, including RELEASED | Abort | ABORTED; discard private state |
@@ -191,7 +199,7 @@ Any veto permanently bars both approval and publication, including for forks. Ne
 have a recorded exception or sticky error. For updates check at both gates: a real completed open,
 clean first close with matching intent, zero attachments, no retained primary id and `EOA == EOF`.
 A size mismatch returns REFUSED and enters FAILED before any further uploads or ref attempts;
-never repair it. Forks need approval but no file. Only `os_publish` writes refs after setup.
+never repair it. Forks need approval but no file. Only `os_publish` and explicit `os_retry_exact` can write refs after setup.
 Never publish from callbacks or cleanup; the driver close callback neither flushes nor truncates.
 
 - Update: `session_t::publish` once, retaining M2 receipts, suspect slice and edited path checks
@@ -200,7 +208,7 @@ Never publish from callbacks or cleanup; the driver close callback neither flush
   only after success.
 
 Premature publish returns REFUSED unchanged. M2 refusal returns REFUSED and enters FAILED;
-success returns OK, definite first loss LOST. Never retry, rebase or roll back.
+success returns OK, definite first loss LOST. Never retry automatically, rebase or roll back.
 
 Latch first failed write, flush or truncate callback before returning, including validation,
 nonsticky M2 range errors, injection and exceptions. Use fixed storage independent of tracing;
@@ -220,7 +228,16 @@ without further engine calls. If a ref write is possible (including exceptions e
 publication call) or M2 reports unknown, return UNKNOWN, state UNRESOLVED. Retain store and handle;
 release, abort, free and publish return BUSY. After unknown delivery,
 [detach](publication-recovery.md#e3-detach-unknown-delivery) permits free without resolving
-publication or retiring evidence. Uncertain installation cannot detach.
+publication or retiring evidence. Uncertain installation cannot detach or recover live.
+
+For [live recovery](publication-recovery.md#e4-live-recovery), pass a non-null transaction
+and output. `os_reconcile` requires a positive walk limit that fits `size_t`. Invalid inputs
+return INVALID. Both calls return REFUSED outside UNRESOLVED and BUSY during another
+operation or without an installed checksum. A failed evidence check returns UNKNOWN.
+`retryable` describes a read, not permission to resend. `attempted` records entry into
+the retry sender. Stop on `backend_violation`. Only OK and LOST change state. Neither
+call replaces `os_info` diagnostics or removes the record. FAPL borrows can remain during
+recovery but block detach and free. There is no native restart or retirement interface.
 
 ## 4. Driver contract
 
@@ -423,7 +440,7 @@ original callback and sequence even with tracing disabled. Include a callback ra
 a library rejection before dispatch with caller veto, and both closing faults. Inject pack, node and
 commit upload errors and bad receipt length or digest. Test a thrown engine exception before publish
 and ambiguity at ref submission. For each prepublication gate require zero ref attempts, unchanged
-head **and token**, release as necessary, abort and free. For UNKNOWN require no second attempt and
+head **and token**, release as necessary, abort and free. For UNKNOWN require no automatic second attempt and
 no destructive cleanup; do not assert an unchanged ref. Isolate hazardous cases in subprocesses; check status,
 counts and traces, not merely absence of a crash. RFC 7–9 coverage stops before durable intent.
 

@@ -61,16 +61,21 @@ valid_target(object_store_t &store, const journal_intent_t &intent)
         return !target->parent_id;
     return target->parent_id == request.prior()->head.tip_commit_id;
 }
-} // namespace
+
+result_t<journal_intent_t>
+load_intent(const local_journal_t &journal, const id128_t &op, const sha256_t *installed)
+{
+    return installed ? journal.load(op, *installed) : journal.load(op);
+}
 
 recovery_result_t
-reconcile(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
-          const id128_t &op, std::size_t walk_limit) noexcept
+reconcile_impl(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+               const id128_t &op, std::size_t walk_limit, const sha256_t *installed) noexcept
 {
     try {
         if (binding != journal.binding())
             return {};
-        auto intent = journal.load(op);
+        auto intent = load_intent(journal, op, installed);
         if (!intent || !store.capabilities().non_reusable_tokens || !valid_target(store, *intent))
             return {};
         auto result = observe(store, *intent, walk_limit);
@@ -80,6 +85,21 @@ reconcile(object_store_t &store, const journal_binding_t &binding, const local_j
     catch (...) {
         return {};
     }
+}
+} // namespace
+
+recovery_result_t
+reconcile(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+          const id128_t &op, std::size_t walk_limit) noexcept
+{
+    return reconcile_impl(store, binding, journal, op, walk_limit, nullptr);
+}
+
+recovery_result_t
+reconcile(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+          const id128_t &op, std::size_t walk_limit, const sha256_t &installed) noexcept
+{
+    return reconcile_impl(store, binding, journal, op, walk_limit, &installed);
 }
 
 retirement_result_t
@@ -99,16 +119,17 @@ retire(object_store_t &store, const journal_binding_t &binding, local_journal_t 
     return {proof, cleanup_t::failed};
 }
 
+namespace {
 recovery_result_t
-retry_exact(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
-            const id128_t &op) noexcept
+retry_impl(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+           const id128_t &op, const sha256_t *installed) noexcept
 {
     recovery_result_t result;
     try {
         const auto caps = store.capabilities();
         if (binding != journal.binding() || !caps.writable_refs || !caps.non_reusable_tokens)
             return {};
-        auto intent = journal.load(op);
+        auto intent = load_intent(journal, op, installed);
         if (!intent)
             return {};
         // A changed token already precludes retry. Leave ancestry proofs to reconcile.
@@ -131,5 +152,20 @@ retry_exact(object_store_t &store, const journal_binding_t &binding, const local
         // Even a thrown send or a retry 412 can hide a successful original.
     }
     return result;
+}
+} // namespace
+
+recovery_result_t
+retry_exact(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+            const id128_t &op) noexcept
+{
+    return retry_impl(store, binding, journal, op, nullptr);
+}
+
+recovery_result_t
+retry_exact(object_store_t &store, const journal_binding_t &binding, const local_journal_t &journal,
+            const id128_t &op, const sha256_t &installed) noexcept
+{
+    return retry_impl(store, binding, journal, op, &installed);
 }
 } // namespace objstore

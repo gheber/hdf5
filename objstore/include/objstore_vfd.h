@@ -26,6 +26,14 @@ typedef enum {
     OS_UNRESOLVED,
     OS_DETACHED
 } os_state_t;
+/* What the store proved. Only OS_PROOF_OK and OS_PROOF_LOST resolve a transaction. */
+typedef enum { OS_PROOF_UNKNOWN, OS_PROOF_OK, OS_PROOF_LOST } os_proof_t;
+typedef struct {
+    os_proof_t outcome;
+    int        retryable;         /* The ref still showed the original condition. Not an authorization. */
+    int        backend_violation; /* The store broke the token contract. Do not retry. */
+    int        attempted;         /* os_retry_exact entered the sender, even if delivery is uncertain. */
+} os_recovery_t;
 typedef struct {
     os_state_t state;
     uint64_t   serial, borrows, attachments, eoa, eof, first_failure;
@@ -57,6 +65,19 @@ os_result_t os_publish(os_txn_t *t);
 /* Transfer unknown delivery to the original durable journal. Close all borrows first.
  * Success permits os_free but does not resolve publication or retire the intent. */
 os_result_t os_detach(os_txn_t *t);
+/* Recovery of an OS_UNRESOLVED update or fork after an intent was recorded (reason is not
+ * "journal_uncertain"). Both reload the original journal record, require the checksum installed at
+ * publication, and use that single load. Neither retires the record. Close FAPL borrows
+ * afterwards; os_free still needs them released.
+ * os_reconcile never writes. It returns OS_OK (now OS_PUBLISHED), OS_LOST (now OS_DEFEATED) only when
+ * the store proves it, otherwise OS_UNKNOWN and the transaction stays OS_UNRESOLVED. walk_limit
+ * bounds the ancestry walk and must be nonzero.
+ * os_retry_exact is the caller's explicit authorization for one identical submission, and only when a
+ * fresh read shows the original condition. A 412 on the retry is OS_UNKNOWN, never OS_LOST: call
+ * os_reconcile. OS_BUSY: not recoverable now (no intent digest, record not verifiable is OS_UNKNOWN
+ * instead), recovery already in progress. OS_REFUSED: not OS_UNRESOLVED. */
+os_result_t os_reconcile(os_txn_t *t, uint64_t walk_limit, os_recovery_t *out);
+os_result_t os_retry_exact(os_txn_t *t, os_recovery_t *out);
 os_result_t os_release(os_txn_t *t);
 os_result_t os_abort(os_txn_t *t);
 os_result_t os_info(const os_txn_t *t, os_info_t *out);

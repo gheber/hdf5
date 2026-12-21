@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E3: detach unknown delivery to the durable journal; recovery remains at the store layer |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E4: reconcile or explicitly retry a live update or fork; detach remains available |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -73,7 +73,7 @@ an existing private journal directory outside the store, a stable namespace
 and a nonzero lineage ID (32 hex digits). The store holds the lock until free.
 Readers need no journal. To publish an update, call `os_close`, approve the
 successful close with `os_decide`, then call `os_publish`. The adapter does
-not support `H5Fcreate`, native recovery or remote stores.
+not support `H5Fcreate`, native restart recovery or remote stores.
 
 Install the baseline HDF5 shared C library (Debug) outside the working tree.
 These commands use Linux with `pidfd_open` for restart tests, C and C++23
@@ -203,7 +203,13 @@ after closing all borrows. Success permits free, not journal cleanup.
 
 Run `ctest --test-dir "$b" -R '^engine_(preparation|publication)$' --output-on-failure`
 to check the engine gate. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for installation
-and rollback faults.
+and rollback faults. With HDF5 and hooks enabled, run `ctest --test-dir "$b" -R '^native_n7_live_' --output-on-failure` for live updates and forks.
+
+After unknown delivery, call `os_reconcile(t, limit, &proof)` with a positive
+walk limit to check the outcome without writing. Only `os_retry_exact(t, &proof)`
+authorizes another send. It checks the original evidence and branch condition
+again. Neither call permits recovery from `journal_uncertain` or retires the
+intent. See [live recovery](docs/publication-recovery.md#e4-live-recovery).
 
 ## Testing the M0 probe
 
