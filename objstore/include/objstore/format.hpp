@@ -19,6 +19,8 @@ inline constexpr std::uint8_t  k_min_page_log2          = 5;
 inline constexpr std::uint8_t  k_max_page_log2          = 16;
 inline constexpr std::uint8_t  k_max_tree_height        = 8;
 inline constexpr std::uint16_t k_node_fanout_m1         = 256;
+inline constexpr std::uint8_t  k_extent_page_log2       = 12;
+inline constexpr std::uint64_t k_extent_bytes = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
 inline constexpr std::uint64_t k_default_pack_target    = 16ULL << 20;
 inline constexpr std::uint64_t k_max_pack_payload_bytes = 256ULL << 20;
 
@@ -53,7 +55,9 @@ enum class slot_kind_t : std::uint8_t {
     child         = 1, // Interior nodes only.
     page          = 2, // Leaves only.
     extent        = 3, // Reserved.
-    external_page = 4  // Leaves only, bound to an Onion v1 sidecar.
+    external_page = 4, // Leaves only, bound to an Onion v1 sidecar.
+    external_extent = 5, // Level 1 only, pinned by the Onion binding ID.
+    native_extent   = 6  // In memory only: level 1 reuses wire tag 4.
 };
 
 struct node_slot_t {
@@ -110,7 +114,10 @@ result_t<std::vector<std::byte>> encode_pack(std::uint8_t               page_log
 result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noexcept;
 
 result_t<std::vector<std::byte>> encode_node(const node_t &node);
-result_t<node_t>                 decode_node(std::span<const std::byte> bytes) noexcept;
+// Legacy walkers must not mistake extents for child nodes.
+result_t<node_t> decode_node(std::span<const std::byte> bytes) noexcept;
+// Pass the commit geometry. The reader must still verify object bounds and bindings.
+result_t<node_t> decode_node_with_extents(std::span<const std::byte> bytes, std::uint8_t page_log2) noexcept;
 
 // SHA-256 of the canonical descriptor, not the sidecar payload.
 result_t<sha256_t> onion_binding_id(const commit_base_binding_t &binding);

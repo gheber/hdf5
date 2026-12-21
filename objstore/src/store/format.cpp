@@ -128,6 +128,19 @@ node_version(const node_t &node) noexcept
                     (slot.byte_offset - k_pack_header_bytes) % min_page != 0)
                     return std::nullopt;
                 break;
+            case slot_kind_t::native_extent:
+                if (node.level != 1 || zero || slot.byte_offset < k_pack_header_bytes ||
+                    slot.byte_offset > k_pack_header_bytes + k_max_pack_payload_bytes - k_extent_bytes ||
+                    (slot.byte_offset - k_pack_header_bytes) % (1ULL << k_extent_page_log2) != 0)
+                    return std::nullopt;
+                version = k_format_version_v2;
+                break;
+            case slot_kind_t::external_extent:
+                if (node.level != 1 || zero || slot.byte_offset < 40 ||
+                    slot.byte_offset > UINT64_MAX - k_extent_bytes)
+                    return std::nullopt;
+                version = k_format_version_v2;
+                break;
             case slot_kind_t::external_page:
                 if (node.level != 0 || zero || slot.byte_offset < 40 ||
                     slot.byte_offset > UINT64_MAX - min_page)
@@ -359,7 +372,8 @@ encode_node(const node_t &node)
     write_crc(buffer_t(bytes).first(k_node_header_bytes));
     std::size_t offset = k_node_header_bytes;
     for (const auto &slot : node.slots) {
-        bytes[offset] = static_cast<std::byte>(slot.kind);
+        bytes[offset] = slot.kind == slot_kind_t::native_extent ? std::byte{4}
+                                                               : static_cast<std::byte>(slot.kind);
         write_id(bytes, offset + 8, slot.object_id);
         write_le(bytes, offset + 40, slot.byte_offset);
         offset += k_node_slot_bytes;
@@ -373,7 +387,7 @@ format_detail::node_size(bytes_t bytes) noexcept
     if (bytes.size() < k_node_header_bytes)
         return codec_error(errc_t::short_object, "short node header");
     if (!valid_header(bytes.first(k_node_header_bytes), node_magic, k_format_version_v2) ||
-        (read_le<std::uint16_t>(bytes, 8) == k_format_version_v2 && bytes[10] != std::byte{}) ||
+        (read_le<std::uint16_t>(bytes, 8) == k_format_version_v2 && bytes[10] > std::byte{1}) ||
         read_le<std::uint8_t>(bytes, 10) >= k_max_tree_height || bytes[11] != std::byte{1} ||
         read_le<std::uint16_t>(bytes, 12) != k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
         return codec_error(errc_t::corrupt, "invalid node header");
@@ -383,9 +397,18 @@ format_detail::node_size(bytes_t bytes) noexcept
 result_t<node_t>
 decode_node(bytes_t bytes) noexcept
 {
+    return decode_node_with_extents(bytes, 0);
+}
+
+result_t<node_t>
+decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
+{
     auto expected = format_detail::node_size(bytes);
     if (!expected)
         return std::unexpected(std::move(expected.error()));
+    const auto version = read_le<std::uint16_t>(bytes, 8);
+    if (version == k_format_version_v2 && bytes[10] == std::byte{1} && page_log2 != k_extent_page_log2)
+        return codec_error(errc_t::corrupt, "unsupported extent geometry");
     if (bytes.size() > *expected)
         return codec_error(errc_t::corrupt, "oversized node");
     if (bytes.size() < *expected)
@@ -397,12 +420,16 @@ decode_node(bytes_t bytes) noexcept
     for (auto &slot : node.slots) {
         if (!reserved_zero(bytes.subspan(offset + 1, 7)))
             return codec_error(errc_t::corrupt, "nonzero slot padding");
+        if (bytes[offset] > std::byte{5})
+            return codec_error(errc_t::corrupt, "unknown slot tag");
         slot.kind = static_cast<slot_kind_t>(bytes[offset]);
+        if (node.level == 1 && bytes[offset] == std::byte{4})
+            slot.kind = slot_kind_t::native_extent;
         read_id(bytes, offset + 8, slot.object_id);
         slot.byte_offset = read_le<std::uint64_t>(bytes, offset + 40);
         offset += k_node_slot_bytes;
     }
-    if (node_version(node) != read_le<std::uint16_t>(bytes, 8))
+    if (node_version(node) != version)
         return codec_error(errc_t::corrupt, "invalid node slots");
     return node;
 }

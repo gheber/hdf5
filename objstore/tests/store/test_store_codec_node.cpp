@@ -28,7 +28,8 @@ round_trip(const node_t &node, unsigned version = 1)
     const auto crc = crc32c(std::span(bytes).first(28));
     for (unsigned i = 0; i < 4; ++i)
         CHECK(bytes[28 + i] == static_cast<std::byte>(crc >> (8 * i)));
-    const auto decoded = decode_node(bytes).value();
+    const auto decoded = (node.level == 1 && version == 2 ? decode_node_with_extents(bytes, 12)
+                                                          : decode_node(bytes)).value();
     CHECK(decoded.level == node.level && decoded.fanout == 256);
     for (std::size_t i = 0; i < 256; ++i) {
         CHECK(decoded.slots[i].kind == node.slots[i].kind);
@@ -152,6 +153,65 @@ test_mixed_leaf()
 }
 
 void
+test_extents()
+{
+    constexpr std::uint64_t span = 256 * 4096;
+    constexpr auto last_native   = 64 + (1ULL << 28) - span;
+    constexpr auto last_external = UINT64_MAX - span;
+    node_t node;
+    node.level = 1;
+    auto rejected = [](bytes_t bytes) {
+        put_le(bytes, 28, crc32c(std::span(bytes).first(28)), 4);
+        const auto result = decode_node_with_extents(bytes, 12);
+        return !result && result.error().code == errc_t::corrupt;
+    };
+    for (auto kind : {slot_kind_t::native_extent, slot_kind_t::external_extent}) {
+        const bool native = kind == slot_kind_t::native_extent;
+        node.slots[0]     = {kind, sha256_t{1}, native ? 64ULL : 41ULL};
+        const auto bytes  = round_trip(node, 2);
+        CHECK(bytes[32] == (native ? std::byte{4} : std::byte{5}));
+        CHECK(corrupt(bytes));
+        CHECK(!decode_node_with_extents(bytes, 11));
+        CHECK(!decode_node_with_extents(bytes, 13));
+        for (auto tag : {2, 3, 6, 255}) {
+            auto bad = bytes;
+            bad[32]  = std::byte(tag);
+            CHECK(rejected(bad));
+        }
+        auto bad = bytes;
+        bad[8]   = std::byte{1};
+        CHECK(rejected(bad));
+        bad     = bytes;
+        bad[10] = std::byte{2};
+        CHECK(rejected(bad));
+        bad     = bytes;
+        bad[40] = std::byte{};
+        CHECK(rejected(bad));
+        for (auto level : {0, 2}) {
+            auto invalid  = node;
+            invalid.level = static_cast<std::uint8_t>(level);
+            CHECK(!encode_node(invalid));
+        }
+        using offsets_t = std::array<std::uint64_t, 3>;
+        for (auto offset : native ? offsets_t{32, 96, last_native + 4096}
+                                  : offsets_t{39, last_external + 1, UINT64_MAX}) {
+            bad = bytes;
+            put_le(bad, 72, offset, 8);
+            CHECK(rejected(bad));
+            node.slots[0].byte_offset = offset;
+            CHECK(!encode_node(node));
+        }
+    }
+    node.slots[0] = {slot_kind_t::child, sha256_t{1}, 0};
+    auto child    = round_trip(node);
+    child[8]      = std::byte{2};
+    CHECK(rejected(child));
+    node.slots[1]     = {slot_kind_t::native_extent, sha256_t{2}, last_native};
+    node.slots.back() = {slot_kind_t::external_extent, sha256_t{3}, last_external};
+    round_trip(node, 2);
+}
+
+void
 test_interior()
 {
     node_t node;
@@ -189,6 +249,7 @@ main()
     return objstore_test::run_test_main([] {
         test_leaf();
         test_mixed_leaf();
+        test_extents();
         test_interior();
     });
 }
