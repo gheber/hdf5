@@ -56,7 +56,7 @@ enum class session_state_t : std::uint8_t { open, refused, published, lost, unkn
 enum class publish_status_t : std::uint8_t { published, lost, unknown, refused };
 
 struct publish_result_t {
-    publish_status_t status = publish_status_t::refused;
+    publish_status_t status    = publish_status_t::refused;
     sha256_t         commit_id = {};
     ref_head_t       head      = {};
     engine_error_t   error;
@@ -94,20 +94,20 @@ class session_t {
     static opened_t open_branch_write(object_store_t &store, std::string_view branch,
                                       const engine_config_t &config);
 
-    eresult_t<void> set_eoa(std::uint64_t eoa);
-    eresult_t<void> read(std::uint64_t addr, std::span<std::byte> out);
-    eresult_t<void> write(std::uint64_t addr, std::span<const std::byte> in);
-    eresult_t<void> truncate();
-    eresult_t<void> flush();
+    eresult_t<void>  set_eoa(std::uint64_t eoa);
+    eresult_t<void>  read(std::uint64_t addr, std::span<std::byte> out);
+    eresult_t<void>  write(std::uint64_t addr, std::span<const std::byte> in);
+    eresult_t<void>  truncate();
+    eresult_t<void>  flush();
     publish_result_t publish();
     eresult_t<void>  abort();
 
-    session_state_t              state() const noexcept;
+    session_state_t               state() const noexcept;
     std::optional<engine_error_t> sticky_error() const;
-    std::uint64_t                eoa() const noexcept;
-    std::uint64_t                eof() const noexcept;
-    std::uint64_t                base_limit() const noexcept;
-    const sha256_t              &pinned_commit() const noexcept;
+    std::uint64_t                 eoa() const noexcept;
+    std::uint64_t                 eof() const noexcept;
+    std::uint64_t                 base_limit() const noexcept;
+    const sha256_t               &pinned_commit() const noexcept;
 
     struct stats_t {
         std::size_t   dirty;
@@ -137,24 +137,47 @@ class page_geometry_t {
         return page_geometry_t(page_log2);
     }
 
-    constexpr std::uint8_t  log2() const noexcept { return log2_; }
-    constexpr std::uint64_t size() const noexcept { return 1ULL << log2_; }
-    constexpr std::uint64_t page_of(std::uint64_t x) const noexcept { return x >> log2_; }
-    constexpr std::uint64_t offset_of(std::uint64_t x) const noexcept { return x & (size() - 1); }
+    constexpr std::uint8_t
+    log2() const noexcept
+    {
+        return log2_;
+    }
+    constexpr std::uint64_t
+    size() const noexcept
+    {
+        return 1ULL << log2_;
+    }
+    constexpr std::uint64_t
+    page_of(std::uint64_t x) const noexcept
+    {
+        return x >> log2_;
+    }
+    constexpr std::uint64_t
+    offset_of(std::uint64_t x) const noexcept
+    {
+        return x & (size() - 1);
+    }
     // ceil(E / S) without forming E + S - 1.
-    constexpr std::uint64_t ceil_page(std::uint64_t e) const noexcept
+    constexpr std::uint64_t
+    ceil_page(std::uint64_t e) const noexcept
     {
         return (e >> log2_) + ((e & (size() - 1)) != 0);
     }
     // Exclusive bound of the page index domain, 2^(64-L).
-    constexpr std::uint64_t page_limit() const noexcept { return 1ULL << (64 - log2_); }
+    constexpr std::uint64_t
+    page_limit() const noexcept
+    {
+        return 1ULL << (64 - log2_);
+    }
     // Bytes of one split piece starting at `offset_in_page` with `remaining` bytes left.
-    constexpr std::uint64_t piece_len(std::uint64_t offset_in_page, std::uint64_t remaining) const noexcept
+    constexpr std::uint64_t
+    piece_len(std::uint64_t offset_in_page, std::uint64_t remaining) const noexcept
     {
         return offset_in_page < size() ? std::min(size() - offset_in_page, remaining) : 0;
     }
     // First byte of page p, or nullopt when p is outside the index domain.
-    constexpr std::optional<std::uint64_t> page_start(std::uint64_t p) const noexcept
+    constexpr std::optional<std::uint64_t>
+    page_start(std::uint64_t p) const noexcept
     {
         if (p >= page_limit())
             return std::nullopt;
@@ -162,7 +185,9 @@ class page_geometry_t {
     }
 
   private:
-    explicit constexpr page_geometry_t(std::uint8_t l) noexcept : log2_(l) {}
+    explicit constexpr page_geometry_t(std::uint8_t l) noexcept : log2_(l)
+    {
+    }
     std::uint8_t log2_;
 };
 
@@ -182,7 +207,7 @@ std::expected<checked_range_t, reason_t> check_range(std::uint64_t addr, std::ui
 
 // Pages per pack object for a target size: min(floor((T-64)/(S+4)), 2^(28-L)).
 // `bad_config` when L is outside 5..16 or T < 64 + S + 4.
-std::expected<std::uint64_t, reason_t> max_pages_per_pack(std::uint8_t page_log2,
+std::expected<std::uint64_t, reason_t> max_pages_per_pack(std::uint8_t  page_log2,
                                                           std::uint64_t target_bytes) noexcept;
 
 // Byte offset of zero-based page ordinal k inside a pack: 64 + k * S. `overflow` on wrap.

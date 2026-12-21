@@ -50,10 +50,10 @@ t1_write_payload(std::uint64_t k, std::uint64_t n)
 
 // Indices of the T1 operations that the reference hashes cover.
 struct t1_marks_t {
-    std::size_t step5_read  = 0; // READ 4080 64
-    std::size_t step9_read  = 0; // READ 4990 100
-    std::size_t reopen_c1   = 0; // Step 14
-    std::size_t reopen_c2   = 0; // After the T2 publication; 0 when T2 is not appended.
+    std::size_t step5_read = 0; // READ 4080 64
+    std::size_t step9_read = 0; // READ 4990 100
+    std::size_t reopen_c1  = 0; // Step 14
+    std::size_t reopen_c2  = 0; // After the T2 publication; 0 when T2 is not appended.
 };
 
 inline op_t
@@ -79,23 +79,26 @@ t1_trace(bool with_t2, t1_marks_t *marks = nullptr)
     t.initial   = t1_base();
     t.max_bytes = 1ULL << 20;
     t1_marks_t m;
-    auto       add = [&](op_t o) { t.ops.push_back(std::move(o)); return t.ops.size() - 1; };
+    auto       add = [&](op_t o) {
+        t.ops.push_back(std::move(o));
+        return t.ops.size() - 1;
+    };
 
-    add(mk(k::set_eoa, 16384));                      // 2
+    add(mk(k::set_eoa, 16384));                          // 2
     add(mk(k::write, 4090, 0, t1_write_payload(1, 32))); // 3
-    add(mk(k::flush));                               // 4
-    m.step5_read = add(mk(k::read, 4080, 64));       // 5
-    add(mk(k::set_eoa, 5000));                       // 6
-    add(mk(k::truncate));                            // 7
-    add(mk(k::set_eoa, 16384));                      // 8
-    m.step9_read = add(mk(k::read, 4990, 100));      // 9
-    add(mk(k::truncate));                            // 10
+    add(mk(k::flush));                                   // 4
+    m.step5_read = add(mk(k::read, 4080, 64));           // 5
+    add(mk(k::set_eoa, 5000));                           // 6
+    add(mk(k::truncate));                                // 7
+    add(mk(k::set_eoa, 16384));                          // 8
+    m.step9_read = add(mk(k::read, 4990, 100));          // 9
+    add(mk(k::truncate));                                // 10
     add(mk(k::write, 9000, 0, t1_write_payload(2, 17))); // 11
-    add(mk(k::flush));                               // 12
-    add(mk(k::publish));                             // 13
-    m.reopen_c1 = add(mk(k::reopen));                // 14, export checked here (step 16)
-    add(mk(k::set_eoa, 16384));                      // 15
-    add(mk(k::read, 0, 16384));                      // whole-file read of the reopened C1
+    add(mk(k::flush));                                   // 12
+    add(mk(k::publish));                                 // 13
+    m.reopen_c1 = add(mk(k::reopen));                    // 14, export checked here (step 16)
+    add(mk(k::set_eoa, 16384));                          // 15
+    add(mk(k::read, 0, 16384));                          // whole-file read of the reopened C1
     if (with_t2) {
         add(mk(k::set_eoa, 6000));
         add(mk(k::truncate));
@@ -116,7 +119,7 @@ t1_trace(bool with_t2, t1_marks_t *marks = nullptr)
 inline trace_t
 t1_negative_trace()
 {
-    using k = op_kind_t;
+    using k   = op_kind_t;
     trace_t t = t1_trace(false);
     t.ops.resize(5);
     t.ops.push_back(mk(k::read, 4990, 20));

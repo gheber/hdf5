@@ -19,7 +19,8 @@ init_trace(objstore::object_store_t &store, const std::filesystem::path &externa
         base.write(reinterpret_cast<const char *>(t.initial.data()), t.initial.size());
         base.close();
         CHECK(base);
-        spec.base = objstore::commit_base_binding_t{"base", {}, t.initial.size(), objstore::sha256(t.initial).value()};
+        spec.base = objstore::commit_base_binding_t{
+            "base", {}, t.initial.size(), objstore::sha256(t.initial).value()};
     }
     const auto genesis = objstore::create_genesis(store, spec);
     CHECK(genesis.status == objstore::publish_status_t::published);
@@ -30,10 +31,11 @@ inline objstore::eresult_t<void>
 export_bytes(objstore::object_store_t &store, const objstore::sha256_t &id, std::vector<std::byte> &out)
 {
     out.clear();
-    return objstore::export_commit(store, id, {}, [&](std::span<const std::byte> chunk) -> objstore::result_t<void> {
-        out.insert(out.end(), chunk.begin(), chunk.end());
-        return {};
-    });
+    return objstore::export_commit(store, id, {},
+                                   [&](std::span<const std::byte> chunk) -> objstore::result_t<void> {
+                                       out.insert(out.end(), chunk.begin(), chunk.end());
+                                       return {};
+                                   });
 }
 
 class session_target_t final : public target_t {
@@ -44,14 +46,46 @@ class session_target_t final : public target_t {
         CHECK(reopen() == status_t::ok);
     }
 
-    status_t set_eoa(std::uint64_t v) override { return status(writer_->set_eoa(v)); }
-    status_t read(std::uint64_t a, std::span<std::byte> out) override { return status(writer_->read(a, out)); }
-    status_t write(std::uint64_t a, std::span<const std::byte> in) override { return status(writer_->write(a, in)); }
-    status_t truncate() override { return status(writer_->truncate()); }
-    status_t flush() override { return status(writer_->flush()); }
-    status_t abort() override { return status(writer_->abort()); }
-    std::uint64_t eoa() const override { return writer_->eoa(); }
-    std::uint64_t eof() const override { return writer_->eof(); }
+    status_t
+    set_eoa(std::uint64_t v) override
+    {
+        return status(writer_->set_eoa(v));
+    }
+    status_t
+    read(std::uint64_t a, std::span<std::byte> out) override
+    {
+        return status(writer_->read(a, out));
+    }
+    status_t
+    write(std::uint64_t a, std::span<const std::byte> in) override
+    {
+        return status(writer_->write(a, in));
+    }
+    status_t
+    truncate() override
+    {
+        return status(writer_->truncate());
+    }
+    status_t
+    flush() override
+    {
+        return status(writer_->flush());
+    }
+    status_t
+    abort() override
+    {
+        return status(writer_->abort());
+    }
+    std::uint64_t
+    eoa() const override
+    {
+        return writer_->eoa();
+    }
+    std::uint64_t
+    eof() const override
+    {
+        return writer_->eof();
+    }
 
     status_t
     publish() override
@@ -77,7 +111,8 @@ class session_target_t final : public target_t {
     reopen() override
     {
         using namespace objstore;
-        if (writer_ && writer_->state() != session_state_t::published && writer_->state() != session_state_t::aborted)
+        if (writer_ && writer_->state() != session_state_t::published &&
+            writer_->state() != session_state_t::aborted)
             return status_t::bad_state;
         auto next = session_t::open_branch_write(store_, "main", {});
         if (!next || (*next)->pinned_commit() != tip_ || (*next)->state() != session_state_t::open)
@@ -86,13 +121,22 @@ class session_target_t final : public target_t {
         return status_t::ok;
     }
 
-    status_t export_published(std::vector<std::byte> &out) override
+    status_t
+    export_published(std::vector<std::byte> &out) override
     {
         return status(export_bytes(store_, writer_->pinned_commit(), out));
     }
 
-    const objstore::session_t &writer() const { return *writer_; }
-    const auto &commits() const { return commits_; }
+    const objstore::session_t &
+    writer() const
+    {
+        return *writer_;
+    }
+    const auto &
+    commits() const
+    {
+        return commits_;
+    }
 
   private:
     static status_t
@@ -103,19 +147,23 @@ class session_target_t final : public target_t {
             return status_t::ok;
         if (result.error().code == errc_t::invalid_argument) {
             switch (result.error().reason) {
-                case reason_t::bad_state:  return status_t::bad_state;
-                case reason_t::overflow:   return status_t::overflow;
-                case reason_t::beyond_eoa: return status_t::beyond_eoa;
-                default: break;
+                case reason_t::bad_state:
+                    return status_t::bad_state;
+                case reason_t::overflow:
+                    return status_t::overflow;
+                case reason_t::beyond_eoa:
+                    return status_t::beyond_eoa;
+                default:
+                    break;
             }
         }
         return status_t::failed;
     }
 
-    objstore::object_store_t             &store_;
-    objstore::sha256_t                    tip_;
-    std::unique_ptr<objstore::session_t>   writer_;
-    std::vector<objstore::sha256_t>        commits_;
+    objstore::object_store_t            &store_;
+    objstore::sha256_t                   tip_;
+    std::unique_ptr<objstore::session_t> writer_;
+    std::vector<objstore::sha256_t>      commits_;
 };
 
 } // namespace objstore_test

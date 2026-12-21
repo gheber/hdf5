@@ -23,10 +23,14 @@ ref_result(write_ref_result_t result)
         case cas_outcome_t::ok:
             return {publish_status_t::published, head.tip_commit_id, head, {}};
         case cas_outcome_t::lost:
-            return {publish_status_t::lost, head.tip_commit_id, head,
+            return {publish_status_t::lost,
+                    head.tip_commit_id,
+                    head,
                     {errc_t::precondition_failed, reason_t::cas_lost, std::move(result.message)}};
         case cas_outcome_t::unknown:
-            return {publish_status_t::unknown, head.tip_commit_id, head,
+            return {publish_status_t::unknown,
+                    head.tip_commit_id,
+                    head,
                     {errc_t::uncertain, reason_t::cas_unknown, std::move(result.message)}};
         case cas_outcome_t::failed_pre_cas:
             return refused({result.err, reason_t::ref_pre_cas, std::move(result.message)});
@@ -67,7 +71,7 @@ create_genesis(object_store_t &store, const genesis_spec_t &spec)
     if (spec.base) {
         // An empty version is the caller's guarantee that this key stays immutable.
         const auto &base = *spec.base;
-        auto meta = store.stat_external({base.key, base.version});
+        auto        meta = store.stat_external({base.key, base.version});
         if (!meta)
             return refused(store_error(std::move(meta.error())));
         if (!base.version.empty() && meta->version != base.version)
@@ -142,25 +146,35 @@ session_t::publish()
     commit.eof          = s.eof;
     commit.root_node_id = root->root_node_id;
     commit.height       = root->height;
-    auto id = store_commit(s.store, commit);
+    auto id             = store_commit(s.store, commit);
     if (!id)
         return reject(std::move(id.error()));
 
     auto result = ref_result(advance_ref(s.store, s.branch, *s.prior, *id));
     switch (result.status) {
-        case publish_status_t::published: s.state = session_state_t::published; break;
-        case publish_status_t::lost:      s.state = session_state_t::lost; break;
-        case publish_status_t::unknown:   s.state = session_state_t::unknown; break;
-        case publish_status_t::refused:   s.state = session_state_t::refused; break;
+        case publish_status_t::published:
+            s.state = session_state_t::published;
+            break;
+        case publish_status_t::lost:
+            s.state = session_state_t::lost;
+            break;
+        case publish_status_t::unknown:
+            s.state = session_state_t::unknown;
+            break;
+        case publish_status_t::refused:
+            s.state = session_state_t::refused;
+            break;
     }
     return result;
 }
 
 eresult_t<void>
-export_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config, const sink_t &sink)
+export_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config,
+              const sink_t &sink)
 {
     if (!sink)
-        return std::unexpected(engine_error_t{errc_t::invalid_argument, reason_t::none, "missing export sink"});
+        return std::unexpected(
+            engine_error_t{errc_t::invalid_argument, reason_t::none, "missing export sink"});
     auto opened = session_t::open_commit(store, commit, config);
     if (!opened)
         return std::unexpected(std::move(opened.error()));
@@ -168,7 +182,7 @@ export_commit(object_store_t &store, const sha256_t &commit, const engine_config
     if (auto set = reader.set_eoa(reader.eof()); !set)
         return set;
     constexpr std::uint64_t chunk_size = 1ULL << 20;
-    std::vector<std::byte> buffer(std::min(chunk_size, reader.eof()));
+    std::vector<std::byte>  buffer(std::min(chunk_size, reader.eof()));
     for (std::uint64_t pos = 0; pos < reader.eof();) {
         auto chunk = std::span(buffer).first(std::min(chunk_size, reader.eof() - pos));
         if (auto read = reader.read(pos, chunk); !read)

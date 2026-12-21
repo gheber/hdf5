@@ -125,7 +125,7 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     auto height = root.height;
     if (!edits.empty()) {
         const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
-        height = std::max<std::uint8_t>(height, (bits + 7) / 8);
+        height          = std::max<std::uint8_t>(height, (bits + 7) / 8);
     }
     if (!height)
         return radix_root_t{};
@@ -148,12 +148,12 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
 
     // Only the boundary subtree straddles the cutoff. Equality at its exclusive end is a full
     // keep, not a reason to descend. An interior root may still need to collapse.
-    if (edits.empty() && old.height == height && (!at_root || height == 1) &&
-        height < k_max_tree_height && mask_from - base >= (1ULL << (8 * height)))
+    if (edits.empty() && old.height == height && (!at_root || height == 1) && height < k_max_tree_height &&
+        mask_from - base >= (1ULL << (8 * height)))
         return old;
 
     node_t node;
-    node.level = height - 1;
+    node.level           = height - 1;
     const bool inherited = old.height == height;
     if (inherited) {
         auto loaded = load(old.root_node_id, node.level);
@@ -164,7 +164,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
 
     // Visit high digits first. When zero is the only surviving root digit, its child becomes
     // the root directly, before either a new wrapper or a soon-to-collapse node can be written.
-    const auto shift = 8 * node.level;
+    const auto shift   = 8 * node.level;
     bool       changed = !inherited, occupied = false;
     for (std::size_t i = node.slots.size(); i-- > 0;) {
         const auto start = base | (std::uint64_t{i} << shift);
@@ -191,7 +191,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!child.height && group.empty())
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
-            auto result = copy_path(child, node.level, start, mask_from, group, collapse, replacing);
+            auto       result   = copy_path(child, node.level, start, mask_from, group, collapse, replacing);
             if (!result || collapse)
                 return result;
             if (result->height)
@@ -224,8 +224,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     }
     auto written = write_node(store_, node);
     if (!written) {
-        const auto &error = written.error();
-        const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
+        const auto &error  = written.error();
+        const auto  reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
         return std::unexpected(engine_error_t{error.code, reason, error.message});
     }
     return radix_root_t{written->id, height};

@@ -31,9 +31,12 @@ class file_target_t final : public target_t {
         std::filesystem::copy_file(pub_, work_);
         open_work();
     }
-    file_target_t(const file_target_t &) = delete;
+    file_target_t(const file_target_t &)            = delete;
     file_target_t &operator=(const file_target_t &) = delete;
-    ~file_target_t() override { close_work(); }
+    ~file_target_t() override
+    {
+        close_work();
+    }
 
     status_t
     set_eoa(std::uint64_t v) override
@@ -52,13 +55,14 @@ class file_target_t final : public target_t {
         if (const auto s = gate(a, out.size()); s != status_t::ok)
             return s;
         std::vector<std::byte> scratch(out.size()); // Zero padding at and past EOF.
-        const std::uint64_t sz = file_size();
+        const std::uint64_t    sz = file_size();
         for (std::size_t done = 0; done < out.size();) {
             const std::uint64_t x = a + done;
             if (x >= sz)
                 break;
-            const ssize_t n = ::pread(fd_, scratch.data() + done, std::min<std::uint64_t>(out.size() - done, sz - x),
-                                      static_cast<off_t>(x));
+            const ssize_t n =
+                ::pread(fd_, scratch.data() + done, std::min<std::uint64_t>(out.size() - done, sz - x),
+                        static_cast<off_t>(x));
             if (n <= 0)
                 return status_t::failed;
             done += static_cast<std::size_t>(n);
@@ -97,7 +101,11 @@ class file_target_t final : public target_t {
         return ::ftruncate(fd_, static_cast<off_t>(eoa_)) == 0 ? status_t::ok : status_t::failed;
     }
 
-    status_t flush() override { return state_ == st_open ? status_t::ok : status_t::bad_state; }
+    status_t
+    flush() override
+    {
+        return state_ == st_open ? status_t::ok : status_t::bad_state;
+    }
 
     status_t
     publish() override
@@ -147,7 +155,7 @@ class file_target_t final : public target_t {
         const int fd = ::open(pub_.c_str(), O_RDONLY);
         if (fd < 0)
             return status_t::failed;
-        struct stat sb{};
+        struct stat sb {};
         if (::fstat(fd, &sb) != 0 || sb.st_size < 0 || static_cast<std::uint64_t>(sb.st_size) > max_) {
             ::close(fd);
             return status_t::failed;
@@ -166,8 +174,16 @@ class file_target_t final : public target_t {
         return status_t::ok;
     }
 
-    std::uint64_t eoa() const override { return eoa_; }
-    std::uint64_t eof() const override { return file_size(); }
+    std::uint64_t
+    eoa() const override
+    {
+        return eoa_;
+    }
+    std::uint64_t
+    eof() const override
+    {
+        return file_size();
+    }
 
   private:
     enum : int { st_open, st_refused, st_closed };
@@ -183,13 +199,14 @@ class file_target_t final : public target_t {
     std::uint64_t
     file_size() const
     {
-        struct stat sb{};
+        struct stat sb {};
         if (::fstat(fd_, &sb) != 0)
             throw std::system_error(errno, std::generic_category(), "fstat work file");
         return static_cast<std::uint64_t>(sb.st_size);
     }
 
-    void open_work()
+    void
+    open_work()
     {
         fd_ = ::open(work_.c_str(), O_RDWR);
         if (fd_ < 0)

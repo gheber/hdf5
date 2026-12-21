@@ -7,7 +7,8 @@ using namespace objstore_test;
 namespace {
 
 void
-check_export(object_store_t &store, const sha256_t &id, const std::vector<std::byte> &expected, const char *hash)
+check_export(object_store_t &store, const sha256_t &id, const std::vector<std::byte> &expected,
+             const char *hash)
 {
     std::vector<std::byte> actual;
     CHECK(export_bytes(store, id, actual));
@@ -37,7 +38,7 @@ advance(object_store_t &store, const sha256_t &c1)
     check_reader(*session_t::open_branch_read(store, "main", {}).value(), c1, expected[0]);
     check_export(store, c1, expected[0], k_c1);
     observed_store_t calls(store);
-    auto writer = session_t::open_branch_write(calls, "main", {}).value();
+    auto             writer = session_t::open_branch_write(calls, "main", {}).value();
     CHECK(writer->pinned_commit() == c1);
     const auto c2 = write_c2(*writer);
     CHECK(calls.packs == 1 && calls.nodes == 1 && calls.commits == 1 && calls.refs == 1);
@@ -48,13 +49,13 @@ advance(object_store_t &store, const sha256_t &c1)
 // Only these content IDs should repeat. Commit IDs and ref tokens are not deterministic.
 struct layout_t {
     sha256_t root1, root2, pack_a, pack_b, pack_c;
-    bool operator==(const layout_t &) const = default;
+    bool     operator==(const layout_t &) const = default;
 };
 
 layout_t
 layout(object_store_t &store, const sha256_t &genesis, const sha256_t &c1, const sha256_t &c2)
 {
-    const auto first = read_commit(store, format_hex64(c1)).value();
+    const auto first  = read_commit(store, format_hex64(c1)).value();
     const auto second = read_commit(store, format_hex64(c2)).value();
     CHECK(first.parent_id == genesis && second.parent_id == c1);
     const auto one = check_leaf(store, first, 3);
@@ -90,7 +91,7 @@ child(char *exe, std::string_view phase, object_store_t &store, const sha256_t &
     else {
         CHECK(phase == "--verify");
         const auto expected = reference_snapshots();
-        const auto c2 = read_commit(store, format_hex64(expected_tip)).value();
+        const auto c2       = read_commit(store, format_hex64(expected_tip)).value();
         CHECK(c2.parent_id);
         check_reader(*session_t::open_branch_read(store, "main", {}).value(), expected_tip, expected[1]);
         check_export(store, expected_tip, expected[1], k_c2);
@@ -100,24 +101,29 @@ child(char *exe, std::string_view phase, object_store_t &store, const sha256_t &
 
 struct restart_t {
     scratch_dir_t dir{"engine_restart"};
-    char *exe;
-    sha256_t genesis;
+    char         *exe;
+    sha256_t      genesis;
 
     explicit restart_t(char *program) : exe(program)
     {
         auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-        genesis = init_trace(*store, dir.external_root(), t1_trace(false));
+        genesis    = init_trace(*store, dir.external_root(), t1_trace(false));
         check_export(*store, genesis, t1_base(), k_base_hash);
     }
 
-    auto open() const { return local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value(); }
+    auto
+    open() const
+    {
+        return local_store_t::open({dir.lineage_root(), dir.external_root(), false}).value();
+    }
 
     // No store object crosses a fork. Each phase starts with a new executable image.
-    void run(std::string phase, const sha256_t &expected_tip) const
+    void
+    run(std::string phase, const sha256_t &expected_tip) const
     {
-        auto lineage = dir.lineage_root().string(), external = dir.external_root().string();
-        auto tip = format_hex64(expected_tip);
-        char *args[]{exe, phase.data(), lineage.data(), external.data(), tip.data(), nullptr};
+        auto       lineage = dir.lineage_root().string(), external = dir.external_root().string();
+        auto       tip = format_hex64(expected_tip);
+        char      *args[]{exe, phase.data(), lineage.data(), external.data(), tip.data(), nullptr};
         children_t children;
         children.start([&] {
             ::execv(exe, args);
@@ -126,7 +132,8 @@ struct restart_t {
         children.wait_last();
     }
 
-    layout_t published() const
+    layout_t
+    published() const
     {
         run("--write", genesis);
         const auto c1 = read_ref(*open(), "main").value().head.tip_commit_id;
@@ -147,7 +154,7 @@ main(int argc, char **argv)
             const auto first = restart_t(argv[0]).published();
             CHECK(restart_t(argv[0]).published() == first);
             const restart_t staged(argv[0]);
-            const auto prior = read_ref(*staged.open(), "main").value();
+            const auto      prior = read_ref(*staged.open(), "main").value();
             staged.run("--stage", staged.genesis);
             staged.run("--genesis", staged.genesis);
             const auto reopened = staged.open();

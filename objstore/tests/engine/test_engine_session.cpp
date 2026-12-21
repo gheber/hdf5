@@ -16,7 +16,7 @@ void
 test_session()
 {
     scratch_dir_t scratch("engine_session");
-    auto expected = t1_base();
+    auto          expected = t1_base();
     {
         std::ofstream base(scratch.external_root() / "base", std::ios::binary);
         base.write(reinterpret_cast<const char *>(expected.data()), expected.size());
@@ -25,11 +25,11 @@ test_session()
     }
     auto local = local_store_t::open({scratch.lineage_root(), scratch.external_root()});
     CHECK(local);
-    auto &store = **local;
-    auto digest = sha256(expected);
+    auto &store  = **local;
+    auto  digest = sha256(expected);
     CHECK(digest);
     genesis_spec_t spec{"main", 12, commit_base_binding_t{"base", {}, expected.size(), *digest}, "T1"};
-    const auto genesis = create_genesis(store, spec);
+    const auto     genesis = create_genesis(store, spec);
     CHECK(genesis.status == publish_status_t::published);
     auto initial = read_commit(store, format_hex64(genesis.commit_id));
     CHECK(initial && !initial->parent_id && initial->height == 0 && initial->provenance == "T1");
@@ -112,10 +112,11 @@ test_session()
     CHECK(reader.abort() && reader.state() == session_state_t::aborted);
 
     std::vector<std::byte> exported;
-    CHECK(export_commit(store, published.commit_id, {}, [&](std::span<const std::byte> chunk) -> result_t<void> {
-        exported.insert(exported.end(), chunk.begin(), chunk.end());
-        return {};
-    }));
+    CHECK(export_commit(store, published.commit_id, {},
+                        [&](std::span<const std::byte> chunk) -> result_t<void> {
+                            exported.insert(exported.end(), chunk.begin(), chunk.end());
+                            return {};
+                        }));
     CHECK(exported == expected);
     auto hash = sha256_hex(exported);
     CHECK(hash && *hash == "a376499950b63ee5cdf9aac9cbb8d2e3b58102197466ba954d63ce2f4b50e5eb");

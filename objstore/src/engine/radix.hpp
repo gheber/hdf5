@@ -42,7 +42,7 @@ class radix_t {
 
   private:
     using node_ptr_t = std::shared_ptr<const node_t>;
-    eresult_t<node_ptr_t> load(const sha256_t &id, std::uint8_t level);
+    eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       bool at_root, bool replacing = false);

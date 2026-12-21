@@ -9,16 +9,16 @@ namespace {
 void
 race(object_store_t &store, const sha256_t &c1)
 {
-    const auto expected = reference_snapshots();
-    const auto prior = read_ref(store, "main").value();
+    const auto       expected = reference_snapshots();
+    const auto       prior    = read_ref(store, "main").value();
     observed_store_t losing_calls(store);
-    auto reader = session_t::open_branch_read(store, "main", {}).value();
-    auto first = session_t::open_branch_write(store, "main", {}).value();
-    auto second = session_t::open_branch_write(losing_calls, "main", {}).value();
+    auto             reader = session_t::open_branch_read(store, "main", {}).value();
+    auto             first  = session_t::open_branch_write(store, "main", {}).value();
+    auto             second = session_t::open_branch_write(losing_calls, "main", {}).value();
     CHECK(reader->pinned_commit() == c1 && first->pinned_commit() == c1 && second->pinned_commit() == c1);
     CHECK(second->set_eoa(16384) && second->write(0, t1_write_payload(3, 17)));
 
-    const auto c2 = write_c2(*first);
+    const auto c2     = write_c2(*first);
     const auto winner = read_ref(store, "main").value();
     CHECK(winner.head.tip_commit_id == c2 && winner.version_token != prior.version_token);
     check_reader(*reader, c1, expected[0]); // First read only after the branch has moved.
@@ -39,10 +39,10 @@ race(object_store_t &store, const sha256_t &c1)
 void
 fork_isolation(object_store_t &store, const sha256_t &c1)
 {
-    const auto main = read_ref(store, "main").value();
-    const auto expected = reference_snapshots();
+    const auto      main     = read_ref(store, "main").value();
+    const auto      expected = reference_snapshots();
     counted_store_t create(store);
-    const auto forked = fork_branch(create, c1, "side");
+    const auto      forked = fork_branch(create, c1, "side");
     CHECK(create.writes() == 1 && create.refs == 1);
     CHECK(std::holds_alternative<if_none_match_star_t>(create.last_condition));
     CHECK(decode_ref(create.last_body).value() == forked.head);
@@ -51,7 +51,7 @@ fork_isolation(object_store_t &store, const sha256_t &c1)
     CHECK(side.head == forked.head && side.head.tip_commit_id == c1);
     check_reader(*session_t::open_branch_read(store, "side", {}).value(), c1, expected[0]);
     counted_store_t retry(store);
-    const auto duplicate = fork_branch(retry, c1, "side");
+    const auto      duplicate = fork_branch(retry, c1, "side");
     CHECK(retry.writes() == 1 && retry.refs == 1);
     CHECK(std::holds_alternative<if_none_match_star_t>(retry.last_condition));
     CHECK(duplicate.commit_id == c1 && decode_ref(retry.last_body).value() == duplicate.head);
@@ -83,8 +83,8 @@ main()
     return run_test_main([] {
         for (auto test : {race, fork_isolation}) {
             scratch_dir_t dir("engine_isolation");
-            auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-            const auto genesis = init_trace(*store, dir.external_root(), t1_trace(false));
+            auto          store   = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+            const auto    genesis = init_trace(*store, dir.external_root(), t1_trace(false));
             test(*store, write_c1(*store, genesis));
         }
     });

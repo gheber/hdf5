@@ -54,18 +54,22 @@ struct session_impl_t {
     std::size_t                   pack_capacity = 0;
     session_state_t               state         = session_state_t::open;
     std::optional<engine_error_t> sticky;
-    std::uint64_t                 eoa = 0, eof, base_limit, mask_from;
+    std::uint64_t                 eoa            = 0, eof, base_limit, mask_from;
     std::size_t                   packs_uploaded = 0;
 
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
     pages_t dirty;
     slots_t staged;
 
-    radix_root_t root() const { return {snapshot.root_node_id, snapshot.height}; }
-    eresult_t<void> inspectable() const;
-    eresult_t<void> writable() const;
+    radix_root_t
+    root() const
+    {
+        return {snapshot.root_node_id, snapshot.height};
+    }
+    eresult_t<void>            inspectable() const;
+    eresult_t<void>            writable() const;
     eresult_t<checked_range_t> range(std::uint64_t addr, std::size_t size) const;
-    eresult_t<void> fail(engine_error_t error);
+    eresult_t<void>            fail(engine_error_t error);
 
     eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out);

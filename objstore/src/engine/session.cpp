@@ -14,7 +14,7 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
 {
 }
 
-session_t::session_t() = default;
+session_t::session_t()  = default;
 session_t::~session_t() = default;
 
 session_t::opened_t
@@ -26,7 +26,7 @@ session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_c
     const auto geometry = page_geometry_t::make(commit->page_log2);
     if (!geometry)
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "invalid page geometry"});
-    auto session = std::unique_ptr<session_t>(new session_t);
+    auto session   = std::unique_ptr<session_t>(new session_t);
     session->impl_ = std::make_unique<session_impl_t>(store, config, id, std::move(*commit), *geometry);
     return session;
 }
@@ -49,7 +49,7 @@ session_t::open_branch_write(object_store_t &store, std::string_view branch, con
     auto session = open_commit(store, ref->head.tip_commit_id, config);
     if (!session)
         return session;
-    auto      &s = *(*session)->impl_;
+    auto      &s        = *(*session)->impl_;
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
         return std::unexpected(argument_error(capacity.error()));
@@ -61,12 +61,36 @@ session_t::open_branch_write(object_store_t &store, std::string_view branch, con
     return session;
 }
 
-session_state_t session_t::state() const noexcept { return impl_->state; }
-std::optional<engine_error_t> session_t::sticky_error() const { return impl_->sticky; }
-std::uint64_t session_t::eoa() const noexcept { return impl_->eoa; }
-std::uint64_t session_t::eof() const noexcept { return impl_->eof; }
-std::uint64_t session_t::base_limit() const noexcept { return impl_->base_limit; }
-const sha256_t &session_t::pinned_commit() const noexcept { return impl_->pin; }
+session_state_t
+session_t::state() const noexcept
+{
+    return impl_->state;
+}
+std::optional<engine_error_t>
+session_t::sticky_error() const
+{
+    return impl_->sticky;
+}
+std::uint64_t
+session_t::eoa() const noexcept
+{
+    return impl_->eoa;
+}
+std::uint64_t
+session_t::eof() const noexcept
+{
+    return impl_->eof;
+}
+std::uint64_t
+session_t::base_limit() const noexcept
+{
+    return impl_->base_limit;
+}
+const sha256_t &
+session_t::pinned_commit() const noexcept
+{
+    return impl_->pin;
+}
 
 session_t::stats_t
 session_t::stats() const
@@ -149,7 +173,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
         return true;
     }
     node_slot_t slot;
-    auto current = staged.find(page);
+    auto        current = staged.find(page);
     if (current != staged.end())
         slot = current->second.slot;
     else {
@@ -166,8 +190,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
     if (out.size() != geometry.size())
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
-    auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(),
-                               target, &headers);
+    auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(), target,
+                               &headers);
     if (!read) {
         if (current != staged.end())
             current->second.recheck = true;
@@ -185,13 +209,13 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out)
 {
     if (addr >= eof)
         return {};
-    out = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
+    out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
     auto mapped = copy_mapped(addr, out);
     if (!mapped)
         return std::unexpected(std::move(mapped.error()));
     if (!*mapped && addr < base_limit) {
         auto prefix = out.first(std::min<std::uint64_t>(out.size(), base_limit - addr));
-        auto read = read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &verification);
+        auto read   = read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &verification);
         if (!read)
             return std::unexpected(store_error(std::move(read.error())));
     }
@@ -210,7 +234,7 @@ session_t::read(std::uint64_t addr, std::span<std::byte> out)
     if (out.empty())
         return {};
     session_impl_t::bytes_t scratch(out.size());
-    auto remaining = std::span(scratch);
+    auto                    remaining = std::span(scratch);
     while (!remaining.empty() && addr < s.eof) {
         const auto n = s.geometry.piece_len(s.geometry.offset_of(addr), remaining.size());
         if (auto read = s.resolve(addr, remaining.first(n)); !read)
@@ -229,7 +253,7 @@ session_impl_t::prepare_boundary(std::uint64_t end, pages_t &pending)
     if (!prefix)
         return {};
     bytes_t bytes(geometry.size());
-    auto mapped = copy_mapped(end - prefix, std::span(bytes).first(prefix));
+    auto    mapped = copy_mapped(end - prefix, std::span(bytes).first(prefix));
     if (!mapped)
         return std::unexpected(std::move(mapped.error()));
     if (*mapped)
@@ -262,7 +286,7 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         return {};
 
     session_impl_t::pages_t pending;
-    const auto &g = s.geometry;
+    const auto             &g = s.geometry;
     // A touched EOF page is handled by resolve (or completely overwritten). A gap can
     // leave that page untouched, in which case its old pack slack must not become visible.
     if (g.page_of(addr) > g.page_of(s.eof)) {
@@ -270,8 +294,8 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
             return s.fail(std::move(prepared.error()));
     }
     while (!in.empty()) {
-        const auto offset = g.offset_of(addr);
-        const auto n      = g.piece_len(offset, in.size());
+        const auto              offset = g.offset_of(addr);
+        const auto              n      = g.piece_len(offset, in.size());
         session_impl_t::bytes_t bytes(g.size());
         if (n != g.size()) {
             if (auto read = s.resolve(addr - offset, bytes); !read)
@@ -324,7 +348,7 @@ session_t::flush()
         payload.clear();
         payload.reserve(count * s.geometry.size());
         session_impl_t::slots_t group;
-        auto it = s.dirty.begin();
+        auto                    it = s.dirty.begin();
         for (std::size_t i = 0; i < count; ++i, ++it) {
             auto offset = pack_page_offset(s.geometry, i);
             if (!offset)

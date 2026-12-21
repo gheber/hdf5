@@ -24,7 +24,7 @@ hex_of(std::span<const std::byte> b)
 }
 
 struct hashes_t {
-    std::string step5, step9;
+    std::string                         step5, step9;
     std::vector<std::vector<std::byte>> exports;
 };
 
@@ -108,10 +108,10 @@ test_oracle_hashes()
 void
 test_file_target_hashes()
 {
-    scratch_dir_t   dir("model_file");
-    t1_marks_t marks;
-    const auto t = t1_trace(true, &marks);
-    file_target_t f(dir.external_root(), t.initial, t.max_bytes);
+    scratch_dir_t          dir("model_file");
+    t1_marks_t             marks;
+    const auto             t = t1_trace(true, &marks);
+    file_target_t          f(dir.external_root(), t.initial, t.max_bytes);
     std::vector<std::byte> base;
     CHECK(f.export_published(base) == status_t::ok && base == t.initial);
     check_hashes(replay(f, t, marks));
@@ -121,8 +121,8 @@ void
 test_text_replay()
 {
     scratch_dir_t dir("model_file_text");
-    t1_marks_t marks;
-    const auto t = parse_trace(serialize_trace(t1_trace(true, &marks)));
+    t1_marks_t    marks;
+    const auto    t = parse_trace(serialize_trace(t1_trace(true, &marks)));
     file_target_t f(dir.external_root(), t.initial, t.max_bytes);
     check_hashes(replay(f, t, marks));
 }
@@ -134,7 +134,7 @@ test_negative_read()
     const auto    t = t1_negative_trace();
     file_target_t f(dir.external_root(), t.initial, t.max_bytes);
     std::size_t   ok_reads = 0;
-    const auto r = run_trace(t, f, [&](std::size_t, std::uint64_t addr, std::span<const std::byte> bytes) {
+    const auto    r = run_trace(t, f, [&](std::size_t, std::uint64_t addr, std::span<const std::byte> bytes) {
         if (addr == 4990) {
             CHECK(bytes.size() == 10);
             ++ok_reads;

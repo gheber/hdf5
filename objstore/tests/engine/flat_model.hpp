@@ -28,13 +28,20 @@ inline const char *
 to_cstr(status_t s) noexcept
 {
     switch (s) {
-        case status_t::ok:                 return "ok";
-        case status_t::overflow:           return "overflow";
-        case status_t::beyond_eoa:         return "beyond_eoa";
-        case status_t::refused_eoa_ne_eof: return "refused_eoa_ne_eof";
-        case status_t::bad_state:          return "bad_state";
-        case status_t::limit:              return "limit";
-        case status_t::failed:             return "failed";
+        case status_t::ok:
+            return "ok";
+        case status_t::overflow:
+            return "overflow";
+        case status_t::beyond_eoa:
+            return "beyond_eoa";
+        case status_t::refused_eoa_ne_eof:
+            return "refused_eoa_ne_eof";
+        case status_t::bad_state:
+            return "bad_state";
+        case status_t::limit:
+            return "limit";
+        case status_t::failed:
+            return "failed";
     }
     return "?";
 }
@@ -147,13 +154,41 @@ class flat_model_t {
         return status_t::ok;
     }
 
-    std::uint64_t                                  size() const noexcept { return bytes_.size(); }
-    std::uint64_t                                  eoa() const noexcept { return eoa_; }
-    model_state_t                                  state() const noexcept { return state_; }
-    std::uint64_t                                  max_bytes() const noexcept { return max_; }
-    const std::vector<std::byte>                  &contents() const noexcept { return bytes_; }
-    const std::vector<std::byte>                  &published() const noexcept { return published_; }
-    const std::vector<std::vector<std::byte>>     &snapshots() const noexcept { return snapshots_; }
+    std::uint64_t
+    size() const noexcept
+    {
+        return bytes_.size();
+    }
+    std::uint64_t
+    eoa() const noexcept
+    {
+        return eoa_;
+    }
+    model_state_t
+    state() const noexcept
+    {
+        return state_;
+    }
+    std::uint64_t
+    max_bytes() const noexcept
+    {
+        return max_;
+    }
+    const std::vector<std::byte> &
+    contents() const noexcept
+    {
+        return bytes_;
+    }
+    const std::vector<std::byte> &
+    published() const noexcept
+    {
+        return published_;
+    }
+    const std::vector<std::vector<std::byte>> &
+    snapshots() const noexcept
+    {
+        return snapshots_;
+    }
 
   private:
     // Overflow before the sum is formed, then the EOA gate. Written with a wide sum on purpose,

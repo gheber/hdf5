@@ -13,11 +13,11 @@ namespace {
 void
 replay(const trace_t &t, bool generated = false)
 {
-    scratch_dir_t dir("engine_differential");
-    auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-    const auto genesis = init_trace(*store, dir.external_root(), t);
+    scratch_dir_t    dir("engine_differential");
+    auto             store   = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    const auto       genesis = init_trace(*store, dir.external_root(), t);
     session_target_t target(*store, genesis);
-    const auto r = run_trace(t, target);
+    const auto       r = run_trace(t, target);
     if (!r.ok)
         throw std::runtime_error(r.message);
     CHECK(r.ops_run == t.ops.size());
@@ -42,8 +42,9 @@ replay(const trace_t &t, bool generated = false)
     for (std::size_t i = 0; i < r.snapshots.size(); ++i) {
         const auto &expected = r.snapshots[i];
         if (!export_bytes(*store, target.commits()[i], actual) || actual != expected)
-            throw std::runtime_error(detail::diff_report(t, t.ops.size() - 1, "immutable snapshot " +
-                std::to_string(i), expected.size(), actual.size(), expected, actual));
+            throw std::runtime_error(detail::diff_report(t, t.ops.size() - 1,
+                                                         "immutable snapshot " + std::to_string(i),
+                                                         expected.size(), actual.size(), expected, actual));
     }
     std::printf("seed %llu, L=%u: %zu operations, %zu publishes, %zu reopens\n",
                 static_cast<unsigned long long>(t.seed), unsigned(t.page_log2), r.ops_run, r.snapshots.size(),
@@ -58,7 +59,7 @@ main(int argc, char **argv)
 {
     return run_test_main([&] {
         if (argc == 2) {
-            std::ifstream in(argv[1]);
+            std::ifstream      in(argv[1]);
             std::ostringstream text;
             CHECK(in && (text << in.rdbuf()));
             replay(parse_trace(text.str()));
@@ -67,7 +68,7 @@ main(int argc, char **argv)
         CHECK(argc == 1);
         if (const char *env = std::getenv("OBJSTORE_SEED")) {
             const std::string_view s(env);
-            std::uint64_t seed;
+            std::uint64_t          seed;
             const auto [end, ec] = std::from_chars(s.begin(), s.end(), seed);
             CHECK(ec == std::errc{} && end == s.end());
             replay(generate_trace(seed), true);
@@ -76,7 +77,7 @@ main(int argc, char **argv)
         replay(parse_trace(serialize_trace(t1_trace(true))));
         replay(t1_negative_trace());
         replay(parse_trace(serialize_trace(trace_t{}) +
-            "E 4\nW 0 deadbeef\nP\nO\nE 9\nW 2 0001020304\nF\nP\nA\nO\nE 4\nR 0 4\n"));
+                           "E 4\nW 0 deadbeef\nP\nO\nE 9\nW 2 0001020304\nF\nP\nA\nO\nE 4\nR 0 4\n"));
         replay(generate_trace(1, {.page_log2 = 5}), true);
         for (unsigned seed = 1; seed <= 32; ++seed)
             replay(generate_trace(seed), true);

@@ -10,7 +10,7 @@ namespace objstore_test {
 inline std::vector<std::vector<std::byte>>
 reference_snapshots()
 {
-    const auto t = t1_trace(true);
+    const auto   t = t1_trace(true);
     flat_model_t model(t.initial, t.max_bytes);
     for (const auto &op : t.ops)
         apply_to_model(model, op);
@@ -21,8 +21,8 @@ reference_snapshots()
 }
 
 inline void
-check_reader(objstore::session_t &reader, const objstore::sha256_t &pin, const std::vector<std::byte> &expected,
-             std::uint64_t base_limit = 5000)
+check_reader(objstore::session_t &reader, const objstore::sha256_t &pin,
+             const std::vector<std::byte> &expected, std::uint64_t base_limit = 5000)
 {
     CHECK(reader.pinned_commit() == pin && reader.eoa() == 0);
     CHECK(reader.eof() == expected.size() && reader.base_limit() == base_limit);
@@ -44,16 +44,16 @@ write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, cha
 {
     using namespace objstore;
     t1_marks_t marks;
-    auto t = t1_trace(false, &marks);
+    auto       t = t1_trace(false, &marks);
     t.ops.resize(marks.reopen_c1);
     if (discard_exe)
         t.ops.pop_back(); // No publish.
-    const auto prior = read_ref(store, "main").value();
+    const auto       prior = read_ref(store, "main").value();
     observed_store_t calls(store);
     session_target_t target(calls, genesis);
     CHECK(target.writer().base_limit() == t1_base_size);
     std::string step5, step9;
-    const auto r = run_trace(t, target, [&](std::size_t i, std::uint64_t, std::span<const std::byte> bytes) {
+    const auto  r = run_trace(t, target, [&](std::size_t i, std::uint64_t, std::span<const std::byte> bytes) {
         if (i == marks.step5_read)
             step5 = sha256_hex(bytes).value();
         if (i == marks.step9_read)
@@ -68,7 +68,7 @@ write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, cha
         CHECK(calls.nodes == 0 && calls.commits == 0 && calls.refs == 0);
         check_ref(store, "main", prior);
         // Replace the live writer without abort or destructors. The store FDs are close-on-exec.
-        char mode[] = "--discard";
+        char  mode[] = "--discard";
         char *args[]{discard_exe, mode, nullptr};
         ::execv(discard_exe, args);
         throw std::system_error(errno, std::generic_category(), "execv --discard");
@@ -83,7 +83,7 @@ write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, cha
 }
 
 struct base_fixture_t {
-    scratch_dir_t dir{"engine_base"};
+    scratch_dir_t                            dir{"engine_base"};
     std::unique_ptr<objstore::local_store_t> store =
         objstore::local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     objstore::sha256_t genesis = init_trace(*store, dir.external_root(), t1_trace(false));
@@ -124,7 +124,8 @@ write_c2(objstore::session_t &writer)
     CHECK(writer.truncate() && writer.eof() == 16384);
     check_gap(); // Only the mask can hide the inherited nonzero mapping now.
     const auto result = writer.publish();
-    CHECK(result.status == objstore::publish_status_t::published && result.head.tip_commit_id == result.commit_id);
+    CHECK(result.status == objstore::publish_status_t::published &&
+          result.head.tip_commit_id == result.commit_id);
     return result.commit_id;
 }
 

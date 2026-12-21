@@ -15,7 +15,7 @@ replay(const trace_t &t)
 {
     scratch_dir_t dir("replay");
     file_target_t file(dir.external_root(), t.initial, t.max_bytes);
-    const auto r = run_trace(t, file);
+    const auto    r = run_trace(t, file);
     if (!r.ok)
         throw std::runtime_error(r.message);
     CHECK(r.ops_run == t.ops.size());
@@ -27,7 +27,7 @@ void
 seeded(std::uint64_t seed)
 {
     const auto text = serialize_trace(generate_trace(seed));
-    const auto t = parse_trace(text);
+    const auto t    = parse_trace(text);
     CHECK(serialize_trace(t) == text);
     CHECK(t.ops.size() == 1024);
     for (std::size_t i = 256; i <= t.ops.size(); i += 256) {
@@ -53,12 +53,12 @@ boundaries()
         }
     }
     // Mismatched initial bytes must give a replayable prefix, not a hash-only failure.
-    const auto t = parse_trace(header + "E 1\nR 0 1\nF\n");
-    auto wrong = t;
-    wrong.initial = {std::byte{1}};
+    const auto t     = parse_trace(header + "E 1\nR 0 1\nF\n");
+    auto       wrong = t;
+    wrong.initial    = {std::byte{1}};
     scratch_dir_t dir("divergence");
     file_target_t file(dir.external_root(), {std::byte{2}}, t.max_bytes);
-    const auto r = run_trace(wrong, file);
+    const auto    r = run_trace(wrong, file);
     CHECK(!r.ok && r.failed_op == 1);
     CHECK(r.message.contains("first differing byte at index 0"));
     CHECK(r.message.ends_with(serialize_trace(wrong, 2)));
@@ -72,7 +72,7 @@ main(int argc, char **argv)
 {
     return run_test_main([&] {
         if (argc == 2) {
-            std::ifstream in(argv[1]);
+            std::ifstream      in(argv[1]);
             std::ostringstream text;
             CHECK(in && (text << in.rdbuf()));
             replay(parse_trace(text.str()));
@@ -82,7 +82,7 @@ main(int argc, char **argv)
         boundaries();
         if (const char *env = std::getenv("OBJSTORE_SEED")) {
             const std::string_view s(env);
-            std::uint64_t seed;
+            std::uint64_t          seed;
             const auto [end, ec] = std::from_chars(s.begin(), s.end(), seed);
             CHECK(ec == std::errc{} && end == s.end());
             seeded(seed);

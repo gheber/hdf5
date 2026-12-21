@@ -28,16 +28,18 @@ struct op_t {
 };
 
 struct trace_t {
-    std::uint64_t          seed       = 0; // 0 for a hand-written trace.
-    std::uint8_t           page_log2  = 12;
-    std::uint64_t          max_bytes  = 1ULL << 20; // Oracle bound on logical contents.
-    std::vector<std::byte> initial;                 // Published contents before the first operation.
+    std::uint64_t          seed      = 0; // 0 for a hand-written trace.
+    std::uint8_t           page_log2 = 12;
+    std::uint64_t          max_bytes = 1ULL << 20; // Oracle bound on logical contents.
+    std::vector<std::byte> initial;                // Published contents before the first operation.
     std::vector<op_t>      ops;
 };
 
 struct rng_t {
     std::uint64_t state;
-    explicit rng_t(std::uint64_t seed) : state(seed) {}
+    explicit rng_t(std::uint64_t seed) : state(seed)
+    {
+    }
     std::uint64_t
     next()
     {
@@ -46,7 +48,11 @@ struct rng_t {
         z               = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         return z ^ (z >> 31);
     }
-    std::uint64_t below(std::uint64_t n) { return next() % n; } // n > 0
+    std::uint64_t
+    below(std::uint64_t n)
+    {
+        return next() % n;
+    } // n > 0
 };
 
 // ---- text form -------------------------------------------------------------------------------
@@ -86,14 +92,22 @@ inline const char *
 op_letter(op_kind_t k) noexcept
 {
     switch (k) {
-        case op_kind_t::set_eoa:  return "E";
-        case op_kind_t::read:     return "R";
-        case op_kind_t::write:    return "W";
-        case op_kind_t::truncate: return "T";
-        case op_kind_t::flush:    return "F";
-        case op_kind_t::publish:  return "P";
-        case op_kind_t::abort:    return "A";
-        case op_kind_t::reopen:   return "O";
+        case op_kind_t::set_eoa:
+            return "E";
+        case op_kind_t::read:
+            return "R";
+        case op_kind_t::write:
+            return "W";
+        case op_kind_t::truncate:
+            return "T";
+        case op_kind_t::flush:
+            return "F";
+        case op_kind_t::publish:
+            return "P";
+        case op_kind_t::abort:
+            return "A";
+        case op_kind_t::reopen:
+            return "O";
     }
     return "?";
 }
@@ -103,12 +117,17 @@ format_op(const op_t &op)
 {
     std::string s = op_letter(op.kind);
     switch (op.kind) {
-        case op_kind_t::set_eoa: s += " " + std::to_string(op.addr); break;
-        case op_kind_t::read:    s += " " + std::to_string(op.addr) + " " + std::to_string(op.len); break;
+        case op_kind_t::set_eoa:
+            s += " " + std::to_string(op.addr);
+            break;
+        case op_kind_t::read:
+            s += " " + std::to_string(op.addr) + " " + std::to_string(op.len);
+            break;
         case op_kind_t::write:
             s += " " + std::to_string(op.addr) + " " + (op.data.empty() ? "-" : to_hex(op.data));
             break;
-        default: break;
+        default:
+            break;
     }
     return s;
 }
@@ -128,13 +147,13 @@ serialize_trace(const trace_t &t, std::size_t count = static_cast<std::size_t>(-
 inline trace_t
 parse_trace(const std::string &text)
 {
-    trace_t            t;
-    std::istringstream in(text);
-    std::string        line;
-    std::size_t        n = 1;
+    trace_t                    t;
+    std::istringstream         in(text);
+    std::string                line;
+    std::size_t                n        = 1;
     constexpr std::string_view fields[] = {"SEED", "PAGE_LOG2", "MAX", "INIT"};
-    std::size_t field = 0;
-    auto               bad = [&](const char *why) {
+    std::size_t                field    = 0;
+    auto                       bad      = [&](const char *why) {
         throw std::invalid_argument("trace line " + std::to_string(n) + ": " + why);
     };
     if (!std::getline(in, line) || line != "OBJSTORE-TRACE 1")
@@ -225,29 +244,43 @@ parse_trace(const std::string &text)
 // ---- generator -------------------------------------------------------------------------------
 
 struct gen_config_t {
-    static constexpr std::size_t min_ops = 1024;
+    static constexpr std::size_t min_ops          = 1024;
     static constexpr std::size_t checkpoint_every = 256;
-    std::uint64_t extent           = 40000; // Typical highest address; EOA may exceed it slightly.
-    std::uint64_t max_write        = 6000;
-    std::uint8_t  page_log2        = 12;    // Only biases addresses toward page edges.
+    std::uint64_t                extent    = 40000; // Typical highest address; EOA may exceed it slightly.
+    std::uint64_t                max_write = 6000;
+    std::uint8_t                 page_log2 = 12; // Only biases addresses toward page edges.
 };
 
 inline void
 apply_to_model(flat_model_t &m, const op_t &op)
 {
     switch (op.kind) {
-        case op_kind_t::set_eoa:  m.set_eoa(op.addr); break;
+        case op_kind_t::set_eoa:
+            m.set_eoa(op.addr);
+            break;
         case op_kind_t::read: {
             std::vector<std::byte> b(op.len);
             m.read(op.addr, b);
             break;
         }
-        case op_kind_t::write:    m.write(op.addr, op.data); break;
-        case op_kind_t::truncate: m.truncate(); break;
-        case op_kind_t::flush:    m.flush(); break;
-        case op_kind_t::publish:  m.publish(); break;
-        case op_kind_t::abort:    m.abort(); break;
-        case op_kind_t::reopen:   m.reopen(); break;
+        case op_kind_t::write:
+            m.write(op.addr, op.data);
+            break;
+        case op_kind_t::truncate:
+            m.truncate();
+            break;
+        case op_kind_t::flush:
+            m.flush();
+            break;
+        case op_kind_t::publish:
+            m.publish();
+            break;
+        case op_kind_t::abort:
+            m.abort();
+            break;
+        case op_kind_t::reopen:
+            m.reopen();
+            break;
     }
 }
 
@@ -255,13 +288,13 @@ inline trace_t
 generate_trace(std::uint64_t seed, const gen_config_t &c = {})
 {
     trace_t t;
-    if (c.page_log2 < 5 || c.page_log2 > 16 || c.extent < 64 || c.extent > trace_limit / 2 ||
-        !c.max_write || c.max_write > c.extent)
+    if (c.page_log2 < 5 || c.page_log2 > 16 || c.extent < 64 || c.extent > trace_limit / 2 || !c.max_write ||
+        c.max_write > c.extent)
         throw std::invalid_argument("invalid generator configuration");
     t.seed      = seed;
     t.page_log2 = c.page_log2;
-    rng_t         rng(seed);
-    flat_model_t  g(t.initial, t.max_bytes);
+    rng_t               rng(seed);
+    flat_model_t        g(t.initial, t.max_bytes);
     const std::uint64_t S = 1ULL << c.page_log2;
 
     auto emit = [&](op_kind_t k, std::uint64_t a = 0, std::uint64_t n = 0, std::vector<std::byte> d = {}) {
@@ -284,11 +317,14 @@ generate_trace(std::uint64_t seed, const gen_config_t &c = {})
         switch (rng.below(4)) {
             case 1: {
                 const auto edge = rng.below(c.extent / S + 2) * S;
-                const auto k = static_cast<std::int64_t>(edge + rng.below(7)) - 3;
-                return static_cast<std::uint64_t>(std::clamp<std::int64_t>(k, 0, static_cast<std::int64_t>(limit)));
+                const auto k    = static_cast<std::int64_t>(edge + rng.below(7)) - 3;
+                return static_cast<std::uint64_t>(
+                    std::clamp<std::int64_t>(k, 0, static_cast<std::int64_t>(limit)));
             }
-            case 2: return limit - rng.below(std::min<std::uint64_t>(limit, 64) + 1);
-            default: return rng.below(limit + 1);
+            case 2:
+                return limit - rng.below(std::min<std::uint64_t>(limit, 64) + 1);
+            default:
+                return rng.below(limit + 1);
         }
     };
     auto reopen_and_set = [&] {
@@ -352,14 +388,20 @@ generate_trace(std::uint64_t seed, const gen_config_t &c = {})
         else if (r < 70) { // set_eoa
             std::uint64_t v = 0;
             switch (rng.below(4)) {
-                case 0:  v = g.size(); break;
-                case 1:  v = g.size() + rng.below(100); break;
+                case 0:
+                    v = g.size();
+                    break;
+                case 1:
+                    v = g.size() + rng.below(100);
+                    break;
                 case 2: {
                     const auto page = rng.below(c.extent / S + 1);
-                    v = page * S + rng.below(S);
+                    v               = page * S + rng.below(S);
                     break;
                 }
-                default: v = rng.below(c.extent + 1); break;
+                default:
+                    v = rng.below(c.extent + 1);
+                    break;
             }
             emit(op_kind_t::set_eoa, v);
         }
