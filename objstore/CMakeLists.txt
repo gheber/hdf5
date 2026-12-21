@@ -104,6 +104,17 @@ target_link_libraries(test_engine_boundaries PRIVATE objstore_engine)
 target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
 target_link_libraries(test_engine_replay PRIVATE objstore_store)
 
+# M5 checkpoint 1: test-only emulator and ancestry oracle, independent of HDF5.
+find_package(Threads REQUIRED)
+add_executable(test_publication tests/publication/test_publication.cpp)
+target_link_libraries(test_publication PRIVATE objstore_store Threads::Threads)
+target_include_directories(test_publication PRIVATE tests/store)
+target_compile_definitions(test_publication PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(test_publication PRIVATE -Wall -Wextra)
+foreach(case hold_release hidden_win sibling_win)
+  add_test(NAME publication_${case} COMMAND test_publication ${case})
+endforeach()
+
 # M4: keep the range parser independently linkable without the byte engine.
 add_library(objstore_onion_parser STATIC src/onion/parser.cpp)
 target_include_directories(objstore_onion_parser PUBLIC src/onion include)

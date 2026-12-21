@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) design only |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) checkpoint 1: test harness only |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -87,7 +87,7 @@ cmake --build "$b" -j4 && ctest --test-dir "$b" --output-on-failure
 
 `OBJSTORE_WITH_HDF5=ON` requires HDF5. If CMake cannot find HDF5, the default
 `AUTO` omits the M0 probe, M3 adapter and M4 stock comparison. The full suite
-includes store, engine, probe, native and Onion tests. Hooks enable the native
+includes store, engine, probe, native, Onion and publication tests. Hooks enable the native
 acceptance cases and additional store tests. To run only native tests, add
 `-R '^native_'` to CTest. See [instrumented restart tests](docs/native-vfd.md#instrumented-restart-tests)
 for the separate Valgrind procedure.
@@ -146,12 +146,28 @@ sizes and hashes in [corpus.sha256](tests/onion/corpus.sha256). Run
 wire cases above 4 GiB are not sent to stock; its v1 header decoder reads only
 the low 32 bits of the 64-bit fields. No generated binaries are required.
 
+## Testing M5 publication (checkpoint 1)
+
+With either build above, run `ctest --test-dir "$b" -R '^publication_' --output-on-failure`.
+The [scripted store](tests/publication/scripted_store.hpp) records ref bytes and
+conditions, delivery, backend changes and client observations separately.
+`publication_hold_release` parks a request before delivery and then drops it.
+`publication_hidden_win` loses the reply to a successful advance and moves the
+branch again. In `publication_sibling_win`, a sibling wins while the first
+request is parked. The client again sees an unknown outcome.
+
+After the writer exits, a new process opens the persistent local store. The
+[test oracle](tests/publication/recovery_oracle.hpp) uses the original branch,
+operation and pinned head with its token, not the trace. It reads the current
+head and walks validated parents without writing. These tests do not implement
+a journal, retry or production recovery.
+
 ## Testing the M0 probe
 
 To select only the probe tests in the M3 build, run:
 
 ```sh
-ctest --test-dir "$b" -E '^(store_|engine_|native_|onion_)' --output-on-failure
+ctest --test-dir "$b" -E '^(store_|engine_|native_|onion_|publication_)' --output-on-failure
 ```
 
 The probe driver stores bytes in an ordinary local file and records every
