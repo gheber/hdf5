@@ -210,7 +210,7 @@ main(int argc, char **argv)
             CHECK(scan.complete() && scan.intents.size() == 2); // Genesis and detached operation.
             const bool forked = test.starts_with("n7_fork_");
             const auto kind   = forked ? publication_kind_t::fork : publication_kind_t::advance;
-            auto intent = std::ranges::find(scan.intents, kind, &journal_intent_t::kind);
+            auto       intent = std::ranges::find(scan.intents, kind, &journal_intent_t::kind);
             CHECK(intent != scan.intents.end() && intent->staged.empty() == forked);
         }
         fs::remove_all(dir);

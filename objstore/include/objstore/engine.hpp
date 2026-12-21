@@ -63,11 +63,11 @@ enum class session_state_t : std::uint8_t { open, refused, published, lost, unkn
 enum class publish_status_t : std::uint8_t { published, lost, unknown, refused, journal_uncertain };
 
 struct publish_result_t {
-    publish_status_t status    = publish_status_t::refused;
-    sha256_t         commit_id = {};
-    ref_head_t       head      = {};
-    engine_error_t   error;
-    id128_t          op = {}; // Journal operation id; zero when nothing was prepared.
+    publish_status_t        status    = publish_status_t::refused;
+    sha256_t                commit_id = {};
+    ref_head_t              head      = {};
+    engine_error_t          error;
+    id128_t                 op            = {}; // Journal operation id; zero when nothing was prepared.
     std::optional<sha256_t> intent_digest = {}; // Only after unknown delivery.
 };
 

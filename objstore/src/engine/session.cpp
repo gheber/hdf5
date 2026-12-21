@@ -183,8 +183,8 @@ session_t::detach()
         return std::unexpected(argument_error(reason_t::bad_state));
     busy_t busy(s.recovering);
     if (!s.journal->matches(s.pending_op, *s.intent_digest))
-        return std::unexpected(engine_error_t{errc_t::uncertain, reason_t::bad_state,
-                                              "cannot verify durable intent"});
+        return std::unexpected(
+            engine_error_t{errc_t::uncertain, reason_t::bad_state, "cannot verify durable intent"});
     s.dirty.clear();
     s.staged.clear();
     s.ledger = {};

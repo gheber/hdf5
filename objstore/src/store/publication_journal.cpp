@@ -355,8 +355,8 @@ read_record(int directory, const char *name, const journal_binding_t &binding, b
     auto record = decode(bytes, binding, name);
     if (!record)
         return record;
-    if (expected && !std::ranges::equal(std::as_bytes(std::span(*expected)),
-                                        std::span(bytes).last(expected->size())))
+    if (expected &&
+        !std::ranges::equal(std::as_bytes(std::span(*expected)), std::span(bytes).last(expected->size())))
         return fail(errc_t::corrupt, "installed journal intent changed");
     if (resync && (JOURNAL_FAIL(load_file_sync) || ::fsync(file.value) != 0))
         return std::unexpected(os_error("sync journal record"));

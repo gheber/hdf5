@@ -353,9 +353,9 @@ live(const fixture_t &s, string_view test)
 void
 attempt(const fixture_t &s, string_view test, const char *self)
 {
-    bool fork    = test.starts_with("n7_fork");
+    bool  fork   = test.starts_with("n7_fork");
     hid_t borrow = H5I_INVALID_HID;
-    auto t       = eligible(s, fork, test == "n7_ref_unknown" ? &borrow : nullptr);
+    auto  t      = eligible(s, fork, test == "n7_ref_unknown" ? &borrow : nullptr);
     CHECK(os_detach(t) != OS_OK);
     bool success = test == "n7_publish";
     bool throws  = test.ends_with("throw");

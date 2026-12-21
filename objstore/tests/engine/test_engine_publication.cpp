@@ -400,7 +400,7 @@ unknown(operation_t op, fault_t fault)
         CHECK(saved.staged.size() > 1 && writer->stats().staged);
         const auto binding = owner.journal->binding();
         const auto dir     = owner.scratch.lineage_root().parent_path();
-        const auto path    = dir / ("intent-" + format_hex32(binding.lineage) + "-" + format_hex32(result.op));
+        const auto path = dir / ("intent-" + format_hex32(binding.lineage) + "-" + format_hex32(result.op));
         std::filesystem::rename(path, dir / "saved");
         CHECK(!writer->detach() && writer->stats().staged);
         // Same valid request and operation, but omit the pack and node evidence.
