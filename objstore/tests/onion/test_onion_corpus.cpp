@@ -389,10 +389,39 @@ growth(store_t &fixture, const sha256_t &id, const fixture_t &f)
 }
 
 void
-m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered, onion_import_spec_t s)
+edit_import(object_store_t &store, const sha256_t &id, const fixture_t &f, const node_t &leaf,
+            const sha256_t &binding, const char *branch)
 {
     objstore_test::test_journal_t owner;
-    const auto                    c = read_commit(store, format_hex64(id)).value();
+    counted_store_t               calls(store);
+    CHECK(fork_branch(calls, *owner.journal, id, branch).status == publish_status_t::published);
+    CHECK(calls.refs == 1 && calls.writes() == 1);
+    auto             writer   = session_t::open_branch_write(calls, *owner.journal, branch, {}).value();
+    auto             expected = f.expected;
+    constexpr size_t pos      = 137 * 4096 + 9;
+    expected[pos] ^= byte{1};
+    CHECK(writer->set_eoa(expected.size()) && writer->write(pos, std::span(expected).subspan(pos, 1)));
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    CHECK(calls.ranges.size() == 1 && calls.ranges[0].offset == leaf.slots[137].byte_offset);
+    CHECK(calls.ranges[0].source.key == side_key && calls.ranges[0].length == 4096);
+    CHECK(calls.packs == 1 && calls.pack_sizes[0] == 4164);
+    const auto child = read_commit(store, format_hex64(result.commit_id)).value();
+    CHECK(child.parent_id == id && child.height == 1);
+    const auto after = read_node(store, format_hex64(child.root_node_id)).value();
+    CHECK(after.slots[137].kind == slot_kind_t::page);
+    for (size_t i = 0; i < 256; ++i)
+        if (i != 137)
+            CHECK(after.slots[i].kind == slot_kind_t::external_page && after.slots[i].object_id == binding &&
+                  after.slots[i].byte_offset == leaf.slots[i].byte_offset);
+    compare(store, result.commit_id, expected);
+    compare(store, id, f.expected);
+}
+
+void
+m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered, onion_import_spec_t s)
+{
+    const auto c = read_commit(store, format_hex64(id)).value();
     CHECK(c.page_log2 == 12 && c.height == 1 && c.eof == 1048576);
     const auto leaf    = read_node(store, format_hex64(c.root_node_id)).value();
     const auto binding = onion_binding_id(c.onion_v1.value()).value();
@@ -430,27 +459,9 @@ m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered
     }
     compare(store, hybrid, f.expected);
 
-    counted_store_t calls(store);
-    CHECK(fork_branch(calls, *owner.journal, id, "edit").status == publish_status_t::published);
-    CHECK(calls.refs == 1 && calls.writes() == 1);
-    auto             writer   = session_t::open_branch_write(calls, *owner.journal, "edit", {}).value();
-    auto             expected = f.expected;
-    constexpr size_t pos      = 137 * 4096 + 9;
-    expected[pos] ^= byte{1};
-    CHECK(writer->set_eoa(expected.size()) && writer->write(pos, std::span(expected).subspan(pos, 1)));
-    const auto result = writer->publish();
-    CHECK(result.status == publish_status_t::published);
-    CHECK(calls.ranges.size() == 1 && calls.ranges[0].offset == leaf.slots[137].byte_offset);
-    CHECK(calls.ranges[0].length == 4096 && calls.packs == 1 && calls.pack_sizes[0] == 4164);
-    const auto child = read_commit(store, format_hex64(result.commit_id)).value();
-    const auto after = read_node(store, format_hex64(child.root_node_id)).value();
-    CHECK(after.slots[137].kind == slot_kind_t::page);
-    for (size_t i = 0; i < 256; ++i)
-        if (i != 137)
-            CHECK(after.slots[i].kind == slot_kind_t::external_page && after.slots[i].object_id == binding &&
-                  after.slots[i].byte_offset == leaf.slots[i].byte_offset);
-    compare(store, result.commit_id, expected);
-    compare(store, id, f.expected);
+    edit_import(store, id, f, leaf, binding, "edit");
+    if (!scattered)
+        edit_import(store, hybrid, f, leaf, binding, "edit-hybrid");
 }
 
 void

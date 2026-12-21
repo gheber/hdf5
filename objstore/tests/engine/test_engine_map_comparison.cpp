@@ -179,17 +179,19 @@ report_uploads(const traffic_t &calls, const index_t &index, const index_t &prio
 }
 
 void
-cold_read(object_store_t &store, const sha256_t &pin, bool edited, unsigned expected_nodes)
+cold_read(object_store_t &store, const sha256_t &pin, std::uint64_t number, bool edited,
+          unsigned expected_nodes)
 {
     traffic_t calls(store);
     auto reader = session_t::open_commit(calls, pin, {}).value();
     CHECK(reader->set_eoa(reader->eof()));
     CHECK(calls.sequence == "C" && calls.reads == 1);
     const auto open_bytes = calls.received;
-    check_bytes(*reader, target * page, contents(target, edited));
+    check_bytes(*reader, number * page, contents(number, edited));
     CHECK(calls.sequence == "C" + std::string(expected_nodes, 'N') + "HSPI");
     CHECK(calls.reads == calls.sequence.size());
-    std::cout << " cold=" << calls.sequence << " read_requests=" << calls.reads - 1
+    std::cout << (number == target ? " target_cold=" : " untouched_cold=") << calls.sequence
+              << " read_requests=" << calls.reads - 1
               << " read_B=" << calls.received - open_bytes;
 }
 
@@ -259,12 +261,25 @@ compare(layout_t layout, map_policy_t policy)
             CHECK(calls.pack_sizes == std::vector<std::size_t>{k_pack_header_bytes + page + 4});
             // Publication also stats each new pack to verify its receipt.
             CHECK(calls.pack_stats == calls.packs + demoted);
+            const auto headers = std::ranges::count(calls.sequence, 'H');
+            CHECK(headers == demoted);
             CHECK(calls.sequence.find_first_of("PI") == std::string::npos);
+            std::cout << " writer_immutable=" << calls.sequence
+                      << " node_gets=" << std::ranges::count(calls.sequence, 'N')
+                      << " validation_headers=" << headers << " header_B=" << headers * k_pack_header_bytes
+                      << " validation_stats=" << calls.pack_stats - calls.packs
+                      << " receipt_pack_stats=" << calls.packs
+                      << " other_stats=" << std::ranges::count(calls.sequence, 'M');
         }
         std::cout << " pages=" << index.pages.size() << " reachable_node_B=" << index.bytes
                   << " extents=" << index.extents.size() << " demoted=" << demoted;
         report_uploads(calls, index, prior);
-        cold_read(*store, pin, edited, sparse ? 4 : promote && !edited ? 1 : 2);
+        cold_read(*store, pin, target, edited, sparse ? 4 : promote && !edited ? 1 : 2);
+        if (edited) {
+            const auto untouched = sparse ? keys[1] : span_pages + target;
+            CHECK(index.extents.contains(span_pages) == promote);
+            cold_read(*store, pin, untouched, false, sparse ? 4 : promote ? 1 : 2);
+        }
         std::cout << " analytical_runs=" << runs << " list_rewrite_B=" << 56 * runs
                   << " onion_index_B=" << 20 * keys.size() << '\n';
 
@@ -303,7 +318,8 @@ main()
 {
     return run_test_main([] {
         std::cout << "4 KiB pages, 256 pages/pack; submissions = nodes + packs only.\n"
-                     "Cold session: C=commit open (excluded), N=node, H=header, S=stat, P=page, I=CRC.\n"
+                     "Immutable reads: C=commit (excluded from cold totals), N=node, H=pack header,\n"
+                     "S=pack stat, M=other stat, P=page, I=CRC.\n"
                      "Analytical only: flat extent list 56 B/run, one cold index GET; Onion 20 B/page.\n";
         for (auto layout : {layout_t::dense, layout_t::sparse, layout_t::scattered})
             for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid})
