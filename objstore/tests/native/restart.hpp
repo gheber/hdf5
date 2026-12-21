@@ -21,6 +21,7 @@ struct fixture_t {
     uint64_t address, length;
     std::string id() const { return format_hex64(root.head.tip_commit_id); }
 };
+void synthetic(string_view test, bool writer);
 fixture_t setup();
 fixture_t load();
 nt::bytes_t contents(const char *path);

@@ -2,6 +2,7 @@
 #include <set>
 
 #include "objstore/local_store.hpp"
+#include "replay.hpp"
 #include "restart.hpp"
 #include "store_test_process.hpp"
 
@@ -206,15 +207,7 @@ edits_t staging(os_store_t *store, const fixture_t &s, string_view test, const c
     return {writer.finish_edit(branch, left_value, test)};
 }
 
-nt::bytes_t exported(object_store_t &store, const sha256_t &id)
-{
-    nt::bytes_t bytes;
-    CHECK(export_commit(store, id, {.base_verify = base_verify_t::on}, [&](auto block) -> result_t<void> {
-        bytes.insert(bytes.end(), block.begin(), block.end());
-        return {};
-    }));
-    return bytes;
-}
+using replay::exported;
 
 // The native store has been freed. Keep the complete process trace through publish,
 // even for interleaved sessions and the defeated writer's unreachable child.
@@ -231,8 +224,9 @@ void inspect(const fixture_t &s, const edits_t &edits, string_view test, bool re
         const auto child = read_commit(*store, edit.info.attempted).value();
         CHECK(child.parent_id == s.root.head.tip_commit_id && child.branch == edit.branch);
         CHECK(child.eof == s.length && child.base_limit == s.length);
-        const auto output = exported(*store, id);
-        CHECK(output.size() == s.length);
+        const auto result = replay::check(trace(), edit.info.serial, *store, s.root.head.tip_commit_id, parent, id);
+        CHECK(result.fixups.empty());
+        const auto &output = result.image;
         check_edit(trace(), edit, *store, s, parent, output);
         const auto tip = read_ref(*store, edit.branch).value().head.tip_commit_id;
         CHECK((tip == id) == (edit.info.state == OS_PUBLISHED));
@@ -334,7 +328,9 @@ int main(int argc, char **argv)
         string_view test = argv[1];
         if (test == "discard")
             return;
-        CHECK(test == "n1_strict" || test == "n1_flush" || test == "n3_staged" || test == "n3_exit");
+        const bool bytes = test == "n3_shrink_mapped" || test == "n3_shrink_base" ||
+                           test == "n3_slack_truncate" || test == "n3_slack_write";
+        CHECK(bytes || test == "n1_strict" || test == "n1_flush" || test == "n3_staged" || test == "n3_exit");
         if (argc == 2)
             return coordinate(fs::absolute(argv[0]).c_str(), argv[1]);
         fs::current_path(argv[3]);
@@ -342,6 +338,12 @@ int main(int argc, char **argv)
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
         std::printf("%s %s pid=%d\n", argv[1], argv[2], int(getpid()));
         CHECK(H5open() >= 0);
+        if (bytes) {
+            CHECK(role == "writer" || role == "restart");
+            synthetic(test, role == "writer");
+            CHECK(H5close() >= 0);
+            return;
+        }
         auto s = role == "writer" ? setup() : load();
         os_store_t *store{};
         CHECK(os_store_open(fs::absolute("lineage").c_str(), fs::absolute("external").c_str(), &store) == OS_OK);

@@ -168,13 +168,18 @@ if(OBJSTORE_BUILD_PROBE)
   add_test(NAME native_smoke COMMAND test_native_smoke)
 
   if(OBJSTORE_ENABLE_TEST_HOOKS)
+    add_library(native_replay STATIC tests/native/replay.cpp)
+    target_link_libraries(native_replay PUBLIC objstore_vfd objstore_engine)
+    target_include_directories(native_replay PUBLIC tests/store)
+    target_compile_definitions(native_replay PUBLIC OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(native_replay PRIVATE -Wall -Wextra)
+
     add_executable(test_native_restart tests/native/restart.cpp tests/native/aligned.cpp
-                                       tests/native/traffic.cpp)
-    target_link_libraries(test_native_restart PRIVATE objstore_vfd objstore_engine)
-    target_include_directories(test_native_restart PRIVATE tests/store)
-    target_compile_definitions(test_native_restart PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+                                       tests/native/traffic.cpp tests/native/synthetic.cpp)
+    target_link_libraries(test_native_restart PRIVATE native_replay)
     target_compile_options(test_native_restart PRIVATE -Wall -Wextra)
-    foreach(case n1_strict n1_flush n3_staged n3_exit)
+    foreach(case n1_strict n1_flush n3_staged n3_exit n3_shrink_mapped n3_shrink_base
+                 n3_slack_truncate n3_slack_write)
       add_test(NAME native_${case} COMMAND test_native_restart ${case})
     endforeach()
 
