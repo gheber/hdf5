@@ -34,7 +34,7 @@ bool
 same_state(const base_verify_state_t &a, const base_verify_state_t &b)
 {
     return a.digest_verified == b.digest_verified && a.key == b.key && a.version == b.version &&
-           a.size == b.size && a.sha256 == b.sha256;
+           a.size == b.size && a.sha256 == b.sha256 && a.store == b.store;
 }
 
 void
@@ -186,7 +186,9 @@ struct external_store_t final : object_store_t {
     static constexpr std::size_t chunk = 256 * 1024;
     std::vector<std::byte>       data  = pattern(chunk + 47);
     commit_base_binding_t        binding{"key", "version", data.size(), sha256(data).value()};
-    std::size_t                  stats = 0;
+    std::size_t                  stats             = 0;
+    bool                         wrong_version     = false;
+    bool                         supports_versions = true;
     std::vector<std::pair<std::uint64_t, std::size_t>> reads;
     std::size_t                                        fail_read = 0;
     std::vector<ref_head_t>                            ref_attempts;
@@ -194,7 +196,9 @@ struct external_store_t final : object_store_t {
     store_capabilities_t
     capabilities() const noexcept override
     {
-        return {.writable_refs = true, .non_reusable_tokens = true, .supports_external_versions = true};
+        return {.writable_refs              = true,
+                .non_reusable_tokens        = true,
+                .supports_external_versions = supports_versions};
     }
 
     result_t<object_meta_t>
@@ -202,7 +206,7 @@ struct external_store_t final : object_store_t {
     {
         CHECK(ext.key == binding.key && ext.version == binding.version);
         ++stats;
-        return object_meta_t{data.size(), ext.version};
+        return object_meta_t{data.size(), wrong_version ? "other" : ext.version};
     }
 
     result_t<void>
@@ -319,7 +323,7 @@ test_snapshot_cache()
     output_t            out;
     CHECK(read_base_range(store, binding, 0, out, base_verify_t::on, &state));
     CHECK(store.stats == 1 && store.reads.size() == 2);
-    CHECK(same_state(state, {true, binding.key, binding.version, binding.size, *binding.sha256}));
+    CHECK(same_state(state, {true, binding.key, binding.version, binding.size, *binding.sha256, &store}));
     CHECK(read_base_range(store, binding, 13, out, base_verify_t::on, &state));
     CHECK(store.stats == 2 && store.reads.size() == 3);
     CHECK(store.reads.back().first == 13 && store.reads.back().second == out.size());
@@ -327,6 +331,35 @@ test_snapshot_cache()
     store.data.pop_back();
     expect_error(store, binding, 0, base_verify_t::on, errc_t::short_object, state);
     CHECK(store.stats == 3 && store.reads.size() == 3);
+}
+
+void
+test_pin_checks()
+{
+    external_store_t    store;
+    base_verify_state_t state;
+    output_t            out;
+    CHECK(read_base_range(store, store.binding, 61, out, base_verify_t::on, &state));
+    CHECK(state.digest_verified && store.reads.size() == 2);
+    store.wrong_version = true;
+    for (auto verify : {base_verify_t::on, base_verify_t::off})
+        expect_error(store, store.binding, 61, verify, errc_t::corrupt, state);
+    CHECK(store.stats == 3 && store.reads.size() == 2);
+    store.wrong_version     = false;
+    store.supports_versions = false;
+    expect_error(store, store.binding, 61, base_verify_t::on, errc_t::unsupported, state);
+    CHECK(store.reads.size() == 2);
+
+    // The same key, version, size and expected digest in another store are not a cache hit.
+    external_store_t other;
+    other.data.back() ^= std::byte{1};
+    expect_error(other, other.binding, 61, base_verify_t::on, errc_t::corrupt, state);
+    CHECK(other.reads.size() == 2);
+    other.binding.version.assign(1025, 'v');
+    expect_error(other, other.binding, 61, base_verify_t::off, errc_t::invalid_argument, state);
+    other.binding.version = "\xc0\xaf";
+    expect_error(other, other.binding, 61, base_verify_t::off, errc_t::invalid_argument, state);
+    CHECK(other.stats == 1);
 }
 
 void
@@ -357,7 +390,7 @@ test_snapshot_mismatch()
 {
     external_store_t    store;
     auto               &binding = store.binding;
-    base_verify_state_t state{true, binding.key, binding.version, binding.size, *binding.sha256};
+    base_verify_state_t state{true, binding.key, binding.version, binding.size, *binding.sha256, &store};
     (*binding.sha256)[0] ^= 1;
     expect_error(store, binding, 0, base_verify_t::on, errc_t::corrupt, state);
     CHECK(!state.digest_verified && store.reads.size() == 2);
@@ -389,6 +422,7 @@ main()
         test_range_only();
         test_single_stream();
         test_snapshot_cache();
+        test_pin_checks();
         test_snapshot_identity_change();
         test_snapshot_mismatch();
         test_uncertain_ref_writes();

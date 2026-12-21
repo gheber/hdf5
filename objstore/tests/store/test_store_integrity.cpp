@@ -331,7 +331,57 @@ test_immutables()
     constexpr auto commit_kind = immutable_kind_t::commit;
     test_storage_faults(commit_kind, read_commit, record, k_commit_header_bytes, record.size() - 5);
     test_checksums(commit_kind, read_commit, record, record.size() - k_commit_crc_bytes);
-    test_ceilings(commit_kind, read_commit, 9'660, 1ULL << 30);
+    test_ceilings(commit_kind, read_commit, 14'828, 1ULL << 30);
+}
+
+void
+test_v2_objects()
+{
+    fixture_t      f;
+    constexpr auto kind = immutable_kind_t::commit;
+    commit_t       commit;
+    commit.op_id = {1};
+    commit.branch.assign(255, 'b');
+    commit.base = commit_base_binding_t{std::string(4096, 'k'), std::string(1024, 'v'), 4096, sha256_t{1}};
+    commit.provenance.assign(4096, 'p');
+    auto oversized = encode_commit(commit).value();
+    CHECK(oversized.size() == 9'659);
+    oversized.push_back(std::byte{});
+    const auto id = object_id(oversized);
+    f.put(kind, id, oversized); // Raw reads now allow 9660 bytes, typed v1 reads still reject it.
+    CHECK(fails(read_commit(*f.store, id), errc_t::corrupt));
+
+    commit.onion_v1 =
+        commit_base_binding_t{std::string(4096, 's'), std::string(1024, 'w'), 10000, sha256_t{2}};
+    commit.external_pack_count = 1;
+    const auto binding         = onion_binding_id(*commit.onion_v1).value();
+    node_t     leaf;
+    leaf.slots[0]         = {slot_kind_t::external_page, binding, 61};
+    leaf.slots[1]         = {slot_kind_t::page, sha256_t{3}, 64};
+    const auto leaf_bytes = encode_node(leaf).value();
+    test_storage_faults(immutable_kind_t::node, read_node, leaf_bytes, k_node_header_bytes, 40);
+    test_checksums(immutable_kind_t::node, read_node, leaf_bytes, 28);
+    const auto child = write_node(*f.store, leaf).value();
+    node_t     root;
+    root.level          = 1;
+    root.slots[0]       = {slot_kind_t::child, child.id, 0};
+    commit.height       = 2;
+    commit.root_node_id = write_node(*f.store, root).value().id;
+    commit.eof          = 8192;
+    const auto record   = encode_commit(commit).value();
+    CHECK(record.size() == 14'827);
+    test_storage_faults(kind, read_commit, record, k_commit_header_bytes, record.size() - 5);
+    test_checksums(kind, read_commit, record, record.size() - 4);
+    const auto written = write_commit(*f.store, commit).value();
+    CHECK(f.store->get_immutable(kind, written.id_hex, UINT64_MAX) == record);
+    const auto loaded = read_commit(*f.store, written.id_hex).value();
+    CHECK(loaded.onion_v1 && loaded.external_pack_count == 1);
+    const auto parent = read_node(*f.store, format_hex64(loaded.root_node_id)).value();
+    CHECK(parent.level == 1 && parent.slots[0].object_id == child.id);
+    const auto mixed = read_node(*f.store, child.id_hex).value();
+    CHECK(mixed.slots[1].kind == slot_kind_t::page);
+    CHECK(mixed.slots[0].kind == slot_kind_t::external_page && mixed.slots[0].byte_offset == 61);
+    CHECK(mixed.slots[0].object_id == onion_binding_id(*loaded.onion_v1).value());
 }
 
 void
@@ -435,6 +485,7 @@ main()
 {
     return objstore_test::run_test_main([] {
         test_immutables();
+        test_v2_objects();
         test_refs();
     });
 }

@@ -2,13 +2,13 @@
 #include <array>
 #include <bit>
 #include <concepts>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <utility>
 
 #include <openssl/evp.h>
 
+#include "format_internal.hpp"
 #include "objstore/store_io.hpp"
 
 namespace objstore {
@@ -83,56 +83,6 @@ read_le(bytes_t bytes, std::size_t offset = 0)
     for (std::size_t i = 0; i < sizeof(T); ++i)
         value |= std::to_integer<T>(bytes[offset + i]) << (8 * i);
     return value;
-}
-
-// The node and commit codecs decode complete records, including the body.
-// Check only the fixed headers here, before the whole-object SHA-256 pass.
-bool
-valid_header(bytes_t header, std::string_view magic)
-{
-    const auto end = header.size() - 4;
-    return std::memcmp(header.data(), magic.data(), magic.size()) == 0 &&
-           crc32c(header.first(end)) == read_le<std::uint32_t>(header, end) &&
-           read_le<std::uint16_t>(header, 8) == k_format_version_v1;
-}
-
-bool
-zero_padding(bytes_t bytes)
-{
-    return std::ranges::all_of(bytes, [](std::byte b) { return b == std::byte{}; });
-}
-
-result_t<std::size_t>
-node_size(bytes_t bytes)
-{
-    if (bytes.size() < k_node_header_bytes)
-        return fail(errc_t::short_object, "short node header");
-    const auto header = bytes.first(k_node_header_bytes);
-    if (!valid_header(header, "H5OSNOD1") || std::to_integer<unsigned>(header[10]) >= k_max_tree_height ||
-        header[11] != std::byte{1} || read_le<std::uint16_t>(header, 12) != k_node_fanout_m1 ||
-        !zero_padding(header.subspan(14, 14)))
-        return fail(errc_t::corrupt, "invalid node header");
-    return k_node_total_bytes_m1;
-}
-
-result_t<std::size_t>
-commit_size(bytes_t bytes)
-{
-    if (bytes.size() < k_commit_header_bytes)
-        return fail(errc_t::short_object, "short commit header");
-    const auto header = bytes.first(k_commit_header_bytes);
-    if (!valid_header(header, "H5OSCOM1"))
-        return fail(errc_t::corrupt, "invalid commit header");
-    constexpr auto known_flags = k_commit_has_parent | k_commit_has_base | k_commit_has_base_digest;
-    const auto     log2        = std::to_integer<unsigned>(header[10]);
-    const auto     flags       = read_le<std::uint32_t>(header, 12);
-    const auto     var_bytes   = read_le<std::uint32_t>(header, 156);
-    if (log2 < k_min_page_log2 || log2 > k_max_page_log2 ||
-        std::to_integer<unsigned>(header[11]) > k_max_tree_height || (flags & ~known_flags) ||
-        !zero_padding(header.subspan(160, 12)) || read_le<std::uint32_t>(header, 152) != 0 ||
-        var_bytes < k_min_commit_var_bytes || var_bytes > k_max_commit_var_bytes)
-        return fail(errc_t::corrupt, "invalid commit header fields");
-    return k_commit_header_bytes + var_bytes + k_commit_crc_bytes;
 }
 
 std::uint64_t
@@ -297,7 +247,8 @@ write_node(object_store_t &store, const node_t &node)
 result_t<node_t>
 read_node(object_store_t &store, std::string_view node_id_hex)
 {
-    auto bytes = read_object(store, immutable_kind_t::node, node_id_hex, k_max_node_bytes, node_size);
+    auto bytes =
+        read_object(store, immutable_kind_t::node, node_id_hex, k_max_node_bytes, format_detail::node_size);
     if (!bytes)
         return std::unexpected(std::move(bytes.error()));
     return decode_node(*bytes);
@@ -312,7 +263,8 @@ write_commit(object_store_t &store, const commit_t &commit)
 result_t<commit_t>
 read_commit(object_store_t &store, std::string_view commit_id_hex)
 {
-    auto bytes = read_object(store, immutable_kind_t::commit, commit_id_hex, k_max_commit_bytes, commit_size);
+    auto bytes = read_object(store, immutable_kind_t::commit, commit_id_hex, k_max_commit_bytes,
+                             format_detail::commit_size);
     if (!bytes)
         return std::unexpected(std::move(bytes.error()));
     return decode_commit(*bytes);
@@ -371,26 +323,32 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
 {
     if (auto valid = validate_external_key(binding.key); !valid)
         return valid;
+    if (!format_detail::valid_version_text(binding.version))
+        return fail(errc_t::invalid_argument, "invalid external version");
     if (binding.sha256 && is_all_zero(*binding.sha256))
-        return fail(errc_t::invalid_argument, "zero base digest");
+        return fail(errc_t::invalid_argument, "zero external digest");
     if (out.size() > std::numeric_limits<std::uint64_t>::max() - offset)
-        return fail(errc_t::invalid_argument, "base range overflow");
+        return fail(errc_t::invalid_argument, "external range overflow");
+    if (!binding.version.empty() && !store.capabilities().supports_external_versions)
+        return fail(errc_t::unsupported, "external versions not supported");
     const external_ref_t ext{binding.key, binding.version};
     auto                 meta = store.stat_external(ext);
     if (!meta)
         return std::unexpected(std::move(meta.error()));
+    if (meta->version != binding.version)
+        return fail(errc_t::corrupt, "external version mismatch");
     if (auto checked = check_size(meta->size, binding.size); !checked)
         return checked;
     if (offset > binding.size || out.size() > binding.size - offset)
-        return fail(errc_t::short_object, "range exceeds bound base size");
+        return fail(errc_t::short_object, "range exceeds bound external size");
 
     std::vector<std::byte> scratch(out.size());
     const bool             check_digest = verify == base_verify_t::on && binding.sha256.has_value();
-    if (!check_digest || binding.version.empty() || !store.capabilities().supports_external_versions)
+    if (!check_digest || binding.version.empty())
         verify_state = nullptr;
-    const bool cached = verify_state && verify_state->digest_verified && verify_state->key == binding.key &&
-                        verify_state->version == binding.version && verify_state->size == binding.size &&
-                        verify_state->sha256 == *binding.sha256;
+    const bool cached = verify_state && verify_state->digest_verified && verify_state->store == &store &&
+                        verify_state->key == binding.key && verify_state->version == binding.version &&
+                        verify_state->size == binding.size && verify_state->sha256 == *binding.sha256;
     if (check_digest && !cached) {
         auto digest = hash_and_capture(store, ext, binding.size, offset, scratch);
         if (!digest)
@@ -398,10 +356,10 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
         if (*digest != *binding.sha256) {
             if (verify_state)
                 verify_state->digest_verified = false;
-            return fail(errc_t::corrupt, "base digest mismatch");
+            return fail(errc_t::corrupt, "external digest mismatch");
         }
         if (verify_state)
-            *verify_state = {true, binding.key, binding.version, binding.size, *digest};
+            *verify_state = {true, binding.key, binding.version, binding.size, *digest, &store};
     }
     else if (auto read = store.get_external_range(ext, offset, scratch); !read)
         return read;

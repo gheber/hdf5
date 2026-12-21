@@ -74,7 +74,12 @@ round_trip(const commit_t &c)
     CHECK(d.op_id == c.op_id && d.parent_id == c.parent_id && d.branch == c.branch);
     CHECK(d.eof == c.eof && d.page_log2 == c.page_log2 && d.base_limit == c.base_limit);
     CHECK(d.height == c.height && d.root_node_id == c.root_node_id);
-    CHECK(d.external_pack_count == 0 && d.provenance == c.provenance);
+    CHECK(d.external_pack_count == c.external_pack_count && d.provenance == c.provenance);
+    CHECK(d.onion_v1.has_value() == c.onion_v1.has_value());
+    if (c.onion_v1) {
+        CHECK(d.onion_v1->key == c.onion_v1->key && d.onion_v1->version == c.onion_v1->version);
+        CHECK(d.onion_v1->size == c.onion_v1->size && d.onion_v1->sha256 == c.onion_v1->sha256);
+    }
     CHECK(d.base.has_value() == c.base.has_value());
     if (c.base) {
         CHECK(d.base->key == c.base->key && d.base->version == c.base->version);
@@ -91,6 +96,7 @@ test_example()
 {
     const auto bytes = round_trip(example());
     CHECK(bytes.size() == 203);
+    CHECK(sha256_hex(bytes).value() == "7f309835ed8b7aba45d075382b82d3a23c53d19b37ee2ff7ced75f5de5bf67cf");
     CHECK(std::memcmp(bytes.data(), "H5OSCOM1\x01\x00\x0c\x00\x02\x00\x00\x00", 16) == 0);
     for (auto offset : {64, 72, 112})
         CHECK(std::memcmp(bytes.data() + offset, "\x00\xa0\x00\x00\x00\x00\x00\x00", 8) == 0);
@@ -205,6 +211,120 @@ test_bindings()
     auto extra = largest;
     extra.push_back(std::byte{});
     CHECK(reject_repaired(extra));
+    c.onion_v1 =
+        commit_base_binding_t{std::string(4096, 's'), std::string(1024, 'v'), UINT64_MAX, sha256_t{5}};
+    c.external_pack_count = 1;
+    const auto largest_v2 = round_trip(c);
+    CHECK(largest_v2.size() == 14'827);
+    CHECK(sha256(std::span(largest_v2).subspan(9655, 5168)) == onion_binding_id(*c.onion_v1).value());
+}
+
+void
+test_onion_descriptor()
+{
+    commit_t c;
+    c.op_id    = {1};
+    c.branch   = "a";
+    c.onion_v1 = commit_base_binding_t{"s", "", 60, std::nullopt};
+    CHECK(invalid(c));
+    c.external_pack_count = 2;
+    CHECK(invalid(c));
+    c.external_pack_count = 1;
+    const auto bytes      = round_trip(c);
+    CHECK(bytes.size() == 238 && bytes[8] == std::byte{2} && bytes[152] == std::byte{1});
+    // Reference hashes from independently packed little-endian records.
+    CHECK(sha256_hex(bytes).value() == "69a466326b98a5b689372bfcc1f142c053347f0b0d15be58d0b05333fc810332");
+    const auto id = onion_binding_id(*c.onion_v1).value();
+    CHECK(format_hex64(id) == "770d5123d3333115981dbbf3e2059775285162121426eaeebd2beaf2a6d95b73");
+    constexpr std::size_t d = 185;
+    CHECK(sha256(std::span(bytes).subspan(d, 49)) == id);
+    for (std::size_t n = 0; n < bytes.size(); ++n)
+        CHECK(fails(std::span(bytes).first(n), errc_t::short_object));
+    for (auto length : {57u, 14648u}) {
+        auto bad = bytes;
+        put32(bad, 156, length);
+        repair(bad);
+        CHECK(fails(std::span(bad).first(176)));
+    }
+    for (auto version : {0, 1, 3})
+        CHECK(reject_field(bytes, 8, version));
+    CHECK(reject_field(bytes, 152, 0));
+    CHECK(reject_field(bytes, 152, 2));
+    CHECK(reject_field(bytes, 171, 1));
+    CHECK(reject_field(bytes, d, 2));
+    CHECK(reject_field(bytes, d + 1, 1)); // Zero digest marked present.
+    CHECK(reject_field(bytes, d + 2, 1));
+    CHECK(reject_field(bytes, d + 3, 1));
+    CHECK(reject_field(bytes, d + 4, 59));
+    CHECK(reject_field(bytes, d + 12, 1));
+    CHECK(reject_field(bytes, d + 44, 2));
+    CHECK(reject_field(bytes, d + 46, 1));
+    CHECK(reject_field(bytes, d + 48, '/'));
+    auto bad    = bytes;
+    bad[d + 48] = std::byte{'t'}; // Valid key, stale tail checksum.
+    CHECK(fails(bad));
+    bad.insert(bad.end() - 4, std::byte{});
+    put32(bad, 156, 59);
+    CHECK(reject_repaired(bad));
+
+    auto &sidecar       = *c.onion_v1;
+    sidecar             = {"data.h5.onion", "v/1", 0x1122334455667788ULL, sha256_t{7}};
+    const auto bound    = round_trip(c);
+    const auto bound_id = onion_binding_id(sidecar).value();
+    CHECK(format_hex64(bound_id) == "e23b7e43e53a72cc108d441f9915468976f528a5a143a3d763a7bfa0a15ffbd3");
+    CHECK(sha256(std::span(bound).subspan(d, 64)) == bound_id);
+    CHECK(reject_field(bound, d + 1, 0));
+    CHECK(reject_field(bound, d + 1, 2));
+    CHECK(reject_field(bound, d + 63, 0));
+    CHECK(reject_field(bound, d + 63, 0xc2));
+    auto reject = [&] {
+        const auto result = onion_binding_id(sidecar);
+        CHECK(!result && result.error().code == errc_t::invalid_argument);
+        CHECK(invalid(c));
+    };
+    sidecar.sha256 = sha256_t{};
+    reject();
+    sidecar.sha256.reset();
+    sidecar.size = 59;
+    reject();
+    sidecar.size = 60;
+    for (auto key : {""sv, "../s"sv, "s\0"sv}) {
+        sidecar.key = key;
+        reject();
+    }
+    sidecar.key.assign(4097, 'k');
+    reject();
+    sidecar.key = "s";
+    for (auto version : {"v\0"sv, "\xc0\xaf"sv}) {
+        sidecar.version = version;
+        reject();
+    }
+    sidecar.version.assign(1025, 'v');
+    reject();
+}
+
+void
+test_digest_pair()
+{
+    auto c                = example();
+    c.external_pack_count = 1;
+    c.onion_v1            = commit_base_binding_t{"s", "v.1/é", 60, std::nullopt};
+    c.provenance          = "test";
+    round_trip(c);
+    c.base->sha256 = sha256_t{1};
+    CHECK(invalid(c));
+    c.onion_v1->sha256 = sha256_t{2};
+    const auto paired  = round_trip(c);
+    auto       bad     = paired;
+    bad[12]            = std::byte{2};
+    bad[120]           = std::byte{};
+    CHECK(reject_repaired(bad));
+    bad              = paired;
+    constexpr auto d = 199 + 4;
+    bad[d + 1] = bad[d + 12] = std::byte{};
+    CHECK(reject_repaired(bad));
+    c.base->sha256.reset();
+    CHECK(invalid(c));
 }
 
 void
@@ -276,6 +396,8 @@ main()
     return objstore_test::run_test_main([] {
         test_example();
         test_bindings();
+        test_onion_descriptor();
+        test_digest_pair();
         test_strings();
         test_encoder();
     });

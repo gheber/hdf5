@@ -45,17 +45,18 @@ struct write_ref_result_t {
 };
 
 enum class base_verify_t : std::uint8_t {
-    off = 0, // Check bound size only.
+    off = 0, // Check bound size and version.
     on  = 1  // Also verify the full object if a digest is recorded.
 };
 
-// Per open. Neither consulted nor updated without an immutable external version.
+// Per open and source. Must not outlive the store. Only exact immutable versions are cached.
 struct base_verify_state_t {
-    bool          digest_verified = false;
-    std::string   key;
-    std::string   version;
-    std::uint64_t size   = 0;
-    sha256_t      sha256 = {};
+    bool                  digest_verified = false;
+    std::string           key;
+    std::string           version;
+    std::uint64_t         size   = 0;
+    sha256_t              sha256 = {};
+    const object_store_t *store  = nullptr;
 };
 
 result_t<write_object_result_t> write_pack(object_store_t &store, std::uint8_t page_log2,
@@ -78,7 +79,8 @@ write_ref_result_t create_ref(object_store_t &store, std::string_view branch, co
 write_ref_result_t advance_ref(object_store_t &store, std::string_view branch, const loaded_ref_t &prior,
                                const sha256_t &new_tip_commit_id);
 
-// A verified read returns bytes from the stream it hashed. On failure out is unchanged.
+// For a canonical base or an Onion sidecar. A verified read returns bytes from
+// the stream it hashed. On failure out is unchanged.
 result_t<void> read_base_range(object_store_t &store, const commit_base_binding_t &binding,
                                std::uint64_t offset, std::span<std::byte> out,
                                base_verify_t        verify       = base_verify_t::off,

@@ -17,11 +17,12 @@ put_le(bytes_t &bytes, std::size_t offset, std::uint64_t value, unsigned width)
 }
 
 bytes_t
-round_trip(const node_t &node)
+round_trip(const node_t &node, unsigned version = 1)
 {
     const auto bytes = encode_node(node).value();
     CHECK(bytes.size() == 12320);
-    CHECK(std::memcmp(bytes.data(), "H5OSNOD1\x01\x00", 10) == 0);
+    CHECK(std::memcmp(bytes.data(), "H5OSNOD1", 8) == 0);
+    CHECK(bytes[8] == std::byte(version) && bytes[9] == std::byte{});
     CHECK(bytes[10] == std::byte{node.level} && bytes[11] == std::byte{1});
     CHECK(bytes[12] == std::byte{} && bytes[13] == std::byte{1});
     const auto crc = crc32c(std::span(bytes).first(28));
@@ -58,6 +59,7 @@ test_leaf()
     for (unsigned i = 0; i < 3; ++i)
         leaf.slots[i] = {slot_kind_t::page, sha256_t{0xab}, 64 + 4096 * i};
     const auto bytes = round_trip(leaf);
+    CHECK(sha256_hex(bytes).value() == "d8b48e4cc545d690f2c6001aa51e9ae6e8dd23c954c34e72bc1f8de7d77d2dbc");
     for (unsigned i = 0; i < 3; ++i) {
         const auto off = 32 + 48 * i;
         CHECK(bytes[off] == std::byte{2} && bytes[off + 8] == std::byte{0xab});
@@ -104,6 +106,52 @@ test_leaf()
 }
 
 void
+test_mixed_leaf()
+{
+    node_t leaf;
+    leaf.slots[0]    = {slot_kind_t::external_page, sha256_t{1}, 61};
+    leaf.slots[1]    = {slot_kind_t::page, sha256_t{2}, 64};
+    const auto bytes = round_trip(leaf, 2);
+    CHECK(sha256_hex(bytes).value() == "e48f2d5130c3c6ec27de4d18d56f860a1db3e683d8c5cc0c946036653a5d63d0");
+    CHECK(bytes[32] == std::byte{4} && bytes[72] == std::byte{61});
+    for (auto version : {0, 1, 3}) {
+        auto bad = bytes;
+        bad[8]   = std::byte(version);
+        CHECK(reject_repaired(bad));
+    }
+    for (auto i : {33, 40, 120}) { // Slot padding, zero binding, misaligned native page.
+        auto bad = bytes;
+        bad[i] ^= std::byte{1};
+        CHECK(corrupt(bad));
+    }
+    node_t root;
+    root.level    = 1;
+    root.slots[0] = {slot_kind_t::child, sha256(bytes).value(), 0};
+    auto interior = round_trip(root);
+    interior[8]   = std::byte{2};
+    CHECK(reject_repaired(interior));
+    root.slots[0] = leaf.slots[0];
+    CHECK(!encode_node(root));
+
+    for (std::uint64_t p : std::array<std::uint64_t, 2>{39, UINT64_MAX - 31}) {
+        auto bad = bytes;
+        put_le(bad, 72, p, 8);
+        CHECK(corrupt(bad));
+        leaf.slots[0].byte_offset = p;
+        CHECK(!encode_node(leaf));
+    }
+    leaf.slots[0].byte_offset = 40;
+    leaf.slots[1]             = {slot_kind_t::external_page, sha256_t{1}, UINT64_MAX - 32};
+    round_trip(leaf, 2);
+    leaf.slots[0] = {};
+    round_trip(leaf, 2);
+    leaf.slots[1] = {slot_kind_t::page, sha256_t{3}, 64};
+    auto native   = round_trip(leaf);
+    native[8]     = std::byte{2};
+    CHECK(reject_repaired(native)); // Replacing the last external page requires v1.
+}
+
+void
 test_interior()
 {
     node_t node;
@@ -140,6 +188,7 @@ main()
 {
     return objstore_test::run_test_main([] {
         test_leaf();
+        test_mixed_leaf();
         test_interior();
     });
 }

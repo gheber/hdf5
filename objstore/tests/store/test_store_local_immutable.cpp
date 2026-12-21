@@ -232,7 +232,7 @@ main()
         test_lineage_replacement();
         test_immutable(immutable_kind_t::pack, "packs", 301'989'953);
         test_immutable(immutable_kind_t::node, "nodes", 12'321);
-        test_immutable(immutable_kind_t::commit, "commits", 9'660);
+        test_immutable(immutable_kind_t::commit, "commits", 14'828);
         test_external_binding();
         test_external_files();
     });

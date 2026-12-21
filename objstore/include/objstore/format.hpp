@@ -14,6 +14,7 @@
 namespace objstore {
 
 inline constexpr std::uint16_t k_format_version_v1      = 1;
+inline constexpr std::uint16_t k_format_version_v2      = 2;
 inline constexpr std::uint8_t  k_min_page_log2          = 5;
 inline constexpr std::uint8_t  k_max_page_log2          = 16;
 inline constexpr std::uint8_t  k_max_tree_height        = 8;
@@ -30,14 +31,16 @@ inline constexpr std::size_t k_commit_header_bytes = 176;
 inline constexpr std::size_t k_commit_crc_bytes    = 4;
 inline constexpr std::size_t k_ref_encoded_size    = 80;
 
-inline constexpr std::uint32_t k_min_commit_var_bytes = 9;    // Four lengths and a one-byte branch.
-inline constexpr std::uint32_t k_max_commit_var_bytes = 9479; // 8 + 255 + 4096 + 1024 + 4096
+inline constexpr std::uint32_t k_min_commit_var_bytes    = 9;    // Four lengths and a one-byte branch.
+inline constexpr std::uint32_t k_max_commit_var_bytes    = 9479; // 8 + 255 + 4096 + 1024 + 4096
+inline constexpr std::uint32_t k_min_commit_var_bytes_v2 = k_min_commit_var_bytes + 49;
+inline constexpr std::uint32_t k_max_commit_var_bytes_v2 = k_max_commit_var_bytes + 48 + 4096 + 1024;
 
 // Whole-object read ceilings, including checksums.
 inline constexpr std::size_t k_max_pack_bytes = 301'989'952; // 64 + 8,388,608 * (32 + 4)
 inline constexpr std::size_t k_max_node_bytes = k_node_total_bytes_m1;
 inline constexpr std::size_t k_max_commit_bytes =
-    k_commit_header_bytes + k_max_commit_var_bytes + k_commit_crc_bytes;
+    k_commit_header_bytes + k_max_commit_var_bytes_v2 + k_commit_crc_bytes;
 inline constexpr std::size_t k_max_ref_bytes = k_ref_encoded_size;
 
 struct pack_header_t {
@@ -46,16 +49,17 @@ struct pack_header_t {
 };
 
 enum class slot_kind_t : std::uint8_t {
-    empty  = 0,
-    child  = 1, // Interior nodes only.
-    page   = 2, // Leaves only.
-    extent = 3  // Reserved, not valid in M1.
+    empty         = 0,
+    child         = 1, // Interior nodes only.
+    page          = 2, // Leaves only.
+    extent        = 3, // Reserved.
+    external_page = 4  // Leaves only, bound to an Onion v1 sidecar.
 };
 
 struct node_slot_t {
     slot_kind_t   kind        = slot_kind_t::empty;
-    sha256_t      object_id   = {}; // Child node ID or pack ID.
-    std::uint64_t byte_offset = 0;  // Pack offset for a page, zero otherwise.
+    sha256_t      object_id   = {}; // Child node, native pack or external binding ID.
+    std::uint64_t byte_offset = 0;  // Absolute offset in the pack or sidecar.
 };
 
 struct node_t {
@@ -70,7 +74,7 @@ inline constexpr std::uint32_t k_commit_has_base_digest = 1u << 2;
 
 struct commit_base_binding_t {
     std::string             key;
-    std::string             version; // Empty for an unversioned base.
+    std::string             version; // Empty for an immutable unversioned key.
     std::uint64_t           size = 0;
     std::optional<sha256_t> sha256;
 };
@@ -83,10 +87,11 @@ struct commit_t {
     std::uint64_t                        eof        = 0;
     std::uint64_t                        base_limit = 0;
     std::optional<commit_base_binding_t> base;
-    std::uint32_t                        external_pack_count = 0;  // Reserved in M1.
+    std::uint32_t                        external_pack_count = 0;  // Must equal onion_v1.has_value().
     sha256_t                             root_node_id        = {}; // All zero iff height == 0.
     std::uint8_t                         height              = 0;
     std::string                          provenance;
+    std::optional<commit_base_binding_t> onion_v1;
 };
 
 struct ref_head_t {
@@ -106,6 +111,9 @@ result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noe
 
 result_t<std::vector<std::byte>> encode_node(const node_t &node);
 result_t<node_t>                 decode_node(std::span<const std::byte> bytes) noexcept;
+
+// SHA-256 of the canonical descriptor, not the sidecar payload.
+result_t<sha256_t> onion_binding_id(const commit_base_binding_t &binding);
 
 result_t<std::vector<std::byte>> encode_commit(const commit_t &commit);
 result_t<commit_t>               decode_commit(std::span<const std::byte> bytes) noexcept;
