@@ -441,11 +441,11 @@ failures()
             CHECK(!blocked && blocked.error().code == errc_t::uncertain);
         }
         journal.reset();
-        journal             = open_journal(root);
+        journal = open_journal(root);
         for (auto point : {step::load_file_sync, step::load_dir_sync}) {
-            fault_at = point;
+            fault_at            = point;
             journal_test::fault = fault;
-            auto failed = journal->load({7});
+            auto failed         = journal->load({7});
             journal_test::fault = nullptr;
             CHECK(!failed && failed.error().code == errc_t::io_error);
             CHECK(journal->load({7}));

@@ -11,7 +11,7 @@ observe(object_store_t &store, const journal_intent_t &intent, std::size_t limit
 {
     const auto &request = intent.request;
     const auto &prior   = request.prior();
-    auto current = read_ref(store, request.branch());
+    auto        current = read_ref(store, request.branch());
     if (!current)
         return {.retryable = !prior && current.error().code == errc_t::not_found};
     const auto &head = current->head;
@@ -27,7 +27,7 @@ observe(object_store_t &store, const journal_intent_t &intent, std::size_t limit
         return {.backend_violation = true};
 
     std::set<sha256_t> seen;
-    auto tip = head.tip_commit_id;
+    auto               tip = head.tip_commit_id;
     for (std::size_t depth = 0; depth < limit; ++depth) {
         if (!seen.insert(tip).second)
             return {};
@@ -49,7 +49,7 @@ bool
 valid_target(object_store_t &store, const journal_intent_t &intent)
 {
     const auto &request = intent.request;
-    auto target = read_commit(store, format_hex64(request.head().tip_commit_id));
+    auto        target  = read_commit(store, format_hex64(request.head().tip_commit_id));
     if (!target)
         return false;
     // A fork names an existing commit with its own branch and operation.
@@ -118,7 +118,7 @@ retry_exact(object_store_t &store, const journal_binding_t &binding, const local
         if (!valid_target(store, *intent))
             return {};
         result.attempted = true;
-        auto reply = submit_ref(store, intent->request);
+        auto reply       = submit_ref(store, intent->request);
         if (reply.outcome == cas_outcome_t::ok && reply.err == errc_t::ok) {
             const auto &prior = intent->request.prior();
             if (reply.version_token.empty() || (prior && reply.version_token == prior->version_token))

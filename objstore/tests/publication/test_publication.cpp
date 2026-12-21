@@ -13,7 +13,7 @@ using namespace objstore;
 using namespace objstore_test;
 namespace fs = std::filesystem;
 
-constexpr id128_t our_op{2};
+constexpr id128_t       our_op{2};
 const journal_binding_t binding{"fixture/store", {1}};
 using verdict_t = recovery_outcome_t;
 
@@ -37,7 +37,8 @@ stage(object_store_t &store, id128_t op, std::optional<sha256_t> parent = {},
     CHECK(result && result->receipt.created);
     if (ledger) {
         auto bytes = encode_commit(commit);
-        CHECK(bytes && ledger->record(store, immutable_kind_t::commit, result->id, bytes->size(), result->receipt));
+        CHECK(bytes &&
+              ledger->record(store, immutable_kind_t::commit, result->id, bytes->size(), result->receipt));
     }
     return result->id;
 }
@@ -83,13 +84,13 @@ writer(const fs::path &root, const loaded_ref_t &prior, bool sibling)
     CHECK(local);
     scripted_store_t store(**local, root / "trace",
                            {{1, delivery_t::deliver, reply_t::lost_reply, sibling ? "first" : ""}});
-    auto journal = open_journal(root);
-    staged_ledger_t ledger;
-    auto ours = stage(store, our_op, prior.head.tip_commit_id, &ledger);
-    auto request = prepare_advance_ref("main", prior, ours);
+    auto             journal = open_journal(root);
+    staged_ledger_t  ledger;
+    auto             ours    = stage(store, our_op, prior.head.tip_commit_id, &ledger);
+    auto             request = prepare_advance_ref("main", prior, ours);
     CHECK(request && journal->persist(our_op, publication_kind_t::advance, *request, ledger));
-    auto send = [&] { return submit_ref(store, *request); };
-    auto             other = [&](const loaded_ref_t &base) {
+    auto send  = [&] { return submit_ref(store, *request); };
+    auto other = [&](const loaded_ref_t &base) {
         auto tip = stage(store, {3}, base.head.tip_commit_id);
         CHECK(advance_ref(store, "main", base, tip).outcome == cas_outcome_t::ok);
     };
@@ -176,8 +177,8 @@ recover(const fs::path &root, std::string_view head, std::string_view token)
     auto journal = open_journal(root);
     for (unsigned limit : {0u, 1u, 2u}) {
         oracle::read_only_view_t backend(**local);
-        auto proof = reconcile(backend, binding, *journal, our_op, limit);
-        auto expected = verdict == oracle::verdict_t::ok ? verdict_t::ok : verdict_t::lost;
+        auto                     proof = reconcile(backend, binding, *journal, our_op, limit);
+        auto expected                  = verdict == oracle::verdict_t::ok ? verdict_t::ok : verdict_t::lost;
         CHECK(proof.outcome == (limit < 2 ? verdict_t::unknown : expected));
         CHECK(!proof.retryable && !proof.attempted);
         CHECK(backend.writes == 0 && backend.ref_reads == 1 && backend.commit_reads == 1 + limit);
@@ -201,18 +202,18 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
 {
     auto local = local_store_t::open({root / "lineage", root / "external", false});
     CHECK(local);
-    const bool race = scenario == "retry_race";
+    const bool       race = scenario == "retry_race";
     scripted_store_t store(**local, root / "trace",
                            {{1, delivery_t::drop, reply_t::timeout, ""},
                             {2, delivery_t::deliver, reply_t::real, race ? "retry" : ""}});
-    auto journal = open_journal(root);
-    staged_ledger_t ledger;
-    auto tip = stage(store, our_op, prior.head.tip_commit_id, &ledger);
-    auto request = prepare_advance_ref("main", prior, tip);
+    auto             journal = open_journal(root);
+    staged_ledger_t  ledger;
+    auto             tip     = stage(store, our_op, prior.head.tip_commit_id, &ledger);
+    auto             request = prepare_advance_ref("main", prior, tip);
     CHECK(request && journal->persist(our_op, publication_kind_t::advance, *request, ledger));
     CHECK(submit_ref(store, *request).outcome == cas_outcome_t::unknown);
     journal.reset();
-    journal = open_journal(root);
+    journal    = open_journal(root);
     auto first = reconcile(store, binding, *journal, our_op, 1);
     CHECK(first.outcome == verdict_t::unknown && first.retryable);
     CHECK(retire(store, binding, *journal, our_op, 1).cleanup == cleanup_t::refused);
@@ -227,7 +228,8 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
         auto missing = prepare_create_ref("fork", {7});
         CHECK(missing && journal->persist({5}, publication_kind_t::fork, *missing, {}));
         CHECK(!retry_exact(store, binding, *journal, {5}).attempted);
-        auto file = root / "journal" / ("intent-" + format_hex32(binding.lineage) + '-' + format_hex32(our_op));
+        auto file =
+            root / "journal" / ("intent-" + format_hex32(binding.lineage) + '-' + format_hex32(our_op));
         fs::resize_file(file, 1);
         CHECK(!retry().attempted); // A previous observation cannot substitute for a fresh load.
         CHECK(load_trace(root / "trace").requests.size() == 2);
@@ -261,12 +263,12 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
     auto trace = load_trace(root / "trace");
     CHECK(trace.requests.size() == (race ? 4u : 3u));
     const auto &original = trace.ref_request(1);
-    const auto &resent = trace.ref_request(2);
+    const auto &resent   = trace.ref_request(2);
     CHECK(original.branch == resent.branch && original.body == resent.body);
     CHECK(std::get<if_match_t>(resent.cond).expected_token == prior.version_token);
     CHECK(std::get<if_match_t>(original.cond).expected_token == prior.version_token);
 
-    auto fork = prepare_create_ref("fork", tip);
+    auto fork    = prepare_create_ref("fork", tip);
     auto sibling = prepare_create_ref("fork", tip);
     CHECK(fork && sibling && journal->persist({6}, publication_kind_t::fork, *fork, {}));
     CHECK(journal->persist({7}, publication_kind_t::fork, *sibling, {}));
@@ -279,7 +281,7 @@ retry_case(const fs::path &root, const loaded_ref_t &prior, std::string_view sce
     CHECK(retire(store, binding, *journal, {6}, 0).cleanup == cleanup_t::retired);
     CHECK(retire(store, binding, *journal, {7}, 0).cleanup == cleanup_t::retired);
     CHECK(journal->load(our_op) && !journal->load({6}) && !journal->load({7}));
-    trace = load_trace(root / "trace");
+    trace              = load_trace(root / "trace");
     const auto &create = trace.ref_request(race ? 4 : 3);
     CHECK(create.branch == "fork" && std::ranges::equal(create.body, fork->body()));
     CHECK(std::holds_alternative<if_none_match_star_t>(create.cond));
