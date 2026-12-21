@@ -1,7 +1,7 @@
 # M5 design review: publication and recovery
 
-Proposal, not implementation evidence. Scope: [DRAFT-3 publication](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/sections/publication.tex),
-[charter R4 and R6](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/poc/CHARTER.md)
+Design and implementation checkpoints. Scope: [DRAFT-3 publication](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/sections/publication.tex),
+[charter R4 and R6](https://github.com/gheber/object-store-vfd-rfc/blob/875605f/poc/CHARTER.md)
 and [evaluation tests 6–10](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/sections/evaluation.tex).
 Use a local journal and a deterministic object store emulator. No changes to
 HDF5 core, object formats, remote ref permissions or garbage collection.
@@ -74,12 +74,12 @@ One immutable record per `(lineage, op)` with a safe canonical filename:
 Write a unique temporary file, check all writes, `fsync` the file, check close,
 install under the final name atomically without replacement, then `fsync` the
 directory. Only then send. Never overwrite a collision. A temporary name alone
-is never actionable. Before installation, failure means no send and abort is
-safe. If installation succeeded but directory sync failed, send nothing;
+is never actionable. On installation failure, abort requires proof of both
+no prior send and durable absence of this intent. If installation succeeded
+but directory sync failed, send nothing;
 remove only this attempt's entry and sync the directory before acknowledging
 abort. If rollback cannot be proved durable, block cleanup and report journal
-uncertainty, not a successful abort. This double fault is a limit on the
-charter's abort guarantee: a surviving final record looks just like a crash
+uncertainty, not a successful abort. A surviving final record looks like a crash
 before send. Never tell the caller it was cancelled if recovery can replay it.
 
 At startup scan final names under lock. Validate filename, checksum, binding,
@@ -163,7 +163,33 @@ retains the full graph; the store does not audit every page or external base.
 `refused` without proof, `retired` after durable removal, or `failed` with the
 original verdict intact. An ambiguous unlink or failed directory sync fences
 this owner. Reopen and scan before releasing retention; retire any surviving
-record only after fresh proof. Engine and adapter integration remain design work.
+record only after fresh proof.
+
+## Engine checkpoint E1 and migration to E2
+
+E1 preserves the M2 engine and M3 adapter calls. Preparation may write
+immutable objects but never changes a ref. The private publication owns the
+operation id, kind, frozen request and ledger. Genesis and advance use the
+new commit's operation id. A fork reads and verifies the source commit, then
+uses a separate operation id and an empty ledger. The one engine sender
+passes the frozen request to `submit_ref` once without refreshing the token.
+
+The ledger retains distinct uploads from the first flush, even after a trim
+or overwrite. Size and digest come from the encoding, not the receipt. Each
+PUT requires matching metadata. Reuse also requires a full digest check
+between matching metadata reads, including unchanged and replacement nodes
+on edited paths that needed no PUT. This adds I/O. Inherited subtrees are
+not inventoried. The ledger does not replace suspect slice checks or graph
+retention. [The preparation test](../tests/engine/test_engine_preparation.cpp)
+uses a test-only observer to persist and reload the evidence before sending.
+
+**E1 does not persist engine intent or support restart after an unknown send.**
+E2 must migrate all publishing callers, including the adapter, to supply a
+locked caller-owned journal and stable namespace and lineage binding. Gate
+that same sender on durable installation of the exact prepared publication;
+never fall back to a direct send. Keep unresolved ownership and retention
+until recovery or verified transfer. The lifecycle rules above describe the
+target, not guarantees of E1.
 
 ## Implementation checkpoints and acceptance
 

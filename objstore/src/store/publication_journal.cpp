@@ -376,29 +376,45 @@ result_t<void>
 staged_ledger_t::record(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                         std::uint64_t intended_size, const put_receipt_t &receipt)
 {
+    return verify(store, kind, id, intended_size, &receipt);
+}
+
+result_t<void>
+staged_ledger_t::record_reuse(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                              std::uint64_t intended_size)
+{
+    return verify(store, kind, id, intended_size, nullptr);
+}
+
+result_t<void>
+staged_ledger_t::verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                        std::uint64_t intended_size, const put_receipt_t *receipt)
+{
     if (error_)
         return std::unexpected(*error_);
     auto reject = [&](error_t error) -> result_t<void> {
         veto(std::move(error));
         return std::unexpected(*error_);
     };
-    staged_object_t object{kind, id, intended_size, receipt.version};
+    staged_object_t object{kind, id, intended_size, {}};
     const auto      hex = format_hex64(id);
-    if (!valid_staged(object) || receipt.key != std::string(kind_prefix(kind)) + '/' + hex ||
-        receipt.sha256 != id || receipt.size != intended_size)
+    if (!valid_staged(object) || (receipt && (receipt->key != std::string(kind_prefix(kind)) + '/' + hex ||
+                                              receipt->sha256 != id || receipt->size != intended_size)))
         return reject({errc_t::corrupt, "staged receipt does not match intended object"});
+    auto meta = store.stat_immutable(kind, hex);
+    if (!meta)
+        return reject(std::move(meta.error()));
+    if (meta->size != intended_size || meta->version.size() > max_text ||
+        (receipt && meta->version != receipt->version))
+        return reject({errc_t::corrupt, "staged object size or version mismatch"});
+    object.version   = std::move(meta->version);
     const auto key   = std::pair(kind, id);
     const auto found = objects_.find(key);
     if (found != objects_.end() && found->second != object)
         return reject({errc_t::corrupt, "conflicting staged receipts"});
     if (found == objects_.end() && objects_.size() >= max_objects)
         return reject({errc_t::invalid_argument, "too many staged objects"});
-    auto meta = store.stat_immutable(kind, hex);
-    if (!meta)
-        return reject(std::move(meta.error()));
-    if (meta->size != intended_size || meta->version != receipt.version)
-        return reject({errc_t::corrupt, "staged receipt does not match stored size or version"});
-    if (!receipt.created) {
+    if (!receipt || !receipt->created) {
         auto bytes = store.get_immutable(kind, hex, intended_size);
         if (!bytes)
             return reject(std::move(bytes.error()));
@@ -406,12 +422,12 @@ staged_ledger_t::record(object_store_t &store, immutable_kind_t kind, const sha2
         if (!digest)
             return reject(std::move(digest.error()));
         if (*digest != id || bytes->size() != intended_size)
-            return reject({errc_t::corrupt, "reused staged object does not match receipt"});
+            return reject({errc_t::corrupt, "reused staged object does not match intended bytes"});
         // Check again after the read; immutable version tokens must identify the same object.
         auto after = store.stat_immutable(kind, hex);
         if (!after)
             return reject(std::move(after.error()));
-        if (after->version != receipt.version || after->size != intended_size)
+        if (after->version != object.version || after->size != intended_size)
             return reject({errc_t::corrupt, "reused staged object changed during verification"});
     }
     objects_.try_emplace(key, std::move(object));

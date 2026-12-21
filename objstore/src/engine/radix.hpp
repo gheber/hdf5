@@ -12,6 +12,8 @@
 
 namespace objstore {
 
+class staged_ledger_t;
+
 struct radix_root_t {
     sha256_t     root_node_id = {};
     std::uint8_t height       = 0;
@@ -45,7 +47,7 @@ class radix_t {
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
     eresult_t<radix_root_t> rebuild(radix_root_t root, std::uint64_t mask_from,
-                                    std::span<const radix_edit_t> edits);
+                                    std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr);
 
   private:
     bool valid_page(const node_slot_t &slot) const;
@@ -53,7 +55,7 @@ class radix_t {
     eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
-                                      bool at_root, bool replacing = false);
+                                      staged_ledger_t *ledger, bool at_root, bool replacing = false);
 
     object_store_t                      &store_;
     page_geometry_t                      geometry_;

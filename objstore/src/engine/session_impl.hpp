@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "publication.hpp"
 #include "radix.hpp"
 
 namespace objstore {
@@ -19,13 +20,6 @@ inline engine_error_t
 store_error(error_t error)
 {
     return {error.code, reason_t::none, std::move(error.message)};
-}
-
-inline engine_error_t
-upload_error(error_t error)
-{
-    const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
-    return {error.code, reason, std::move(error.message)};
 }
 
 struct session_impl_t {
@@ -57,6 +51,7 @@ struct session_impl_t {
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
     pages_t dirty;
     slots_t staged;
+    staged_ledger_t ledger; // Independent of slot replacement and suffix trims.
 
     // A failed read can implicate aliases and siblings even after the logical page is gone.
     std::set<sha256_t> suspect_packs;
@@ -74,6 +69,7 @@ struct session_impl_t {
     eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> prepare_boundary(std::uint64_t end, pages_t &pending);
+    eresult_t<void> stage_packs();
     void            install(pages_t &pending);
 };
 

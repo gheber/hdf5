@@ -37,7 +37,7 @@ write_object(object_store_t &store, immutable_kind_t kind, result_t<std::vector<
     if (receipt->key != std::string(kind_prefix(kind)) + '/' + id || receipt->size != encoded->size() ||
         receipt->sha256 != *digest)
         return fail(errc_t::corrupt, "immutable upload receipt mismatch");
-    return write_object_result_t{*digest, std::move(id), std::move(*receipt)};
+    return write_object_result_t{*digest, std::move(id), std::move(*receipt), encoded->size()};
 }
 
 result_t<void>

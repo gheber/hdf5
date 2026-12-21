@@ -231,7 +231,8 @@ staged_damage(staged_case_t action)
         CHECK(result.status == publish_status_t::published && calls.refs == 1);
         auto           reader    = session_t::open_branch_read(*f.store, "main", {}).value();
         const unsigned surviving = action == staged_case_t::restored ? 2 : 1;
-        CHECK(calls.pack_stats == before + surviving && !writer->sticky_error());
+        const unsigned final_puts = action == staged_case_t::replaced;
+        CHECK(calls.pack_stats == before + final_puts + surviving && !writer->sticky_error());
         check_reader(*reader, result.commit_id, expected, action == staged_case_t::trimmed ? 4096 : 5000);
     }
 }
@@ -263,22 +264,42 @@ two_suspect_packs()
     check_refusal(*writer, result, errc_t::corrupt, calls, prior);
 }
 
-// Limit all pack reads, including failed header requests that never reach stat.
+// Separate required upload evidence from the bounded suspect-slice check. Only the
+// current PUT can trigger a size/version check or (for reuse) a full digest read.
 struct pack_reads_t : counted_store_t {
     using counted_store_t::counted_store_t;
     std::string allowed;
     unsigned    headers = 0, pages = 0;
+    std::string upload;
+    unsigned    stats_left = 0;
+
+    result_t<put_receipt_t>
+    put_immutable(immutable_kind_t kind, std::string_view id, std::span<const std::byte> bytes) override
+    {
+        CHECK(!stats_left);
+        auto result = counted_store_t::put_immutable(kind, id, bytes);
+        if (result && kind == immutable_kind_t::pack) {
+            upload     = id;
+            stats_left = result->created ? 1 : 2;
+        }
+        return result;
+    }
 
     result_t<object_meta_t>
     stat_immutable(immutable_kind_t kind, std::string_view id) override
     {
-        CHECK(kind != immutable_kind_t::pack || id == allowed);
+        if (kind == immutable_kind_t::pack && stats_left) {
+            CHECK(id == upload);
+            --stats_left;
+        }
+        else
+            CHECK(kind != immutable_kind_t::pack || id == allowed);
         return counted_store_t::stat_immutable(kind, id);
     }
     result_t<std::vector<std::byte>>
     get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t limit) override
     {
-        CHECK(kind != immutable_kind_t::pack);
+        CHECK(kind != immutable_kind_t::pack || (stats_left == 1 && id == upload));
         return counted_store_t::get_immutable(kind, id, limit);
     }
     result_t<void>
@@ -350,7 +371,7 @@ shared_damage(layout_t layout, staged_case_t action, errc_t code)
         calls.allowed.clear();
     calls.headers = calls.pages = 0;
     const auto result           = writer->publish();
-    CHECK(calls.headers == static_cast<unsigned>(recheck));
+    CHECK(!calls.stats_left && calls.headers == static_cast<unsigned>(recheck));
     if (recheck && action != staged_case_t::restored)
         check_refusal(*writer, result, code, calls, prior);
     else {

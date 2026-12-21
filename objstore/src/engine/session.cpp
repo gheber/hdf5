@@ -160,6 +160,7 @@ session_t::abort()
         return allowed;
     s.dirty.clear();
     s.staged.clear();
+    s.ledger = {};
     s.suspect_packs.clear();
     s.eof        = s.snapshot.eof;
     s.base_limit = s.snapshot.base_limit;
@@ -363,6 +364,13 @@ session_t::flush()
     auto &s = *impl_;
     if (auto allowed = s.writable(); !allowed)
         return allowed;
+    return s.stage_packs();
+}
+
+eresult_t<void>
+session_impl_t::stage_packs()
+{
+    auto                   &s = *this;
     session_impl_t::bytes_t payload;
     while (!s.dirty.empty()) {
         const auto count = std::min(s.pack_capacity, s.dirty.size());
@@ -386,11 +394,15 @@ session_t::flush()
                 observer->slice(page, slot.byte_offset, s.geometry.size());
         }
 #endif
-        auto written = write_pack(s.store, s.geometry.log2(), payload);
+        // M2 allows further flushes for inspection after a sticky failure. Validate
+        // them independently; never clear or reuse a vetoed publication ledger.
+        staged_ledger_t discarded;
+        auto written = stage_upload(s.store, s.sticky ? &discarded : &s.ledger, immutable_kind_t::pack,
+                                    write_pack(s.store, s.geometry.log2(), payload));
         if (!written)
-            return s.fail(upload_error(std::move(written.error())));
+            return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group)
-            slot.object_id = written->id;
+            slot.object_id = *written;
         s.dirty.erase(s.dirty.begin(), it);
         s.staged.merge(group);
         ++s.packs_uploaded;

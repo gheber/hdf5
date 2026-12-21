@@ -30,10 +30,15 @@ class staged_ledger_t {
   public:
     result_t<void> record(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                           std::uint64_t intended_size, const put_receipt_t &receipt);
+    // A path-copy hit has no PUT receipt. Verify the bytes between exact metadata reads.
+    result_t<void> record_reuse(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                                std::uint64_t intended_size);
     void           veto(error_t error);
 
   private:
     friend class local_journal_t;
+    result_t<void> verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                          std::uint64_t intended_size, const put_receipt_t *receipt);
     std::map<std::pair<immutable_kind_t, sha256_t>, staged_object_t> objects_;
     std::optional<error_t>                                           error_;
 };

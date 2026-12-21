@@ -39,32 +39,38 @@ ref_result(write_ref_result_t result)
     std::unreachable();
 }
 
+using preparation_t = eresult_t<prepared_publication_t>;
+
+preparation_t
+freeze(id128_t op, publication_kind_t kind, result_t<frozen_ref_request_t> request, staged_ledger_t &&ledger)
+{
+    if (!request)
+        return std::unexpected(
+            engine_error_t{request.error().code, reason_t::ref_pre_cas, std::move(request.error().message)});
+    return prepared_publication_t{op, kind, *request, std::move(ledger)};
+}
+
 eresult_t<sha256_t>
-store_commit(object_store_t &store, commit_t &commit)
+store_commit(object_store_t &store, commit_t &commit, staged_ledger_t &ledger)
 {
     auto op = mint_id128();
     if (!op)
         return std::unexpected(store_error(std::move(op.error())));
     commit.op_id = *op;
     auto written = write_commit(store, commit);
-    if (!written) {
-        // M1 rejects malformed commit fields before issuing an immutable put.
-        if (written.error().code == errc_t::invalid_argument)
-            return std::unexpected(store_error(std::move(written.error())));
-        return std::unexpected(upload_error(std::move(written.error())));
-    }
-    return written->id;
+    // M1 rejects malformed commit fields before issuing an immutable put.
+    if (!written && written.error().code == errc_t::invalid_argument)
+        return std::unexpected(store_error(std::move(written.error())));
+    return stage_upload(store, &ledger, immutable_kind_t::commit, std::move(written));
 }
 
-} // namespace
-
-publish_result_t
-create_genesis(object_store_t &store, const genesis_spec_t &spec)
+preparation_t
+prepare_genesis(object_store_t &store, const genesis_spec_t &spec)
 {
     if (!page_geometry_t::make(spec.page_log2))
-        return refused(argument_error(reason_t::bad_config));
+        return std::unexpected(argument_error(reason_t::bad_config));
     if (auto valid = validate_branch_name(spec.branch); !valid)
-        return refused(store_error(std::move(valid.error())));
+        return std::unexpected(store_error(std::move(valid.error())));
     commit_t commit;
     commit.page_log2  = spec.page_log2;
     commit.branch     = spec.branch;
@@ -74,52 +80,52 @@ create_genesis(object_store_t &store, const genesis_spec_t &spec)
         const auto &base = *spec.base;
         auto        meta = store.stat_external({base.key, base.version});
         if (!meta)
-            return refused(store_error(std::move(meta.error())));
+            return std::unexpected(store_error(std::move(meta.error())));
         if (!base.version.empty() && meta->version != base.version)
-            return refused({errc_t::corrupt, reason_t::none, "base version mismatch"});
+            return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "base version mismatch"});
         if (meta->size != base.size) {
             const auto code = meta->size < base.size ? errc_t::short_object : errc_t::corrupt;
-            return refused({code, reason_t::none, "base size mismatch"});
+            return std::unexpected(engine_error_t{code, reason_t::none, "base size mismatch"});
         }
         commit.base       = base;
         commit.eof        = base.size;
         commit.base_limit = base.size;
     }
-    auto id = store_commit(store, commit);
+    staged_ledger_t ledger;
+    auto            id = store_commit(store, commit, ledger);
     if (!id)
-        return refused(std::move(id.error()));
-    return ref_result(create_ref(store, spec.branch, *id));
+        return std::unexpected(std::move(id.error()));
+    return freeze(commit.op_id, publication_kind_t::genesis, prepare_create_ref(commit.branch, *id),
+                  std::move(ledger));
 }
 
-publish_result_t
-fork_branch(object_store_t &store, const sha256_t &commit, std::string_view new_branch)
+preparation_t
+prepare_fork(object_store_t &store, const sha256_t &commit, std::string_view new_branch)
 {
     auto source = read_commit(store, format_hex64(commit));
     if (!source)
-        return refused(store_error(std::move(source.error())));
-    return ref_result(create_ref(store, new_branch, commit));
+        return std::unexpected(store_error(std::move(source.error())));
+    auto op = mint_id128();
+    while (op && *op == source->op_id)
+        op = mint_id128();
+    if (!op)
+        return std::unexpected(store_error(std::move(op.error())));
+    return freeze(*op, publication_kind_t::fork, prepare_create_ref(new_branch, commit), {});
 }
 
-publish_result_t
-session_t::publish()
+preparation_t
+prepare_advance(session_impl_t &s)
 {
-    auto &s = *impl_;
-    if (auto allowed = s.writable(); !allowed)
-        return refused(std::move(allowed.error()));
-    auto reject = [&](engine_error_t error) {
-        s.state = session_state_t::refused;
-        return refused(std::move(error));
-    };
     if (s.sticky)
-        return reject({s.sticky->code, reason_t::sticky_error, s.sticky->message});
+        return std::unexpected(engine_error_t{s.sticky->code, reason_t::sticky_error, s.sticky->message});
     if (s.eoa != s.eof)
-        return reject(argument_error(reason_t::eoa_ne_eof));
-    if (auto staged = flush(); !staged)
-        return reject(std::move(staged.error()));
+        return std::unexpected(argument_error(reason_t::eoa_ne_eof));
+    if (auto staged = s.stage_packs(); !staged)
+        return std::unexpected(std::move(staged.error()));
 
     std::vector<radix_edit_t> edits;
     if (s.staged.size() > edits.max_size())
-        return reject(argument_error(reason_t::overflow));
+        return std::unexpected(argument_error(reason_t::overflow));
     edits.reserve(s.staged.size());
     // A refused session remains inspectable; do not leave stale headers behind.
     if (!s.suspect_packs.empty())
@@ -134,13 +140,13 @@ session_t::publish()
             auto read = read_pack_page(s.store, format_hex64(slot.object_id), slot.byte_offset,
                                        s.geometry.size(), scratch, &s.headers);
             if (!read)
-                return reject(store_error(std::move(read.error())));
+                return std::unexpected(store_error(std::move(read.error())));
         }
         edits.push_back({page, slot});
     }
-    auto root = s.radix.rebuild(s.root(), s.mask_from, edits);
+    auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger);
     if (!root)
-        return reject(std::move(root.error()));
+        return std::unexpected(std::move(root.error()));
 
     commit_t commit;
     commit.parent_id = s.pin;
@@ -156,11 +162,53 @@ session_t::publish()
     commit.eof          = s.eof;
     commit.root_node_id = root->root_node_id;
     commit.height       = root->height;
-    auto id             = store_commit(s.store, commit);
+    auto id             = store_commit(s.store, commit, s.ledger);
     if (!id)
-        return reject(std::move(id.error()));
+        return std::unexpected(std::move(id.error()));
+    return freeze(commit.op_id, publication_kind_t::advance, prepare_advance_ref(s.branch, *s.prior, *id),
+                  std::move(s.ledger));
+}
 
-    auto result = ref_result(advance_ref(s.store, s.branch, *s.prior, *id));
+// Sole engine send boundary. E2 must persist this exact publication here before sending.
+publish_result_t
+submit(object_store_t &store, const prepared_publication_t &publication)
+{
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    if (auto observer = dynamic_cast<publication_observer_t *>(&store))
+        observer->prepared(publication);
+#endif
+    return ref_result(submit_ref(store, publication.request));
+}
+
+} // namespace
+
+publish_result_t
+create_genesis(object_store_t &store, const genesis_spec_t &spec)
+{
+    auto prepared = prepare_genesis(store, spec);
+    return prepared ? submit(store, *prepared) : refused(std::move(prepared.error()));
+}
+
+publish_result_t
+fork_branch(object_store_t &store, const sha256_t &commit, std::string_view new_branch)
+{
+    auto prepared = prepare_fork(store, commit, new_branch);
+    return prepared ? submit(store, *prepared) : refused(std::move(prepared.error()));
+}
+
+publish_result_t
+session_t::publish()
+{
+    auto &s = *impl_;
+    if (auto allowed = s.writable(); !allowed)
+        return refused(std::move(allowed.error()));
+    s.state       = session_state_t::refused;
+    auto prepared = prepare_advance(s);
+    if (!prepared)
+        return refused(std::move(prepared.error()));
+    // A throwing sender may have changed the ref. Never let it reopen preparation.
+    s.state     = session_state_t::unknown;
+    auto result = submit(s.store, *prepared);
     switch (result.status) {
         case publish_status_t::published:
             s.state = session_state_t::published;

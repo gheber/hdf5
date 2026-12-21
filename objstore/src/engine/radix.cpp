@@ -4,6 +4,8 @@
 #include <bit>
 #include <utility>
 
+#include "publication.hpp"
+
 namespace objstore {
 namespace {
 
@@ -114,7 +116,8 @@ radix_t::lookup(radix_root_t root, std::uint64_t page)
 }
 
 eresult_t<radix_root_t>
-radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits)
+radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
+                 staged_ledger_t *ledger)
 {
     if (!valid_root(root))
         return corrupt("invalid radix root");
@@ -142,12 +145,12 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     // Start cold; copy_path still skips untouched and discarded subtrees.
     cache_.clear();
     fifo_.clear();
-    return copy_path(root, height, 0, mask_from, edits, true);
+    return copy_path(root, height, 0, mask_from, edits, ledger, true);
 }
 
 eresult_t<radix_root_t>
 radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
-                   std::span<const radix_edit_t> edits, bool at_root, bool replacing)
+                   std::span<const radix_edit_t> edits, staged_ledger_t *ledger, bool at_root, bool replacing)
 {
     if (edits.empty() && (!old.height || base >= mask_from))
         return radix_root_t{};
@@ -204,7 +207,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!child.height && group.empty())
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
-            auto       result   = copy_path(child, node.level, start, mask_from, group, collapse, replacing);
+            auto result = copy_path(child, node.level, start, mask_from, group, ledger, collapse, replacing);
             if (!result || collapse)
                 return result;
             if (result->height)
@@ -217,8 +220,18 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     }
     if (!occupied)
         return radix_root_t{};
+    // The early full-keep return above inherits a subtree without staging it.
+    auto reuse = [&](const sha256_t &id) -> eresult_t<radix_root_t> {
+        if (ledger) {
+            auto recorded = ledger->record_reuse(store_, immutable_kind_t::node, id, k_node_total_bytes_m1);
+            if (!recorded)
+                return std::unexpected(engine_error_t{recorded.error().code, reason_t::none,
+                                                      std::move(recorded.error().message)});
+        }
+        return radix_root_t{id, height};
+    };
     if (!changed)
-        return old;
+        return reuse(old.root_node_id);
 
     if (replacing) {
         auto bytes = encode_node(node);
@@ -230,18 +243,15 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
         auto existing = read_node(store_, format_hex64(*id));
         if (existing)
-            return radix_root_t{*id, height};
+            return reuse(*id);
         const auto &error = existing.error();
         if (error.code != errc_t::not_found)
             return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
     }
-    auto written = write_node(store_, node);
-    if (!written) {
-        const auto &error  = written.error();
-        const auto  reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
-        return std::unexpected(engine_error_t{error.code, reason, error.message});
-    }
-    return radix_root_t{written->id, height};
+    auto written = stage_upload(store_, ledger, immutable_kind_t::node, write_node(store_, node));
+    if (!written)
+        return std::unexpected(std::move(written.error()));
+    return radix_root_t{*written, height};
 }
 
 } // namespace objstore
