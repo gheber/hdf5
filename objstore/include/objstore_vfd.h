@@ -24,7 +24,8 @@ typedef struct {
 
 os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out);
 os_result_t os_store_free(os_store_t **store);
-os_result_t os_begin(os_store_t *store, os_mode_t mode, const char *selector,
+/* Pass an OS_* mode as an integer so invalid C inputs can be rejected. */
+os_result_t os_begin(os_store_t *store, int mode, const char *selector,
                      const char *new_branch, const char *name, int verify, os_txn_t **out);
 herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t);
 /* The file id is borrowed. Close children and extra references before os_close. */

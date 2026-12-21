@@ -44,7 +44,7 @@ typedef struct {
 
 os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out);
 os_result_t os_store_free(os_store_t **store);
-os_result_t os_begin(os_store_t *store, os_mode_t mode, const char *selector,
+os_result_t os_begin(os_store_t *store, int mode, const char *selector,
                      const char *new_branch, const char *name, int verify, os_txn_t **out);
 herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t);
 os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file);
@@ -68,6 +68,8 @@ INVALID bad input/state, BUSY outstanding ownership, ERROR operational failure. 
 | `OS_UPDATE` | M1 branch name, `open_branch_write` | `H5F_ACC_RDWR` |
 | `OS_FORK` | Exact id, validate with `read_commit`; require valid `new_branch` | None; no session or FAPL |
 
+`mode` accepts only the four `os_mode_t` constants above. Check the integer before converting to
+an enum; negative values and values above `OS_FORK` return `OS_INVALID` with a null transaction.
 Only forks take `new_branch`; pass NULL otherwise. Bind one nonempty logical name exactly at begin
 (NULL for forks), never a path lookup. `verify` enables M2 base checks (0 default, 1 on).
 Begin pins once. Writers save head and opaque token from that same read, never refresh. Updates
@@ -124,9 +126,14 @@ on detach. Failure is irreversible. Reject unlisted transitions without I/O.
 
 ### Admit one real open
 
+Use a caller-owned file access list. Reject both `H5P_DEFAULT` and `H5P_FILE_ACCESS_DEFAULT`
+before `H5Pset_driver`: a later setter failure cannot undo a change to the predefined list.
 Register and install counted info; explicitly set `H5F_CLOSE_SEMI`. Close failed FAPLs.
+Each class clears its cached id in `terminate`: after `H5close` a valid id can name another driver.
 `os_open` checks READY, native VOL, `H5Pget_driver` before casting `H5Pget_driver_info`, matching
-transaction and serial, and `H5Pget_fclose_degree`. Reject a zero logical EOF on the pin in **every**
+transaction and serial, and `H5Pget_fclose_degree`. Preflight both values with `H5Pget_alignment`:
+`H5FD_open` reads them after driver open and can strand an attachment if either is missing.
+Reject a zero logical EOF on the pin in **every**
 file mode, including UPDATE, before arming admission or calling `H5Fopen`. With initial EOA zero,
 RDWR alone can initialize a new superblock (`src/H5Fint.c:2091–2105`); filtering creation bits
 is insufficient. Arm one admission only around synchronous
@@ -193,6 +200,14 @@ Latch first failed write, flush or truncate callback before returning, including
 nonsticky M2 range errors, injection and exceptions. Use fixed storage independent of tracing;
 later results never replace it. Plain read errors are nonsticky. Return negative status, NULL or
 `HADDR_UNDEF` with best-effort `H5Epush2`. Comparison and ownership cleanup must not throw.
+
+One exception to the negative callback return is needed on this HDF5 baseline. During the
+adapter's own `H5Fclose` only, a failed **validated write** can strand the metadata cache and
+abort Debug `H5close` in `H5SL_term_package`. Latch the actual error or exception and veto
+first, then acknowledge the discarded write to HDF5 so destruction can finish. This includes
+the first failure on the late superblock write. Never reenter an exception-damaged session.
+This does not mask validation errors, reads, flushes, truncates or writes outside that close.
+Even if `H5Fclose` succeeds, `os_close` fails and neither approval nor publication can succeed.
 
 Catch all exceptions at C entries and callbacks. Fail, allow teardown and destroy damaged sessions
 without further engine calls. If a ref write is possible (including exceptions escaping either

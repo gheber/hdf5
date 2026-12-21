@@ -139,13 +139,19 @@ herr_t close_file(H5FD_t *file) noexcept
 
 // One exception boundary for all callbacks which can enter M2. Keep failure
 // storage independent of allocation, HDF5 diagnostics and optional tracing.
-template <bool Writing = false, class Op>
+template <class Op>
 herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
               [[maybe_unused]] H5FD_mem_t type = H5FD_MEM_DEFAULT, [[maybe_unused]] haddr_t addr = 0,
               [[maybe_unused]] size_t n = 0, [[maybe_unused]] const std::byte *buf = nullptr,
-              [[maybe_unused]] bool closing = false) noexcept
+              [[maybe_unused]] bool closing = false, bool validated_write = false) noexcept
 {
     auto &t = *instance(file).binding.txn;
+    const bool exhausted = t.sequence == UINT64_MAX;
+    if (!exhausted)
+        ++t.sequence;
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    nt::event_scope_t event(&t, name, type, addr, n, closing);
+#endif
     auto fail = [&](std::string_view code, std::string_view reason) {
         if (sticky && !t.info.first_failure) {
             t.diagnose(code, reason);
@@ -153,16 +159,26 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
             t.info.veto = 1;
             save_text(t.info.callback, name);
         }
+        // A negative late write strands HDF5's cache (Debug H5SL_term_package
+        // aborts). Only inside our H5Fclose, after latching the real failure,
+        // acknowledge the discarded bytes so destruction can finish. Even a
+        // successful H5Fclose cannot qualify this transaction for publication.
+        if (validated_write && t.closing_primary && t.info.veto) {
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+            event.finish(0);
+            if (auto entry = event.entry())
+                entry->discarded = true;
+#endif
+            return 0;
+        }
         return error(name, "object store operation failed");
     };
-    if (t.sequence == UINT64_MAX)
+    if (exhausted)
         return fail("invalid", "overflow");
-    ++t.sequence;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
-    nt::event_scope_t event(&t, name, type, addr, n, closing);
     using nt::fault_t;
     const std::string_view op_name(name);
-    if (op_name == "write" && buf && addr <= t.info.eoa && n <= t.info.eoa - addr)
+    if (validated_write)
         event.finish(-1, buf);
     auto inject = [&](fault_t fault) { return nt::take(fault, t.info.serial); };
     if ((op_name == "write" && inject(fault_t::write)) ||
@@ -170,11 +186,7 @@ herr_t invoke(H5FD_t *file, const char *name, bool sticky, Op op,
         (op_name == "truncate" && (inject(fault_t::truncate) || (closing && inject(fault_t::closing_truncate)))))
         return fail("io_error", "injected");
 #endif
-    // A failed late metadata write strands the HDF5 cache during destruction
-    // (Debug H5SL_term_package aborts). Only during our own H5Fclose, drain
-    // validated writes into the already vetoed discard path. Never enter the
-    // damaged engine. Reads, flush and truncate still fail, as does os_close.
-    if (t.damaged && !(Writing && t.closing_primary && t.info.veto))
+    if (t.damaged)
         return fail("exception", "exception");
     try {
         auto result = op(t);
@@ -210,21 +222,27 @@ herr_t set_eoa(H5FD_t *file, H5FD_mem_t type, haddr_t addr) noexcept
 template <class Byte>
 herr_t transfer(H5FD_t *file, H5FD_mem_t type, haddr_t addr, size_t n, Byte *buf) noexcept
 {
+    using objstore::reason_t;
     constexpr bool writing = std::is_const_v<Byte>;
-    return invoke<writing>(file, writing ? "write" : "read", writing, [=](os_txn &t) -> result_t {
-        if (writing && t.mode != OS_UPDATE)
-            return invalid(objstore::reason_t::read_only);
-        if ((!buf && n) || addr > instance(file).maxaddr || !objstore::checked_length(n))
-            return invalid(objstore::reason_t::overflow);
-        if (addr > t.info.eoa || t.info.eoa > instance(file).maxaddr || n > t.info.eoa - addr)
-            return invalid(objstore::reason_t::beyond_eoa);
-        if (!n || (writing && t.damaged))
+    const auto &f = instance(file);
+    const auto &txn = *f.binding.txn;
+    auto why = reason_t::none;
+    if (writing && txn.mode != OS_UPDATE)
+        why = reason_t::read_only;
+    else if ((!buf && n) || addr > f.maxaddr || !objstore::checked_length(n))
+        why = reason_t::overflow;
+    else if (addr > txn.info.eoa || txn.info.eoa > f.maxaddr || n > txn.info.eoa - addr)
+        why = reason_t::beyond_eoa;
+    return invoke(file, writing ? "write" : "read", writing, [=](os_txn &t) -> result_t {
+        if (why != reason_t::none)
+            return invalid(why);
+        if (!n)
             return {};
         if constexpr (writing)
             return t.session->write(addr, {buf, n});
         else
             return t.session->read(addr, {buf, n});
-    }, type, addr, n, buf);
+    }, type, addr, n, buf, false, writing && why == reason_t::none);
 }
 
 H5FD_class_t make_class() noexcept
@@ -233,6 +251,10 @@ H5FD_class_t make_class() noexcept
     c.version = H5FD_CLASS_VERSION;
     c.value = 514;
     c.name = "objstore_experimental";
+    c.terminate = []() noexcept {
+        driver = H5I_INVALID_HID;
+        return 0;
+    };
     c.maxaddr = limit;
     c.fc_degree = H5F_CLOSE_SEMI;
     c.fapl_size = sizeof(binding_t);
@@ -305,8 +327,11 @@ H5FD_class_t make_class() noexcept
 bool native_fapl(hid_t fapl, const os_txn *t) noexcept
 {
     auto b = binding(fapl);
+    // H5FD_open reads both after acquiring the instance, without closing it on failure.
+    hsize_t threshold, alignment;
     hid_t vol;
-    if (!b || b->txn != t || b->serial != t->info.serial || H5Pget_vol_id(fapl, &vol) < 0)
+    if (!b || b->txn != t || b->serial != t->info.serial ||
+        H5Pget_alignment(fapl, &threshold, &alignment) < 0 || H5Pget_vol_id(fapl, &vol) < 0)
         return false;
     int cmp = -1;
     bool native = H5VLcmp_connector_cls(&cmp, vol, H5VL_NATIVE) >= 0 && cmp == 0;
@@ -317,6 +342,8 @@ herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
 {
     if (!t || t->mode == OS_FORK || t->info.state != OS_READY)
         return error(__func__, "expected ready file transaction");
+    if (fapl == H5P_DEFAULT || fapl == H5P_FILE_ACCESS_DEFAULT)
+        return error(__func__, "expected a caller-owned file access list");
     static const auto cls = make_class();
     auto *selected = &driver;
     auto *definition = &cls;
@@ -326,6 +353,10 @@ herr_t H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t)
             auto c = make_class();
             c.value = 515;
             c.name = "objstore_dichotomy_test";
+            c.terminate = []() noexcept {
+                control = H5I_INVALID_HID;
+                return 0;
+            };
             const H5FD_mem_t map[H5FD_MEM_NTYPES] = H5FD_FLMAP_DICHOTOMY;
             std::memcpy(c.fl_map, map, sizeof map);
             return c;

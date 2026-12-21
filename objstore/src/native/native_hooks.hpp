@@ -20,7 +20,7 @@ struct event_t : stamp_t {
     H5FD_mem_t type = H5FD_MEM_DEFAULT;
     haddr_t address{};
     size_t length{};
-    bool closing{};
+    bool closing{}, discarded{};
     int result = -1;
     bytes_t bytes;
     std::string name;
@@ -43,7 +43,7 @@ struct request_t : stamp_t {
 enum class fault_t {
     none, write, flush, truncate, closing_flush, closing_truncate, intent,
     eoa_low, eoa_high, pack, node, commit, receipt_size, receipt_digest,
-    engine_throw, ref_unknown, ref_throw
+    engine_throw, base_error, base_throw, wrong_name, wrong_mode, ref_unknown, ref_throw
 };
 // Serialized, process-local. Reset only between runs. Faults are one-shot,
 // independent of enabled. Zero target matches any transaction.

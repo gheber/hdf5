@@ -30,6 +30,8 @@ int smoke_run(const char *root, const char *external, const char *path)
     CHECK(f >= 0 && H5Fclose(f) >= 0);
     CHECK(smoke_genesis(root, external, path) == 0);
     CHECK(os_store_open(root, external, &s) == OS_OK);
+    CHECK(os_begin(s, 4, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
+    CHECK(os_begin(s, -1, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
     CHECK(os_begin(s, OS_UPDATE, "empty", NULL, "logical.h5", 0, &t) == OS_OK);
     CHECK(H5Pset_fapl_objstore(p, t) >= 0);
     CHECK(os_open(t, p, &f) == OS_REFUSED && f == H5I_INVALID_HID);

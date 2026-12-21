@@ -157,7 +157,7 @@ os_result_t os_store_free(os_store_t **store)
     return OS_OK;
 }
 
-os_result_t os_begin(os_store_t *store, os_mode_t mode, const char *selector, const char *new_branch,
+os_result_t os_begin(os_store_t *store, int mode, const char *selector, const char *new_branch,
                      const char *name, int verify, os_txn_t **out)
 try {
     using namespace objstore;
@@ -177,7 +177,7 @@ try {
         return OS_REFUSED;
     auto t = std::make_unique<os_txn>();
     t->store = store;
-    t->mode = mode;
+    t->mode = static_cast<os_mode_t>(mode);
     if (mode == OS_COMMIT || mode == OS_FORK) {
         auto id = parse_hex64(selector);
         if (!id)
@@ -232,11 +232,17 @@ os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file)
         return t->fail(OS_INVALID);
     if (!t->info.eof)
         return t->fail(OS_REFUSED);
+    const char *name = t->name.c_str();
+    unsigned flags = t->flags();
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     nt::event_scope_t event(t, "H5Fopen");
+    if (nt::take(nt::fault_t::wrong_name, t->info.serial))
+        name = "other.h5";
+    if (nt::take(nt::fault_t::wrong_mode, t->info.serial))
+        flags ^= H5F_ACC_RDWR;
 #endif
     t->armed = true;
-    t->primary = H5Fopen(t->name.c_str(), t->flags(), fapl);
+    t->primary = H5Fopen(name, flags, fapl);
     t->armed = false;
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     event.finish(t->primary < 0 ? -1 : 0);

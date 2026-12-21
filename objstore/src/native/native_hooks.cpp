@@ -194,6 +194,10 @@ class observed_t final : public object_store_t, public stage_observer_t {
         auto r = start("get_external_range", ext.key, {}, off, out.size());
         if (r)
             record([&] { r->requested_version = ext.version; });
+        if (take(fault_t::base_throw, serial))
+            throw std::bad_alloc();
+        if (take(fault_t::base_error, serial))
+            return done<void>(r, std::unexpected(error_t{errc_t::io_error, "injected"}));
         return done(r, backend.get_external_range(ext, off, out), out);
     }
     result_t<ref_object_t> get_ref(std::string_view branch) override

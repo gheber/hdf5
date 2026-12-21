@@ -104,10 +104,53 @@ void engine_exception(const fixture_t &s)
     CHECK(os_close(t) == OS_ERROR && info(t).state == OS_FAILED);
     CHECK(info(t).first_failure == i.first_failure && string_view(info(t).callback) == "flush");
     CHECK(count("close") == 1 && last("H5Fclose").result < 0 && !info(t).attachments);
+    CHECK(last("write").result == 0 && last("write").discarded);
     CHECK(last("write").order > last("H5Fclose").order && last("write").order < last("close").order);
     barred(t);
     cleanup(t);
     CHECK(trace().requests.size() == requests);
+}
+
+void late_write(const fixture_t &s, bool throws)
+{
+    auto t = s.begin();
+    open_file(t);
+    CHECK(!info(t).first_failure && !count("write"));
+    // The partial superblock write needs the rest of the page from the base.
+    trace().fault = throws ? fault_t::base_throw : fault_t::base_error;
+    CHECK(os_close(t) == OS_ERROR && trace().fault == fault_t::none);
+    const auto &w = last("write");
+    const auto &r = trace().requests.back();
+    auto i = info(t);
+    CHECK(last("H5Fclose").order < last("flush").order && last("flush").closing);
+    CHECK(last("flush").order < w.order && w.order < r.order && r.order < last("close").order);
+    CHECK(w.type == H5FD_MEM_SUPER && !w.address && w.length && w.length < s.length);
+    CHECK(w.before.state == OS_CLOSING && !w.before.veto && !w.before.first_failure);
+    CHECK(r.op == "get_external_range" && r.sequence == w.sequence && r.threw == throws);
+    CHECK(throws || r.error == errc_t::io_error);
+    CHECK(i.state == OS_FAILED && i.veto && i.first_failure == w.sequence && w.after.veto);
+    CHECK(string_view(i.callback) == "write" && string_view(i.code) == (throws ? "exception" : "io_error"));
+    CHECK(string_view(i.reason) == (throws ? "exception" : "none"));
+    CHECK(w.result == 0 && w.discarded && w.after.first_failure == w.sequence);
+    CHECK(last("H5Fclose").result >= 0 && !i.owns_file);
+    CHECK(!i.attachments && !i.borrows && count("close") == 1);
+    CHECK(os_close(t) == OS_INVALID);
+    barred(t);
+    cleanup(t);
+    CHECK(traffic() == traffic_t{});
+
+    // The same engine failure outside close must return negative.
+    t = s.begin();
+    open_file(t);
+    auto [c, f] = nt::callbacks(t);
+    unsigned char byte = 0x89;
+    trace().fault = throws ? fault_t::base_throw : fault_t::base_error;
+    CHECK(c && f && c->write(f, H5FD_MEM_SUPER, 0, 0, 1, &byte) < 0);
+    CHECK(trace().fault == fault_t::none && last("write").result < 0 && !last("write").discarded);
+    CHECK(info(t).first_failure == last("write").sequence && string_view(info(t).code) == i.code);
+    CHECK(os_close(t) == OS_ERROR);
+    barred(t);
+    cleanup(t);
 }
 
 void mismatch(const fixture_t &s, bool high)
@@ -258,6 +301,8 @@ void publication(const fixture_t &s, string_view test, const char *self)
         closing(s, test.ends_with("flush"));
     else if (test == "n7_library")
         library(s);
+    else if (test.starts_with("n7_late_"))
+        late_write(s, test.ends_with("throw"));
     else if (test == "n7_engine_throw")
         engine_exception(s);
     else if (test == "n7_publish" || test.starts_with("n7_ref_") || test.starts_with("n7_fork_"))

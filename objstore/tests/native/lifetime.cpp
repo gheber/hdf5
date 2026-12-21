@@ -107,6 +107,51 @@ void lists(const fixture_t &s)
     CHECK(traffic() == traffic_t{});
 }
 
+void defaults(const fixture_t &s)
+{
+    auto t = s.begin();
+    auto p = H5P_FILE_ACCESS_DEFAULT;
+    auto original = H5Pget_driver(p);
+    H5F_close_degree_t before, after;
+    CHECK(original >= 0 && H5Pget_fclose_degree(p, &before) >= 0);
+    CHECK(H5Pset_fapl_objstore(H5P_DEFAULT, t) < 0 && H5Pset_fapl_objstore(p, t) < 0);
+    CHECK(!info(t).borrows && !count("fapl_copy") && H5Pget_driver(p) == original);
+    CHECK(H5Pget_fclose_degree(p, &after) >= 0 && after == before);
+    open_file(t);
+    CHECK(os_close(t) == OS_OK);
+    cleanup(t);
+}
+
+void reinit(const fixture_t &s)
+{
+    auto exercise = [&](bool control) {
+        trace().dichotomy = control;
+        auto t = s.begin(OS_BRANCH);
+        open_file(t);
+        auto f = nt::callbacks(t).file;
+        CHECK(f && f->cls && f->cls->value == (control ? 515 : 514));
+        auto cls = *f->cls;
+        CHECK(os_close(t) == OS_OK);
+        cleanup(t);
+        return cls;
+    };
+    auto other = exercise(false);
+    exercise(true);
+    CHECK(H5close() >= 0 && H5open() >= 0 && H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
+    // Occupy the old registration slots with valid but unrelated classes.
+    other.terminate = nullptr;
+    other.value = 516;
+    other.name = "reinit_first";
+    auto first = H5FDregister(&other);
+    other.value = 517;
+    other.name = "reinit_second";
+    auto second = H5FDregister(&other);
+    CHECK(first >= 0 && second >= 0);
+    exercise(false);
+    exercise(true);
+    CHECK(H5FDunregister(first) >= 0 && H5FDunregister(second) >= 0);
+}
+
 void admission(const fixture_t &s)
 {
     auto t = s.begin();
@@ -223,6 +268,31 @@ void lifetime(const fixture_t &s, string_view test)
         lists(s);
     else if (test == "n6_admission")
         admission(s);
+    else if (test == "n6_defaults")
+        defaults(s);
+    else if (test == "n6_reinit")
+        reinit(s);
+    else if (test == "n6_alignment") {
+        for (auto property : {"align", "threshold"}) {
+            auto t = s.begin();
+            auto p = fapl(t);
+            CHECK(H5Premove(p, property) >= 0);
+            failed_open(t, p, OS_INVALID);
+            CHECK(!count("H5Fopen") && !count("open") && !info(t).attachments && !info(t).borrows);
+            cleanup(t);
+        }
+    }
+    else if (test.starts_with("n6_armed_")) {
+        auto t = s.begin();
+        bool name = test.ends_with("name");
+        trace().fault = name ? fault_t::wrong_name : fault_t::wrong_mode;
+        failed_open(t, fapl(t), OS_ERROR);
+        const auto &e = last("open");
+        CHECK(e.before.state == OS_OPENING && e.result < 0 && !e.after.attachments && !count("close"));
+        CHECK(e.name == (name ? "other.h5" : "logical.h5") && e.flags == (name ? H5F_ACC_RDWR : H5F_ACC_RDONLY));
+        CHECK(!count("read") && !count("write") && !info(t).owns_file);
+        cleanup(t);
+    }
     else if (test == "n6_degree") {
         for (auto degree : {H5F_CLOSE_WEAK, H5F_CLOSE_STRONG, H5F_CLOSE_DEFAULT}) {
             auto t = s.begin();
