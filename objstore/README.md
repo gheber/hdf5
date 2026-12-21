@@ -42,7 +42,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) checkpoint 1: test harness only |
+| M5: Publication | [Publication and recovery](docs/publication-recovery.md) checkpoint 2: frozen requests and local journal storage |
 | M6 to M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -146,7 +146,7 @@ sizes and hashes in [corpus.sha256](tests/onion/corpus.sha256). Run
 wire cases above 4 GiB are not sent to stock; its v1 header decoder reads only
 the low 32 bits of the 64-bit fields. No generated binaries are required.
 
-## Testing M5 publication (checkpoint 1)
+## Testing M5 publication
 
 With either build above, run `ctest --test-dir "$b" -R '^publication_' --output-on-failure`.
 The [scripted store](tests/publication/scripted_store.hpp) records ref bytes and
@@ -160,7 +160,26 @@ After the writer exits, a new process opens the persistent local store. The
 [test oracle](tests/publication/recovery_oracle.hpp) uses the original branch,
 operation and pinned head with its token, not the trace. It reads the current
 head and walks validated parents without writing. These tests do not implement
-a journal, retry or production recovery.
+retry or production recovery.
+
+Checkpoint 2 adds the standalone [publication journal](include/objstore/publication_journal.hpp).
+A caller prepares one ref body and condition, checks staged receipts in a ledger,
+and persists an intent in a pre-existing durable private directory outside the
+object store. This uses Linux directory locks, atomic no-replacement rename and
+file and directory sync. The caller supplies a stable store namespace and lineage
+ID and must retain the directory and the target graph. The journal accepts records
+up to 4 MiB, with up to 4096 staged objects and 4096 bytes per opaque token or
+version. A SHA-256 checksum detects damage; it does not authenticate the directory.
+
+`publication_journal_*` covers fresh-process discovery, exact request bytes,
+receipt verification, collisions, exclusive ownership, malformed records and
+wrong bindings. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for crash and syscall fault
+injection. Temporary files never count as intents. A rollback that cannot be
+proved durable fences the owner; incomplete inventory must block cleanup.
+Scanning syncs the directory before reporting a complete inventory. It does
+not send or certify an intent for replay. Engine and native publication do not
+yet use the journal; detach, reconciliation, retry and retirement are outside
+this checkpoint.
 
 ## Testing the M0 probe
 

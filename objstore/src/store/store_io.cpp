@@ -115,16 +115,6 @@ pre_cas(error_t error)
     return {cas_outcome_t::failed_pre_cas, error.code, {}, {}, std::move(error.message)};
 }
 
-write_ref_result_t
-write_ref(object_store_t &store, std::string_view branch, const ref_head_t &head, const ref_condition_t &cond)
-{
-    auto bytes = encode_ref(head);
-    if (!bytes)
-        return pre_cas(std::move(bytes.error()));
-    auto result = store.put_ref(branch, *bytes, cond);
-    return {result.outcome, result.err, head, std::move(result.version_token), std::move(result.message)};
-}
-
 // A second range read after hashing could observe a different unversioned file.
 result_t<sha256_t>
 hash_and_capture(object_store_t &store, const external_ref_t &ext, std::uint64_t size, std::uint64_t offset,
@@ -286,35 +276,86 @@ read_ref(object_store_t &store, std::string_view branch)
     return loaded_ref_t{*head, std::move(raw->version_token)};
 }
 
+result_t<frozen_ref_request_t>
+frozen_ref_request_t::restore(std::string_view branch, bytes_t body, const ref_condition_t &condition,
+                              const std::optional<loaded_ref_t> &prior)
+{
+    if (auto valid = validate_branch_name(branch); !valid)
+        return std::unexpected(std::move(valid.error()));
+    auto head = decode_ref(body);
+    if (!head)
+        return std::unexpected(std::move(head.error()));
+    if (const auto *match = std::get_if<if_match_t>(&condition)) {
+        if (!prior || !encode_ref(prior->head) || match->expected_token.empty() ||
+            match->expected_token != prior->version_token || head->incarnation != prior->head.incarnation ||
+            head->generation == prior->head.generation)
+            return fail(errc_t::invalid_argument, "inconsistent advance request");
+    }
+    else if (!std::holds_alternative<if_none_match_star_t>(condition) || prior)
+        return fail(errc_t::invalid_argument, "inconsistent create request");
+
+    frozen_ref_request_t request;
+    request.branch_ = branch;
+    std::ranges::copy(body, request.body_.begin());
+    request.head_ = *head;
+    request.condition_ = condition;
+    request.prior_ = prior;
+    return request;
+}
+
+result_t<frozen_ref_request_t>
+prepare_create_ref(std::string_view branch, const sha256_t &tip)
+{
+    if (auto valid = validate_branch_name(branch); !valid)
+        return std::unexpected(std::move(valid.error()));
+    auto generation = mint_id128();
+    if (!generation)
+        return std::unexpected(std::move(generation.error()));
+    auto incarnation = mint_id128();
+    if (!incarnation)
+        return std::unexpected(std::move(incarnation.error()));
+    auto body = encode_ref({tip, *generation, *incarnation});
+    if (!body)
+        return std::unexpected(std::move(body.error()));
+    return frozen_ref_request_t::restore(branch, *body, if_none_match_star_t{}, std::nullopt);
+}
+
+result_t<frozen_ref_request_t>
+prepare_advance_ref(std::string_view branch, const loaded_ref_t &prior, const sha256_t &tip)
+{
+    if (auto valid = validate_branch_name(branch); !valid)
+        return std::unexpected(std::move(valid.error()));
+    auto generation = mint_id128();
+    while (generation && *generation == prior.head.generation)
+        generation = mint_id128();
+    if (!generation)
+        return std::unexpected(std::move(generation.error()));
+    auto body = encode_ref({tip, *generation, prior.head.incarnation});
+    if (!body)
+        return std::unexpected(std::move(body.error()));
+    return frozen_ref_request_t::restore(branch, *body, if_match_t{prior.version_token}, prior);
+}
+
+write_ref_result_t
+submit_ref(object_store_t &store, const frozen_ref_request_t &request)
+{
+    auto result = store.put_ref(request.branch(), request.body(), request.condition());
+    return {result.outcome, result.err, request.head(), std::move(result.version_token), std::move(result.message)};
+}
+
 write_ref_result_t
 create_ref(object_store_t &store, std::string_view branch, const sha256_t &tip_commit_id)
 {
-    if (auto valid = validate_branch_name(branch); !valid)
-        return pre_cas(std::move(valid.error()));
-    auto generation = mint_id128();
-    if (!generation)
-        return pre_cas(std::move(generation.error()));
-    auto incarnation = mint_id128();
-    if (!incarnation)
-        return pre_cas(std::move(incarnation.error()));
-    return write_ref(store, branch, {tip_commit_id, *generation, *incarnation}, if_none_match_star_t{});
+    auto request = prepare_create_ref(branch, tip_commit_id);
+    return request ? submit_ref(store, *request) : pre_cas(std::move(request.error()));
 }
 
 write_ref_result_t
 advance_ref(object_store_t &store, std::string_view branch, const loaded_ref_t &prior,
             const sha256_t &new_tip_commit_id)
 {
-    if (auto valid = validate_branch_name(branch); !valid)
-        return pre_cas(std::move(valid.error()));
-    if (is_all_zero(prior.head.incarnation) || prior.version_token.empty())
-        return pre_cas({errc_t::invalid_argument, "invalid prior incarnation or token"});
-    auto generation = mint_id128();
-    while (generation && *generation == prior.head.generation)
-        generation = mint_id128();
-    if (!generation)
-        return pre_cas(std::move(generation.error()));
-    return write_ref(store, branch, {new_tip_commit_id, *generation, prior.head.incarnation},
-                     if_match_t{prior.version_token});
+    auto request = prepare_advance_ref(branch, prior, new_tip_commit_id);
+    return request ? submit_ref(store, *request) : pre_cas(std::move(request.error()));
 }
 
 result_t<void>

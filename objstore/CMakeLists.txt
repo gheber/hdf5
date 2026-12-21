@@ -24,6 +24,7 @@ set(OBJSTORE_STORE_SOURCES
   src/store/format.cpp
   src/store/local_store.cpp
   src/store/store_io.cpp
+  src/store/publication_journal.cpp
 )
 
 add_library(objstore_store STATIC ${OBJSTORE_STORE_SOURCES})
@@ -114,6 +115,22 @@ target_compile_options(test_publication PRIVATE -Wall -Wextra)
 foreach(case hold_release hidden_win sibling_win)
   add_test(NAME publication_${case} COMMAND test_publication ${case})
 endforeach()
+
+# M5 checkpoint 2: journal and frozen request tests, independent of HDF5.
+add_executable(test_publication_journal tests/publication/test_journal.cpp)
+target_link_libraries(test_publication_journal PRIVATE objstore_store)
+target_include_directories(test_publication_journal PRIVATE tests/store src/store)
+target_compile_definitions(test_publication_journal PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(test_publication_journal PRIVATE -Wall -Wextra)
+foreach(case restart corruption receipts)
+  add_test(NAME publication_journal_${case} COMMAND test_publication_journal ${case})
+endforeach()
+if(OBJSTORE_ENABLE_TEST_HOOKS)
+  target_compile_definitions(test_publication_journal PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
+  foreach(case failures crash)
+    add_test(NAME publication_journal_${case} COMMAND test_publication_journal ${case})
+  endforeach()
+endif()
 
 # M4: keep the range parser independently linkable without the byte engine.
 add_library(objstore_onion_parser STATIC src/onion/parser.cpp)
