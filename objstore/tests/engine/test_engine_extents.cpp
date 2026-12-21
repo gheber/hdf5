@@ -196,7 +196,20 @@ native()
 
     // Page zero fits but the last page is outside the declared payload.
     slot.byte_offset += page;
-    f.failure(f.save(), errc_t::corrupt);
+    const auto shifted = f.save();
+    f.failure(shifted, errc_t::corrupt);
+
+    // An aligned trim never reads the boundary page. Demotion must not turn
+    // this invalid extent into a valid reference to page one of the pack.
+    test_journal_t owner;
+    CHECK(create_ref(*f.store, "shifted", shifted).outcome == cas_outcome_t::ok);
+    const auto before = read_ref(*f.store, "shifted").value();
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "shifted", {}).value();
+    CHECK(writer->set_eoa(page) && writer->truncate());
+    const auto trim = writer->publish();
+    CHECK(trim.status == publish_status_t::refused && trim.error.code == errc_t::corrupt);
+    check_ref(*f.store, "shifted", before);
+
     slot.byte_offset      = 64;
     f.snapshot.page_log2 = 5;
     f.failure(f.save(), errc_t::corrupt);

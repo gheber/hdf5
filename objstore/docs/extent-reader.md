@@ -11,5 +11,7 @@ or the bound sidecar. Native reads check the selected page's CRC. Sidecar reads 
 binding ID, size and version and use the configured digest policy. Errors never fall through
 to base bytes or zeros.
 
-Writers do not promote pages. Rebuild can retain or discard whole extents. Publication
-refuses edits and partial trims that require demotion with `unsupported`, before updating the ref.
+Writers promote complete, contiguous replacements only with the hybrid policy. Both policies
+can retain or discard whole extents and demote edited or partly trimmed spans. Before deriving
+any inherited native page references, rebuild checks the original span against the pack header
+and object size. It does not fetch neighbouring pages or their checksums.

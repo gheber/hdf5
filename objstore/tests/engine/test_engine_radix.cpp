@@ -57,15 +57,25 @@ struct nodes_t final : object_store_t {
     {
         return {};
     }
+    // Only the native demotion fixture supplies a pack. Never serve a neighbour.
+    std::vector<std::byte> pack;
+    unsigned               headers = 0, stats = 0;
     result_t<object_meta_t>
-    stat_immutable(immutable_kind_t, std::string_view) override
+    stat_immutable(immutable_kind_t kind, std::string_view id) override
     {
-        throw std::logic_error("unexpected stat");
+        CHECK(kind == immutable_kind_t::pack && !pack.empty() && id == format_hex64(sha256_t{1}));
+        ++stats;
+        return object_meta_t{pack.size(), {}};
     }
     result_t<void>
-    get_immutable_range(immutable_kind_t, std::string_view, std::uint64_t, std::span<std::byte>) override
+    get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                        std::span<std::byte> out) override
     {
-        throw std::logic_error("unexpected range read");
+        CHECK(kind == immutable_kind_t::pack && !pack.empty() && id == format_hex64(sha256_t{1}));
+        CHECK(offset == 0 && out.size() == k_pack_header_bytes);
+        ++headers;
+        std::copy_n(pack.begin(), out.size(), out.begin());
+        return {};
     }
     result_t<object_meta_t>
     stat_external(const external_ref_t &) override
@@ -248,11 +258,14 @@ test_promotion(bool external)
     const auto two = build(edits, dense);
     CHECK(tree.lookup(two, 256).value().value().kind == extent);
     store.reset_counts();
+    if (!external)
+        store.pack = encode_pack(12, std::vector<std::byte>(k_extent_bytes)).value();
     const auto mixed = apply(tree, two, 500, {{257, page(3)}, {299, page(4)}});
     CHECK(store.writes.size() == 2); // One demoted leaf and its parent.
     CHECK(tree.lookup(mixed, 499).value().value().byte_offset == offset + 243 * g.size());
     CHECK(!tree.lookup(mixed, 500).value());
-    CHECK(apply(tree, two, 256, {}) == dense);
+    CHECK(apply(tree, two, 256, {}) == dense); // No pack needed for a discarded span.
+    CHECK(store.headers == (external ? 0u : 1u) && store.stats == store.headers);
 }
 
 void

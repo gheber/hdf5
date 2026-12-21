@@ -215,6 +215,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     // the root directly, before either a new wrapper or a soon-to-collapse node can be written.
     const auto shift   = 8 * node.level;
     bool       changed = !inherited, occupied = false;
+    bool       check_native = extent && extent->kind == slot_kind_t::native_extent;
     for (std::size_t i = node.slots.size(); i-- > 0;) {
         const auto start = base | (std::uint64_t{i} << shift);
         auto       split = edits.size();
@@ -229,7 +230,16 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!group.empty())
                 next = group.front().slot;
             else if (start < mask_from && extent) {
-                // load() validated the full slice. Derive only surviving references.
+                // load() checks sidecar bounds. Before inheriting even one native page,
+                // check the original extent once, including any trimmed suffix.
+                if (check_native) {
+                    auto checked = check_pack_range(store_, format_hex64(extent->object_id),
+                                                    extent->byte_offset, geometry_.size(), k_node_fanout_m1);
+                    if (!checked)
+                        return std::unexpected(engine_error_t{checked.error().code, reason_t::none,
+                                                              std::move(checked.error().message)});
+                    check_native = false;
+                }
                 const auto kind = extent->kind == slot_kind_t::native_extent ? slot_kind_t::page
                                                                             : slot_kind_t::external_page;
                 next = {kind, extent->object_id, extent->byte_offset + i * geometry_.size()};
