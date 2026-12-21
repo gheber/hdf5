@@ -1,0 +1,365 @@
+#include "native.hpp"
+
+namespace {
+using namespace objstore;
+
+// Serialized by the caller. Never recycle a serial, including across H5close.
+uint64_t last_serial;
+
+void save_id(char (&dest)[65], const sha256_t &id) noexcept
+{
+    // Do not allocate after a conditional write.
+    constexpr char hex[] = "0123456789abcdef";
+    size_t i = 0;
+    for (auto b : id) {
+        dest[i++] = hex[b >> 4];
+        dest[i++] = hex[b & 15];
+    }
+    dest[i] = '\0';
+}
+
+bool pending(os_state_t state) noexcept
+{
+    return state == OS_READY || state == OS_ACTIVE || state == OS_CLOSED || state == OS_FAILED ||
+           state == OS_ELIGIBLE;
+}
+
+bool intent_matches(const os_txn &t) noexcept
+{
+    unsigned intent;
+    return H5Fget_intent(t.primary, &intent) >= 0 && intent == t.flags();
+}
+
+// A second file id and a second reference to this id are different blockers.
+enum class blockers_t { none, children, files, error };
+blockers_t blockers(const os_txn &t) noexcept
+{
+    int refs = H5Iget_ref(t.primary);
+    auto files = H5Fget_obj_count(t.primary, H5F_OBJ_FILE);
+    auto all = H5Fget_obj_count(t.primary, H5F_OBJ_ALL);
+    if (refs < 1 || files < 1 || all < files)
+        return blockers_t::error;
+    if (refs != 1 || files != 1)
+        return blockers_t::files;
+    return all == 1 ? blockers_t::none : blockers_t::children;
+}
+
+bool check_retained_id(os_txn &t) noexcept
+{
+    auto valid = H5Iis_valid(t.primary);
+    t.validity_pending = valid < 0;
+    if (!valid)
+        t.primary = H5I_INVALID_HID;
+    return !t.validity_pending;
+}
+
+herr_t close_primary(os_txn &t) noexcept
+{
+    auto rc = H5Fclose(t.primary);
+    if (!t.first_close)
+        t.first_close = rc;
+    // On success even a validity probe risks looking at a recycled id.
+    if (rc >= 0)
+        t.primary = H5I_INVALID_HID;
+    else
+        check_retained_id(t);
+    return rc;
+}
+
+os_result_t discard(os_txn &t, os_state_t state) noexcept
+{
+    auto session = std::move(t.session);
+    if (session && !t.damaged && session->state() == session_state_t::open) {
+        try {
+            if (!session->abort())
+                return t.fail();
+        }
+        catch (...) {
+            t.exception();
+            return t.fail();
+        }
+    }
+    t.info.state = state;
+    return OS_OK;
+}
+
+os_result_t gate(os_txn &t) noexcept
+{
+    if (t.info.veto || t.damaged || t.info.first_failure || t.attached())
+        return t.fail(OS_REFUSED);
+    if (t.mode == OS_FORK)
+        return OS_OK;
+    if (t.mode != OS_UPDATE || !t.detached_cleanly || !t.first_close || *t.first_close < 0)
+        return t.fail(OS_REFUSED);
+    t.sizes();
+    if (t.info.eoa != t.info.eof) {
+        t.diagnose("invalid_argument", "eoa_ne_eof");
+        return t.fail(OS_REFUSED);
+    }
+    try {
+        if (auto e = t.session->sticky_error()) {
+            t.diagnose(to_string(e->code), to_string(e->reason));
+            return t.fail(OS_REFUSED);
+        }
+    }
+    catch (...) {
+        t.exception();
+        return t.fail();
+    }
+    return OS_OK;
+}
+} // namespace
+
+os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out)
+try {
+    if (!out)
+        return OS_INVALID;
+    *out = nullptr;
+    if (!lineage || !*lineage || !external || !*external)
+        return OS_INVALID;
+    auto backend = objstore::local_store_t::open({lineage, external, false});
+    if (!backend)
+        return backend.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
+    *out = new os_store{std::move(*backend)};
+    return OS_OK;
+}
+catch (...) {
+    return OS_ERROR;
+}
+
+os_result_t os_store_free(os_store_t **store)
+{
+    if (!store)
+        return OS_INVALID;
+    if (*store && (*store)->users)
+        return OS_BUSY;
+    delete *store;
+    *store = nullptr;
+    return OS_OK;
+}
+
+os_result_t os_begin(os_store_t *store, os_mode_t mode, const char *selector, const char *new_branch,
+                     const char *name, int verify, os_txn_t **out)
+try {
+    using namespace objstore;
+    if (!out)
+        return OS_INVALID;
+    *out = nullptr;
+    if (!store || !selector || (verify != 0 && verify != 1) ||
+        (mode != OS_COMMIT && mode != OS_BRANCH && mode != OS_UPDATE && mode != OS_FORK))
+        return OS_INVALID;
+    if (mode == OS_FORK ? (name || !new_branch || !validate_branch_name(new_branch))
+                        : (new_branch || !name || !*name))
+        return OS_INVALID;
+    if (last_serial == UINT64_MAX || store->users == UINT64_MAX)
+        return OS_ERROR;
+    auto &backend = *store->backend;
+    auto caps = backend.capabilities();
+    if ((mode == OS_UPDATE || mode == OS_FORK) && (!caps.writable_refs || !caps.non_reusable_tokens))
+        return OS_REFUSED;
+    auto t = std::make_unique<os_txn>();
+    t->store = store;
+    t->mode = mode;
+    if (mode == OS_COMMIT || mode == OS_FORK) {
+        auto id = parse_hex64(selector);
+        if (!id)
+            return OS_INVALID;
+        t->pin = *id;
+    }
+    else if (!validate_branch_name(selector))
+        return OS_INVALID;
+
+    if (mode == OS_FORK) {
+        if (!read_commit(backend, selector))
+            return OS_ERROR;
+        t->branch = new_branch;
+    }
+    else {
+        t->name = name;
+        engine_config_t cfg;
+        cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
+        auto opened = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
+                    : mode == OS_BRANCH ? session_t::open_branch_read(backend, selector, cfg)
+                                        : session_t::open_branch_write(backend, selector, cfg);
+        if (!opened)
+            return OS_ERROR;
+        t->session = std::move(*opened);
+        t->pin = t->session->pinned_commit();
+        t->sizes();
+    }
+    save_id(t->info.pin, t->pin);
+    t->info.serial = ++last_serial;
+    t->info.state = OS_READY;
+    ++store->users;
+    *out = t.release();
+    return OS_OK;
+}
+catch (...) {
+    return OS_ERROR;
+}
+
+os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file)
+{
+    if (file)
+        *file = H5I_INVALID_HID;
+    if (!t || t->mode == OS_FORK || t->info.state != OS_READY)
+        return OS_INVALID;
+    t->info.state = OS_OPENING;
+    if (!file || !native_fapl(fapl, t))
+        return t->fail(OS_INVALID);
+    if (!t->info.eof)
+        return t->fail(OS_REFUSED);
+    t->armed = true;
+    t->primary = H5Fopen(t->name.c_str(), t->flags(), fapl);
+    t->armed = false;
+    if (t->primary < 0 || t->info.attachments != 1 || t->info.veto || !intent_matches(*t))
+        return t->fail();
+    t->info.state = OS_ACTIVE;
+    *file = t->primary;
+    return OS_OK;
+}
+
+os_result_t os_close(os_txn_t *t)
+{
+    if (!t || t->info.state != OS_ACTIVE)
+        return OS_INVALID;
+    if (t->primary < 0 || t->info.attachments != 1)
+        return t->fail();
+    auto blocked = blockers(*t);
+    if (blocked == blockers_t::error)
+        return t->fail();
+    if (blocked == blockers_t::files)
+        return t->fail(OS_BUSY);
+    if (blocked == blockers_t::children) {
+        t->fail();
+        close_primary(*t); // SEMI must refuse; this call can never qualify.
+        return OS_BUSY;
+    }
+    if (!intent_matches(*t))
+        return t->fail();
+    t->info.state = OS_CLOSING;
+    if (close_primary(*t) < 0 || !t->detached_cleanly || t->attached() || t->info.veto)
+        return t->fail();
+    t->info.state = OS_CLOSED;
+    return OS_OK;
+}
+
+os_result_t os_decide(os_txn_t *t, int app_ok)
+{
+    if (!t || !pending(t->info.state) || (app_ok != 0 && app_ok != 1))
+        return OS_INVALID;
+    if (!app_ok)
+        return t->fail(OS_OK);
+    if (!((t->mode == OS_FORK && t->info.state == OS_READY) ||
+          (t->mode == OS_UPDATE && t->info.state == OS_CLOSED)))
+        return OS_INVALID;
+    auto rc = gate(*t);
+    if (rc == OS_OK)
+        t->info.state = OS_ELIGIBLE;
+    return rc;
+}
+
+os_result_t os_publish(os_txn_t *t)
+{
+    using namespace objstore;
+    if (!t)
+        return OS_INVALID;
+    if (t->info.state == OS_UNRESOLVED)
+        return OS_BUSY;
+    if (t->info.state != OS_ELIGIBLE)
+        return OS_REFUSED;
+    auto rc = gate(*t);
+    if (rc != OS_OK)
+        return rc;
+    try {
+        auto r = t->mode == OS_FORK ? fork_branch(*t->store->backend, t->pin, t->branch)
+                                    : t->session->publish();
+        if (r.commit_id != sha256_t{})
+            save_id(t->info.attempted, r.commit_id);
+        if (r.status != publish_status_t::published)
+            t->diagnose(to_string(r.error.code), to_string(r.error.reason));
+        switch (r.status) {
+            case publish_status_t::published:
+                t->info.state = OS_PUBLISHED;
+                return OS_OK;
+            case publish_status_t::lost:
+                t->info.state = OS_DEFEATED;
+                return OS_LOST;
+            case publish_status_t::refused:
+                return t->fail(OS_REFUSED);
+            case publish_status_t::unknown:
+                break;
+        }
+    }
+    catch (...) {
+        t->exception();
+    }
+    t->info.state = OS_UNRESOLVED;
+    return OS_UNKNOWN;
+}
+
+os_result_t os_release(os_txn_t *t)
+{
+    if (!t)
+        return OS_INVALID;
+    if (t->info.state == OS_RELEASED || t->info.state == OS_ABORTED)
+        return OS_OK;
+    if (t->info.state == OS_UNRESOLVED)
+        return OS_BUSY;
+    if (!pending(t->info.state))
+        return OS_INVALID;
+    t->fail();
+    if (t->validity_pending && !check_retained_id(*t))
+        return OS_ERROR;
+    if (t->info.attachments) {
+        if (t->primary < 0)
+            return OS_BUSY;
+        auto blocked = blockers(*t);
+        if (blocked != blockers_t::none)
+            return blocked == blockers_t::error ? OS_ERROR : OS_BUSY;
+    }
+    // Failed closing I/O can leave a valid id without a driver instance.
+    // Do not issue object queries on that id.
+    if (t->primary >= 0 && close_primary(*t) < 0)
+        return OS_ERROR;
+    return t->attached() ? OS_BUSY : discard(*t, OS_RELEASED);
+}
+
+os_result_t os_abort(os_txn_t *t)
+{
+    if (!t)
+        return OS_INVALID;
+    if (t->info.state == OS_ABORTED)
+        return OS_OK;
+    if (t->info.state == OS_UNRESOLVED || t->attached())
+        return OS_BUSY;
+    if (!pending(t->info.state) && t->info.state != OS_RELEASED)
+        return OS_INVALID;
+    t->info.veto = 1;
+    return discard(*t, OS_ABORTED);
+}
+
+os_result_t os_info(const os_txn_t *t, os_info_t *out)
+{
+    if (!t || !out)
+        return OS_INVALID;
+    *out = t->info;
+    out->owns_file = t->primary >= 0;
+    return OS_OK;
+}
+
+os_result_t os_free(os_txn_t **handle)
+{
+    if (!handle)
+        return OS_INVALID;
+    auto t = *handle;
+    if (!t)
+        return OS_OK;
+    if (t->attached() || t->info.borrows || (t->info.state != OS_ABORTED &&
+        t->info.state != OS_PUBLISHED && t->info.state != OS_DEFEATED))
+        return OS_BUSY;
+    --t->store->users;
+    delete t;
+    *handle = nullptr;
+    return OS_OK;
+}

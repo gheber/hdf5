@@ -142,6 +142,25 @@ if(OBJSTORE_BUILD_PROBE)
     message(FATAL_ERROR "no shared HDF5 C target found")
   endif()
 
+  # M3: keep the storage engine private to the installed C adapter.
+  include(GNUInstallDirs)
+  set_target_properties(objstore_store objstore_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  add_library(objstore_vfd SHARED src/native/vfd.cpp src/native/transaction.cpp)
+  target_include_directories(objstore_vfd PUBLIC include)
+  target_link_libraries(objstore_vfd PUBLIC ${OBJSTORE_HDF5_TARGET} PRIVATE objstore_engine)
+  target_compile_options(objstore_vfd PRIVATE -Wall -Wextra)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Do not export the statically linked store and engine as adapter APIs.
+    target_link_options(objstore_vfd PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+  install(TARGETS objstore_vfd)
+  install(FILES include/objstore_vfd.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+  add_executable(test_native_smoke tests/native/smoke.c tests/native/smoke_fixture.cpp)
+  target_link_libraries(test_native_smoke PRIVATE objstore_vfd objstore_engine)
+  target_compile_options(test_native_smoke PRIVATE -Wall -Wextra)
+  add_test(NAME native_smoke COMMAND test_native_smoke)
+
   option(OBJSTORE_PROBE_FSYNC "flush callback calls fsync" OFF)
   set(OBJSTORE_PROBE_DEFAULT_FLMAP "DICHOTOMY" CACHE STRING "default fl_map: DICHOTOMY or SINGLE")
   set_property(CACHE OBJSTORE_PROBE_DEFAULT_FLMAP PROPERTY STRINGS DICHOTOMY SINGLE)
