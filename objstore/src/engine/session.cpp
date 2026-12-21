@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "session_impl.hpp"
+#include "stage_observer.hpp"
 
 namespace objstore {
 
@@ -356,6 +357,13 @@ session_t::flush()
             group.emplace_hint(group.end(), it->first, node_slot_t{slot_kind_t::page, {}, *offset});
             payload.insert(payload.end(), it->second.begin(), it->second.end());
         }
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+        if (auto observer = dynamic_cast<stage_observer_t *>(&s.store)) {
+            observer->begin_pack();
+            for (const auto &[page, slot] : group)
+                observer->slice(page, slot.byte_offset, s.geometry.size());
+        }
+#endif
         auto written = write_pack(s.store, s.geometry.log2(), payload);
         if (!written)
             return s.fail(upload_error(std::move(written.error())));

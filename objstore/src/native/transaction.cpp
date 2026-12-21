@@ -24,10 +24,21 @@ bool pending(os_state_t state) noexcept
            state == OS_ELIGIBLE;
 }
 
-bool intent_matches(const os_txn &t) noexcept
+bool intent_matches(os_txn &t) noexcept
 {
-    unsigned intent;
-    return H5Fget_intent(t.primary, &intent) >= 0 && intent == t.flags();
+    unsigned intent = 0;
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    nt::event_scope_t event(&t, "H5Fget_intent");
+    if (nt::take(nt::fault_t::intent, t.info.serial))
+        return false;
+#endif
+    auto rc = H5Fget_intent(t.primary, &intent);
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    if (auto entry = event.entry())
+        entry->flags = intent;
+    event.finish(rc);
+#endif
+    return rc >= 0 && intent == t.flags();
 }
 
 // A second file id and a second reference to this id are different blockers.
@@ -55,7 +66,13 @@ bool check_retained_id(os_txn &t) noexcept
 
 herr_t close_primary(os_txn &t) noexcept
 {
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    nt::event_scope_t event(&t, "H5Fclose");
+#endif
     auto rc = H5Fclose(t.primary);
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    event.finish(rc);
+#endif
     if (!t.first_close)
         t.first_close = rc;
     // On success even a validity probe risks looking at a recycled id.
@@ -153,8 +170,7 @@ try {
         return OS_INVALID;
     if (last_serial == UINT64_MAX || store->users == UINT64_MAX)
         return OS_ERROR;
-    auto &backend = *store->backend;
-    auto caps = backend.capabilities();
+    auto caps = store->backend->capabilities();
     if ((mode == OS_UPDATE || mode == OS_FORK) && (!caps.writable_refs || !caps.non_reusable_tokens))
         return OS_REFUSED;
     auto t = std::make_unique<os_txn>();
@@ -169,6 +185,12 @@ try {
     else if (!validate_branch_name(selector))
         return OS_INVALID;
 
+    t->info.serial = ++last_serial;
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    t->observer = nt::observe_txn(*t);
+    t->dichotomy = nt::trace().dichotomy;
+#endif
+    auto &backend = t->backend();
     if (mode == OS_FORK) {
         if (!read_commit(backend, selector))
             return OS_ERROR;
@@ -188,7 +210,6 @@ try {
         t->sizes();
     }
     save_id(t->info.pin, t->pin);
-    t->info.serial = ++last_serial;
     t->info.state = OS_READY;
     ++store->users;
     *out = t.release();
@@ -209,9 +230,15 @@ os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file)
         return t->fail(OS_INVALID);
     if (!t->info.eof)
         return t->fail(OS_REFUSED);
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    nt::event_scope_t event(t, "H5Fopen");
+#endif
     t->armed = true;
     t->primary = H5Fopen(t->name.c_str(), t->flags(), fapl);
     t->armed = false;
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    event.finish(t->primary < 0 ? -1 : 0);
+#endif
     if (t->primary < 0 || t->info.attachments != 1 || t->info.veto || !intent_matches(*t))
         return t->fail();
     t->info.state = OS_ACTIVE;
@@ -272,7 +299,7 @@ os_result_t os_publish(os_txn_t *t)
     if (rc != OS_OK)
         return rc;
     try {
-        auto r = t->mode == OS_FORK ? fork_branch(*t->store->backend, t->pin, t->branch)
+        auto r = t->mode == OS_FORK ? fork_branch(t->backend(), t->pin, t->branch)
                                     : t->session->publish();
         if (r.commit_id != sha256_t{})
             save_id(t->info.attempted, r.commit_id);

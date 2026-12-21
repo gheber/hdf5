@@ -153,6 +153,12 @@ if(OBJSTORE_BUILD_PROBE)
     # Do not export the statically linked store and engine as adapter APIs.
     target_link_options(objstore_vfd PRIVATE "LINKER:--exclude-libs,ALL")
   endif()
+  if(OBJSTORE_ENABLE_TEST_HOOKS)
+    target_compile_definitions(objstore_engine PRIVATE OBJSTORE_ENABLE_TEST_HOOKS=1)
+    target_sources(objstore_vfd PRIVATE src/native/native_hooks.cpp)
+    target_compile_definitions(objstore_vfd PUBLIC OBJSTORE_ENABLE_TEST_HOOKS=1)
+    target_include_directories(objstore_vfd PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/native>)
+  endif()
   install(TARGETS objstore_vfd)
   install(FILES include/objstore_vfd.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 

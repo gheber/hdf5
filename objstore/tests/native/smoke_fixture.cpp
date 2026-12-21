@@ -5,6 +5,9 @@
 
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+#include "native_hooks.hpp"
+#endif
 
 extern "C" int smoke_run(const char *root, const char *external, const char *path);
 
@@ -41,7 +44,25 @@ int main()
     auto root = fs::absolute(dir);
     auto external = root / "external";
     fs::create_directory(external);
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    auto &trace = objstore::native_test::trace();
+    trace.enabled = true;
+    trace.phase = "smoke";
+#endif
     int status = smoke_run((root / "store").c_str(), external.c_str(), (external / "base.h5").c_str());
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    bool pack = false, write = false, ref = false;
+    for (const auto &r : trace.requests) {
+        if (r.op == "put_immutable" && r.kind == objstore::immutable_kind_t::pack)
+            pack |= r.receipt && !r.slices.empty() && r.slices.front().offset == 64 && r.serial != 0;
+        if (r.op == "put_ref")
+            ref |= r.condition && r.outcome == objstore::cas_outcome_t::ok;
+    }
+    for (const auto &e : trace.events)
+        write |= e.op == "write" && !e.bytes.empty() && e.bytes.size() == e.length && e.result == 0;
+    if (trace.lost || !pack || !write || !ref)
+        status = 1;
+#endif
     fs::remove_all(root);
     return status;
 }
