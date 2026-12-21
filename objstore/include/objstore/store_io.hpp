@@ -77,30 +77,50 @@ result_t<commit_t>              read_commit(object_store_t &store, std::string_v
 // Validated exact wire request. Restoring does not mint identities.
 class frozen_ref_request_t {
   public:
-    frozen_ref_request_t(const frozen_ref_request_t &) = default;
+    frozen_ref_request_t(const frozen_ref_request_t &)            = default;
     frozen_ref_request_t &operator=(const frozen_ref_request_t &) = default;
 
     static result_t<frozen_ref_request_t> restore(std::string_view branch, std::span<const std::byte> body,
-                                                   const ref_condition_t &condition,
-                                                   const std::optional<loaded_ref_t> &prior);
-    const std::string &branch() const noexcept { return branch_; }
-    std::span<const std::byte> body() const noexcept { return body_; }
-    const ref_head_t &head() const noexcept { return head_; }
-    const ref_condition_t &condition() const noexcept { return condition_; }
-    const std::optional<loaded_ref_t> &prior() const noexcept { return prior_; }
+                                                  const ref_condition_t             &condition,
+                                                  const std::optional<loaded_ref_t> &prior);
+    const std::string &
+    branch() const noexcept
+    {
+        return branch_;
+    }
+    std::span<const std::byte>
+    body() const noexcept
+    {
+        return body_;
+    }
+    const ref_head_t &
+    head() const noexcept
+    {
+        return head_;
+    }
+    const ref_condition_t &
+    condition() const noexcept
+    {
+        return condition_;
+    }
+    const std::optional<loaded_ref_t> &
+    prior() const noexcept
+    {
+        return prior_;
+    }
 
   private:
     frozen_ref_request_t() = default;
-    std::string branch_;
+    std::string                               branch_;
     std::array<std::byte, k_ref_encoded_size> body_{};
-    ref_head_t head_;
-    ref_condition_t condition_;
-    std::optional<loaded_ref_t> prior_;
+    ref_head_t                                head_;
+    ref_condition_t                           condition_;
+    std::optional<loaded_ref_t>               prior_;
 };
 
 result_t<frozen_ref_request_t> prepare_create_ref(std::string_view branch, const sha256_t &tip);
 result_t<frozen_ref_request_t> prepare_advance_ref(std::string_view branch, const loaded_ref_t &prior,
-                                                  const sha256_t &tip);
+                                                   const sha256_t &tip);
 // Sends once without minting identities, reading the ref or retrying. Journal gating is caller policy.
 write_ref_result_t submit_ref(object_store_t &store, const frozen_ref_request_t &request);
 

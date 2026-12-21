@@ -297,9 +297,9 @@ frozen_ref_request_t::restore(std::string_view branch, bytes_t body, const ref_c
     frozen_ref_request_t request;
     request.branch_ = branch;
     std::ranges::copy(body, request.body_.begin());
-    request.head_ = *head;
+    request.head_      = *head;
     request.condition_ = condition;
-    request.prior_ = prior;
+    request.prior_     = prior;
     return request;
 }
 
@@ -340,7 +340,8 @@ write_ref_result_t
 submit_ref(object_store_t &store, const frozen_ref_request_t &request)
 {
     auto result = store.put_ref(request.branch(), request.body(), request.condition());
-    return {result.outcome, result.err, request.head(), std::move(result.version_token), std::move(result.message)};
+    return {result.outcome, result.err, request.head(), std::move(result.version_token),
+            std::move(result.message)};
 }
 
 write_ref_result_t

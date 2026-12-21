@@ -10,18 +10,18 @@ namespace objstore {
 
 struct journal_binding_t {
     std::string store_namespace; // Caller-stable identifier, not an endpoint credential.
-    id128_t lineage;
-    bool operator==(const journal_binding_t &) const = default;
+    id128_t     lineage;
+    bool        operator==(const journal_binding_t &) const = default;
 };
 
 enum class publication_kind_t : std::uint8_t { genesis = 1, fork = 2, advance = 3 };
 
 struct staged_object_t {
     immutable_kind_t kind;
-    sha256_t id;
-    std::uint64_t size;
-    std::string version;
-    bool operator==(const staged_object_t &) const = default;
+    sha256_t         id;
+    std::uint64_t    size;
+    std::string      version;
+    bool             operator==(const staged_object_t &) const = default;
 };
 
 // One ledger per preparation, externally serialized. Failure is sticky. Record all
@@ -30,30 +30,34 @@ class staged_ledger_t {
   public:
     result_t<void> record(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                           std::uint64_t intended_size, const put_receipt_t &receipt);
-    void veto(error_t error);
+    void           veto(error_t error);
 
   private:
     friend class local_journal_t;
     std::map<std::pair<immutable_kind_t, sha256_t>, staged_object_t> objects_;
-    std::optional<error_t> error_;
+    std::optional<error_t>                                           error_;
 };
 
 struct journal_intent_t {
-    id128_t op;
-    publication_kind_t kind;
-    frozen_ref_request_t request; // H1 also names the pending commit.
+    id128_t                      op;
+    publication_kind_t           kind;
+    frozen_ref_request_t         request; // H1 also names the pending commit.
     std::vector<staged_object_t> staged;
 };
 
 struct journal_issue_t {
     std::string name; // Empty for a directory-wide error.
-    error_t error;
+    error_t     error;
 };
 
 struct journal_scan_t {
     std::vector<journal_intent_t> intents;
-    std::vector<journal_issue_t> issues;
-    bool complete() const noexcept { return issues.empty(); }
+    std::vector<journal_issue_t>  issues;
+    bool
+    complete() const noexcept
+    {
+        return issues.empty();
+    }
 };
 
 // Caller supplies a pre-existing durable private directory on a local filesystem.
@@ -62,9 +66,9 @@ struct journal_scan_t {
 class local_journal_t {
   public:
     static result_t<std::unique_ptr<local_journal_t>> open(const std::filesystem::path &directory,
-                                                           journal_binding_t binding);
+                                                           journal_binding_t            binding);
     ~local_journal_t();
-    local_journal_t(const local_journal_t &) = delete;
+    local_journal_t(const local_journal_t &)            = delete;
     local_journal_t &operator=(const local_journal_t &) = delete;
 
     // Success requires sync of both file and directory. An uncertain error fences
@@ -77,8 +81,8 @@ class local_journal_t {
   private:
     explicit local_journal_t(journal_binding_t binding);
     journal_binding_t binding_;
-    int fd_ = -1;
-    bool uncertain_ = false;
+    int               fd_        = -1;
+    bool              uncertain_ = false;
 };
 
 } // namespace objstore

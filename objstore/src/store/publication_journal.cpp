@@ -16,12 +16,12 @@
 namespace objstore {
 namespace {
 
-constexpr std::string_view magic = "OSJOURNL";
-constexpr std::string_view prefix = "intent-";
-constexpr std::size_t max_record = 4 * 1024 * 1024;
-constexpr std::size_t max_objects = 4096;
-constexpr std::size_t max_text = 4096;
-using bytes_t = std::span<const std::byte>;
+constexpr std::string_view magic       = "OSJOURNL";
+constexpr std::string_view prefix      = "intent-";
+constexpr std::size_t      max_record  = 4 * 1024 * 1024;
+constexpr std::size_t      max_objects = 4096;
+constexpr std::size_t      max_text    = 4096;
+using bytes_t                          = std::span<const std::byte>;
 
 std::unexpected<error_t>
 fail(errc_t code, std::string message)
@@ -37,21 +37,36 @@ os_error(const char *what, int code = errno)
 
 struct fd_t {
     int value;
-    explicit fd_t(int fd) : value(fd) {}
+    explicit fd_t(int fd) : value(fd)
+    {
+    }
     fd_t(const fd_t &) = delete;
-    ~fd_t() { if (value >= 0) ::close(value); }
-    int release() noexcept { return std::exchange(value, -1); }
+    ~fd_t()
+    {
+        if (value >= 0)
+            ::close(value);
+    }
+    int
+    release() noexcept
+    {
+        return std::exchange(value, -1);
+    }
 };
 
 struct temp_t {
-    int directory;
+    int                directory;
     const std::string &name;
-    bool linked = false;
-    ~temp_t() { if (linked) ::unlinkat(directory, name.c_str(), 0); }
+    bool               linked = false;
+    ~temp_t()
+    {
+        if (linked)
+            ::unlinkat(directory, name.c_str(), 0);
+    }
 };
 
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
-bool inject(journal_test::step step) noexcept
+bool
+inject(journal_test::step step) noexcept
 {
     const int error = journal_test::fault ? journal_test::fault(step) : 0;
     if (error)
@@ -104,9 +119,12 @@ consistent(const id128_t &op, publication_kind_t kind, const frozen_ref_request_
         });
     };
     switch (kind) {
-        case publication_kind_t::genesis: return !advance && has_target();
-        case publication_kind_t::fork: return !advance;
-        case publication_kind_t::advance: return advance && has_target();
+        case publication_kind_t::genesis:
+            return !advance && has_target();
+        case publication_kind_t::fork:
+            return !advance;
+        case publication_kind_t::advance:
+            return advance && has_target();
     }
     return false;
 }
@@ -119,61 +137,79 @@ final_name(const journal_binding_t &binding, const id128_t &op)
 
 struct writer_t {
     std::vector<std::byte> data;
-    template <std::unsigned_integral T> void number(T n)
+    template <std::unsigned_integral T>
+    void
+    number(T n)
     {
         for (std::size_t i = 0; i < sizeof(T); ++i)
             data.push_back(static_cast<std::byte>(n >> (8 * i)));
     }
-    void raw(bytes_t value) { data.insert(data.end(), value.begin(), value.end()); }
-    void field(bytes_t value)
+    void
+    raw(bytes_t value)
+    {
+        data.insert(data.end(), value.begin(), value.end());
+    }
+    void
+    field(bytes_t value)
     {
         number(static_cast<std::uint32_t>(value.size()));
         raw(value);
     }
-    void text(std::string_view value) { field(std::as_bytes(std::span(value))); }
+    void
+    text(std::string_view value)
+    {
+        field(std::as_bytes(std::span(value)));
+    }
 };
 
 struct reader_t {
     bytes_t remaining;
-    bool good = true;
-    bytes_t take(std::size_t size)
+    bool    good = true;
+    bytes_t
+    take(std::size_t size)
     {
         if (!good || size > remaining.size()) {
             good = false;
             return {};
         }
         auto value = remaining.first(size);
-        remaining = remaining.subspan(size);
+        remaining  = remaining.subspan(size);
         return value;
     }
-    template <std::unsigned_integral T> T number()
+    template <std::unsigned_integral T>
+    T
+    number()
     {
-        T n = 0;
+        T          n     = 0;
         const auto bytes = take(sizeof(T));
         for (std::size_t i = 0; i < bytes.size(); ++i)
             n |= std::to_integer<T>(bytes[i]) << (8 * i);
         return n;
     }
-    template <std::size_t N> std::array<std::uint8_t, N> fixed()
+    template <std::size_t N>
+    std::array<std::uint8_t, N>
+    fixed()
     {
         std::array<std::uint8_t, N> result{};
-        auto bytes = take(N);
+        auto                        bytes = take(N);
         if (good)
             std::memcpy(result.data(), bytes.data(), N);
         return result;
     }
-    bytes_t field(std::size_t limit)
+    bytes_t
+    field(std::size_t limit)
     {
         const auto size = number<std::uint32_t>();
         if (size > limit)
             good = false;
         return take(size);
     }
-    std::string text(std::size_t limit)
+    std::string
+    text(std::size_t limit)
     {
         const auto bytes = field(limit);
-        return bytes.empty() ? std::string{} :
-            std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        return bytes.empty() ? std::string{}
+                             : std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     }
 };
 
@@ -228,7 +264,7 @@ decode(bytes_t bytes, const journal_binding_t &binding, std::string_view name)
     if (bytes.size() < magic.size() + sizeof(std::uint32_t) + checksum_size || bytes.size() > max_record)
         return fail(errc_t::corrupt, "journal record size out of bounds");
     reader_t in{bytes.first(bytes.size() - checksum_size)};
-    auto digest = sha256(in.remaining);
+    auto     digest = sha256(in.remaining);
     if (!digest)
         return std::unexpected(std::move(digest.error()));
     if (!std::ranges::equal(std::as_bytes(std::span(*digest)), bytes.last(checksum_size)))
@@ -237,29 +273,31 @@ decode(bytes_t bytes, const journal_binding_t &binding, std::string_view name)
         in.number<std::uint32_t>() != 1)
         return fail(errc_t::corrupt, "unknown journal magic or format");
     const journal_binding_t found{in.text(max_text), in.fixed<16>()};
-    const auto op = in.fixed<16>();
+    const auto              op = in.fixed<16>();
     if (!in.good || found != binding || name != final_name(binding, op))
         return fail(errc_t::corrupt, "journal binding or filename mismatch");
-    const auto kind = static_cast<publication_kind_t>(in.number<std::uint8_t>());
-    const auto branch = in.text(255);
-    const auto body = in.field(k_ref_encoded_size);
-    ref_condition_t condition = if_none_match_star_t{};
+    const auto                  kind      = static_cast<publication_kind_t>(in.number<std::uint8_t>());
+    const auto                  branch    = in.text(255);
+    const auto                  body      = in.field(k_ref_encoded_size);
+    ref_condition_t             condition = if_none_match_star_t{};
     std::optional<loaded_ref_t> prior;
     switch (in.number<std::uint8_t>()) {
-        case 0: break;
+        case 0:
+            break;
         case 1: {
             auto token = in.text(max_text);
-            auto head = decode_ref(in.field(k_ref_encoded_size));
+            auto head  = decode_ref(in.field(k_ref_encoded_size));
             if (!head)
                 return fail(errc_t::corrupt, "invalid prior head in journal");
             condition = if_match_t{token};
-            prior = loaded_ref_t{*head, std::move(token)};
+            prior     = loaded_ref_t{*head, std::move(token)};
             break;
         }
-        default: return fail(errc_t::corrupt, "unknown journal condition");
+        default:
+            return fail(errc_t::corrupt, "unknown journal condition");
     }
-    auto request = frozen_ref_request_t::restore(branch, body, condition, prior);
-    const auto count = in.number<std::uint32_t>();
+    auto           request          = frozen_ref_request_t::restore(branch, body, condition, prior);
+    const auto     count            = in.number<std::uint32_t>();
     constexpr auto min_staged_bytes = 1 + 32 + 8 + 4;
     if (!request || !in.good || count > max_objects || count > in.remaining.size() / min_staged_bytes)
         return fail(errc_t::corrupt, "invalid journal request or staged count");
@@ -269,7 +307,8 @@ decode(bytes_t bytes, const journal_binding_t &binding, std::string_view name)
         staged_object_t object{static_cast<immutable_kind_t>(in.number<std::uint8_t>()), in.fixed<32>(),
                                in.number<std::uint64_t>(), in.text(max_text)};
         if (!in.good || !valid_staged(object) ||
-            (!objects.empty() && std::tie(objects.back().kind, objects.back().id) >= std::tie(object.kind, object.id)))
+            (!objects.empty() &&
+             std::tie(objects.back().kind, objects.back().id) >= std::tie(object.kind, object.id)))
             return fail(errc_t::corrupt, "invalid or unordered staged metadata");
         objects.push_back(std::move(object));
     }
@@ -284,7 +323,7 @@ read_record(int directory, const char *name)
     fd_t file(::openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (file.value < 0)
         return std::unexpected(os_error("open journal record"));
-    struct stat st{};
+    struct stat st {};
     if (::fstat(file.value, &st) != 0)
         return std::unexpected(os_error("stat journal record"));
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 077) || st.st_nlink != 1 ||
@@ -302,8 +341,10 @@ read_record(int directory, const char *name)
         pos += static_cast<std::size_t>(n);
     }
     std::byte extra;
-    ssize_t n;
-    do { n = ::read(file.value, &extra, 1); } while (n < 0 && errno == EINTR);
+    ssize_t   n;
+    do {
+        n = ::read(file.value, &extra, 1);
+    } while (n < 0 && errno == EINTR);
     if (n < 0)
         return std::unexpected(os_error("check journal record end"));
     if (n != 0)
@@ -333,11 +374,11 @@ staged_ledger_t::record(object_store_t &store, immutable_kind_t kind, const sha2
         return std::unexpected(*error_);
     };
     staged_object_t object{kind, id, intended_size, receipt.version};
-    const auto hex = format_hex64(id);
+    const auto      hex = format_hex64(id);
     if (!valid_staged(object) || receipt.key != std::string(kind_prefix(kind)) + '/' + hex ||
         receipt.sha256 != id || receipt.size != intended_size)
         return reject({errc_t::corrupt, "staged receipt does not match intended object"});
-    const auto key = std::pair(kind, id);
+    const auto key   = std::pair(kind, id);
     const auto found = objects_.find(key);
     if (found != objects_.end() && found->second != object)
         return reject({errc_t::corrupt, "conflicting staged receipts"});
@@ -368,7 +409,9 @@ staged_ledger_t::record(object_store_t &store, immutable_kind_t kind, const sha2
     return {};
 }
 
-local_journal_t::local_journal_t(journal_binding_t binding) : binding_(std::move(binding)) {}
+local_journal_t::local_journal_t(journal_binding_t binding) : binding_(std::move(binding))
+{
+}
 
 local_journal_t::~local_journal_t()
 {
@@ -384,7 +427,7 @@ local_journal_t::open(const std::filesystem::path &directory, journal_binding_t 
     fd_t fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (fd.value < 0)
         return std::unexpected(os_error("open journal directory"));
-    struct stat st{};
+    struct stat st {};
     if (::fstat(fd.value, &st) != 0)
         return std::unexpected(os_error("stat journal directory"));
     if (st.st_uid != ::geteuid() || (st.st_mode & 077))
@@ -412,11 +455,11 @@ local_journal_t::persist(const id128_t &op, publication_kind_t kind, const froze
     if (!bytes)
         return std::unexpected(std::move(bytes.error()));
     const auto target = final_name(binding_, op);
-    auto nonce = mint_id128();
+    auto       nonce  = mint_id128();
     if (!nonce)
         return std::unexpected(std::move(nonce.error()));
     const auto tmp_name = ".intent-tmp-" + format_hex32(*nonce);
-    temp_t temp{fd_, tmp_name};
+    temp_t     temp{fd_, tmp_name};
     fd_t file(::openat(fd_, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (file.value < 0)
         return std::unexpected(os_error("create journal temporary"));
@@ -442,14 +485,15 @@ local_journal_t::persist(const id128_t &op, publication_kind_t kind, const froze
     const int closed = ::close(file.release());
     if (JOURNAL_FAIL(close) || closed != 0)
         return std::unexpected(os_error("close journal temporary"));
-    if (JOURNAL_FAIL(install) || ::renameat2(fd_, tmp_name.c_str(), fd_, target.c_str(), RENAME_NOREPLACE) != 0 ||
+    if (JOURNAL_FAIL(install) ||
+        ::renameat2(fd_, tmp_name.c_str(), fd_, target.c_str(), RENAME_NOREPLACE) != 0 ||
         JOURNAL_FAIL(install_after_rename)) {
         const int error = errno;
         if (error == EEXIST)
             return fail(errc_t::conflict, "journal intent name already exists");
         if (error == EIO) {
             // EIO can leave the final name installed. Preserve it for recovery and fence this owner.
-            uncertain_ = true;
+            uncertain_   = true;
             auto outcome = os_error("journal intent install outcome uncertain", error);
             outcome.code = errc_t::uncertain;
             return std::unexpected(std::move(outcome));
@@ -479,7 +523,8 @@ local_journal_t::scan() const
 {
     journal_scan_t result;
     if (uncertain_)
-        result.issues.push_back({{}, {errc_t::uncertain, "journal fenced by an uncertain intent install or rollback"}});
+        result.issues.push_back(
+            {{}, {errc_t::uncertain, "journal fenced by an uncertain intent install or rollback"}});
     // A new open file description gives each scan its own directory offset.
     fd_t fd(::openat(fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.value < 0) {
@@ -494,7 +539,7 @@ local_journal_t::scan() const
     fd.release();
     std::unique_ptr<DIR, decltype([](DIR *dir) { ::closedir(dir); })> dir(raw);
     for (;;) {
-        errno = 0;
+        errno             = 0;
         const auto *entry = ::readdir(dir.get());
         if (!entry) {
             if (errno)
@@ -504,7 +549,7 @@ local_journal_t::scan() const
         const std::string_view name(entry->d_name);
         if (!name.starts_with(prefix))
             continue;
-        auto bytes = read_record(fd_, entry->d_name);
+        auto bytes  = read_record(fd_, entry->d_name);
         auto record = bytes ? decode(*bytes, binding_, name) : std::unexpected(std::move(bytes.error()));
         if (record)
             result.intents.push_back(std::move(*record));
