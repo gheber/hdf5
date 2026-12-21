@@ -40,7 +40,7 @@ hold_release(const fs::path &root, const loaded_ref_t &prior)
     auto local = local_store_t::open({root / "lineage", root / "external", false});
     CHECK(local);
     scripted_store_t store(**local, root / "trace", {{1, delivery_t::drop, reply_t::timeout, "gate"}});
-    auto tip = stage(store, our_op, prior.head.tip_commit_id);
+    auto             tip = stage(store, our_op, prior.head.tip_commit_id);
     auto pending = std::async(std::launch::async, [&] { return advance_ref(store, "main", prior, tip); });
     store.wait_held("gate");
     auto parked = load_trace(root / "trace");
@@ -65,9 +65,9 @@ writer(const fs::path &root, const loaded_ref_t &prior, bool sibling)
     CHECK(local);
     scripted_store_t store(**local, root / "trace",
                            {{1, delivery_t::deliver, reply_t::lost_reply, sibling ? "first" : ""}});
-    auto ours = stage(store, our_op, prior.head.tip_commit_id);
-    auto send = [&] { return advance_ref(store, "main", prior, ours); };
-    auto other = [&](const loaded_ref_t &base) {
+    auto             ours  = stage(store, our_op, prior.head.tip_commit_id);
+    auto             send  = [&] { return advance_ref(store, "main", prior, ours); };
+    auto             other = [&](const loaded_ref_t &base) {
         auto tip = stage(store, {3}, base.head.tip_commit_id);
         CHECK(advance_ref(store, "main", base, tip).outcome == cas_outcome_t::ok);
     };
@@ -80,7 +80,7 @@ writer(const fs::path &root, const loaded_ref_t &prior, bool sibling)
         result = pending.get();
     }
     else {
-        result = send();
+        result       = send();
         auto current = read_ref(store, "main");
         CHECK(current && current->head == result.attempted_head);
         other(*current);
@@ -123,7 +123,8 @@ check_history(const fs::path &root, const loaded_ref_t &prior, bool sibling)
         const auto &r = t.ref_request(n);
         CHECK(r.branch == "main" && r.seq < t.delivery(n, "arrived").seq);
         CHECK(t.delivery(n, "arrived").seq < t.mutation(n)->seq && t.mutation(n)->seq < t.observation(n).seq);
-        CHECK(std::get<if_match_t>(r.cond).expected_token == (n == 1 || sibling ? prior.version_token : first->token));
+        CHECK(std::get<if_match_t>(r.cond).expected_token ==
+              (n == 1 || sibling ? prior.version_token : first->token));
         auto head = decode_ref(r.body);
         CHECK(head && head->incarnation == prior.head.incarnation);
         auto commit = read_commit(**local, format_hex64(head->tip_commit_id));
@@ -140,14 +141,14 @@ recover(const fs::path &root, std::string_view head, std::string_view token)
     auto h0 = decode_ref(bytes_of_hex(head));
     CHECK(h0);
     oracle::frozen_t attempt{"main", our_op, {*h0, string_of_hex(token)}};
-    auto local = local_store_t::open({root / "lineage", root / "external", false});
+    auto             local = local_store_t::open({root / "lineage", root / "external", false});
     CHECK(local);
     // Both tips belong to the other writer. Only the second commit distinguishes the cases.
     oracle::read_only_view_t limited(**local);
     CHECK(oracle::decide(limited, attempt, 1) == oracle::verdict_t::unknown);
     CHECK(limited.writes == 0 && limited.ref_reads == 1 && limited.commit_reads == 1);
     oracle::read_only_view_t view(**local);
-    auto verdict = oracle::decide(view, attempt, 2);
+    auto                     verdict = oracle::decide(view, attempt, 2);
     CHECK(view.writes == 0 && view.ref_reads == 1 && view.commit_reads == 2);
     CHECK(verdict != oracle::verdict_t::unknown);
     std::ofstream out(root / "verdict");
@@ -160,8 +161,8 @@ void
 coordinate(const char *self, std::string_view scenario)
 {
     scratch_dir_t scratch("publication");
-    auto root = scratch.lineage_root().parent_path();
-    auto prior = seed(root);
+    auto          root  = scratch.lineage_root().parent_path();
+    auto          prior = seed(root);
     if (scenario == "hold_release")
         return hold_release(root, prior);
     bool sibling = scenario == "sibling_win";
@@ -172,8 +173,8 @@ coordinate(const char *self, std::string_view scenario)
     auto head = encode_ref(prior.head);
     CHECK(head);
     children.start([&] {
-        ::execl(self, self, "recover", root.c_str(), hex_of(*head).c_str(), hex_of(prior.version_token).c_str(),
-                static_cast<char *>(nullptr));
+        ::execl(self, self, "recover", root.c_str(), hex_of(*head).c_str(),
+                hex_of(prior.version_token).c_str(), static_cast<char *>(nullptr));
         ::_exit(127);
     });
     children.wait_last();

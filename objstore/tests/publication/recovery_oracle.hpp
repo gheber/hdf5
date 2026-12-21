@@ -65,7 +65,8 @@ class read_only_view_t final : public objstore::object_store_t {
         return inner_.stat_external(ext);
     }
     objstore::result_t<void>
-    get_external_range(const objstore::external_ref_t &ext, std::uint64_t offset, std::span<std::byte> out) override
+    get_external_range(const objstore::external_ref_t &ext, std::uint64_t offset,
+                       std::span<std::byte> out) override
     {
         return inner_.get_external_range(ext, offset, out);
     }
@@ -77,8 +78,8 @@ class read_only_view_t final : public objstore::object_store_t {
 enum class verdict_t { ok, lost, unknown };
 
 struct frozen_t {
-    std::string          branch;
-    objstore::id128_t    op = {};
+    std::string            branch;
+    objstore::id128_t      op = {};
     objstore::loaded_ref_t prior;
 };
 
