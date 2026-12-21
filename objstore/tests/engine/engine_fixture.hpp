@@ -40,13 +40,13 @@ check_ref(objstore::object_store_t &store, std::string_view branch, const objsto
 
 // Stop at the process boundary, before the trace's reopen operation.
 inline objstore::sha256_t
-write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, bool stage_only = false)
+write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, char *discard_exe = nullptr)
 {
     using namespace objstore;
     t1_marks_t marks;
     auto t = t1_trace(false, &marks);
     t.ops.resize(marks.reopen_c1);
-    if (stage_only)
+    if (discard_exe)
         t.ops.pop_back(); // No publish.
     const auto prior = read_ref(store, "main").value();
     observed_store_t calls(store);
@@ -63,11 +63,15 @@ write_c1(objstore::object_store_t &store, const objstore::sha256_t &genesis, boo
         throw std::runtime_error(r.message);
     CHECK(step5 == k_step5 && step9 == k_step9);
     CHECK(calls.packs == 2);
-    if (stage_only) {
+    if (discard_exe) {
         CHECK(target.writer().stats().staged == 3 && target.writer().stats().dirty == 0);
         CHECK(calls.nodes == 0 && calls.commits == 0 && calls.refs == 0);
         check_ref(store, "main", prior);
-        ::_exit(0); // Deliberately skip abort and all session/store destructors.
+        // Replace the live writer without abort or destructors. The store FDs are close-on-exec.
+        char mode[] = "--discard";
+        char *args[]{discard_exe, mode, nullptr};
+        ::execv(discard_exe, args);
+        throw std::system_error(errno, std::generic_category(), "execv --discard");
     }
     CHECK(calls.nodes == 1 && calls.commits == 1 && calls.refs == 1);
     CHECK(std::get<if_match_t>(calls.last_condition).expected_token == prior.version_token);

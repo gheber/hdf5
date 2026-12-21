@@ -72,11 +72,13 @@ layout(object_store_t &store, const sha256_t &genesis, const sha256_t &c1, const
 }
 
 void
-child(std::string_view phase, object_store_t &store, const sha256_t &expected_tip)
+child(char *exe, std::string_view phase, object_store_t &store, const sha256_t &expected_tip)
 {
     CHECK(read_ref(store, "main").value().head.tip_commit_id == expected_tip);
-    if (phase == "--write" || phase == "--stage")
-        write_c1(store, expected_tip, phase == "--stage");
+    if (phase == "--write" || phase == "--stage") {
+        write_c1(store, expected_tip, phase == "--stage" ? exe : nullptr);
+        CHECK(phase == "--write"); // Staging must replace this process image, never return.
+    }
     else if (phase == "--genesis") {
         const auto commit = read_commit(store, format_hex64(expected_tip)).value();
         CHECK(!commit.parent_id && commit.height == 0 && is_all_zero(commit.root_node_id));
@@ -148,11 +150,17 @@ main(int argc, char **argv)
             const auto prior = read_ref(*staged.open(), "main").value();
             staged.run("--stage", staged.genesis);
             staged.run("--genesis", staged.genesis);
-            check_ref(*staged.open(), "main", prior);
+            const auto reopened = staged.open();
+            check_ref(*reopened, "main", prior);
+            // An unchanged branch alone would also pass if the child skipped both flushes.
+            CHECK(read_pack(*reopened, format_hex64(first.pack_a)));
+            CHECK(read_pack(*reopened, format_hex64(first.pack_b)));
             return;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--discard")
+            return;
         CHECK(argc == 5);
         auto store = local_store_t::open({argv[2], argv[3], false}).value();
-        child(argv[1], *store, parse_hex64(argv[4]).value());
+        child(argv[0], argv[1], *store, parse_hex64(argv[4]).value());
     });
 }
