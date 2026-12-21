@@ -192,6 +192,15 @@ if(OBJSTORE_BUILD_PROBE)
       endforeach()
     endforeach()
 
+    add_executable(test_native_n4 tests/native/damage.cpp tests/native/aligned.cpp)
+    target_link_libraries(test_native_n4 PRIVATE native_replay)
+    target_compile_options(test_native_n4 PRIVATE -Wall -Wextra)
+    foreach(object commit node pack base)
+      foreach(damage missing short corrupt)
+        add_test(NAME native_n4_${object}_${damage} COMMAND test_native_n4 ${object} ${damage})
+      endforeach()
+    endforeach()
+
     add_executable(test_native_gates tests/native/gates.cpp tests/native/lifetime.cpp
                                      tests/native/publication.cpp)
     target_link_libraries(test_native_gates PRIVATE objstore_vfd objstore_engine)
