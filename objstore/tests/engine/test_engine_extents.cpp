@@ -101,7 +101,7 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(middle->set_eoa(span_bytes));
 
     auto replace = session_t::open_branch_write(store, *owner.journal, "replace", hybrid).value();
-    auto fresh = f.expected;
+    auto fresh   = f.expected;
     for (auto &byte : fresh)
         byte ^= std::byte{0x73};
     CHECK(replace->set_eoa(span_bytes));
@@ -121,10 +121,10 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(root.slots[0].kind == slot_kind_t::native_extent && root.slots[0].byte_offset == 64);
     const auto demoted = read_commit(store, format_hex64(second.commit_id)).value();
     CHECK(demoted.height == 1 && demoted.parent_id == pin);
-    const auto leaf = read_node(store, format_hex64(demoted.root_node_id)).value();
+    const auto  leaf   = read_node(store, format_hex64(demoted.root_node_id)).value();
     const auto &source = f.root.slots[0];
-    const auto kind = source.kind == slot_kind_t::native_extent ? slot_kind_t::page
-                                                               : slot_kind_t::external_page;
+    const auto  kind =
+        source.kind == slot_kind_t::native_extent ? slot_kind_t::page : slot_kind_t::external_page;
     for (std::size_t i = 0; i < leaf.slots.size(); ++i) {
         const auto &slot = leaf.slots[i];
         if (i == 42) {
@@ -206,7 +206,7 @@ native()
     test_journal_t owner;
     CHECK(create_ref(*f.store, "shifted", shifted).outcome == cas_outcome_t::ok);
     const auto before = read_ref(*f.store, "shifted").value();
-    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "shifted", {}).value();
+    auto       writer = session_t::open_branch_write(*f.store, *owner.journal, "shifted", {}).value();
     CHECK(writer->set_eoa(page) && writer->truncate());
     const auto trim = writer->publish();
     CHECK(trim.status == publish_status_t::refused && trim.error.code == errc_t::corrupt);

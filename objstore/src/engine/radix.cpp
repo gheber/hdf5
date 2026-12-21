@@ -241,16 +241,16 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
                     check_native = false;
                 }
                 const auto kind = extent->kind == slot_kind_t::native_extent ? slot_kind_t::page
-                                                                            : slot_kind_t::external_page;
-                next = {kind, extent->object_id, extent->byte_offset + i * geometry_.size()};
+                                                                             : slot_kind_t::external_page;
+                next            = {kind, extent->object_id, extent->byte_offset + i * geometry_.size()};
             }
             else if (start < mask_from)
                 next = slot;
         }
         else if (node.level == 1 && policy == map_policy_t::hybrid && contiguous(group)) {
-            next      = group.front().slot;
-            next.kind = next.kind == slot_kind_t::page ? slot_kind_t::native_extent
-                                                       : slot_kind_t::external_extent;
+            next = group.front().slot;
+            next.kind =
+                next.kind == slot_kind_t::page ? slot_kind_t::native_extent : slot_kind_t::external_extent;
         }
         else if (is_extent(slot.kind) && group.empty() && start < mask_from &&
                  mask_from - start >= k_node_fanout_m1)

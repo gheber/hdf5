@@ -67,7 +67,8 @@ result_t<pack_object_t>         read_pack(object_store_t &store, std::string_vie
 // Validate the entire slice against the pack header and object size without reading page data or CRCs.
 result_t<pack_header_t> check_pack_range(object_store_t &store, std::string_view pack_id_hex,
                                          std::uint64_t byte_offset, std::size_t page_size,
-                                         std::size_t required_pages, pack_header_cache_t *hdr_cache = nullptr);
+                                         std::size_t          required_pages,
+                                         pack_header_cache_t *hdr_cache = nullptr);
 
 // Verify just this page's CRC, not the whole pack's SHA-256. On failure out is unchanged.
 // For an extent, require the selected page and its entire remaining suffix to fit the payload.

@@ -19,9 +19,9 @@ using namespace objstore_test;
 namespace {
 
 constexpr std::uint64_t page = 4096, span_pages = 256, spans = 4, target = 42;
-constexpr auto pack_target = k_pack_header_bytes + span_pages * (page + 4);
-using bytes_t = std::vector<std::byte>;
-using kind_t  = immutable_kind_t;
+constexpr auto          pack_target = k_pack_header_bytes + span_pages * (page + 4);
+using bytes_t                       = std::vector<std::byte>;
+using kind_t                        = immutable_kind_t;
 
 enum class layout_t { dense, sparse, scattered };
 
@@ -172,9 +172,8 @@ report_uploads(const traffic_t &calls, const index_t &index, const index_t &prio
     CHECK(new_nodes == added * k_node_total_bytes_m1);
     CHECK(calls.nodes == added && dedup == 0 && discarded == 0);
     CHECK(calls.commits == 1 && calls.refs == 1);
-    std::cout << " node_puts=" << calls.nodes << " new_node_B=" << new_nodes
-              << " pack_puts=" << calls.packs << " pack_B=" << created - new_nodes
-              << " submitted_B=" << submitted << " created_B=" << created
+    std::cout << " node_puts=" << calls.nodes << " new_node_B=" << new_nodes << " pack_puts=" << calls.packs
+              << " pack_B=" << created - new_nodes << " submitted_B=" << submitted << " created_B=" << created
               << " dedup_B=" << dedup << " discarded_B=" << discarded;
 }
 
@@ -183,7 +182,7 @@ cold_read(object_store_t &store, const sha256_t &pin, std::uint64_t number, bool
           unsigned expected_nodes)
 {
     traffic_t calls(store);
-    auto reader = session_t::open_commit(calls, pin, {}).value();
+    auto      reader = session_t::open_commit(calls, pin, {}).value();
     CHECK(reader->set_eoa(reader->eof()));
     CHECK(calls.sequence == "C" && calls.reads == 1);
     const auto open_bytes = calls.received;
@@ -191,37 +190,38 @@ cold_read(object_store_t &store, const sha256_t &pin, std::uint64_t number, bool
     CHECK(calls.sequence == "C" + std::string(expected_nodes, 'N') + "HSPI");
     CHECK(calls.reads == calls.sequence.size());
     std::cout << (number == target ? " target_cold=" : " untouched_cold=") << calls.sequence
-              << " read_requests=" << calls.reads - 1
-              << " read_B=" << calls.received - open_bytes;
+              << " read_requests=" << calls.reads - 1 << " read_B=" << calls.received - open_bytes;
 }
 
 void
 compare(layout_t layout, map_policy_t policy)
 {
-    const bool sparse    = layout == layout_t::sparse;
-    const bool scattered = layout == layout_t::scattered;
-    const bool promote   = layout == layout_t::dense && policy == map_policy_t::hybrid;
+    const bool                 sparse    = layout == layout_t::sparse;
+    const bool                 scattered = layout == layout_t::scattered;
+    const bool                 promote   = layout == layout_t::dense && policy == map_policy_t::hybrid;
     std::vector<std::uint64_t> keys;
     if (sparse)
         keys = {target, (1ULL << 16) + target, (1ULL << 24) + target, (1ULL << 28) - 1};
     else
         for (std::uint64_t p = 0; p < spans * span_pages; ++p)
             keys.push_back(p);
-    const auto eof = (keys.back() + 1) * page;
-    scratch_dir_t dir("map_comparison");
-    auto store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    const auto     eof = (keys.back() + 1) * page;
+    scratch_dir_t  dir("map_comparison");
+    auto           store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     test_journal_t owner;
-    auto genesis = create_genesis(*store, *owner.journal, {"main", 12, {}, {}});
+    auto           genesis = create_genesis(*store, *owner.journal, {"main", 12, {}, {}});
     CHECK(genesis.status == publish_status_t::published);
     const engine_config_t config{.pack_target_bytes = pack_target, .map_policy = policy};
-    index_t prior;
-    auto parent = genesis.commit_id;
+    index_t               prior;
+    auto                  parent = genesis.commit_id;
     for (bool edited : {false, true}) {
-        std::cout << (sparse ? "sparse" : scattered ? "scattered" : "dense")
+        std::cout << (sparse      ? "sparse"
+                      : scattered ? "scattered"
+                                  : "dense")
                   << (policy == map_policy_t::fixed ? " fixed" : " hybrid")
                   << (edited ? " edit" : " initial");
         traffic_t calls(*store);
-        auto writer = session_t::open_branch_write(calls, *owner.journal, "main", config).value();
+        auto      writer = session_t::open_branch_write(calls, *owner.journal, "main", config).value();
         CHECK(writer->set_eoa(eof));
         if (edited)
             CHECK(writer->write(target * page, contents(target, true)));
@@ -240,7 +240,7 @@ compare(layout_t layout, map_policy_t policy)
         }
         const auto result = writer->publish();
         CHECK(result.status == publish_status_t::published);
-        const auto pin = result.commit_id;
+        const auto pin    = result.commit_id;
         const auto commit = read_commit(*store, format_hex64(pin)).value();
         CHECK(commit.parent_id == parent && commit.eof == eof);
         index_t index;
@@ -252,9 +252,8 @@ compare(layout_t layout, map_policy_t policy)
         CHECK(index.packs.size() == (sparse ? 1 : spans) + edited);
         const auto runs = index.runs();
         CHECK(runs == (layout == layout_t::dense ? spans + 2 * edited : keys.size()));
-        const auto demoted = std::ranges::count_if(prior.extents, [&](auto start) {
-            return !index.extents.contains(start);
-        });
+        const auto demoted =
+            std::ranges::count_if(prior.extents, [&](auto start) { return !index.extents.contains(start); });
         if (edited) {
             CHECK(demoted == (promote ? 1u : 0u) && !index.extents.contains(0));
             CHECK(calls.nodes == (sparse ? 4u : 2u));

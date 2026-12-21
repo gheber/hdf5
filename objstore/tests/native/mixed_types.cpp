@@ -21,10 +21,14 @@ struct piece_t {
 // The middle piece crosses a page boundary with both ends unaligned.
 constexpr piece_t raw[]      = {{length, H5FD_MEM_DRAW}};
 constexpr piece_t metadata[] = {{length, H5FD_MEM_OHDR}};
-constexpr piece_t mixed[]    = {{page - 3, H5FD_MEM_DRAW}, {page + 17, H5FD_MEM_BTREE},
-                                {length - 7, H5FD_MEM_DEFAULT}, {length, H5FD_MEM_OHDR}};
-constexpr piece_t swapped[]  = {{page - 3, H5FD_MEM_OHDR}, {page + 17, H5FD_MEM_DRAW},
-                                {length - 7, H5FD_MEM_BTREE}, {length, H5FD_MEM_DEFAULT}};
+constexpr piece_t mixed[]    = {{page - 3, H5FD_MEM_DRAW},
+                                {page + 17, H5FD_MEM_BTREE},
+                                {length - 7, H5FD_MEM_DEFAULT},
+                                {length, H5FD_MEM_OHDR}};
+constexpr piece_t swapped[]  = {{page - 3, H5FD_MEM_OHDR},
+                                {page + 17, H5FD_MEM_DRAW},
+                                {length - 7, H5FD_MEM_BTREE},
+                                {length, H5FD_MEM_DEFAULT}};
 
 publish_result_t
 write_native(os_store_t &store, const char *branch, const engine_config_t &config,
@@ -98,15 +102,15 @@ run(map_policy_t policy)
     for (size_t i = 0; i < length; ++i)
         image[i] = std::byte((i / page + 17 * i + i % 251) & 255);
 
-    const engine_config_t config{.map_policy = policy};
-    const auto            node = expected_node(image, policy);
-    const auto            root = sha256(encode_node(node).value()).value();
+    const engine_config_t        config{.map_policy = policy};
+    const auto                   node = expected_node(image, policy);
+    const auto                   root = sha256(encode_node(node).value()).value();
     objstore_test::scratch_dir_t dir("mixed_types");
     const local_store_config_t   paths{dir.lineage_root(), dir.external_root()};
-    os_store_t store{local_store_t::open(paths).value(),
+    os_store_t                   store{local_store_t::open(paths).value(),
                      objstore_test::native_journal(dir.lineage_root().parent_path())};
-    genesis_spec_t spec;
-    spec.branch = "main";
+    genesis_spec_t               spec;
+    spec.branch        = "main";
     const auto genesis = create_genesis(*store.backend, *store.journal, spec);
     CHECK(genesis.status == publish_status_t::published);
 
@@ -115,7 +119,7 @@ run(map_policy_t policy)
         const char              *branch;
         std::span<const piece_t> pieces;
     };
-    constexpr variant_t variants[] = {{"a", raw}, {"b", metadata}, {"c", mixed}, {"d", swapped}, {"e", {}}};
+    constexpr variant_t   variants[] = {{"a", raw}, {"b", metadata}, {"c", mixed}, {"d", swapped}, {"e", {}}};
     std::vector<sha256_t> pins;
     for (auto [branch, pieces] : variants) {
         std::printf("branch=%s native writes=%zu\n", branch, pieces.size());
@@ -124,7 +128,8 @@ run(map_policy_t policy)
         publish_result_t result;
         if (pieces.empty()) {
             // No hint at all: H5FD_MEM_DEFAULT would still be a typed callback.
-            auto writer = session_t::open_branch_write(*store.backend, *store.journal, branch, config).value();
+            auto writer =
+                session_t::open_branch_write(*store.backend, *store.journal, branch, config).value();
             CHECK(writer->set_eoa(length) && writer->write(0, image));
             result = writer->publish();
         }

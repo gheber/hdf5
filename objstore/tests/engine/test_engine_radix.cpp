@@ -214,12 +214,12 @@ test_model(std::uint8_t log2, std::uint8_t max_height)
 void
 test_promotion(bool external)
 {
-    nodes_t store; // Rejects all payload I/O.
-    const auto g = page_geometry_t::make(12).value();
-    radix_t tree(store, g, 0, radix_binding_t{{1}, 2 * k_extent_bytes});
-    const auto kind = external ? slot_kind_t::external_page : slot_kind_t::page;
-    const auto extent = external ? slot_kind_t::external_extent : slot_kind_t::native_extent;
-    const std::uint64_t offset = external ? 53 : 64;
+    nodes_t                   store; // Rejects all payload I/O.
+    const auto                g = page_geometry_t::make(12).value();
+    radix_t                   tree(store, g, 0, radix_binding_t{{1}, 2 * k_extent_bytes});
+    const auto                kind   = external ? slot_kind_t::external_page : slot_kind_t::page;
+    const auto                extent = external ? slot_kind_t::external_extent : slot_kind_t::native_extent;
+    const std::uint64_t       offset = external ? 53 : 64;
     std::vector<radix_edit_t> run;
     for (std::uint64_t i = 0; i < 256; ++i)
         run.push_back({i, {kind, {1}, offset + i * g.size()}});
@@ -243,7 +243,7 @@ test_promotion(bool external)
     std::swap(edits[41].slot, edits[42].slot);
     CHECK(build(edits).height == 1);
     if (!external) {
-        edits = run;
+        edits                    = run;
         edits[42].slot.object_id = {2};
         CHECK(build(edits).height == 1);
     }
