@@ -67,6 +67,7 @@ struct s3_ref_emulator_t {
         }
     };
 
+    std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
     bool     mixed          = false; // Serve refs and create-only immutables together.
     bool     immutable_only = false;
     tokens_t tokens         = tokens_t::unique;
@@ -246,12 +247,19 @@ struct s3_ref_emulator_t {
             std::lock_guard g(mu);
             if (signed_req)
                 ++signed_requests;
-            const bool immutable = key.starts_with("lineage/packs/") || key.starts_with("lineage/nodes/") ||
-                                   key.starts_with("lineage/commits/");
-            const bool allowed =
-                (immutable_only || mixed) && immutable ? (method == "HEAD" || method == "GET" ||
-                                               (method == "PUT" && if_none_match == "*" && if_match.empty()))
-                               : !immutable_only && key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
+            std::string_view relative(key);
+            if (relative.starts_with(run_prefix))
+                relative.remove_prefix(run_prefix.size());
+            else
+                relative = {};
+            const bool marker = !run_prefix.empty() && relative == "_reserved";
+            const bool immutable = relative.starts_with("lineage/packs/") ||
+                                   relative.starts_with("lineage/nodes/") ||
+                                   relative.starts_with("lineage/commits/");
+            const bool create = method == "PUT" && if_none_match == "*" && if_match.empty();
+            const bool allowed = (marker && create) ||
+                ((immutable_only || mixed) && immutable && (method == "HEAD" || method == "GET" || create)) ||
+                (!immutable_only && relative.starts_with("lineage/refs/") && (method == "GET" || method == "PUT"));
             if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");

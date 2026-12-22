@@ -34,6 +34,13 @@ target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
 target_compile_options(objstore_store PRIVATE -Wall -Wextra)
 
 option(OBJSTORE_WITH_S3 "Build the read-only S3 object store" OFF)
+option(OBJSTORE_LIVE_S3_WRITE "Build the manual M7.8 S3 write qualifier (also requires runtime opt-in)" OFF)
+if(OBJSTORE_LIVE_S3_WRITE)
+  if(NOT OBJSTORE_WITH_S3 OR NOT OBJSTORE_ENABLE_TEST_HOOKS)
+    message(FATAL_ERROR "OBJSTORE_LIVE_S3_WRITE requires OBJSTORE_WITH_S3 and OBJSTORE_ENABLE_TEST_HOOKS")
+  endif()
+  target_compile_definitions(objstore_store PRIVATE OBJSTORE_LIVE_S3_WRITE=1)
+endif()
 if(OBJSTORE_WITH_S3)
   find_package(aws-c-s3 CONFIG REQUIRED)
   target_sources(objstore_store PRIVATE src/store/s3_store.cpp src/store/s3_transport.cpp)
@@ -298,6 +305,10 @@ if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
   endif()
 endif()
 
+if(OBJSTORE_LIVE_S3_WRITE AND (NOT OBJSTORE_BUILD_PROBE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  message(FATAL_ERROR "OBJSTORE_LIVE_S3_WRITE requires shared HDF5 and Linux (/proc/self/exe)")
+endif()
+
 if(OBJSTORE_BUILD_PROBE)
   if(TARGET hdf5::hdf5-shared)
     set(OBJSTORE_HDF5_TARGET hdf5::hdf5-shared)
@@ -328,6 +339,20 @@ if(OBJSTORE_BUILD_PROBE)
     # linked into the adapter via objstore_engine, so the adapter is built with the S3 code.
     target_link_libraries(test_store_s3_routed PRIVATE objstore_vfd)
     target_compile_definitions(test_store_s3_routed PRIVATE OBJSTORE_NATIVE_S3_READ=1)
+
+    # Only the separate loopback control goes into CTest. The live executable has no default bucket.
+    if(OBJSTORE_LIVE_S3_WRITE)
+      foreach(target qualify_s3_write test_native_s3_qualification)
+        add_executable(${target} tests/native/s3_qualification.cpp)
+        target_link_libraries(${target} PRIVATE objstore_vfd objstore_engine Threads::Threads)
+        target_include_directories(${target} PRIVATE tests/store src/store)
+        target_compile_definitions(${target} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+      endforeach()
+      target_compile_definitions(qualify_s3_write PRIVATE OBJSTORE_LIVE_S3_WRITE=1)
+      add_test(NAME native_s3_qualification COMMAND test_native_s3_qualification)
+      set_tests_properties(native_s3_qualification PROPERTIES TIMEOUT 60)
+    endif()
 
     # M7.8a: opt-in live read of the routed native fixture. Off by default, so the offline test set
     # is unchanged. The test skips (exit 77) unless OBJSTORE_LIVE_S3_KEY is set.

@@ -1,6 +1,8 @@
 #include "s3_transport.hpp"
 
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <utility>
@@ -21,6 +23,8 @@
 #include <aws/io/tls_channel_handler.h>
 #include <aws/s3/s3.h>
 #include <aws/s3/s3_client.h>
+
+#include "objstore/object_store.hpp"
 
 namespace m7_s3 {
 namespace {
@@ -47,6 +51,15 @@ encode(const std::string &raw, bool keep_slashes)
         }
     }
     return result;
+}
+
+bool
+immutable_path(std::string_view path)
+{
+    for (std::string_view dir : {"lineage/packs/", "lineage/nodes/", "lineage/commits/"})
+        if (path.starts_with(dir) && objstore::validate_object_id(path.substr(dir.size())))
+            return true;
+    return false;
 }
 
 struct completion_t {
@@ -97,6 +110,7 @@ struct request_t {
     size_t       limit;
     int          expected_status;
     bool         head;
+    bool         live_exchange = false;
     bool         ref_exchange = false; // Test-only ref exchange: report every status, bounded body.
 
     static int
@@ -145,6 +159,9 @@ struct request_t {
         // bodies or an entire object returned in place of a range.
         if (!state.ref_exchange && out.status != state.expected_status)
             return aws_raise_error(AWS_ERROR_HTTP_INVALID_STATUS_CODE);
+        // S3 error XML can be chunked. CRT checks framing; body() still enforces the cap.
+        if (state.live_exchange && out.status >= 400 && out.length.empty())
+            return AWS_OP_SUCCESS;
         if (!state.head) {
             size_t     length;
             const auto end = out.length.data() + out.length.size();
@@ -206,6 +223,9 @@ class s3_transport_t final : public transport_t {
     async_owner_t<aws_credentials_provider, aws_credentials_provider_release>       provider;
     async_owner_t<aws_http_connection_manager, aws_http_connection_manager_release> pool;
 
+    bool              scoped = false, reserved = false;
+    std::atomic<bool> created_probe = false;
+
     bool
     init_io()
     {
@@ -232,7 +252,7 @@ class s3_transport_t final : public transport_t {
     }
 
     bool
-    sign(aws_http_message *message)
+    sign(aws_http_message *message, bool put = false)
     {
         auto                                                          *allocator = aws_default_allocator();
         std::unique_ptr<aws_signable, decltype(&aws_signable_destroy)> signable(
@@ -242,6 +262,11 @@ class s3_transport_t final : public transport_t {
         aws_signing_config_aws signing{};
         aws_s3_init_default_signing_config(&signing, cursor(region), provider.handle.get());
         signing.signature_type = AWS_ST_HTTP_REQUEST_HEADERS;
+        if (put) {
+            // Hash the attached seekable stream, not the S3 default payload placeholder.
+            signing.signed_body_value  = {};
+            signing.signed_body_header = AWS_SBHT_X_AMZ_CONTENT_SHA256;
+        }
         aws_date_time_init_now(&signing.date);
         struct signing_t {
             aws_http_message *message;
@@ -347,10 +372,24 @@ class s3_transport_t final : public transport_t {
         return pool.handle != nullptr;
     }
 
+#ifdef OBJSTORE_LIVE_S3_WRITE
+    bool
+    reserve(const std::string &run)
+    {
+        prefix += run + "/";
+        scoped = true;
+        const auto reply = ref_request("PUT", "_reserved", "*", {}, "M7.8", 4096);
+        reserved = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
+        return reserved;
+    }
+#endif
+
     response_t
     request(bool head, const std::string &key, const std::string &version, const std::string &range,
             size_t limit) override
     {
+        if (scoped && (!reserved || !immutable_path(key) || !version.empty()))
+            return {};
         std::string path = prefix + encode(key, true);
         if (!version.empty())
             path += "?versionId=" + encode(version, false);
@@ -384,12 +423,35 @@ class s3_transport_t final : public transport_t {
     ref_request(const std::string &method, const std::string &key, const std::string &if_none_match,
                 const std::string &if_match, const std::string &body, size_t limit) override
     {
-        // Qualification traffic is loopback only: a credentials provider exists only for AWS endpoints,
-        // so this refuses to sign, to resolve a service name or to send a write to a real service.
-        if (provider.handle || (method != "GET" && method != "PUT") || (method == "GET" && !body.empty()))
+        if ((method != "GET" && method != "PUT") || (method == "GET" && !body.empty()))
             return {};
         std::unique_ptr<aws_http_message, decltype(&aws_http_message_release)> message(
             aws_http_message_new_request(aws_default_allocator()), aws_http_message_release);
+        if (provider.handle && !scoped)
+            return {};
+        constexpr std::string_view token_chars =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
+        const bool probe = key == "lineage/refs/etag-probe";
+        if (scoped) {
+            const bool create = method == "PUT" && if_none_match == "*" && if_match.empty();
+            if (!reserved) {
+                if (!create || key != "_reserved")
+                    return {};
+            }
+            else if (method == "GET") {
+                if (!probe || !if_none_match.empty() || !if_match.empty())
+                    return {};
+            }
+            else if (create) {
+                if (!probe && !immutable_path(key))
+                    return {};
+            }
+            // Only replace the one ref we created. Require a single quoted opaque ETag, not '*'.
+            else if (!probe || !created_probe || !if_none_match.empty() || if_match.size() < 3 ||
+                     if_match.front() != '"' || if_match.back() != '"' ||
+                     if_match.find_first_not_of(token_chars, 1) != if_match.size() - 1)
+                return {};
+        }
         const auto verb = aws_byte_cursor_from_c_str(method.c_str());
         auto       add  = [&](const char *name, const std::string &value) {
             aws_http_header header{};
@@ -416,10 +478,17 @@ class s3_transport_t final : public transport_t {
                 return {};
             aws_http_message_set_body_stream(message.get(), stream.get());
         }
+        if (provider.handle && !sign(message.get(), method == "PUT"))
+            return {};
         request_t state{};
-        state.limit        = limit;
-        state.ref_exchange = true;
-        return exchange(message.get(), state);
+        state.limit         = limit;
+        state.ref_exchange  = true;
+        state.live_exchange = scoped;
+        auto reply = exchange(message.get(), state);
+        if (scoped && probe && if_none_match == "*" && reply.ok && reply.status == 200 &&
+            !reply.etag.empty() && reply.body.empty())
+            created_probe = true;
+        return reply;
     }
 #endif
 };
@@ -443,4 +512,43 @@ connect(const std::string &bucket, const std::string &region, unsigned port)
     return transport;
 }
 
+bool
+valid_run(const live_write_config_t &config)
+{
+    constexpr std::string_view root = "experiments/publish/";
+    constexpr std::string_view chars = "abcdefghijklmnopqrstuvwxyz0123456789-";
+    const auto &bucket = config.bucket, &region = config.region;
+    if (!config.prefix.starts_with(root) || bucket.size() < 3 || bucket.size() > 63 ||
+        bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
+        bucket.contains("..") || bucket.contains(".-") || bucket.contains("-.") ||
+        bucket.find_first_of("-.") == 0 || bucket.find_last_of("-.") == bucket.size() - 1 ||
+        region.empty() || region.size() > 63 || region.find_first_not_of(chars) != std::string::npos ||
+        region.front() == '-' || region.back() == '-' || config.loopback_port > 65535)
+        return false;
+    using namespace std::chrono;
+    const auto run = std::string_view(config.prefix).substr(root.size());
+    const auto now = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+    constexpr auto window = duration_cast<nanoseconds>(minutes(5));
+    long long stamp{};
+    const auto end = run.data() + run.size();
+    auto [ptr, ec] = std::from_chars(run.data(), end, stamp);
+    return ec == std::errc{} && ptr == end && stamp >= (now - window).count() && stamp <= now.count() &&
+           run.front() != '0';
+}
+
+std::unique_ptr<transport_t>
+connect_live_write(const live_write_config_t &config)
+{
+#ifdef OBJSTORE_LIVE_S3_WRITE
+    if (!config.allow_write || !valid_run(config))
+        return nullptr;
+    auto client = connect(config.bucket, config.region, config.loopback_port);
+    if (!client || !static_cast<s3_transport_t &>(*client).reserve(config.prefix))
+        return nullptr;
+    return client;
+#else
+    (void)config;
+    return nullptr;
+#endif
+}
 } // namespace m7_s3

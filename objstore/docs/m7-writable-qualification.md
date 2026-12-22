@@ -10,7 +10,7 @@ the server). No live AWS endpoint, credentials, signing or TLS are used.
 
 | Piece | Where | Status |
 | --- | --- | --- |
-| Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Refuses when the transport has a credentials provider, so it cannot sign or reach an AWS endpoint. |
+| Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Ordinary AWS connections refuse it. The separate M7.8 option below enables a scoped qualification connection only. |
 | Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. In ref mode it serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
 | Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client. M7.6 uses local immutables. M7.7b uses `s3_store_t` for reads and the verified uploader in `tests/store/s3_upload.hpp` for writes. |
 | Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,protocol_counter,protocol_content,protocol_recycle,lost_reply,journal_restart,retry_race,negative,read_only}`. |
@@ -102,6 +102,40 @@ This discovery test assumes non-reusable counter tokens. A test hook admits `H5F
 an armed update of the empty genesis; ordinary `os_open` still rejects zero EOF. The test does not
 qualify public creation, live S3 writes, crash recovery or journal replay.
 
+## M7.8: manual live qualification (not evidence of a live run)
+
+Use a separate **disposable** namespace in a regional general purpose bucket. The Linux build needs
+shared HDF5 and the AWS CRT. From the workspace root, with those dependencies configured:
+
+```sh
+b=build/hdf5/debug/m78a-live-read
+cmake -S worktrees/hdf5/feature-object-store-vfd/objstore -B "$b" -DOBJSTORE_WITH_HDF5=ON \
+  -DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON -DOBJSTORE_LIVE_S3_WRITE=ON &&
+cmake --build "$b" --parallel 3 &&
+ctest --test-dir "$b" -R '^native_s3_qualification$' --output-on-failure
+```
+
+This CTest uses only loopback, with both content and counter tokens. There is **no CTest for the
+live writer**. Only after separate authorization, supply the bucket and region explicitly:
+
+```sh
+"$b/qualify_s3_write" --allow-live-s3-write "${BUCKET:?}" "${REGION:?}"
+```
+
+The default CRT credential chain must permit conditional PUT and GET (including HEAD) under
+`experiments/publish/`. The first request creates `<unix-ns>/_reserved` with `If-None-Match: *`.
+Every participant must respect this marker. A collision or uncertain reply stops the run. There is
+no listing, cleanup, resume or delete. Retain the printed prefix even on failure. The program uploads
+one pack, one node and one parentless commit for an in-memory HDF5 file. Each duplicate must get 412;
+both PUT attempts require byte and digest verification by GET. A new process reads by exact commit
+with both local directories NULL and verifies the dataset with `H5Dread`.
+
+Only `lineage/refs/etag-probe` receives conditional replacements. The probe races two writes,
+checks stale rejection, then intentionally replays the original bytes and tries the old ETag again.
+Exit zero means the observations and readbacks are consistent, **not** that publication is safe.
+ETag reuse is negative evidence. Even without reuse, the adapter never advertises non-reusable tokens.
+An incomplete or unexpected outcome fails the run; no request is retried automatically.
+
 ## Operational restrictions
 
 Do not restore old ref bytes or promote a previous object version in place. Restore logical content by
@@ -116,8 +150,8 @@ not replace the backend guarantee of non-reusable tokens or relax any writable a
 
 - The emulator is deliberately independent from the client: it parses raw HTTP and holds state under one
   mutex. Its own record of what it applied (`applied` in the log) is the oracle for "did the write land".
-- `run_probe` evaluates the emulator only. It does not enable writes in the public store. The test store takes
-  `claim_non_reusable` from the caller. The engine and native layers already refuse a store without
+- `run_probe` evaluates the emulator only. It does not enable writes in the public store. The loopback test store takes
+  `claim_non_reusable` from the emulator scenario only. The engine and native layers already refuse a store without
   `writable_refs` and `non_reusable_tokens`.
 - Faults target the next PUT. The delayed PUT is logged when evaluated, not when received.
 - `any_status` in the transport lets a ref exchange report non-2xx statuses and error bodies. The

@@ -5,6 +5,7 @@
 #include "objstore/s3_store.hpp"
 #include "engine_fixture.hpp"
 #include "s3_ref_emulator.hpp"
+#include "s3_ref_store.hpp"
 #include "s3_upload.hpp"
 
 namespace {
@@ -55,6 +56,11 @@ exercise()
     config.region        = "us-east-1";
     config.loopback_port = server.port;
     auto    reader       = s3_store_t::open(config).value();
+    m7_s3::live_write_config_t disabled{"bucket", "us-east-1", "experiments/publish/1", true};
+    CHECK(!s3_ref_store_t::reserve(disabled));
+    s3_ref_store_t refused(0, *reader, true);
+    CHECK(!refused.usable() && !refused.capabilities().writable_refs &&
+          !refused.capabilities().non_reusable_tokens);
     bytes_t image;
     CHECK(export_commit(*reader, tip, {}, [&](auto part) -> result_t<void> {
         image.insert(image.end(), part.begin(), part.end());
@@ -92,6 +98,7 @@ failures()
     auto client = m7_s3::connect("bucket", "us-east-1", server.port);
     CHECK(client);
     const auto pack    = encode_pack(12, bytes_t(4096)).value();
+    CHECK(!upload_checked(*client, immutable_kind_t::pack, std::string(64, '0'), pack));
     const auto key     = "lineage/packs/" + sha256_hex(pack).value();
     auto       attempt = [&] { return upload(*client, immutable_kind_t::pack, pack); };
     for (auto fault : {fault_t::status_409, fault_t::status_503, fault_t::drop_before_apply,
@@ -128,6 +135,13 @@ int
 main()
 {
     return objstore_test::run_test_main([] {
+        m7_s3::live_write_config_t cfg{"bucket", "us-east-1", "experiments/publish"};
+        CHECK(!m7_s3::connect_live_write(cfg));
+        cfg.allow_write = true;
+        for (auto prefix : {"", "experiments", "experiments/../other", "experiments//run", "other/run"}) {
+            cfg.prefix = prefix;
+            CHECK(!m7_s3::connect_live_write(cfg));
+        }
         exercise();
         failures();
     });

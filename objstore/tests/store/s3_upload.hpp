@@ -21,7 +21,8 @@ upload(m7_s3::transport_t &client, objstore::immutable_kind_t kind,
     const std::string body(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     const auto        put = client.ref_request("PUT", path, "*", {}, body, 4096);
     if (!put.ok || (put.status != 200 && put.status != 412) ||
-        put.length != std::to_string(put.body.size()) || (put.status == 200 && !put.body.empty()))
+        (!put.length.empty() && put.length != std::to_string(put.body.size())) ||
+        (put.status == 200 && !put.body.empty()))
         return {};
 
     // Neither a successful PUT nor a precondition failure establishes what is stored.
@@ -34,6 +35,18 @@ upload(m7_s3::transport_t &client, objstore::immutable_kind_t kind,
     if (!verified || *verified != *digest)
         return {};
     return put_receipt_t{key, {}, actual.size(), *verified, put.status == 200};
+}
+
+inline objstore::result_t<objstore::put_receipt_t>
+upload_checked(m7_s3::transport_t &client, objstore::immutable_kind_t kind, std::string_view id,
+               std::span<const std::byte> bytes)
+{
+    using namespace objstore;
+    if (sha256_hex(bytes) != id)
+        return std::unexpected(objstore::error_t{errc_t::invalid_argument, "immutable ID mismatch"});
+    if (auto receipt = upload(client, kind, bytes))
+        return *receipt;
+    return std::unexpected(objstore::error_t{errc_t::io_error, "upload verification failed"});
 }
 
 } // namespace objstore_test
