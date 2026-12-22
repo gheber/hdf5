@@ -418,6 +418,10 @@ test_journal_recovery(char *exe, bool race)
         const auto target = read_commit(s, format_hex64(tip)).value();
         CHECK(target.op_id == op && target.parent_id == root && target.eof == 4096);
     };
+    auto log_size = [&] {
+        std::lock_guard g(r.emu.mu);
+        return r.emu.log.size();
+    };
     retained();
     if (race) {
         const auto pending = reconcile(s, binding, *journal, op, 8);
@@ -427,10 +431,7 @@ test_journal_recovery(char *exe, bool race)
         CHECK(refused.cleanup == cleanup_t::refused && refused.proof.retryable);
         retained();
         CHECK(r.truth("main").token == prior.version_token && r.puts_of().size() == 1);
-        const auto start = [&] {
-            std::lock_guard g(r.emu.mu);
-            return r.emu.log.size();
-        }();
+        const auto start = log_size();
         const auto retry = retry_exact(s, binding, *journal, op);
         CHECK(retry.attempted && retry.outcome == recovery_outcome_t::unknown);
         CHECK(!retry.retryable && !retry.backend_violation);
@@ -464,12 +465,30 @@ test_journal_recovery(char *exe, bool race)
     retained();
     CHECK(reconcile(s, binding, *journal, op, 2).outcome == recovery_outcome_t::ok);
     retained();
+    // Retirement must read main again, not reuse the preceding reconciliation proof.
+    const auto retire_start = log_size();
     const auto retired = retire(s, binding, *journal, op, 2);
     CHECK(retired.cleanup == cleanup_t::retired && retired.proof.outcome == recovery_outcome_t::ok);
+    {
+        std::lock_guard g(r.emu.mu);
+        CHECK(r.emu.log.size() == retire_start + 1);
+        const auto &get = r.emu.log[retire_start];
+        CHECK(get.method == "GET" && get.key == "lineage/refs/main" && get.status == 200);
+    }
     journal.reset();
     const auto empty = local_journal_t::open(path, binding).value()->scan();
     CHECK(empty.complete() && empty.intents.empty());
-    CHECK(r.puts_of().size() == puts.size() + 1);
+    {
+        std::lock_guard g(r.emu.mu);
+        std::size_t total_puts = 0;
+        for (const auto &request : r.emu.log) {
+            if (request.method == "PUT") {
+                CHECK(request.key == "lineage/refs/main");
+                ++total_puts;
+            }
+        }
+        CHECK(total_puts == puts.size() + 1); // Only the descendant was added.
+    }
     CHECK(r.truth("main").body == before.body && r.truth("main").token == before.token);
     CHECK(read_ref(s, "main")->head.tip_commit_id == descendant);
     r.clean_traffic();
@@ -520,10 +539,9 @@ test_lost_reply_and_reconcile()
     CHECK(landed && landed->head == req2->head());
     CHECK(oracle::decide(view, {"main", op2, base}, 8) == verdict_t::ok);
 
-    // 2b. A sibling advances afterwards. Ancestry walk still proves our commit landed.
-    auto sibling_tip = r.commit("main", landed->head.tip_commit_id);
-    auto sib         = advance_ref(*r.store, "main", *landed, sibling_tip);
-    CHECK(is_ok(sib));
+    // 2b. The ref advances to a descendant. Ancestry still proves our commit landed.
+    auto descendant = r.commit("main", landed->head.tip_commit_id);
+    CHECK(is_ok(advance_ref(*r.store, "main", *landed, descendant)));
     CHECK(oracle::decide(view, {"main", op2, base}, 8) == verdict_t::ok);
     CHECK(oracle::decide(view, {"main", op2, base}, 1) == verdict_t::unknown); // Walk bound reached.
 

@@ -30,8 +30,8 @@ reply that never arrives and an unparsable reply are `unknown`. Malformed reques
 | --- | --- | --- |
 | Conditional create | `create` | The first create returns ok. A second create returns 412 and the stored bytes and token are unchanged. The server log shows `If-None-Match: *`, no `If-Match`, and an 80-byte body. Readback returns the same body and token as the write reported and as the server holds. Missing ref is `not_found`. Malformed requests send nothing. |
 | Competing replacement | `compete` | Two threads send `If-Match` with the same token, six rounds. Exactly one is ok and the other is a definite 412. Readback matches the winner. The incarnation is unchanged and the generation moves. The server applied exactly one of each pair. |
-| Stale writer and ABA | `aba` | With non-reusable (counter) tokens the probe passes all five checks: exclusive create, read-after-write, stale token refused, rewritten bytes get a fresh token, and the pre-rewrite token is refused afterwards. With content-derived tokens (an ETag of the body) the rewritten bytes get the old token back, so the stale writer would win. The probe reports not qualified. |
-| Lost reply, applied | `lost_reply` | The server applies and drops the reply. The client reports `unknown`. Readback shows the head and the ancestry walk (`oracle::decide`) proves ok, including after a sibling advanced later. A walk bound of 1 gives `unknown`. A blind resend of the landed request gets 412, which is reconciled to ok by readback and not treated as a loss. |
+| Stale writer and ABA | `aba` | The raw replay of earlier ref bytes is a backend probe, not a legal publication. With non-reusable (counter) tokens the probe passes all five checks: exclusive create, read-after-write, stale token refused, rewritten bytes get a fresh token, and the pre-rewrite token is refused afterwards. With content-derived tokens (an ETag of the body) the rewritten bytes get the old token back, so the stale writer would win. The probe reports not qualified. |
+| Lost reply, applied | `lost_reply` | The server applies and drops the reply. The client reports `unknown`. Readback shows the head and the ancestry walk (`oracle::decide`) proves ok, including after the ref advances to a descendant. A walk bound of 1 gives `unknown`. A blind resend of the landed request gets 412, which is reconciled to ok by readback and not treated as a loss. |
 | Lost request, not applied | `lost_reply` | The request is dropped before apply. Readback shows the prior head and token. The verdict is `unknown` and an exact resend of the identical body and token succeeds. |
 | HTTP 409 and 503 | `lost_reply` | Both are `unknown`. The server applied nothing and readback is unchanged. |
 | Competing writer after a lost request | `lost_reply` | Reconciliation says `lost`. An exact retry then gets 412 and the ref still names the other writer. |
@@ -67,8 +67,9 @@ request from disk, not from the writer's memory.
 
 In both cases another client then publishes a descendant. At walk limit one, `reconcile` cannot prove
 success and `retire` refuses cleanup. At two, reconciliation proves success but retains the intent.
-Only retirement with a fresh proof clears it. The tests check the checksum, staged entry and local commit
-before cleanup, an empty scan after reopen, and no further ref writes. This covers neither abrupt death
+`retire` makes its own fresh GET of `lineage/refs/main` to prove success before clearing the intent.
+The tests check the checksum, staged entry and local commit before cleanup, an empty scan after reopen,
+and no further PUTs to any ref. This covers neither abrupt death
 nor power loss, remote immutable storage, or native `os_publish` recovery.
 
 ## Operational restrictions
