@@ -16,7 +16,9 @@ class s3_ref_store_t final : public objstore::object_store_t {
   public:
     // `claim_non_reusable` is what the caller concluded from the qualification probe, never assumed.
     using uploader_t = objstore::result_t<objstore::put_receipt_t> (*)(m7_s3::transport_t &,
-        objstore::immutable_kind_t, std::string_view, std::span<const std::byte>);
+                                                                       objstore::immutable_kind_t,
+                                                                       std::string_view,
+                                                                       std::span<const std::byte>);
     s3_ref_store_t(unsigned port, objstore::object_store_t &immutables, bool claim_non_reusable,
                    uploader_t uploader = nullptr)
         : transport_(m7_s3::connect("bucket", "us-west-2", port)), imm_(immutables),

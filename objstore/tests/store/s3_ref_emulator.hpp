@@ -248,10 +248,11 @@ struct s3_ref_emulator_t {
                 ++signed_requests;
             const bool immutable = key.starts_with("lineage/packs/") || key.starts_with("lineage/nodes/") ||
                                    key.starts_with("lineage/commits/");
-            const bool allowed =
-                (immutable_only || mixed) && immutable ? (method == "HEAD" || method == "GET" ||
-                                               (method == "PUT" && if_none_match == "*" && if_match.empty()))
-                               : !immutable_only && key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
+            const bool allowed = (immutable_only || mixed) && immutable
+                                     ? (method == "HEAD" || method == "GET" ||
+                                        (method == "PUT" && if_none_match == "*" && if_match.empty()))
+                                     : !immutable_only && key.starts_with("lineage/refs/") &&
+                                           (method == "GET" || method == "PUT");
             if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");

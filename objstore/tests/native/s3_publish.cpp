@@ -54,17 +54,17 @@ access_file(os_store_t &store, const char *branch, bool writing, bool forked)
         CHECK(native_fapl(p, txn) && !txn->info.eof);
         txn->info.state = OS_OPENING;
         txn->creating = txn->armed = true;
-        file = H5Fcreate("native.h5", H5F_ACC_TRUNC, H5P_DEFAULT, p);
-        txn->creating = false;
+        file                       = H5Fcreate("native.h5", H5F_ACC_TRUNC, H5P_DEFAULT, p);
+        txn->creating              = false;
         CHECK(file >= 0 && !txn->armed && txn->info.attachments == 1 && !txn->info.veto);
-        txn->primary = file;
+        txn->primary    = file;
         txn->info.state = OS_ACTIVE;
     }
     else
         CHECK(os_open(txn, p, &file) == OS_OK);
     CHECK(H5Pclose(p) >= 0);
     values_t values{};
-    hid_t space = H5Screate_simple(1, &count, nullptr);
+    hid_t    space = H5Screate_simple(1, &count, nullptr);
     CHECK(space >= 0);
     if (writing && !forked) {
         hid_t d = H5Dcreate2(file, "values", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
@@ -103,18 +103,18 @@ void
 child(unsigned port, bool writer)
 {
     s3_store_config_t cfg;
-    cfg.bucket = "bucket";
-    cfg.region = "us-west-2";
+    cfg.bucket        = "bucket";
+    cfg.region        = "us-west-2";
     cfg.loopback_port = port;
     os_store_t store;
     store.source = s3_store_t::open(cfg).value();
     auto backend = std::make_unique<s3_ref_store_t>(port, *store.source, true, writer ? put : nullptr);
     CHECK(backend->usable());
     store.backend = std::move(backend);
-    auto head = [&](const char *name) { return tip(store.backend->get_ref(name).value().body); };
+    auto head     = [&](const char *name) { return tip(store.backend->get_ref(name).value().body); };
     if (writer) {
         scratch_dir_t dir("native_s3_publish", false);
-        auto journal = dir.lineage_root().parent_path() / "journal";
+        auto          journal = dir.lineage_root().parent_path() / "journal";
         CHECK(::mkdir(journal.c_str(), 0700) == 0);
         CHECK(os_store_bind_journal(&store, journal.c_str(), "loopback",
                                     "00000000000000000000000000000001") == OS_OK);
@@ -133,7 +133,7 @@ child(unsigned port, bool writer)
     }
     else {
         auto original = access_file(store, "main", false, false);
-        auto edited = access_file(store, "fork", false, true);
+        auto edited   = access_file(store, "fork", false, true);
         CHECK(original != edited && head("main") == original && head("fork") == edited);
     }
     CHECK(!store.users);
@@ -146,7 +146,7 @@ exercise(char *exe)
     server.mixed = true;
     server.start();
     auto run = [&](std::string role) {
-        auto port = std::to_string(server.port);
+        auto  port   = std::to_string(server.port);
         char *args[] = {exe, role.data(), port.data(), nullptr};
         pid_t pid;
         CHECK(posix_spawn(&pid, exe, nullptr, nullptr, args, environ) == 0);
@@ -162,9 +162,9 @@ exercise(char *exe)
     run("reader");
     server.stop();
     CHECK(!server.violations && !server.signed_requests);
-    std::vector<size_t> refs;
+    std::vector<size_t>   refs;
     std::set<std::string> fetched;
-    size_t ranges = 0, uploads = 0, immutable_bytes = 0, ref_bytes = 0;
+    size_t                ranges = 0, uploads = 0, immutable_bytes = 0, ref_bytes = 0;
     for (size_t i = 0; i < server.log.size(); ++i) {
         const auto &r = server.log[i];
         if (r.method == "PUT") {

@@ -9,8 +9,7 @@
 
 namespace objstore_test {
 inline std::optional<objstore::put_receipt_t>
-upload(m7_s3::transport_t &client, objstore::immutable_kind_t kind,
-       std::span<const std::byte> bytes)
+upload(m7_s3::transport_t &client, objstore::immutable_kind_t kind, std::span<const std::byte> bytes)
 {
     using namespace objstore;
     const auto digest = sha256(bytes);
