@@ -5,8 +5,8 @@
 
 enum { span_bytes = 1 << 20 };
 static unsigned char payload[span_bytes];
-int smoke_map(const char *, const char *, const char *, haddr_t, int);
-int smoke_genesis(const char *, const char *, const char *);
+int                  smoke_map(const char *, const char *, const char *, haddr_t, int);
+int                  smoke_genesis(const char *, const char *, const char *);
 
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
@@ -80,8 +80,8 @@ smoke_run(const char *root, const char *external, const char *path, const char *
     hid_t retained = H5Fget_access_plist(f);
     CHECK(retained >= 0);
     hsize_t count = span_bytes;
-    hid_t space = H5Screate_simple(1, &count, NULL);
-    hid_t d = H5Dcreate2(f, "aligned", H5T_STD_U8LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    hid_t   space = H5Screate_simple(1, &count, NULL);
+    hid_t   d     = H5Dcreate2(f, "aligned", H5T_STD_U8LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     CHECK(d >= 0 && H5Sclose(space) >= 0);
     for (size_t i = 0; i < sizeof(payload); ++i)
         payload[i] = (unsigned char)(1 + i % 251);

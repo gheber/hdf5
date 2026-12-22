@@ -90,7 +90,7 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(create_ref(store, "replace", pin).outcome == cas_outcome_t::ok);
     // Compare complete stored objects, including pack headers and checksum tables.
     // A pinned reader alone could return cached bytes or miss an unused slice.
-    const auto &source = f.root.slots[0];
+    const auto &source     = f.root.slots[0];
     auto        node_bytes = [&](const sha256_t &id) {
         return store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes).value();
     };

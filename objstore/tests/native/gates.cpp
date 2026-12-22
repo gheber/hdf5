@@ -171,7 +171,7 @@ fixture_t::begin(os_mode_t mode) const
     os_txn_t *t        = nullptr;
     auto      selector = mode == OS_FORK || mode == OS_COMMIT ? pin.c_str() : "main";
     CHECK(test_begin(store, mode, selector, mode == OS_FORK ? "new" : nullptr,
-                   mode == OS_FORK ? nullptr : "logical.h5", 1, &t) == OS_OK);
+                     mode == OS_FORK ? nullptr : "logical.h5", 1, &t) == OS_OK);
     auto i = info(t);
     CHECK(i.serial && i.state == OS_READY && i.pin == pin && !i.veto && !i.attachments && !i.borrows);
     CHECK(!i.eoa && i.eof == (mode == OS_FORK ? 0 : length));

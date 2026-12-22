@@ -18,7 +18,8 @@ namespace {
 std::uint64_t calls, bytes;
 }
 
-void *operator new(std::size_t n)
+void *
+operator new(std::size_t n)
 {
     auto *p = std::malloc(n ? n : 1);
     if (!p)
@@ -27,22 +28,47 @@ void *operator new(std::size_t n)
     bytes += n;
     return p;
 }
-void *operator new[](std::size_t n) { return ::operator new(n); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete[](void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
+void *
+operator new[](std::size_t n)
+{
+    return ::operator new(n);
+}
+void
+operator delete(void *p) noexcept
+{
+    std::free(p);
+}
+void
+operator delete[](void *p) noexcept
+{
+    std::free(p);
+}
+void
+operator delete(void *p, std::size_t) noexcept
+{
+    std::free(p);
+}
+void
+operator delete[](void *p, std::size_t) noexcept
+{
+    std::free(p);
+}
 
 namespace {
 using namespace objstore;
-namespace fs = std::filesystem;
+namespace fs            = std::filesystem;
 constexpr unsigned page = 4096;
-using buffer_t = std::array<std::byte, page>;
+using buffer_t          = std::array<std::byte, page>;
 
-#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
+#define CHECK(x)                                                                                             \
+    do {                                                                                                     \
+        if (!(x))                                                                                            \
+            throw std::runtime_error(#x);                                                                    \
+    } while (0)
 
 // VmHWM belongs to this executable's address space, not the launcher before exec.
-long peak_kib()
+long
+peak_kib()
 {
     auto *file = std::fopen("/proc/self/status", "r");
     CHECK(file);
@@ -56,7 +82,8 @@ long peak_kib()
     return peak;
 }
 
-buffer_t contents(unsigned p)
+buffer_t
+contents(unsigned p)
 {
     buffer_t data;
     data.fill(std::byte{0x35});
@@ -65,19 +92,20 @@ buffer_t contents(unsigned p)
     return data;
 }
 
-void run(std::string_view op, map_policy_t policy, unsigned pages, unsigned depth)
+void
+run(std::string_view op, map_policy_t policy, unsigned pages, unsigned depth)
 {
     if (op == "init") {
         CHECK(fs::create_directory("external"));
         CHECK(fs::create_directory("journal"));
         fs::permissions("journal", fs::perms::owner_all);
     }
-    const auto root = fs::current_path();
-    auto store = local_store_t::open({root / "lineage", root / "external"}).value();
+    const auto            root  = fs::current_path();
+    auto                  store = local_store_t::open({root / "lineage", root / "external"}).value();
     const engine_config_t config{.pack_target_bytes = k_pack_header_bytes + 256 * (page + 4),
-                                 .map_policy = policy};
-    const auto eof = pages * page;
-    auto edited_page = [pages](unsigned i) { return (37 * i) % pages; };
+                                 .map_policy        = policy};
+    const auto            eof         = pages * page;
+    auto                  edited_page = [pages](unsigned i) { return (37 * i) % pages; };
     if (op == "empty" || op == "tip" || op == "verify") {
         auto r = session_t::open_branch_read(*store, "main", config).value();
         CHECK(r->eof() == eof);
@@ -119,7 +147,8 @@ void run(std::string_view op, map_policy_t policy, unsigned pages, unsigned dept
 }
 } // namespace
 
-int main(int argc, char **argv)
+int
+main(int argc, char **argv)
 {
     CHECK(argc == 5);
     const std::string_view policy = argv[2];

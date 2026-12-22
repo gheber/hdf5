@@ -397,9 +397,9 @@ edit_import(object_store_t &store, const sha256_t &id, const fixture_t &f, const
     CHECK(fork_branch(calls, *owner.journal, id, branch).status == publish_status_t::published);
     CHECK(calls.refs == 1 && calls.writes() == 1);
     const engine_config_t config{.map_policy = policy};
-    auto writer   = session_t::open_branch_write(calls, *owner.journal, branch, config).value();
-    auto expected = f.expected;
-    const size_t pos = 137 * f.page_size + 9;
+    auto         writer   = session_t::open_branch_write(calls, *owner.journal, branch, config).value();
+    auto         expected = f.expected;
+    const size_t pos      = 137 * f.page_size + 9;
     expected[pos] ^= byte{1};
     CHECK(writer->set_eoa(expected.size()) && writer->write(pos, std::span(expected).subspan(pos, 1)));
     const auto result = writer->publish();
@@ -485,12 +485,12 @@ small_pages()
     pin("adjacent-2k.onion", f.sidecar);
     pin("adjacent-2k.r1", f.expected);
 
-    store_t    fixture;
-    auto      &store = *fixture.local;
-    auto       s     = fixture.install(f);
-    s.map_policy     = map_policy_t::hybrid;
-    const auto id    = import_onion(store, s).value();
-    const auto c     = read_commit(store, format_hex64(id)).value();
+    store_t fixture;
+    auto   &store = *fixture.local;
+    auto    s     = fixture.install(f);
+    s.map_policy  = map_policy_t::hybrid;
+    const auto id = import_onion(store, s).value();
+    const auto c  = read_commit(store, format_hex64(id)).value();
     CHECK(c.page_log2 == 11 && c.height == 1 && c.eof == length);
     const auto binding = onion_binding_id(c.onion_v1.value()).value();
     const auto leaf    = read_node(store, format_hex64(c.root_node_id)).value();

@@ -33,8 +33,9 @@ enum class op_t : std::uint8_t {
 inline const char *
 op_name(op_t op)
 {
-    static const char *names[] = {"put_immutable", "stat_immutable", "get_immutable", "get_immutable_range",
-                                  "stat_external", "get_external_range", "get_ref", "put_ref"};
+    static const char *names[] = {
+        "put_immutable", "stat_immutable",     "get_immutable", "get_immutable_range",
+        "stat_external", "get_external_range", "get_ref",       "put_ref"};
     return names[static_cast<unsigned>(op)];
 }
 
@@ -54,9 +55,9 @@ thread_cpu_ns()
 }
 
 struct record_t {
-    std::uint64_t seq    = 0;
-    op_t          op     = op_t::get_ref;
-    int           kind   = -1; // objstore::immutable_kind_t, or -1 for refs and external keys.
+    std::uint64_t seq  = 0;
+    op_t          op   = op_t::get_ref;
+    int           kind = -1; // objstore::immutable_kind_t, or -1 for refs and external keys.
     std::string   key;
     std::uint64_t offset = 0, length = 0, bytes = 0; // bytes: moved on success, zero for stat.
     bool          ok = false, repeated = false;
@@ -100,7 +101,8 @@ class trace_store_t final : public objstore::object_store_t {
     }
 
     objstore::result_t<objstore::put_receipt_t>
-    put_immutable(objstore::immutable_kind_t kind, std::string_view id, std::span<const std::byte> data) override
+    put_immutable(objstore::immutable_kind_t kind, std::string_view id,
+                  std::span<const std::byte> data) override
     {
         auto t = begin(op_t::put_immutable, int(kind), id, 0, data.size());
         auto r = inner_.put_immutable(kind, id, data);
@@ -159,11 +161,13 @@ class trace_store_t final : public objstore::object_store_t {
         return r;
     }
     objstore::put_ref_result_t
-    put_ref(std::string_view branch, std::span<const std::byte> body, const objstore::ref_condition_t &cond) override
+    put_ref(std::string_view branch, std::span<const std::byte> body,
+            const objstore::ref_condition_t &cond) override
     {
         auto t = begin(op_t::put_ref, -1, branch, 0, body.size());
         auto r = inner_.put_ref(branch, body, cond);
-        end(t, r.outcome == objstore::cas_outcome_t::ok ? body.size() : 0, r.outcome == objstore::cas_outcome_t::ok);
+        end(t, r.outcome == objstore::cas_outcome_t::ok ? body.size() : 0,
+            r.outcome == objstore::cas_outcome_t::ok);
         return r;
     }
 
@@ -200,18 +204,20 @@ class trace_store_t final : public objstore::object_store_t {
     void
     end(const stamp_t &t, std::uint64_t bytes, bool ok)
     {
-        auto &r   = records_[t.index];
-        r.wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t.wall).count();
-        r.cpu_ns  = thread_cpu_ns() - t.cpu;
-        r.bytes   = bytes;
-        r.ok      = ok;
+        auto &r = records_[t.index];
+        r.wall_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t.wall)
+                .count();
+        r.cpu_ns = thread_cpu_ns() - t.cpu;
+        r.bytes  = bytes;
+        r.ok     = ok;
         moved[int(r.op)] += bytes;
     }
 
-    objstore::object_store_t        &inner_;
-    std::chrono::nanoseconds         delay_{0};
-    std::vector<record_t>            records_;
-    std::unordered_set<std::string>  seen_;
+    objstore::object_store_t       &inner_;
+    std::chrono::nanoseconds        delay_{0};
+    std::vector<record_t>           records_;
+    std::unordered_set<std::string> seen_;
 };
 
 } // namespace objstore_bench
