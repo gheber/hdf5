@@ -328,6 +328,24 @@ if(OBJSTORE_BUILD_PROBE)
     # linked into the adapter via objstore_engine, so the adapter is built with the S3 code.
     target_link_libraries(test_store_s3_routed PRIVATE objstore_vfd)
     target_compile_definitions(test_store_s3_routed PRIVATE OBJSTORE_NATIVE_S3_READ=1)
+
+    # M7.8a: opt-in live read of the routed native fixture. Off by default, so the offline test set
+    # is unchanged. The test skips (exit 77) unless OBJSTORE_LIVE_S3_KEY is set.
+    # Linux only: the fresh-process reader re-executes /proc/self/exe. The script needs the AWS CLI.
+    option(OBJSTORE_LIVE_S3_READ "Build the live S3 routed native read test (needs credentials at run time)" OFF)
+    if(OBJSTORE_LIVE_S3_READ AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      message(FATAL_ERROR "OBJSTORE_LIVE_S3_READ requires Linux (/proc/self/exe)")
+    endif()
+    if(OBJSTORE_LIVE_S3_READ)
+      add_executable(test_store_s3_live_read tests/store/test_store_s3_live_read.cpp)
+      target_link_libraries(test_store_s3_live_read PRIVATE objstore_onion objstore_onion_fixtures objstore_vfd
+                                                            Threads::Threads)
+      target_include_directories(test_store_s3_live_read PRIVATE tests/store)
+      target_compile_definitions(test_store_s3_live_read PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_options(test_store_s3_live_read PRIVATE -Wall -Wextra)
+      add_test(NAME store_s3_live_read COMMAND test_store_s3_live_read all)
+      set_tests_properties(store_s3_live_read PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
   endif()
   target_compile_options(objstore_vfd PRIVATE -Wall -Wextra)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
