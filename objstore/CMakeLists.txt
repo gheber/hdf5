@@ -148,6 +148,17 @@ if(OBJSTORE_WITH_S3)
     add_test(NAME store_s3_${case} COMMAND test_store_s3 ${case})
     set_tests_properties(store_s3_${case} PROPERTIES TIMEOUT 30)
   endforeach()
+
+  # M7.2: exact-commit exports through the loopback server; local sources only, no AWS.
+  add_executable(test_store_s3_exact tests/store/test_store_s3_exact.cpp)
+  target_link_libraries(test_store_s3_exact PRIVATE objstore_onion objstore_onion_fixtures Threads::Threads)
+  target_include_directories(test_store_s3_exact PRIVATE tests/store tests/engine)
+  target_compile_definitions(test_store_s3_exact PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(test_store_s3_exact PRIVATE -Wall -Wextra)
+  foreach(case dense t1 onion_fixed onion_hybrid)
+    add_test(NAME store_s3_exact_${case} COMMAND test_store_s3_exact ${case})
+    set_tests_properties(store_s3_exact_${case} PROPERTIES TIMEOUT 30)
+  endforeach()
 endif()
 
 target_link_libraries(test_engine_qualification PRIVATE objstore_engine Threads::Threads)

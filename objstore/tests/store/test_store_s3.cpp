@@ -1,17 +1,10 @@
 #include <array>
-#include <cctype>
-#include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
-#include <sstream>
-#include <thread>
 
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-
+#include "s3_loopback.hpp"
 #include "objstore/s3_store.hpp"
 #include "engine_fixture.hpp"
 
@@ -22,99 +15,11 @@ using namespace objstore_test;
 constexpr auto version = "v+/=%&?";
 constexpr auto encoded = "/bucket/external/a%20b/file%23?versionId=v%2B%2F%3D%25%26%3F";
 
-struct socket_t {
-    int fd;
-    ~socket_t() { ::close(fd); }
-};
-
-struct server_t {
-    socket_t listener{::socket(AF_INET, SOCK_STREAM, 0)};
-    unsigned port;
+struct responder_t {
     std::map<std::string, std::string> objects;
-    std::vector<std::string> requests;
-    unsigned early_closes = 0;
-    std::exception_ptr failure;
-    std::jthread worker;
 
-    server_t()
+    std::string operator()(const std::string &method, const std::string &path, const std::string &range) const
     {
-        sockaddr_in addr{};
-        addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        socklen_t size       = sizeof(addr);
-        CHECK(listener.fd >= 0);
-        CHECK(::bind(listener.fd, reinterpret_cast<sockaddr *>(&addr), size) == 0);
-        CHECK(::getsockname(listener.fd, reinterpret_cast<sockaddr *>(&addr), &size) == 0);
-        port = ntohs(addr.sin_port);
-        CHECK(port != 0 && ::listen(listener.fd, 8) == 0);
-    }
-
-    void start()
-    {
-        worker = std::jthread([this](std::stop_token stop) {
-            try {
-                while (!stop.stop_requested()) {
-                    socket_t client{::accept(listener.fd, nullptr, nullptr)};
-                    if (stop.stop_requested())
-                        break;
-                    CHECK(client.fd >= 0);
-                    std::string request;
-                    while (!request.contains("\r\n\r\n")) {
-                        char buf[4096];
-                        auto n = ::recv(client.fd, buf, sizeof(buf), 0);
-                        CHECK(n > 0 && request.size() < 16384);
-                        request.append(buf, n);
-                    }
-                    auto reply = respond(request);
-                    std::string_view remaining(reply);
-                    while (!remaining.empty()) {
-                        auto n = ::send(client.fd, remaining.data(), remaining.size(), MSG_NOSIGNAL);
-                        CHECK(n > 0);
-                        remaining.remove_prefix(n);
-                    }
-                    if (request.starts_with("GET /bucket/external/fault/oversized-")) {
-                        // Withhold the rest. A buffering client waits for the whole body;
-                        // a streaming client cancels without waiting for EOF.
-                        timeval timeout{5, 0};
-                        CHECK(::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
-                        char byte;
-                        auto n = ::recv(client.fd, &byte, 1, 0);
-                        CHECK(n == 0 || (n < 0 && errno == ECONNRESET));
-                        ++early_closes;
-                    }
-                }
-            }
-            catch (...) {
-                failure = std::current_exception();
-                ::shutdown(listener.fd, SHUT_RDWR);
-            }
-        });
-    }
-
-    void stop()
-    {
-        if (worker.joinable()) {
-            worker.request_stop();
-            ::shutdown(listener.fd, SHUT_RDWR);
-            worker.join();
-        }
-    }
-    ~server_t() { stop(); }
-
-    std::string respond(const std::string &request)
-    {
-        std::istringstream input(request);
-        std::string method, path, line, range;
-        CHECK(input >> method >> path);
-        requests.push_back(method + " " + path);
-        CHECK(method == "HEAD" || method == "GET");
-        while (std::getline(input, line)) {
-            for (auto &c : line)
-                c = std::tolower(static_cast<unsigned char>(c));
-            CHECK(!line.starts_with("authorization:") && !line.starts_with("x-amz-security-token:"));
-            if (line.starts_with("range:"))
-                range = line.substr(line.find_first_not_of(" \t", 6));
-        }
         auto error = [](std::string status) {
             return "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         };
@@ -171,7 +76,8 @@ struct server_t {
 void
 exercise(std::string_view test)
 {
-    server_t server;
+    responder_t   respond;
+    s3_loopback_t server;
     sha256_t commit{};
     if (test == "commit") {
         c1_fixture_t fixture;
@@ -181,12 +87,12 @@ exercise(std::string_view test)
             for (const auto &entry : std::filesystem::directory_iterator(root / kind)) {
                 std::ifstream file(entry.path(), std::ios::binary);
                 CHECK(file);
-                server.objects["/bucket/" + entry.path().lexically_relative(root).string()] =
+                respond.objects["/bucket/" + entry.path().lexically_relative(root).string()] =
                     std::string(std::istreambuf_iterator<char>(file), {});
             }
         }
     }
-    server.start();
+    server.start(std::cref(respond));
     s3_store_config_t config;
     config.bucket = "bucket";
     config.region = "us-east-1";
