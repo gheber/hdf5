@@ -24,18 +24,20 @@
 namespace m7_s3 {
 namespace {
 
-aws_byte_cursor cursor(const std::string &s)
+aws_byte_cursor
+cursor(const std::string &s)
 {
     return aws_byte_cursor_from_array(s.data(), s.size());
 }
 
-std::string encode(const std::string &raw, bool keep_slashes)
+std::string
+encode(const std::string &raw, bool keep_slashes)
 {
     constexpr char hex[] = "0123456789ABCDEF";
-    std::string result;
+    std::string    result;
     for (unsigned char c : raw) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '.' || c == '_' || c == '~' || (keep_slashes && c == '/'))
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+            c == '.' || c == '_' || c == '~' || (keep_slashes && c == '/'))
             result += static_cast<char>(c);
         else {
             result += '%';
@@ -47,20 +49,26 @@ std::string encode(const std::string &raw, bool keep_slashes)
 }
 
 struct completion_t {
-    std::mutex mutex;
+    std::mutex              mutex;
     std::condition_variable cv;
-    bool done = false;
+    bool                    done = false;
 
-    void signal()
+    void
+    signal()
     {
         std::lock_guard<std::mutex> lock(mutex);
         done = true;
         cv.notify_one();
     }
 
-    static void notify(void *data) { static_cast<completion_t *>(data)->signal(); }
+    static void
+    notify(void *data)
+    {
+        static_cast<completion_t *>(data)->signal();
+    }
 
-    void wait()
+    void
+    wait()
     {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [this] { return done; });
@@ -69,9 +77,8 @@ struct completion_t {
 
 // Releasing the last reference starts shutdown. Keep the callback and the next
 // layer down alive until shutdown completes, including on partial initialization.
-template <class T, auto release>
-struct async_owner_t {
-    completion_t shutdown;
+template <class T, auto release> struct async_owner_t {
+    completion_t                          shutdown;
     std::unique_ptr<T, decltype(release)> handle{nullptr, release};
 
     ~async_owner_t()
@@ -85,20 +92,21 @@ struct async_owner_t {
 
 struct request_t {
     completion_t destroyed;
-    response_t response;
-    size_t limit;
-    int expected_status;
-    bool head;
+    response_t   response;
+    size_t       limit;
+    int          expected_status;
+    bool         head;
 
-    static int headers(aws_http_stream *, aws_http_header_block block, const aws_http_header *fields,
-                       size_t count, void *data)
+    static int
+    headers(aws_http_stream *, aws_http_header_block block, const aws_http_header *fields, size_t count,
+            void *data)
     {
         if (block != AWS_HTTP_HEADER_BLOCK_MAIN)
             return AWS_OP_SUCCESS;
         auto &out = static_cast<request_t *>(data)->response;
         try {
             for (size_t i = 0; i < count; ++i) {
-                const auto &field = fields[i];
+                const auto  &field  = fields[i];
                 std::string *target = nullptr;
                 if (aws_byte_cursor_eq_c_str_ignore_case(&field.name, "Content-Length"))
                     target = &out.length;
@@ -119,12 +127,13 @@ struct request_t {
         }
     }
 
-    static int headers_done(aws_http_stream *stream, aws_http_header_block block, void *data)
+    static int
+    headers_done(aws_http_stream *stream, aws_http_header_block block, void *data)
     {
         if (block != AWS_HTTP_HEADER_BLOCK_MAIN)
             return AWS_OP_SUCCESS;
         auto &state = *static_cast<request_t *>(data);
-        auto &out = state.response;
+        auto &out   = state.response;
         if (aws_http_stream_get_incoming_response_status(stream, &out.status))
             return AWS_OP_ERR;
         // Preserve the status for store error mapping, but never drain error
@@ -132,7 +141,7 @@ struct request_t {
         if (out.status != state.expected_status)
             return aws_raise_error(AWS_ERROR_HTTP_INVALID_STATUS_CODE);
         if (!state.head) {
-            size_t length;
+            size_t     length;
             const auto end = out.length.data() + out.length.size();
             auto [ptr, ec] = std::from_chars(out.length.data(), end, length);
             if (ec != std::errc{} || ptr != end || length != state.limit)
@@ -141,7 +150,8 @@ struct request_t {
         return AWS_OP_SUCCESS;
     }
 
-    static int body(aws_http_stream *, const aws_byte_cursor *chunk, void *data)
+    static int
+    body(aws_http_stream *, const aws_byte_cursor *chunk, void *data)
     {
         auto &state = *static_cast<request_t *>(data);
         auto &bytes = state.response.body;
@@ -157,20 +167,21 @@ struct request_t {
         }
     }
 
-    response_t send(aws_http_connection *connection, aws_http_message *message)
+    response_t
+    send(aws_http_connection *connection, aws_http_message *message)
     {
         aws_http_make_request_options options{};
-        options.self_size = sizeof(options);
-        options.request = message;
-        options.user_data = this;
-        options.on_response_headers = headers;
+        options.self_size                     = sizeof(options);
+        options.request                       = message;
+        options.user_data                     = this;
+        options.on_response_headers           = headers;
         options.on_response_header_block_done = headers_done;
-        options.on_response_body = body;
-        options.on_complete = [](aws_http_stream *, int error, void *data) {
+        options.on_response_body              = body;
+        options.on_complete                   = [](aws_http_stream *, int error, void *data) {
             static_cast<request_t *>(data)->response.ok = error == AWS_ERROR_SUCCESS;
         };
         options.on_destroy = [](void *data) { static_cast<request_t *>(data)->destroyed.signal(); };
-        auto *stream = aws_http_connection_make_request(connection, &options);
+        auto *stream       = aws_http_connection_make_request(connection, &options);
         if (!stream)
             return {};
         const int failed = aws_http_stream_activate(stream);
@@ -182,40 +193,42 @@ struct request_t {
 };
 
 class s3_transport_t final : public transport_t {
-    std::string prefix, authority, region;
-    async_owner_t<aws_event_loop_group, aws_event_loop_group_release> loops;
-    async_owner_t<aws_host_resolver, aws_host_resolver_release> resolver;
-    async_owner_t<aws_client_bootstrap, aws_client_bootstrap_release> bootstrap;
-    async_owner_t<aws_credentials_provider, aws_credentials_provider_release> provider;
+    std::string                                                                     prefix, authority, region;
+    async_owner_t<aws_event_loop_group, aws_event_loop_group_release>               loops;
+    async_owner_t<aws_host_resolver, aws_host_resolver_release>                     resolver;
+    async_owner_t<aws_client_bootstrap, aws_client_bootstrap_release>               bootstrap;
+    async_owner_t<aws_credentials_provider, aws_credentials_provider_release>       provider;
     async_owner_t<aws_http_connection_manager, aws_http_connection_manager_release> pool;
 
-    bool init_io()
+    bool
+    init_io()
     {
-        auto *allocator = aws_default_allocator();
+        auto                         *allocator = aws_default_allocator();
         aws_shutdown_callback_options shutdown{completion_t::notify, &loops.shutdown};
         loops.handle.reset(aws_event_loop_group_new_default(allocator, 1, &shutdown));
         if (!loops.handle)
             return false;
         shutdown.shutdown_callback_user_data = &resolver.shutdown;
         aws_host_resolver_default_options dns{};
-        dns.max_entries = 16;
-        dns.el_group = loops.handle.get();
+        dns.max_entries      = 16;
+        dns.el_group         = loops.handle.get();
         dns.shutdown_options = &shutdown;
         resolver.handle.reset(aws_host_resolver_new_default(allocator, &dns));
         if (!resolver.handle)
             return false;
         aws_client_bootstrap_options options{};
-        options.event_loop_group = loops.handle.get();
-        options.host_resolver = resolver.handle.get();
+        options.event_loop_group     = loops.handle.get();
+        options.host_resolver        = resolver.handle.get();
         options.on_shutdown_complete = completion_t::notify;
-        options.user_data = &bootstrap.shutdown;
+        options.user_data            = &bootstrap.shutdown;
         bootstrap.handle.reset(aws_client_bootstrap_new(allocator, &options));
         return bootstrap.handle != nullptr;
     }
 
-    bool sign(aws_http_message *message)
+    bool
+    sign(aws_http_message *message)
     {
-        auto *allocator = aws_default_allocator();
+        auto                                                          *allocator = aws_default_allocator();
         std::unique_ptr<aws_signable, decltype(&aws_signable_destroy)> signable(
             aws_signable_new_http_request(allocator, message), aws_signable_destroy);
         if (!signable)
@@ -226,13 +239,14 @@ class s3_transport_t final : public transport_t {
         aws_date_time_init_now(&signing.date);
         struct signing_t {
             aws_http_message *message;
-            bool ok = false;
-            completion_t done;
+            bool              ok = false;
+            completion_t      done;
         } state{message, false, {}};
         auto apply = [](aws_signing_result *result, int error, void *data) {
             auto &state = *static_cast<signing_t *>(data);
-            state.ok = !error && result &&
-                       !aws_apply_signing_result_to_http_request(state.message, aws_default_allocator(), result);
+            state.ok =
+                !error && result &&
+                !aws_apply_signing_result_to_http_request(state.message, aws_default_allocator(), result);
             state.done.signal();
         };
         if (aws_sign_request_aws(allocator, signable.get(),
@@ -243,38 +257,39 @@ class s3_transport_t final : public transport_t {
     }
 
   public:
-    bool init(const std::string &bucket, const std::string &aws_region, unsigned port)
+    bool
+    init(const std::string &bucket, const std::string &aws_region, unsigned port)
     {
         if (!init_io())
             return false;
         auto *allocator = aws_default_allocator();
-        region = aws_region;
+        region          = aws_region;
         aws_socket_options socket{};
-        socket.type = AWS_SOCKET_STREAM;
-        socket.domain = AWS_SOCKET_IPV4;
+        socket.type               = AWS_SOCKET_STREAM;
+        socket.domain             = AWS_SOCKET_IPV4;
         socket.connect_timeout_ms = 10000;
         aws_http_connection_manager_options options{};
-        options.bootstrap = bootstrap.handle.get();
-        options.socket_options = &socket;
-        options.max_connections = 4;
-        options.port = port ? port : 443;
-        options.shutdown_complete_callback = completion_t::notify;
+        options.bootstrap                   = bootstrap.handle.get();
+        options.socket_options              = &socket;
+        options.max_connections             = 4;
+        options.port                        = port ? port : 443;
+        options.shutdown_complete_callback  = completion_t::notify;
         options.shutdown_complete_user_data = &pool.shutdown;
-        proxy_env_var_settings no_proxy{};
+        proxy_env_var_settings     no_proxy{};
         aws_tls_connection_options tls{};
         if (port) {
-            authority = "127.0.0.1:" + std::to_string(port);
-            prefix = "/" + encode(bucket, false) + "/";
-            options.host = aws_byte_cursor_from_c_str("127.0.0.1");
-            no_proxy.env_var_type = AWS_HPEV_DISABLE;
+            authority                 = "127.0.0.1:" + std::to_string(port);
+            prefix                    = "/" + encode(bucket, false) + "/";
+            options.host              = aws_byte_cursor_from_c_str("127.0.0.1");
+            no_proxy.env_var_type     = AWS_HPEV_DISABLE;
             options.proxy_ev_settings = &no_proxy;
         }
         else {
             // A wildcard TLS certificate cannot match multiple bucket labels.
             const bool path_style = bucket.find('.') != std::string::npos;
-            authority = (path_style ? std::string{} : bucket + ".") + "s3." + region +
+            authority             = (path_style ? std::string{} : bucket + ".") + "s3." + region +
                         (region.compare(0, 3, "cn-") == 0 ? ".amazonaws.com.cn" : ".amazonaws.com");
-            prefix = path_style ? "/" + bucket + "/" : "/";
+            prefix       = path_style ? "/" + bucket + "/" : "/";
             options.host = cursor(authority);
             aws_tls_ctx_options defaults{};
             aws_tls_ctx_options_init_default_client(&defaults, allocator);
@@ -284,8 +299,8 @@ class s3_transport_t final : public transport_t {
             if (!context)
                 return false;
             aws_credentials_provider_chain_default_options chain{};
-            chain.bootstrap = bootstrap.handle.get();
-            chain.tls_ctx = context.get();
+            chain.bootstrap        = bootstrap.handle.get();
+            chain.tls_ctx          = context.get();
             chain.shutdown_options = {completion_t::notify, &provider.shutdown};
             provider.handle.reset(aws_credentials_provider_new_chain_default(allocator, &chain));
             if (!provider.handle)
@@ -303,8 +318,9 @@ class s3_transport_t final : public transport_t {
         return pool.handle != nullptr;
     }
 
-    response_t request(bool head, const std::string &key, const std::string &version,
-                       const std::string &range, size_t limit) override
+    response_t
+    request(bool head, const std::string &key, const std::string &version, const std::string &range,
+            size_t limit) override
     {
         std::string path = prefix + encode(key, true);
         if (!version.empty())
@@ -312,28 +328,28 @@ class s3_transport_t final : public transport_t {
         std::unique_ptr<aws_http_message, decltype(&aws_http_message_release)> message(
             aws_http_message_new_request(aws_default_allocator()), aws_http_message_release);
         const auto method = aws_byte_cursor_from_c_str(head ? "HEAD" : "GET");
-        auto add = [&](const char *name, const std::string &value) {
+        auto       add    = [&](const char *name, const std::string &value) {
             aws_http_header header{};
-            header.name = aws_byte_cursor_from_c_str(name);
+            header.name  = aws_byte_cursor_from_c_str(name);
             header.value = cursor(value);
             return aws_http_message_add_header(message.get(), header);
         };
         if (!message || aws_http_message_set_request_method(message.get(), method) ||
             aws_http_message_set_request_path(message.get(), cursor(path)) || add("Host", authority))
             return {};
-        if (!range.empty() && (range.compare(0, 6, "bytes=") ||
-                               range.find_first_not_of("0123456789-", 6) != std::string::npos ||
-                               add("Range", range)))
+        if (!range.empty() &&
+            (range.compare(0, 6, "bytes=") ||
+             range.find_first_not_of("0123456789-", 6) != std::string::npos || add("Range", range)))
             return {};
         if (provider.handle && !sign(message.get()))
             return {};
 
         struct acquisition_t {
-            completion_t ready;
+            completion_t         ready;
             aws_http_connection *connection = nullptr;
         } lease;
         auto acquired = [](aws_http_connection *connection, int, void *data) {
-            auto &lease = *static_cast<acquisition_t *>(data);
+            auto &lease      = *static_cast<acquisition_t *>(data);
             lease.connection = connection;
             lease.ready.signal();
         };
@@ -346,8 +362,8 @@ class s3_transport_t final : public transport_t {
         if (!connection)
             return {};
         request_t state{};
-        state.head = head;
-        state.limit = head ? 0 : limit;
+        state.head            = head;
+        state.limit           = head ? 0 : limit;
         state.expected_status = range.empty() ? 200 : 206;
         return state.send(connection.get(), message.get());
     }
@@ -355,7 +371,8 @@ class s3_transport_t final : public transport_t {
 
 } // namespace
 
-std::unique_ptr<transport_t> connect(const std::string &bucket, const std::string &region, unsigned port)
+std::unique_ptr<transport_t>
+connect(const std::string &bucket, const std::string &region, unsigned port)
 {
     if (port > 65535 || bucket.empty() || region.empty() ||
         bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||

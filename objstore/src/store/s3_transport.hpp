@@ -7,15 +7,15 @@
 
 namespace m7_s3 {
 struct response_t {
-    int status = 0;
-    bool ok = false;
-    std::string length, range, version;
+    int                        status = 0;
+    bool                       ok     = false;
+    std::string                length, range, version;
     std::vector<unsigned char> body;
 };
 
 class transport_t {
   public:
-    virtual ~transport_t() = default;
+    virtual ~transport_t()                                             = default;
     virtual response_t request(bool head, const std::string &key, const std::string &version,
                                const std::string &range, size_t limit) = 0;
 };
