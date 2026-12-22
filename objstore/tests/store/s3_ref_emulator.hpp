@@ -1,0 +1,320 @@
+#pragma once
+
+// Test-only S3 conditional-write emulator on IPv4 loopback. It is EVIDENCE ABOUT THE CLIENT AND THE
+// QUALIFICATION HARNESS ONLY: every guarantee it shows (atomic conditional create or replace,
+// single-key read-after-write, token freshness) holds because a mutex and a counter say so here.
+// None of it is evidence about a live S3 service, bucket policy or IAM. See docs/m7-writable-qualification.md.
+//
+// Only GET and PUT of /bucket/lineage/refs/<branch> are served. The server counts any signed request
+// and any other method or path as a violation instead of serving it.
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "objstore/hash.hpp"
+#include "store_test_common.hpp"
+
+namespace objstore_test {
+
+struct s3_ref_emulator_t {
+    // unique: a fresh counter token per write, never reused. content: token is a digest of the body, like a
+    // single-part S3 ETag, so rewriting earlier bytes returns an earlier token (the RFC test 10 hazard).
+    enum class tokens_t { unique, content };
+    // Deliberately broken servers. The qualifier must reject every one of them.
+    enum class defect_t { none, ignore_if_match, ignore_if_none_match, stale_read };
+    enum class fault_t { none, drop_reply_after_apply, drop_before_apply, status_409, status_503, truncated_412 };
+
+    struct entry_t {
+        std::string body, token;
+    };
+    struct observed_t {
+        std::string method, key, if_none_match, if_match;
+        std::size_t body_bytes = 0;
+        int         status     = 0; // 0: connection closed without a reply.
+        bool        applied    = false;
+        std::string body;
+    };
+
+    struct socket_t {
+        int fd;
+        ~socket_t()
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    };
+
+    tokens_t               tokens = tokens_t::unique;
+    defect_t               defect = defect_t::none;
+
+    // Guarded by `mu` while the server runs; read after stop().
+    std::mutex                              mu;
+    std::map<std::string, entry_t>          objects, previous;
+    std::vector<std::pair<std::string, std::string>> history; // every (body, token) pair ever served or written
+    std::vector<observed_t>                 log;
+    unsigned                                violations = 0, signed_requests = 0;
+    std::uint64_t                           counter = 0;
+
+    socket_t                 listener{::socket(AF_INET, SOCK_STREAM, 0)};
+    unsigned                 port = 0;
+    std::vector<std::thread> workers;
+    std::thread              acceptor;
+    std::atomic<bool>        stopping{false};
+
+    s3_ref_emulator_t()
+    {
+        sockaddr_in addr{};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size       = sizeof(addr);
+        CHECK(listener.fd >= 0);
+        CHECK(::bind(listener.fd, reinterpret_cast<sockaddr *>(&addr), size) == 0);
+        CHECK(::getsockname(listener.fd, reinterpret_cast<sockaddr *>(&addr), &size) == 0);
+        port = ntohs(addr.sin_port);
+        CHECK(port != 0 && ::listen(listener.fd, 16) == 0);
+    }
+
+    void
+    start()
+    {
+        acceptor = std::thread([this] {
+            while (!stopping) {
+                int fd = ::accept(listener.fd, nullptr, nullptr);
+                if (fd < 0 || stopping) {
+                    if (fd >= 0)
+                        ::close(fd);
+                    break;
+                }
+                workers.emplace_back([this, fd] { serve(socket_t{fd}); });
+            }
+        });
+    }
+
+    void
+    stop()
+    {
+        if (acceptor.joinable()) {
+            stopping = true;
+            ::shutdown(listener.fd, SHUT_RDWR);
+            acceptor.join();
+            for (auto &w : workers)
+                w.join();
+            workers.clear();
+        }
+    }
+    ~s3_ref_emulator_t()
+    {
+        stop();
+    }
+
+    // Direct, server-side view for oracles. Call only while no request is in flight.
+    entry_t
+    peek(const std::string &branch)
+    {
+        std::lock_guard g(mu);
+        auto            it = objects.find("lineage/refs/" + branch);
+        return it == objects.end() ? entry_t{} : it->second;
+    }
+
+    void
+    fault_next(fault_t fault)
+    {
+        std::lock_guard g(mu);
+        next_fault = fault;
+    }
+
+  private:
+    fault_t next_fault = fault_t::none;
+
+    std::string
+    fresh_token(const std::string &body)
+    {
+        if (tokens == tokens_t::content) {
+            auto hex = objstore::sha256_hex(std::as_bytes(std::span(body.data(), body.size())));
+            CHECK(hex.has_value());
+            return "\"" + hex->substr(0, 32) + "\"";
+        }
+        return "\"u" + std::to_string(++counter) + "\"";
+    }
+
+    static std::string
+    reply(int code, const char *text, const std::string &etag, const std::string &body)
+    {
+        std::string out = "HTTP/1.1 " + std::to_string(code) + " " + text + "\r\nConnection: close\r\n";
+        if (!etag.empty())
+            out += "ETag: " + etag + "\r\n";
+        return out + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    }
+
+    static void
+    send_all(int fd, const std::string &data)
+    {
+        std::string_view rest(data);
+        while (!rest.empty()) {
+            auto n = ::send(fd, rest.data(), rest.size(), MSG_NOSIGNAL);
+            if (n <= 0)
+                return;
+            rest.remove_prefix(n);
+        }
+    }
+
+    void
+    serve(socket_t client)
+    {
+        std::string request;
+        while (!request.contains("\r\n\r\n")) {
+            char buf[4096];
+            auto n = ::recv(client.fd, buf, sizeof(buf), 0);
+            if (n <= 0 || request.size() > 16384)
+                return;
+            request.append(buf, n);
+        }
+        const auto  split = request.find("\r\n\r\n") + 4;
+        std::string head  = request.substr(0, split), body = request.substr(split);
+        std::istringstream in(head);
+        std::string        method, path, line, if_none_match, if_match;
+        in >> method >> path;
+        std::size_t length = 0;
+        bool        signed_req = false;
+        std::getline(in, line);
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            auto colon = line.find(':');
+            if (colon == std::string::npos)
+                continue;
+            std::string name = line.substr(0, colon), value = line.substr(colon + 1);
+            for (auto &c : name)
+                c = std::tolower(static_cast<unsigned char>(c));
+            value.erase(0, value.find_first_not_of(" \t"));
+            if (name == "content-length")
+                length = std::stoul(value);
+            else if (name == "if-none-match")
+                if_none_match = value;
+            else if (name == "if-match")
+                if_match = value;
+            else if (name == "authorization" || name.starts_with("x-amz-"))
+                signed_req = true;
+        }
+        while (body.size() < length) {
+            char buf[4096];
+            auto n = ::recv(client.fd, buf, sizeof(buf), 0);
+            if (n <= 0)
+                return;
+            body.append(buf, n);
+        }
+
+        const std::string prefix = "/bucket/";
+        std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
+        observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
+        std::string       out;
+        bool              drop = false;
+        {
+            std::lock_guard g(mu);
+            if (signed_req)
+                ++signed_requests;
+            if ((method != "GET" && method != "PUT") || !key.starts_with("lineage/refs/")) {
+                ++violations;
+                out        = reply(403, "Forbidden", {}, "denied");
+                obs.status = 403;
+            }
+            else if (method == "GET") {
+                auto it = objects.find(key);
+                if (it == objects.end()) {
+                    out        = reply(404, "Not Found", {}, "NoSuchKey");
+                    obs.status = 404;
+                }
+                else {
+                    auto served = it->second;
+                    if (defect == defect_t::stale_read && previous.contains(key))
+                        served = previous.at(key); // Read-after-write violation.
+                    history.emplace_back(served.body, served.token);
+                    out        = reply(200, "OK", served.token, served.body);
+                    obs.status = 200;
+                }
+            }
+            else {
+                const auto     fault   = std::exchange(next_fault, fault_t::none);
+                auto           it      = objects.find(key);
+                bool           pass    = true;
+                int            code    = 200;
+                if (fault == fault_t::drop_before_apply) {
+                    drop = true;
+                }
+                else if (fault == fault_t::status_409) {
+                    out  = reply(409, "Conflict", {}, "ConditionalRequestConflict");
+                    code = 409;
+                }
+                else if (fault == fault_t::status_503) {
+                    out  = reply(503, "Service Unavailable", {}, "SlowDown");
+                    code = 503;
+                }
+                else {
+                    if (!if_none_match.empty()) {
+                        if (if_none_match != "*" || it != objects.end()) {
+                            pass = defect == defect_t::ignore_if_none_match && if_none_match == "*";
+                            code = 412;
+                        }
+                    }
+                    else if (!if_match.empty()) {
+                        if (it == objects.end()) {
+                            pass = defect == defect_t::ignore_if_match;
+                            code = 404;
+                        }
+                        else if (it->second.token != if_match) {
+                            pass = defect == defect_t::ignore_if_match;
+                            code = 412;
+                        }
+                    }
+                    else {
+                        pass = false; // Unconditional ref writes are never allowed.
+                        code = 428;
+                        ++violations;
+                    }
+                    if (pass) {
+                        if (it != objects.end())
+                            previous[key] = it->second;
+                        entry_t next{body, fresh_token(body)};
+                        objects[key] = next;
+                        history.emplace_back(next.body, next.token);
+                        obs.applied = true;
+                        code        = 200;
+                        if (fault == fault_t::drop_reply_after_apply)
+                            drop = true;
+                        else
+                            out = reply(200, "OK", next.token, {});
+                    }
+                    else if (code == 412) {
+                        out = reply(412, "Precondition Failed", {}, "PreconditionFailed");
+                        if (fault == fault_t::truncated_412)
+                            out.pop_back(); // Close one byte short of Content-Length.
+                    }
+                    else if (code == 404)
+                        out = reply(404, "Not Found", {}, "NoSuchKey");
+                    else
+                        out = reply(428, "Precondition Required", {}, "denied");
+                }
+                obs.status = drop ? 0 : code;
+            }
+            log.push_back(obs);
+        }
+        if (!drop)
+            send_all(client.fd, out);
+        // Leaving scope closes the socket; for a dropped reply the client sees EOF before any status.
+    }
+};
+
+} // namespace objstore_test

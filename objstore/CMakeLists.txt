@@ -170,6 +170,20 @@ if(OBJSTORE_WITH_S3)
     add_test(NAME store_s3_routed_${case} COMMAND test_store_s3_routed ${case})
     set_tests_properties(store_s3_routed_${case} PROPERTIES TIMEOUT 60)
   endforeach()
+
+  # M7.6: test-only writable ref qualification against a loopback emulator. The conditional ref
+  # exchange in the transport exists only under OBJSTORE_ENABLE_TEST_HOOKS.
+  if(OBJSTORE_ENABLE_TEST_HOOKS)
+    add_executable(test_store_s3_writable tests/store/test_store_s3_writable.cpp)
+    target_link_libraries(test_store_s3_writable PRIVATE objstore_engine Threads::Threads)
+    target_include_directories(test_store_s3_writable PRIVATE tests/store tests/publication src/store)
+    target_compile_definitions(test_store_s3_writable PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(test_store_s3_writable PRIVATE -Wall -Wextra)
+    foreach(case create compete aba lost_reply negative read_only)
+      add_test(NAME store_s3_writable_${case} COMMAND test_store_s3_writable ${case})
+      set_tests_properties(store_s3_writable_${case} PROPERTIES TIMEOUT 60)
+    endforeach()
+  endif()
 endif()
 
 target_link_libraries(test_engine_qualification PRIVATE objstore_engine Threads::Threads)

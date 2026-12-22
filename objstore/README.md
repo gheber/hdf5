@@ -45,6 +45,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
 | M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. M6.3 adds a local map benchmark. |
 | M7: S3 | [Read an exact commit from S3](docs/m7-s3.md) (experimental C++ store) |
+| M7.6: Writable qualification | [Offline conditional publication qualification](docs/m7-writable-qualification.md): loopback emulator evidence only, test-only write path, no live S3 |
 
 ## Building and testing M2 without HDF5
 
@@ -308,3 +309,13 @@ ctest --test-dir "$b" -E '^(store_|engine_|native_|onion_|publication_)' --outpu
 The probe driver stores bytes in an ordinary local file and records every
 callback HDF5 makes. Tests assert on both the file contents and that trace.
 Cases that can leave HDF5 in a damaged state run in forked child processes.
+
+## Testing M7.6 writable qualification
+
+Needs `-DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON`. Run
+`ctest --test-dir "$b" -R '^store_s3_writable_' --output-on-failure`. The cases cover conditional create,
+competing `If-Match` replacement, stale and ABA writers, lost replies with readback reconciliation, and
+negative controls (broken servers, content-derived tokens). The server is a loopback emulator and the write
+path is test-only; the public S3 store remains read-only. Passing is evidence about the client and the
+harness, not about live S3, bucket policy or IAM. See the
+[remaining live gates](docs/m7-writable-qualification.md#what-this-does-and-does-not-show).

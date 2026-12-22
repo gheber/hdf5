@@ -1,0 +1,96 @@
+# M7.6: offline qualification of S3 conditional ref publication
+
+This milestone exercises the conditional-publication half of the charter's writable qualification
+against an **emulator on IPv4 loopback**. It does not qualify live S3. The production
+[`s3_store_t`](../include/objstore/s3_store.hpp) stays read-only: `put_ref`, `get_ref` and
+`put_immutable` still return `unsupported` (`store_s3_writable_read_only` shows that no request reaches
+the server). No live AWS endpoint, credentials, signing or TLS are used.
+
+## What exists
+
+| Piece | Where | Status |
+| --- | --- | --- |
+| Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Refuses when the transport has a credentials provider, so it cannot sign or reach an AWS endpoint. |
+| Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. Serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
+| Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client; immutable objects go to a local store, so this does **not** test S3 object upload. |
+| Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,lost_reply,negative,read_only}`. |
+
+Everything on the wire is the real CRT HTTP client from M7. Everything above it is the real ref codec,
+`create_ref`, `advance_ref`, `submit_ref` and `read_ref`.
+
+## Outcome mapping used by the test store
+
+One send, never retried. HTTP 200 with an `ETag` is `ok`. A first-send 412 is `lost`. HTTP 409, 5xx, a
+reply that never arrives and an unparsable reply are `unknown`. Malformed requests fail before any send
+(`failed_pre_cas`). This follows charter R6.
+
+## Evidence by scenario
+
+| Scenario | Test | What is observed |
+| --- | --- | --- |
+| Conditional create | `create` | The first create returns ok. A second create returns 412 and the stored bytes and token are unchanged. The server log shows `If-None-Match: *`, no `If-Match`, and an 80-byte body. Readback returns the same body and token as the write reported and as the server holds. Missing ref is `not_found`. Malformed requests send nothing. |
+| Competing replacement | `compete` | Two threads send `If-Match` with the same token, six rounds. Exactly one is ok and the other is a definite 412. Readback matches the winner. The incarnation is unchanged and the generation moves. The server applied exactly one of each pair. |
+| Stale writer and ABA | `aba` | With non-reusable (counter) tokens the probe passes all five checks: exclusive create, read-after-write, stale token refused, rewritten bytes get a fresh token, and the pre-rewrite token is refused afterwards. With content-derived tokens (an ETag of the body) the rewritten bytes get the old token back, so the stale writer would win. The probe reports not qualified. |
+| Lost reply, applied | `lost_reply` | The server applies and drops the reply. The client reports `unknown`. Readback shows the head and the ancestry walk (`oracle::decide`) proves ok, including after a sibling advanced later. A walk bound of 1 gives `unknown`. A blind resend of the landed request gets 412, which is reconciled to ok by readback and not treated as a loss. |
+| Lost request, not applied | `lost_reply` | The request is dropped before apply. Readback shows the prior head and token. The verdict is `unknown` and an exact resend of the identical body and token succeeds. |
+| HTTP 409 and 503 | `lost_reply` | Both are `unknown`. The server applied nothing and readback is unchanged. |
+| Competing writer after a lost request | `lost_reply` | Reconciliation says `lost`. An exact retry then gets 412 and the ref still names the other writer. |
+| Branch creation, lost reply | `lost_reply` | Readback by incarnation says ours is ok. A rival create gets 412 and its incarnation differs. Reconciliation writes nothing (`view.writes == 0`). |
+| Negative controls | `negative` | A server that ignores `If-Match` fails the stale and ABA checks and lets two writers both report ok. A server that ignores `If-None-Match: *` fails exclusive create. A server with stale reads fails read-after-write. An injected 503 leaves server state unchanged. Each is "not qualified". |
+
+## Design notes
+
+- The emulator is deliberately independent from the client: it parses raw HTTP and holds state under one
+  mutex. Its own record of what it applied (`applied` in the log) is the oracle for "did the write land".
+- `run_probe` evaluates the emulator only. It does not enable writes in the public store. The test store takes `claim_non_reusable` from the caller, so the
+  `claim_non_reusable` from the caller. The engine and native layers already refuse a store without
+  `writable_refs` and `non_reusable_tokens`.
+- Fault injection is by global PUT ordinal so a competing writer can be scheduled around it.
+- `any_status` in the transport lets a ref exchange report non-2xx statuses and error bodies. The
+  read path keeps its strict status checks.
+
+## What this does and does not show
+
+Emulator evidence (this milestone):
+
+- The client sends the right conditional headers and maps 200, 412, 409, 5xx and no reply correctly.
+- The reconciliation logic reaches ok, lost or unknown from readback and ancestry alone.
+- The qualification probe detects four specific defects and one real token hazard (content tokens).
+
+**Not** evidence about a live service. The emulator has these properties because it is told to. These stay
+open gates for any real bucket:
+
+1. **S3 conditional write semantics.** Documented behaviour of `If-None-Match: *` and `If-Match` on `PutObject`
+   for the target service and bucket type, including status codes for concurrent conditional writes
+   (S3 can return 409 for a conflicting concurrent request, which this design treats as `unknown`).
+2. **ETag non-reuse.** Unverified here: ETags for some upload kinds are derived from content, and the
+   `content` mode of the emulator shows what that would mean. Whether a live ETag can recur after the body
+   returns to earlier bytes needs a live ABA probe. The design relies on a
+   fresh generation in the body, but the RFC also needs the backend to invalidate old tokens, which a
+   body ETag does not. A passing sample cannot establish a non-reuse guarantee. S3 `PutObject`
+   takes an ETag for `If-Match`, not a version ID. Enabling bucket versioning alone cannot
+   satisfy this requirement.
+3. **Strong read-after-write and listing independence** on the exact endpoint, region and bucket.
+4. **Policy and IAM.** Least-privilege write policy limited to `refs/*`, denying deletes and unconditional
+   puts (whether the service offers a policy condition for that is itself unverified here), object lock or versioning
+   settings, and retention of superseded objects.
+5. **SigV4 signing of conditional PUT**, TLS, retries with the same body, timeouts and request deadlines in
+   the production transport (none exist: requests do not retry and have no deadline).
+6. **Immutable object upload** (packs, nodes, commits) with verified receipts. Not implemented over S3.
+7. **Native writable path**: the VFD publish path over S3 and the journal across restart with this store.
+   The test store has not been routed through `os_publish`.
+8. **Power loss and process-kill** during publish with a remote store.
+
+Writable remote refs stay disabled until these pass on the target backend.
+
+## Reproduce
+
+Same configuration as M7.4 (S3 and HDF5 on, `-DOBJSTORE_ENABLE_TEST_HOOKS=ON`, Debug):
+
+```sh
+cmake --build "$b" -j4
+ctest --test-dir "$b" -R '^store_s3_writable_' --output-on-failure
+ctest --test-dir "$b" --output-on-failure
+```
+
+Without test hooks the writable tests and the loopback `ref_request` implementation are not built.

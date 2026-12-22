@@ -17,6 +17,7 @@
 #include <aws/io/event_loop.h>
 #include <aws/io/host_resolver.h>
 #include <aws/io/socket.h>
+#include <aws/io/stream.h>
 #include <aws/io/tls_channel_handler.h>
 #include <aws/s3/s3.h>
 #include <aws/s3/s3_client.h>
@@ -96,6 +97,7 @@ struct request_t {
     size_t       limit;
     int          expected_status;
     bool         head;
+    bool         ref_exchange = false; // Test-only ref exchange: report every status, bounded body.
 
     static int
     headers(aws_http_stream *, aws_http_header_block block, const aws_http_header *fields, size_t count,
@@ -103,7 +105,8 @@ struct request_t {
     {
         if (block != AWS_HTTP_HEADER_BLOCK_MAIN)
             return AWS_OP_SUCCESS;
-        auto &out = static_cast<request_t *>(data)->response;
+        auto &state = *static_cast<request_t *>(data);
+        auto &out   = state.response;
         try {
             for (size_t i = 0; i < count; ++i) {
                 const auto  &field  = fields[i];
@@ -114,6 +117,8 @@ struct request_t {
                     target = &out.range;
                 else if (aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-version-id"))
                     target = &out.version;
+                else if (state.ref_exchange && aws_byte_cursor_eq_c_str_ignore_case(&field.name, "ETag"))
+                    target = &out.etag;
                 if (target) {
                     if (!target->empty() || !field.value.len || field.value.len > 8192)
                         return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
@@ -138,13 +143,13 @@ struct request_t {
             return AWS_OP_ERR;
         // Preserve the status for store error mapping, but never drain error
         // bodies or an entire object returned in place of a range.
-        if (out.status != state.expected_status)
+        if (!state.ref_exchange && out.status != state.expected_status)
             return aws_raise_error(AWS_ERROR_HTTP_INVALID_STATUS_CODE);
         if (!state.head) {
             size_t     length;
             const auto end = out.length.data() + out.length.size();
             auto [ptr, ec] = std::from_chars(out.length.data(), end, length);
-            if (ec != std::errc{} || ptr != end || length != state.limit)
+            if (ec != std::errc{} || ptr != end || (state.ref_exchange ? length > state.limit : length != state.limit))
                 return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
         }
         return AWS_OP_SUCCESS;
@@ -256,6 +261,29 @@ class s3_transport_t final : public transport_t {
         return state.ok;
     }
 
+    response_t
+    exchange(aws_http_message *message, request_t &state)
+    {
+        struct acquisition_t {
+            completion_t         ready;
+            aws_http_connection *connection = nullptr;
+        } lease;
+        auto acquired = [](aws_http_connection *connection, int, void *data) {
+            auto &lease      = *static_cast<acquisition_t *>(data);
+            lease.connection = connection;
+            lease.ready.signal();
+        };
+        aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
+        lease.ready.wait();
+        auto release = [this](aws_http_connection *connection) {
+            aws_http_connection_manager_release_connection(pool.handle.get(), connection);
+        };
+        std::unique_ptr<aws_http_connection, decltype(release)> connection(lease.connection, release);
+        if (!connection)
+            return {};
+        return state.send(connection.get(), message);
+    }
+
   public:
     bool
     init(const std::string &bucket, const std::string &aws_region, unsigned port)
@@ -344,29 +372,55 @@ class s3_transport_t final : public transport_t {
         if (provider.handle && !sign(message.get()))
             return {};
 
-        struct acquisition_t {
-            completion_t         ready;
-            aws_http_connection *connection = nullptr;
-        } lease;
-        auto acquired = [](aws_http_connection *connection, int, void *data) {
-            auto &lease      = *static_cast<acquisition_t *>(data);
-            lease.connection = connection;
-            lease.ready.signal();
-        };
-        aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
-        lease.ready.wait();
-        auto release = [this](aws_http_connection *connection) {
-            aws_http_connection_manager_release_connection(pool.handle.get(), connection);
-        };
-        std::unique_ptr<aws_http_connection, decltype(release)> connection(lease.connection, release);
-        if (!connection)
-            return {};
         request_t state{};
         state.head            = head;
         state.limit           = head ? 0 : limit;
         state.expected_status = range.empty() ? 200 : 206;
-        return state.send(connection.get(), message.get());
+        return exchange(message.get(), state);
     }
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    response_t
+    ref_request(const std::string &method, const std::string &key, const std::string &if_none_match,
+                const std::string &if_match, const std::string &body, size_t limit) override
+    {
+        // Qualification traffic is loopback only: a credentials provider exists only for AWS endpoints,
+        // so this refuses to sign, to resolve a service name or to send a write to a real service.
+        if (provider.handle || (method != "GET" && method != "PUT") || (method == "GET" && !body.empty()))
+            return {};
+        std::unique_ptr<aws_http_message, decltype(&aws_http_message_release)> message(
+            aws_http_message_new_request(aws_default_allocator()), aws_http_message_release);
+        const auto verb = aws_byte_cursor_from_c_str(method.c_str());
+        auto       add  = [&](const char *name, const std::string &value) {
+            aws_http_header header{};
+            header.name  = aws_byte_cursor_from_c_str(name);
+            header.value = cursor(value);
+            return aws_http_message_add_header(message.get(), header);
+        };
+        if (!message || aws_http_message_set_request_method(message.get(), verb) ||
+            aws_http_message_set_request_path(message.get(), cursor(prefix + encode(key, true))) ||
+            add("Host", authority))
+            return {};
+        if (!if_none_match.empty() && add("If-None-Match", if_none_match))
+            return {};
+        if (!if_match.empty() && add("If-Match", if_match))
+            return {};
+        aws_byte_cursor                                                              payload = cursor(body);
+        std::unique_ptr<aws_input_stream, decltype(&aws_input_stream_release)> stream(nullptr,
+                                                                                    aws_input_stream_release);
+        if (method == "PUT") {
+            if (body.empty() || add("Content-Length", std::to_string(body.size())))
+                return {};
+            stream.reset(aws_input_stream_new_from_cursor(aws_default_allocator(), &payload));
+            if (!stream)
+                return {};
+            aws_http_message_set_body_stream(message.get(), stream.get());
+        }
+        request_t state{};
+        state.limit        = limit;
+        state.ref_exchange = true;
+        return exchange(message.get(), state);
+    }
+#endif
 };
 
 } // namespace
