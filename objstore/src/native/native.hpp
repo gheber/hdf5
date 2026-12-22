@@ -38,6 +38,7 @@ struct os_txn {
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     std::unique_ptr<objstore::object_store_t> observer;
     H5FD_t                                   *live      = nullptr;
+    bool                                      creating = false;
     bool                                      synthetic = false, dichotomy = false;
 #endif
     objstore::object_store_t &

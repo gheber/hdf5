@@ -67,6 +67,7 @@ struct s3_ref_emulator_t {
         }
     };
 
+    bool     mixed          = false; // Serve refs and create-only immutables together.
     bool     immutable_only = false;
     tokens_t tokens         = tokens_t::unique;
     defect_t defect         = defect_t::none;
@@ -248,9 +249,9 @@ struct s3_ref_emulator_t {
             const bool immutable = key.starts_with("lineage/packs/") || key.starts_with("lineage/nodes/") ||
                                    key.starts_with("lineage/commits/");
             const bool allowed =
-                immutable_only ? immutable && (method == "HEAD" || method == "GET" ||
+                (immutable_only || mixed) && immutable ? (method == "HEAD" || method == "GET" ||
                                                (method == "PUT" && if_none_match == "*" && if_match.empty()))
-                               : key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
+                               : !immutable_only && key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
             if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");
@@ -262,7 +263,7 @@ struct s3_ref_emulator_t {
                     out        = reply(404, "Not Found", {}, "NoSuchKey");
                     obs.status = 404;
                 }
-                else if (immutable_only && !range.empty()) {
+                else if (immutable && !range.empty()) {
                     const auto &bytes = it->second.body;
                     std::size_t first, last;
                     char        extra;

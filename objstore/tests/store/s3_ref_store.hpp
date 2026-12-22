@@ -2,8 +2,7 @@
 
 // Test-only writable ref path over the real CRT HTTP client. Refs go through m7_s3::transport_t::ref_request
 // (PUT with If-None-Match or If-Match, GET) to the loopback emulator. Immutable objects are delegated to a
-// local store, so this exercises conditional ref publication only, not S3 object upload. The production
-// s3_store_t stays read-only; this class exists only in the qualification test binary.
+// caller-supplied store. The production s3_store_t stays read-only.
 
 #include <memory>
 #include <string>
@@ -16,9 +15,12 @@ namespace objstore_test {
 class s3_ref_store_t final : public objstore::object_store_t {
   public:
     // `claim_non_reusable` is what the caller concluded from the qualification probe, never assumed.
-    s3_ref_store_t(unsigned port, objstore::object_store_t &immutables, bool claim_non_reusable)
+    using uploader_t = objstore::result_t<objstore::put_receipt_t> (*)(m7_s3::transport_t &,
+        objstore::immutable_kind_t, std::string_view, std::span<const std::byte>);
+    s3_ref_store_t(unsigned port, objstore::object_store_t &immutables, bool claim_non_reusable,
+                   uploader_t uploader = nullptr)
         : transport_(m7_s3::connect("bucket", "us-west-2", port)), imm_(immutables),
-          claim_(claim_non_reusable)
+          claim_(claim_non_reusable), uploader_(uploader)
     {
     }
     bool
@@ -35,6 +37,8 @@ class s3_ref_store_t final : public objstore::object_store_t {
     objstore::result_t<objstore::put_receipt_t>
     put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override
     {
+        if (uploader_)
+            return uploader_(*transport_, k, id, d);
         return imm_.put_immutable(k, id, d);
     }
     objstore::result_t<objstore::object_meta_t>
@@ -121,6 +125,7 @@ class s3_ref_store_t final : public objstore::object_store_t {
     std::unique_ptr<m7_s3::transport_t> transport_;
     objstore::object_store_t           &imm_;
     bool                                claim_;
+    uploader_t                          uploader_;
 };
 
 } // namespace objstore_test

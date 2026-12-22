@@ -101,9 +101,15 @@ open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcep
         }
     }
 #endif
-    if (!t || !t->armed || t->info.state != OS_OPENING || t->info.attachments ||
-        b->serial != t->info.serial || !name || t->name != name || flags != t->flags() || !maxaddr ||
-        maxaddr > limit || !t->info.eof || t->info.eof > maxaddr) {
+    bool admitted = t && t->info.eof && flags == t->flags();
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    if (t && t->creating)
+        admitted = t->mode == OS_UPDATE && !t->info.eof &&
+                   flags == (H5F_ACC_RDWR | H5F_ACC_CREAT | H5F_ACC_TRUNC);
+#endif
+    if (!admitted || !t->armed || t->info.state != OS_OPENING || t->info.attachments ||
+        b->serial != t->info.serial || !name || t->name != name || !maxaddr ||
+        maxaddr > limit || t->info.eof > maxaddr) {
         error(__func__, "open requires matching checked admission");
         return nullptr;
     }

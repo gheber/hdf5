@@ -1,6 +1,6 @@
-# M7.6: offline qualification of S3 conditional ref publication
+# M7.6–M7.7b: offline qualification of S3 publication
 
-This milestone exercises the conditional-publication half of the charter's writable qualification
+These tests exercise conditional refs, immutable uploads and native HDF5 publication
 against an **emulator on IPv4 loopback**. It does not qualify live S3. The production
 [`s3_store_t`](../include/objstore/s3_store.hpp) stays read-only: `put_ref`, `get_ref` and
 `put_immutable` still return `unsupported` (`store_s3_writable_read_only` shows that no request reaches
@@ -12,7 +12,7 @@ the server). No live AWS endpoint, credentials, signing or TLS are used.
 | --- | --- | --- |
 | Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Refuses when the transport has a credentials provider, so it cannot sign or reach an AWS endpoint. |
 | Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. In ref mode it serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
-| Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client; immutable objects go to a local store, so this does **not** test S3 object upload. |
+| Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client. M7.6 uses local immutables. M7.7b uses `s3_store_t` for reads and the verified uploader in `tests/store/s3_upload.hpp` for writes. |
 | Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,protocol_counter,protocol_content,protocol_recycle,lost_reply,journal_restart,retry_race,negative,read_only}`. |
 
 Everything on the wire is the real CRT HTTP client from M7. Everything above it is the real ref codec,
@@ -80,6 +80,28 @@ nor power loss, remote immutable storage, or native `os_publish` recovery.
 receipt is returned. Corrupt duplicates and ambiguous responses yield no receipt. A new read-only
 `s3_store_t` exports the exact commit without a local store. This is not live service qualification.
 
+## M7.7b: native publication and fresh-process readback
+
+`native_s3_publish` keeps one mixed emulator in the parent. A writer process creates an empty
+`main` genesis, writes 8,192 signed 32-bit integers through HDF5 and publishes with `os_publish`.
+It forks at that commit without uploading any immutable objects, then replaces 73 values starting
+at index 3,000 with `-42` on `fork` and publishes again. Each branch has one conditional create
+(`If-None-Match: *`) and one update (`If-Match` with the previous token).
+
+After the writer exits, a separate reader opens both branches through the VFD. It checks distinct
+commit pins against the heads and verifies every value, including the unchanged `main`. It fetches
+refs, commits, nodes and pack ranges from the emulator and sends no PUTs. The writer uses a local
+journal, but neither process needs a local base file or immutable object directory.
+
+One Debug run logged 93 writer requests and 152 reader requests, including 57 reader pack range
+responses (206). The emulator recorded 9 verified immutable PUTs (74,672 body bytes) and 4 ref PUTs
+(320 body bytes), or 74,992 PUT body bytes in total. These are request bodies sent, not unique
+storage, HTTP overhead or read traffic. Counts are observations, not performance thresholds.
+
+This discovery test assumes non-reusable counter tokens. A test hook admits `H5Fcreate` only for
+an armed update of the empty genesis; ordinary `os_open` still rejects zero EOF. The test does not
+qualify public creation, live S3 writes, crash recovery or journal replay.
+
 ## Operational restrictions
 
 Do not restore old ref bytes or promote a previous object version in place. Restore logical content by
@@ -123,26 +145,28 @@ open gates for any real bucket:
    takes an ETag for `If-Match`, not a version ID. Enabling bucket versioning alone cannot
    satisfy this requirement.
 3. **Strong read-after-write and listing independence** on the exact endpoint, region and bucket.
-4. **Policy and IAM.** Least-privilege write policy limited to `refs/*`, denying deletes and unconditional
-   puts (whether the service offers a policy condition for that is itself unverified here), object lock or versioning
+4. **Policy and IAM.** Restrict conditional ref writes to `refs/*` and create-only uploads to packs,
+   nodes and commits. Verify enforcement against deletes and unconditional PUTs, object lock or versioning
    settings, and retention of superseded objects.
 5. **SigV4 signing of conditional PUT**, TLS, retries with the same body, timeouts and request deadlines in
    the production transport (none exist: requests do not retry and have no deadline).
-6. **Immutable object upload** with verified receipts on a live endpoint. M7.7a covers loopback only.
+6. **Immutable object upload** with verified receipts on a live endpoint. M7.7a and M7.7b cover loopback only.
 7. **Native writable path**: production VFD publication and journal recovery across restart over S3.
-   The test store has not been routed through `os_publish`.
+   M7.7b exercises `os_publish` with a test adapter, not production writes or recovery.
 8. **Power loss and process-kill** during publish with a remote store.
 
 Writable remote refs stay disabled until these pass on the target backend.
 
 ## Reproduce
 
-Same configuration as M7.4 (S3 and HDF5 on, `-DOBJSTORE_ENABLE_TEST_HOOKS=ON`, Debug):
+From the workspace root, use the existing Debug build of `objstore` with `OBJSTORE_WITH_HDF5`,
+`OBJSTORE_WITH_S3` and `OBJSTORE_ENABLE_TEST_HOOKS` set to `ON`:
 
 ```sh
-cmake --build "$b" -j4
-ctest --test-dir "$b" -R '^store_s3_(writable_|immutable$)' --output-on-failure
-ctest --test-dir "$b" --output-on-failure
+b=build/hdf5/debug/m76b
+cmake --build "$b" -j4 &&
+  ctest --test-dir "$b" -V -R '^native_s3_publish$' &&
+  ctest --test-dir "$b" -j4 --output-on-failure
 ```
 
 Without test hooks the writable tests and the loopback `ref_request` implementation are not built.
