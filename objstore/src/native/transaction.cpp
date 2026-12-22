@@ -1,5 +1,9 @@
 #include "native.hpp"
 
+#ifdef OBJSTORE_WITH_S3
+#include "objstore/s3_store.hpp"
+#endif
+
 namespace {
 using namespace objstore;
 
@@ -149,8 +153,62 @@ try {
     auto backend = objstore::local_store_t::open({lineage, external, false});
     if (!backend)
         return backend.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
-    *out = new os_store{std::move(*backend), nullptr};
+    auto store     = std::make_unique<os_store>();
+    store->backend = std::move(*backend);
+    *out           = store.release();
     return OS_OK;
+}
+catch (...) {
+    return OS_ERROR;
+}
+
+os_result_t
+os_store_open_s3(const os_s3_config_t *s3, const char *lineage, const char *external, os_store_t **out)
+try {
+    if (!out)
+        return OS_INVALID;
+    *out = nullptr;
+    if (!s3 || !s3->bucket || !s3->region || (!lineage != !external) ||
+        (lineage && (!*lineage || !*external)) || (s3->immutable_key_count && !s3->immutable_keys))
+        return OS_INVALID;
+    // Same limits as s3_store_t: nonempty bucket and region, and a port that fits in 16 bits.
+    if (!*s3->bucket || !*s3->region || s3->loopback_port > 65535)
+        return OS_INVALID;
+#ifdef OBJSTORE_WITH_S3
+    objstore::s3_store_config_t cfg;
+    cfg.bucket        = s3->bucket;
+    cfg.region        = s3->region;
+    cfg.loopback_port = s3->loopback_port;
+    if (s3->lineage_prefix)
+        cfg.lineage_prefix = s3->lineage_prefix;
+    if (s3->external_prefix)
+        cfg.external_prefix = s3->external_prefix;
+    for (size_t i = 0; i < s3->immutable_key_count; ++i) {
+        if (!s3->immutable_keys[i])
+            return OS_INVALID;
+        cfg.immutable_external_keys.insert(s3->immutable_keys[i]);
+    }
+    auto remote = objstore::s3_store_t::open(cfg);
+    if (!remote)
+        return remote.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
+    auto store       = std::make_unique<os_store>();
+    store->read_only = true;
+    if (!lineage)
+        store->backend = std::move(*remote);
+    else {
+        // The local lineage must already hold the imported commit; never create it.
+        auto local = objstore::local_store_t::open({lineage, external, false});
+        if (!local)
+            return local.error().code == objstore::errc_t::invalid_argument ? OS_INVALID : OS_ERROR;
+        store->source  = std::move(*remote);
+        store->local   = std::move(*local);
+        store->backend = std::make_unique<objstore::routed_store_t>(*store->source, *store->local);
+    }
+    *out = store.release();
+    return OS_OK;
+#else
+    return OS_REFUSED;
+#endif
 }
 catch (...) {
     return OS_ERROR;
@@ -162,6 +220,8 @@ os_store_bind_journal(os_store_t *store, const char *directory, const char *stor
 try {
     if (!store || !directory || !store_namespace || !lineage_id)
         return OS_INVALID;
+    if (store->read_only)
+        return OS_REFUSED;
     if (store->users || store->journal)
         return OS_BUSY;
     auto id = objstore::parse_hex32(lineage_id);
@@ -213,6 +273,9 @@ try {
         return OS_INVALID;
     if (last_serial == UINT64_MAX || store->users == UINT64_MAX)
         return OS_ERROR;
+    // A routed store has local refs, so refuse by kind and not by capability.
+    if (store->read_only && mode != OS_COMMIT)
+        return OS_REFUSED;
     auto caps = store->backend->capabilities();
     if ((mode == OS_UPDATE || mode == OS_FORK) &&
         (!store->journal || store->journal->fenced() || !caps.writable_refs || !caps.non_reusable_tokens))

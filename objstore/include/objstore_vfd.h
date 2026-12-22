@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <hdf5.h>
 
@@ -43,6 +44,25 @@ typedef struct {
 } os_info_t;
 
 os_result_t os_store_open(const char *lineage, const char *external, os_store_t **out);
+/* Read-only S3 view of exact commits. Invalid arguments return OS_INVALID first: bucket and region
+ * must be nonempty and loopback_port at most 65535. Only then, without an S3 build
+ * (OBJSTORE_WITH_S3), it returns OS_REFUSED.
+ * lineage and external both NULL select an all-S3 store: commits, nodes, packs and external files
+ * all come from the bucket. Both set select a routed store: the lineage objects of an already
+ * imported commit stay in those existing local directories (never created here) and only external
+ * files come from the bucket. Nothing is copied between them, and there is no fallback.
+ * Prefixes may be NULL ("lineage", "external"). immutable_keys lists relative external keys that
+ * need no S3 version pin. A nonzero loopback_port selects anonymous HTTP on 127.0.0.1 (fixtures).
+ * Only OS_COMMIT transactions are accepted: other modes and os_store_bind_journal return OS_REFUSED.
+ * The store owns the S3 client. Free it after every transaction is freed. */
+typedef struct {
+    const char        *bucket, *region, *lineage_prefix, *external_prefix;
+    const char *const *immutable_keys;
+    size_t             immutable_key_count;
+    unsigned           loopback_port;
+} os_s3_config_t;
+os_result_t os_store_open_s3(const os_s3_config_t *s3, const char *lineage, const char *external,
+                             os_store_t **out);
 /* Required before OS_UPDATE or OS_FORK. The store holds the directory lock until free.
  * The directory must be private, durable and outside the store. Supply a stable namespace
  * and 32 hex digits identifying the lineage. Readers need no journal. */

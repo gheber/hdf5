@@ -6,13 +6,18 @@
 
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
+#include "objstore/routing_store.hpp"
 #include "objstore_vfd.h"
 #include "native_hooks.hpp"
 
+// Members are destroyed in reverse order: a routed backend goes before the stores it borrows.
 struct os_store {
-    std::unique_ptr<objstore::local_store_t>   backend;
+    std::unique_ptr<objstore::object_store_t>  source;  // Read-only S3 half of a routed store.
+    std::unique_ptr<objstore::object_store_t>  local;   // Local half of a routed store.
+    std::unique_ptr<objstore::object_store_t>  backend; // What sessions use; may borrow the two above.
     std::unique_ptr<objstore::local_journal_t> journal;
-    uint64_t                                   users = 0;
+    uint64_t                                   users     = 0;
+    bool                                       read_only = false; // S3-backed: exact commits only.
 };
 
 template <size_t N>

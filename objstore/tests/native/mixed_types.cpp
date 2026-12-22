@@ -117,9 +117,10 @@ run(map_policy_t policy)
     const auto                   root       = sha256(node_bytes).value();
     objstore_test::scratch_dir_t dir("mixed_types");
     const local_store_config_t   paths{dir.lineage_root(), dir.external_root()};
-    os_store_t                   store{local_store_t::open(paths).value(),
-                     objstore_test::native_journal(dir.lineage_root().parent_path())};
-    genesis_spec_t               spec;
+    os_store_t                   store;
+    store.backend = local_store_t::open(paths).value();
+    store.journal = objstore_test::native_journal(dir.lineage_root().parent_path());
+    genesis_spec_t spec;
     spec.branch        = "main";
     const auto genesis = create_genesis(*store.backend, *store.journal, spec);
     CHECK(genesis.status == publish_status_t::published);

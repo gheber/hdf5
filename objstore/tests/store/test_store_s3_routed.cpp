@@ -13,6 +13,9 @@
 #include "engine_fixture.hpp"
 #include "onion_fixtures.hpp"
 #include "s3_loopback.hpp"
+#ifdef OBJSTORE_NATIVE_S3_READ
+#include "objstore_vfd.h"
+#endif
 
 namespace {
 using namespace objstore;
@@ -318,6 +321,139 @@ report(const char *label, const scenario_t &s, map_policy_t policy, const std::v
                  base.gets, static_cast<unsigned long long>(base.get_bytes));
 }
 
+#ifdef OBJSTORE_NATIVE_S3_READ
+std::uint32_t
+le32(const bytes_t &b, std::size_t at)
+{
+    std::uint32_t v = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        v |= static_cast<std::uint32_t>(std::to_integer<unsigned>(b.at(at + i))) << (8 * i);
+    return v;
+}
+
+// Opens the imported commit through the C adapter: lineage objects from the local directories,
+// external files only from the loopback bucket. Returns the number of failed stages, or -1 when
+// the dataset read succeeded.
+int
+native_read(const scenario_t &s, local_t &local, const sha256_t &id, map_policy_t policy, fault_t fault,
+            std::vector<request_t> *log_out, std::array<std::int32_t, 16> &data)
+{
+    remote_t                          remote(s.objects, s.pinned, std::move(fault));
+    const std::array<const char *, 2> keys{canonical, sidecar_k};
+    os_s3_config_t                    cfg{"bucket",
+                       "us-east-1",
+                       nullptr,
+                       nullptr,
+                       s.pinned ? nullptr : keys.data(),
+                       s.pinned ? 0u : keys.size(),
+                       remote.server.port};
+    const auto  lineage = local.dir.lineage_root().string(), external = local.dir.external_root().string();
+    const auto  hex    = format_hex64(id);
+    int         failed = 0;
+    os_store_t *store  = nullptr;
+    CHECK(os_store_open_s3(&cfg, lineage.c_str(), external.c_str(), &store) == OS_OK && store);
+
+    // The view is read-only: no other transaction mode and no journal.
+    os_txn_t *denied = nullptr;
+    CHECK(os_begin(store, OS_BRANCH, "main", nullptr, "logical.h5", 1, &denied) == OS_REFUSED && !denied);
+    CHECK(os_begin(store, OS_UPDATE, "main", nullptr, "logical.h5", 1, &denied) == OS_REFUSED && !denied);
+    CHECK(os_begin(store, OS_FORK, hex.c_str(), "forked", nullptr, 1, &denied) == OS_REFUSED && !denied);
+    CHECK(os_store_bind_journal(store, lineage.c_str(), "ns", "00000000000000000000000000000001") ==
+          OS_REFUSED);
+
+    os_txn_t  *t = nullptr;
+    hid_t      f = H5I_INVALID_HID, d = H5I_INVALID_HID;
+    bool       read_ok = false;
+    const auto rc      = os_begin_with_map(store, OS_COMMIT, hex.c_str(), nullptr, "logical.h5", 1,
+                                      policy == map_policy_t::fixed ? OS_MAP_FIXED : OS_MAP_HYBRID, &t);
+    if (rc != OS_OK) {
+        CHECK(!t);
+        ++failed;
+    }
+    else {
+        hid_t p = H5Pcreate(H5P_FILE_ACCESS);
+        CHECK(p >= 0 && H5Pset_cache(p, 0, 0, 0, 0.0) >= 0 && H5Pset_fapl_objstore(p, t) >= 0);
+        if (os_open(t, p, &f) != OS_OK) {
+            ++failed;
+            CHECK(os_release(t) == OS_OK);
+        }
+        else {
+            d = H5Dopen2(f, "/DS1", H5P_DEFAULT);
+            if (d < 0)
+                ++failed;
+            else if (H5Dread(d, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data()) < 0)
+                ++failed;
+            else
+                read_ok = true;
+            if (d >= 0)
+                CHECK(H5Dclose(d) >= 0);
+            if (read_ok)
+                CHECK(os_close(t) == OS_OK && os_publish(t) == OS_REFUSED);
+            else
+                CHECK(os_decide(t, 0) == OS_OK && os_release(t) == OS_OK);
+        }
+        CHECK(H5Pclose(p) >= 0);
+        CHECK(os_abort(t) == OS_OK && os_free(&t) == OS_OK && !t);
+    }
+    CHECK(os_store_free(&store) == OS_OK && !store);
+    remote.finish();
+    local.check_no_source_copy();
+    if (log_out)
+        *log_out = std::move(remote.log);
+    return read_ok ? -1 : (failed ? failed : 1);
+}
+
+void
+exercise_native(const scenario_t &s, local_t &local, const sha256_t &id, map_policy_t policy)
+{
+    // Invalid configurations are rejected before any transport or local directory is touched.
+    {
+        os_store_t *bad    = nullptr;
+        const auto lineage = local.dir.lineage_root().string(), external = local.dir.external_root().string();
+        os_s3_config_t port{"bucket", "us-east-1", nullptr, nullptr, nullptr, 0, 65536};
+        os_s3_config_t bucket{"", "us-east-1", nullptr, nullptr, nullptr, 0, 0};
+        os_s3_config_t region{"bucket", "", nullptr, nullptr, nullptr, 0, 0};
+        for (const auto *cfg : {&port, &bucket, &region}) {
+            CHECK(os_store_open_s3(cfg, lineage.c_str(), external.c_str(), &bad) == OS_INVALID && !bad);
+            CHECK(os_store_open_s3(cfg, nullptr, nullptr, &bad) == OS_INVALID && !bad);
+        }
+    }
+    std::array<std::int32_t, 16> data{};
+    std::vector<request_t>       log;
+    CHECK(native_read(s, local, id, policy, {}, &log, data) == -1);
+    constexpr std::size_t chunk = 3688; // The unfiltered /DS1 chunk in the fixture image.
+    CHECK(s.expected.size() >= chunk + 64 && s.pair.base.size() >= chunk + 64);
+    // Changed: [0,0] differs between the canonical base and the sidecar revision.
+    CHECK(le32(s.pair.base, chunk) != 42 && data[0] == 42);
+    CHECK(static_cast<std::uint32_t>(data[0]) == le32(s.expected, chunk));
+    // Unchanged: every other element is the base value, and equals i+j.
+    for (unsigned i = 0; i < 4; ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            if (i || j) {
+                CHECK(data[4 * i + j] == static_cast<std::int32_t>(i + j));
+                CHECK(static_cast<std::uint32_t>(data[4 * i + j]) ==
+                      le32(s.pair.base, chunk + 4 * (4 * i + j)));
+            }
+    (void)count(log); // Only HEAD and GET, only the two known objects (remote_t checks the paths).
+    CHECK(count(log, s.base_path).gets > 0 && count(log, s.side_path).gets > 0);
+
+    // Missing sidecar: no fallback and no data.
+    std::array<std::int32_t, 16> none{}, zero{};
+    {
+        // Only this expected failure is silenced; the previous handler is restored afterwards.
+        H5E_auto2_t handler = nullptr;
+        void       *client  = nullptr;
+        CHECK(H5Eget_auto2(H5E_DEFAULT, &handler, &client) >= 0);
+        CHECK(H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
+        CHECK(native_read(s, local, id, policy, {s.side_path, mutation_t::missing, 0}, nullptr, none) >= 1);
+        CHECK(H5Eset_auto2(H5E_DEFAULT, handler, client) >= 0);
+    }
+    CHECK(none == zero);
+    // A healthy read afterwards proves the failed one left no state behind.
+    CHECK(native_read(s, local, id, policy, {}, nullptr, none) == -1 && none == data);
+}
+#endif
+
 void
 exercise(map_policy_t policy, bool pinned)
 {
@@ -453,6 +589,9 @@ exercise(map_policy_t policy, bool pinned)
             CHECK(bad.writes.packs + bad.writes.nodes + bad.writes.commits + bad.writes.refs == 0);
         }
     }
+#ifdef OBJSTORE_NATIVE_S3_READ
+    exercise_native(s, local, id, policy);
+#endif
 }
 } // namespace
 

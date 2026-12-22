@@ -289,6 +289,12 @@ if(OBJSTORE_BUILD_PROBE)
   add_library(objstore_vfd SHARED src/native/vfd.cpp src/native/transaction.cpp)
   target_include_directories(objstore_vfd PUBLIC include)
   target_link_libraries(objstore_vfd PUBLIC ${OBJSTORE_HDF5_TARGET} PRIVATE objstore_engine)
+  if(OBJSTORE_WITH_S3)
+    # Native real H5Dread through os_store_open_s3; objstore_store (PUBLIC OBJSTORE_WITH_S3) is
+    # linked into the adapter via objstore_engine, so the adapter is built with the S3 code.
+    target_link_libraries(test_store_s3_routed PRIVATE objstore_vfd)
+    target_compile_definitions(test_store_s3_routed PRIVATE OBJSTORE_NATIVE_S3_READ=1)
+  endif()
   target_compile_options(objstore_vfd PRIVATE -Wall -Wextra)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Do not export the statically linked store and engine as adapter APIs.
