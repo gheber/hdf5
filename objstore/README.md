@@ -43,7 +43,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
 | M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
-| M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. |
+| M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. M6.3 adds a local map benchmark. |
 | M7 | not started |
 
 ## Building and testing M2 without HDF5
@@ -252,6 +252,50 @@ and operation ID vary between publications, so the commit checksums and IDs can
 differ. The native N1 isolation, N2 address reuse and N3 restart cases run
 under both policies. CTest sets `OBJSTORE_TEST_MAP` for these cases, including
 child processes. This is not an adapter configuration variable.
+
+### M6.3 local map benchmark
+
+From the repository root, use an external Release directory and the shared
+HDF5 installation `h5` above. Record its build type separately: the baseline
+Debug library stays Debug even when this project uses Release.
+
+```sh
+b=/path/to/build/object-store-vfd-m63
+cmake -S objstore -B "$b" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$h5" \
+      -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=OFF -DOBJSTORE_BUILD_MAP_BENCH=ON
+cmake --build "$b" -j4 && ctest --test-dir "$b" -j4 --output-on-failure
+(cd "$b" && OBJSTORE_TRIALS=10 ./bench_map > map.csv)
+```
+
+CTest runs one smoke trial with no speed threshold. Run measurements alone on
+the filesystem of interest. The executable uses the working directory for
+scratch files and defaults to six trials. Discard partial CSV on failure.
+Each trial copies one closed sec2 base into fresh directories and reuses the
+same seeded bytes. Fixed and hybrid alternate first place. The sec2 and stock
+Onion controls follow, also alternating. Compare matching phases within a
+trial. There is no cache eviction or warm-up exclusion.
+
+Each driver runs one cumulative history: write 4 MiB aligned to 1 MiB, edit a
+64-byte hyperslab, create 256 groups, extend an empty dataset to 4 MiB with
+64 KiB chunks, repeat with deflate level 4 if available, then delete and
+recreate the dense dataset at 1 MiB. Native drivers also fork the dense
+revision before editing main. Reopens check the changed data or groups and
+fork isolation. The smoke fixture checks all four initial spans for hybrid
+promotion versus fixed leaves, then the edited leaf and its untouched neighbor.
+
+`elapsed_ns` measures steady-clock wall time from transaction and file access
+setup through HDF5 close and, for native writes, approval and publication.
+Fork measures only transaction begin through publication. Genesis, input
+generation, verification, storage inspection and transaction free are outside
+timing. Controls include file close but have no equivalent journal or branch
+publication. Onion uses the latest revision with 4 KiB pages. These are local
+measurements, not equal durability comparisons or remote request estimates.
+
+Each CSV row reports trial, execution order, seed, driver, phase and elapsed
+time. Native node and pack counts and file lengths are cumulative across all
+revisions, not allocated blocks or upload traffic. They exclude the base,
+commits, refs and journal. `extents` counts native extent slots in the current
+two-level map. Control rows leave these storage fields blank.
 
 ## Testing the M0 probe
 
