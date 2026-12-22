@@ -192,12 +192,20 @@ os_store_free(os_store_t **store)
 os_result_t
 os_begin(os_store_t *store, int mode, const char *selector, const char *new_branch, const char *name,
          int verify, os_txn_t **out)
+{
+    return os_begin_with_map(store, mode, selector, new_branch, name, verify, OS_MAP_FIXED, out);
+}
+
+os_result_t
+os_begin_with_map(os_store_t *store, int mode, const char *selector, const char *new_branch, const char *name,
+                  int verify, int policy, os_txn_t **out)
 try {
     using namespace objstore;
     if (!out)
         return OS_INVALID;
     *out = nullptr;
-    if (!store || !selector || (verify != 0 && verify != 1) ||
+    if (!store || !selector || (policy != OS_MAP_FIXED && policy != OS_MAP_HYBRID) ||
+        (verify != 0 && verify != 1) ||
         (mode != OS_COMMIT && mode != OS_BRANCH && mode != OS_UPDATE && mode != OS_FORK))
         return OS_INVALID;
     if (mode == OS_FORK ? (name || !new_branch || !validate_branch_name(new_branch))
@@ -235,6 +243,7 @@ try {
     else {
         t->name = name;
         engine_config_t cfg;
+        cfg.map_policy  = policy == OS_MAP_FIXED ? map_policy_t::fixed : map_policy_t::hybrid;
         cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
         auto opened     = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
                           : mode == OS_BRANCH

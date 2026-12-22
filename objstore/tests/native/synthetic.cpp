@@ -1,3 +1,4 @@
+#include "test_map.h"
 #include <fstream>
 
 #include "test_binding.hpp"
@@ -142,7 +143,7 @@ synthetic(string_view test, bool writer)
     trace().phase   = "begin";
     os_txn_t  *t{};
     const auto selector = writer ? "main" : format_hex64(child);
-    CHECK(os_begin(store, writer ? OS_UPDATE : OS_COMMIT, selector.c_str(), nullptr, "bytes", 0, &t) ==
+    CHECK(test_begin(store, writer ? OS_UPDATE : OS_COMMIT, selector.c_str(), nullptr, "bytes", 0, &t) ==
           OS_OK);
     os_info_t info;
     CHECK(os_info(t, &info) == OS_OK && info.pin == format_hex64(writer ? parent : child));

@@ -16,7 +16,7 @@ replay(const trace_t &t, bool generated = false)
     scratch_dir_t    dir("engine_differential");
     auto             store   = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
     const auto       genesis = init_trace(*store, dir.external_root(), t);
-    session_target_t target(*store, genesis);
+    session_target_t target(*store, genesis, test_policy());
     const auto       r = run_trace(t, target);
     if (!r.ok)
         throw std::runtime_error(r.message);
@@ -76,6 +76,7 @@ main(int argc, char **argv)
         }
         replay(parse_trace(serialize_trace(t1_trace(true))));
         replay(t1_negative_trace());
+        replay(regrow_trace());
         replay(parse_trace(serialize_trace(trace_t{}) +
                            "E 4\nW 0 deadbeef\nP\nO\nE 9\nW 2 0001020304\nF\nP\nA\nO\nE 4\nR 0 4\n"));
         replay(generate_trace(1, {.page_log2 = 5}), true);

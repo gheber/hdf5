@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 
@@ -9,6 +10,28 @@
 #include "test_journal.hpp"
 
 namespace objstore_test {
+
+inline objstore::map_policy_t
+test_policy()
+{
+    const char *map = std::getenv("OBJSTORE_TEST_MAP");
+    if (!map || std::string_view(map) == "fixed")
+        return objstore::map_policy_t::fixed;
+    CHECK(std::string_view(map) == "hybrid");
+    return objstore::map_policy_t::hybrid;
+}
+
+// Cut through a committed span, then grow past the discarded pages before reading.
+inline trace_t
+regrow_trace()
+{
+    auto t = parse_trace(serialize_trace(trace_t{}) +
+                         "E 1048576\nW 0 ff\nP\nO\nE 4099\nT\nE 1048576\nT\nR 0 1048576\nP\nO\nE 1048576\nR 0 1048576\n");
+    auto &write = t.ops[1];
+    write.len   = t.max_bytes;
+    write.data.assign(write.len, std::byte{0xa5});
+    return t;
+}
 
 inline objstore::sha256_t
 init_trace(objstore::object_store_t &store, const std::filesystem::path &external, const trace_t &t)
@@ -41,8 +64,9 @@ export_bytes(objstore::object_store_t &store, const objstore::sha256_t &id, std:
 
 class session_target_t final : public target_t {
   public:
-    session_target_t(objstore::object_store_t &store, const objstore::sha256_t &tip)
-        : store_(store), tip_(tip)
+    session_target_t(objstore::object_store_t &store, const objstore::sha256_t &tip,
+                     objstore::map_policy_t policy = objstore::map_policy_t::fixed)
+        : store_(store), tip_(tip), policy_(policy)
     {
         CHECK(reopen() == status_t::ok);
     }
@@ -115,7 +139,7 @@ class session_target_t final : public target_t {
         if (writer_ && writer_->state() != session_state_t::published &&
             writer_->state() != session_state_t::aborted)
             return status_t::bad_state;
-        auto next = session_t::open_branch_write(store_, *owner_.journal, "main", {});
+        auto next = session_t::open_branch_write(store_, *owner_.journal, "main", {.map_policy = policy_});
         if (!next || (*next)->pinned_commit() != tip_ || (*next)->state() != session_state_t::open)
             return status_t::failed;
         writer_ = std::move(*next);
@@ -163,6 +187,7 @@ class session_target_t final : public target_t {
 
     objstore::object_store_t            &store_;
     objstore::sha256_t                   tip_;
+    objstore::map_policy_t               policy_;
     test_journal_t                       owner_;
     std::unique_ptr<objstore::session_t> writer_;
     std::vector<objstore::sha256_t>      commits_;

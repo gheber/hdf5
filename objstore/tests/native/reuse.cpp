@@ -1,3 +1,4 @@
+#include "test_map.h"
 #include "test_binding.hpp"
 #include "objstore/local_store.hpp"
 #include "replay.hpp"
@@ -75,7 +76,7 @@ struct session_t {
         const auto pin       = format_hex64(id);
         trace().phase        = "begin";
         const auto *selector = mode == OS_COMMIT ? pin.c_str() : "main";
-        CHECK(os_begin(store, mode, selector, nullptr, "reuse.h5", 0, &txn) == OS_OK);
+        CHECK(test_begin(store, mode, selector, nullptr, "reuse.h5", 0, &txn) == OS_OK);
         serial = info().serial;
         CHECK(info().pin == pin && info().state == OS_READY);
         trace().phase = "open";

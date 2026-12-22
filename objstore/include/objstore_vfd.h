@@ -50,7 +50,10 @@ os_result_t os_store_bind_journal(os_store_t *store, const char *directory, cons
                                   const char *lineage_id);
 os_result_t os_store_free(os_store_t **store);
 
-/* Pass an OS_* mode as an integer so invalid C inputs can be rejected. */
+typedef enum { OS_MAP_FIXED, OS_MAP_HYBRID } os_map_policy_t;
+/* os_begin uses OS_MAP_FIXED. Integer mode and policy allow rejection of invalid C inputs. */
+os_result_t os_begin_with_map(os_store_t *store, int mode, const char *selector, const char *new_branch,
+                              const char *name, int verify, int policy, os_txn_t **out);
 os_result_t os_begin(os_store_t *store, int mode, const char *selector, const char *new_branch,
                      const char *name, int verify, os_txn_t **out);
 herr_t      H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t);

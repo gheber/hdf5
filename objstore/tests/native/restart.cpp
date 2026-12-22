@@ -1,3 +1,4 @@
+#include "test_map.h"
 #include <cstdlib>
 #include <fstream>
 #include <set>
@@ -28,7 +29,7 @@ os_txn_t *
 begin(os_store_t *store, os_mode_t mode, const char *selector, const char *branch = nullptr)
 {
     os_txn_t *t{};
-    CHECK(os_begin(store, mode, selector, branch, branch ? nullptr : "logical.h5", 0, &t) == OS_OK);
+    CHECK(test_begin(store, mode, selector, branch, branch ? nullptr : "logical.h5", 0, &t) == OS_OK);
     CHECK(info(t).state == OS_READY);
     return t;
 }

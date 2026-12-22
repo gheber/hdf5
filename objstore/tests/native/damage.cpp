@@ -1,3 +1,4 @@
+#include "test_map.h"
 #include <array>
 #include <fstream>
 
@@ -120,7 +121,7 @@ native_read(const target_t &target, string_view object, os_mode_t mode, bool ver
     os_txn_t *t        = nullptr;
     auto      id       = format_hex64(target.id);
     auto      selector = mode == OS_COMMIT ? id.c_str() : "main";
-    auto      rc       = os_begin(store, mode, selector, nullptr, "logical.h5", verify, &t);
+    auto      rc       = test_begin(store, mode, selector, nullptr, "logical.h5", verify, &t);
     if (fail && object == "commit") {
         CHECK(rc == OS_ERROR && !t);
         CHECK(os_store_free(&store) == OS_OK);

@@ -3,6 +3,7 @@
 #include <fstream>
 #include <vector>
 
+#include "objstore_vfd.h"
 #include "test_binding.hpp"
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
@@ -33,6 +34,30 @@ try {
     spec.branch = "empty";
     spec.base.reset();
     return create_genesis(**store, *journal, spec).status == publish_status_t::published ? 0 : -1;
+}
+catch (...) {
+    return -1;
+}
+
+extern "C" int
+smoke_map(const char *root, const char *external, const char *pin, haddr_t offset, int hybrid)
+try {
+    using namespace objstore;
+    auto       store  = local_store_t::open({root, external, false}).value();
+    const auto commit = read_commit(*store, pin).value();
+    if (commit.page_log2 != 12 || commit.height != 2)
+        return -1;
+    const auto node = read_node_with_extents(*store, format_hex64(commit.root_node_id), 12).value();
+    const auto &slot = node.slots.at(offset >> 20);
+    if (hybrid)
+        return slot.kind == slot_kind_t::native_extent ? 0 : -1;
+    if (slot.kind != slot_kind_t::child)
+        return -1;
+    const auto leaf = read_node(*store, format_hex64(slot.object_id)).value();
+    for (const auto &entry : leaf.slots)
+        if (entry.kind != slot_kind_t::page)
+            return -1;
+    return 0;
 }
 catch (...) {
     return -1;

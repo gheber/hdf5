@@ -73,7 +73,15 @@ endforeach()
 # Use an isolated OpenSSL context to exercise provider failures in the hash test.
 target_link_libraries(test_store_hash PRIVATE OpenSSL::Crypto)
 
-# M2: Keep both reference tests independent of the engine implementation.
+# Environment selection survives exec in the native restart and gate tests.
+function(add_map_tests name target)
+  foreach(policy fixed hybrid)
+    add_test(NAME ${name}_${policy} COMMAND ${target} ${ARGN})
+    set_tests_properties(${name}_${policy} PROPERTIES ENVIRONMENT "OBJSTORE_TEST_MAP=${policy}")
+  endforeach()
+endfunction()
+
+# M2: Keep the model independent of the engine implementation.
 add_library(objstore_engine STATIC
   src/engine/address.cpp
   src/engine/error.cpp
@@ -92,7 +100,11 @@ foreach(t engine_address engine_radix engine_session engine_extents engine_map_c
   target_include_directories(test_${t} PRIVATE tests/store)
   target_compile_definitions(test_${t} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_options(test_${t} PRIVATE -Wall -Wextra)
-  add_test(NAME ${t} COMMAND test_${t})
+  if(t MATCHES "^engine_(replay|differential)$")
+    add_map_tests(${t} test_${t})
+  else()
+    add_test(NAME ${t} COMMAND test_${t})
+  endif()
 endforeach()
 target_link_libraries(test_engine_address PRIVATE objstore_engine)
 target_include_directories(test_engine_radix PRIVATE src/engine)
@@ -107,7 +119,7 @@ target_link_libraries(test_engine_publication PRIVATE objstore_engine)
 target_link_libraries(test_engine_damage PRIVATE objstore_engine)
 target_link_libraries(test_engine_boundaries PRIVATE objstore_engine)
 target_link_libraries(test_engine_model_t1 PRIVATE objstore_store)
-target_link_libraries(test_engine_replay PRIVATE objstore_store)
+target_link_libraries(test_engine_replay PRIVATE objstore_engine)
 target_link_libraries(test_engine_preparation PRIVATE objstore_engine)
 
 if(OBJSTORE_ENABLE_TEST_HOOKS)
@@ -250,7 +262,7 @@ if(OBJSTORE_BUILD_PROBE)
   add_executable(test_native_smoke tests/native/smoke.c tests/native/smoke_fixture.cpp)
   target_link_libraries(test_native_smoke PRIVATE objstore_vfd objstore_engine)
   target_compile_options(test_native_smoke PRIVATE -Wall -Wextra)
-  add_test(NAME native_smoke COMMAND test_native_smoke)
+  add_map_tests(native_smoke test_native_smoke)
 
   if(OBJSTORE_ENABLE_TEST_HOOKS)
     add_library(native_replay STATIC tests/native/replay.cpp)
@@ -272,7 +284,7 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_options(test_native_restart PRIVATE -Wall -Wextra)
     foreach(case n1_strict n1_flush n3_staged n3_exit n3_shrink_mapped n3_shrink_base
                  n3_slack_truncate n3_slack_write)
-      add_test(NAME native_${case} COMMAND test_native_restart ${case})
+      add_map_tests(native_${case} test_native_restart ${case})
     endforeach()
 
     add_executable(test_native_n2 tests/native/reuse.cpp tests/native/aligned.cpp tests/native/traffic.cpp)
@@ -280,7 +292,7 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_options(test_native_n2 PRIVATE -Wall -Wextra)
     foreach(direction raw_to_meta meta_to_raw)
       foreach(map single dichotomy)
-        add_test(NAME native_n2_${direction}_${map} COMMAND test_native_n2 ${direction} ${map})
+        add_map_tests(native_n2_${direction}_${map} test_native_n2 ${direction} ${map})
       endforeach()
     endforeach()
 
@@ -289,7 +301,7 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_options(test_native_n4 PRIVATE -Wall -Wextra)
     foreach(object commit node pack base)
       foreach(damage missing short corrupt)
-        add_test(NAME native_n4_${object}_${damage} COMMAND test_native_n4 ${object} ${damage})
+        add_map_tests(native_n4_${object}_${damage} test_native_n4 ${object} ${damage})
       endforeach()
     endforeach()
 
@@ -310,7 +322,7 @@ if(OBJSTORE_BUILD_PROBE)
                  n7_live_update_ok n7_live_update_lost n7_live_update_retry
                  n7_live_fork_ok n7_live_fork_lost n7_live_fork_retry
                  n7_ref_throw n7_ref_unknown n7_fork_throw n7_fork_unknown n7_publish)
-      add_test(NAME native_${case} COMMAND test_native_gates ${case})
+      add_map_tests(native_${case} test_native_gates ${case})
     endforeach()
   endif()
 

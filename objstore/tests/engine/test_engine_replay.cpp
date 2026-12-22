@@ -4,6 +4,7 @@
 #include <sstream>
 
 #include "file_target.hpp"
+#include "session_target.hpp"
 #include "store_test_common.hpp"
 
 using namespace objstore_test;
@@ -19,6 +20,15 @@ replay(const trace_t &t)
     if (!r.ok)
         throw std::runtime_error(r.message);
     CHECK(r.ops_run == t.ops.size());
+
+    scratch_dir_t    engine_dir("session_replay");
+    auto             store = objstore::local_store_t::open({engine_dir.lineage_root(), engine_dir.external_root()}).value();
+    const auto       genesis = init_trace(*store, engine_dir.external_root(), t);
+    session_target_t target(*store, genesis, test_policy());
+    const auto       actual = run_trace(t, target);
+    if (!actual.ok)
+        throw std::runtime_error(actual.message);
+    CHECK(actual.ops_run == r.ops_run && actual.exports == r.exports);
     std::printf("seed %llu: %zu operations, %zu exports\n", static_cast<unsigned long long>(t.seed),
                 r.ops_run, r.exports.size());
 }
@@ -80,6 +90,7 @@ main(int argc, char **argv)
         }
         CHECK(argc == 1);
         boundaries();
+        replay(regrow_trace());
         if (const char *env = std::getenv("OBJSTORE_SEED")) {
             const std::string_view s(env);
             std::uint64_t          seed;

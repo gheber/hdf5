@@ -35,15 +35,8 @@ write_native(os_store_t &store, const char *branch, const engine_config_t &confi
              std::span<const piece_t> pieces, const bytes_t &image)
 {
     os_txn_t *t{};
-    CHECK(os_begin(&store, OS_UPDATE, branch, nullptr, "bytes", 0, &t) == OS_OK);
-    // The C adapter exposes no promotion switch. Reopen the untouched session
-    // on the same observed backend and pin before attaching the test callbacks.
-    if (config.map_policy == map_policy_t::hybrid) {
-        CHECK(t->session->abort());
-        t->session = session_t::open_branch_write(t->backend(), *store.journal, branch, config).value();
-        CHECK(t->session->pinned_commit() == t->pin);
-        t->sizes();
-    }
+    const int map = config.map_policy == map_policy_t::fixed ? OS_MAP_FIXED : OS_MAP_HYBRID;
+    CHECK(os_begin_with_map(&store, OS_UPDATE, branch, nullptr, "bytes", 0, map, &t) == OS_OK);
     const auto [cls, file] = nt::callbacks(t);
     CHECK(cls && file && cls->set_eoa(file, H5FD_MEM_DEFAULT, image.size()) == 0);
     auto  &log   = nt::trace();
