@@ -149,6 +149,17 @@ if(OBJSTORE_WITH_S3)
     set_tests_properties(store_s3_${case} PROPERTIES TIMEOUT 30)
   endforeach()
 
+  # M7.8a: opt-in read-only smoke check against a live S3 object. Off by default, so the offline
+  # test set is unchanged. The test skips (exit 77) unless OBJSTORE_LIVE_S3_KEY is set.
+  option(OBJSTORE_LIVE_S3_SMOKE "Build the live S3 read-only smoke test (needs credentials at run time)" OFF)
+  if(OBJSTORE_LIVE_S3_SMOKE)
+    add_executable(test_store_s3_live_smoke tests/store/test_store_s3_live_smoke.cpp)
+    target_link_libraries(test_store_s3_live_smoke PRIVATE objstore_engine Threads::Threads)
+    target_compile_options(test_store_s3_live_smoke PRIVATE -Wall -Wextra)
+    add_test(NAME store_s3_live_smoke COMMAND test_store_s3_live_smoke)
+    set_tests_properties(store_s3_live_smoke PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endif()
+
   # M7.2: exact-commit exports through the loopback server; local sources only, no AWS.
   add_executable(test_store_s3_exact tests/store/test_store_s3_exact.cpp)
   target_link_libraries(test_store_s3_exact PRIVATE objstore_onion objstore_onion_fixtures Threads::Threads)
