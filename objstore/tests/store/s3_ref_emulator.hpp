@@ -68,8 +68,8 @@ struct s3_ref_emulator_t {
     };
 
     bool     immutable_only = false;
-    tokens_t tokens = tokens_t::unique;
-    defect_t defect = defect_t::none;
+    tokens_t tokens         = tokens_t::unique;
+    defect_t defect         = defect_t::none;
 
     // Guarded by `mu` while the server runs; read after stop().
     std::mutex                     mu;
@@ -247,10 +247,10 @@ struct s3_ref_emulator_t {
                 ++signed_requests;
             const bool immutable = key.starts_with("lineage/packs/") || key.starts_with("lineage/nodes/") ||
                                    key.starts_with("lineage/commits/");
-            const bool allowed = immutable_only
-                ? immutable && (method == "HEAD" || method == "GET" ||
-                                (method == "PUT" && if_none_match == "*" && if_match.empty()))
-                : key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
+            const bool allowed =
+                immutable_only ? immutable && (method == "HEAD" || method == "GET" ||
+                                               (method == "PUT" && if_none_match == "*" && if_match.empty()))
+                               : key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
             if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");
@@ -265,18 +265,20 @@ struct s3_ref_emulator_t {
                 else if (immutable_only && !range.empty()) {
                     const auto &bytes = it->second.body;
                     std::size_t first, last;
-                    char extra;
+                    char        extra;
                     if (std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &extra) != 2 ||
                         first > last || last >= bytes.size()) {
                         ++violations;
                         obs.status = 416;
-                        out = reply(416, "Invalid Range", {}, {});
+                        out        = reply(416, "Invalid Range", {}, {});
                     }
                     else {
                         obs.status = 206;
-                        out = reply(206, "Partial Content", it->second.token, bytes.substr(first, last - first + 1));
+                        out        = reply(206, "Partial Content", it->second.token,
+                                           bytes.substr(first, last - first + 1));
                         out.insert(out.find("Content-Length:"), "Content-Range: bytes " + range.substr(6) +
-                                   "/" + std::to_string(bytes.size()) + "\r\n");
+                                                                    "/" + std::to_string(bytes.size()) +
+                                                                    "\r\n");
                     }
                 }
                 else {

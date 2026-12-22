@@ -19,19 +19,19 @@ upload(m7_s3::transport_t &client, immutable_kind_t kind, const bytes_t &bytes)
     const auto digest = sha256(bytes);
     if (!digest || bytes.empty() || kind_prefix(kind).empty())
         return {};
-    const auto key = std::string(kind_prefix(kind)) + "/" + format_hex64(*digest);
-    const auto path = "lineage/" + key;
+    const auto        key  = std::string(kind_prefix(kind)) + "/" + format_hex64(*digest);
+    const auto        path = "lineage/" + key;
     const std::string body(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-    const auto put = client.ref_request("PUT", path, "*", {}, body, 4096);
+    const auto        put = client.ref_request("PUT", path, "*", {}, body, 4096);
     if (!put.ok || (put.status != 200 && put.status != 412) ||
         put.length != std::to_string(put.body.size()) || (put.status == 200 && !put.body.empty()))
         return {};
 
     // Neither a successful PUT nor a precondition failure establishes what is stored.
-    const auto get = client.request(false, path, {}, {}, bytes.size());
+    const auto get    = client.request(false, path, {}, {}, bytes.size());
     const auto actual = std::as_bytes(std::span(get.body));
-    if (!get.ok || get.status != 200 || get.length != std::to_string(bytes.size()) ||
-        !get.range.empty() || !std::ranges::equal(actual, bytes))
+    if (!get.ok || get.status != 200 || get.length != std::to_string(bytes.size()) || !get.range.empty() ||
+        !std::ranges::equal(actual, bytes))
         return {};
     const auto verified = sha256(actual);
     if (!verified || *verified != *digest)
@@ -65,22 +65,22 @@ exercise()
         auto client = m7_s3::connect("bucket", "us-east-1", server.port);
         CHECK(client);
         const auto pack = round_trip(*client, immutable_kind_t::pack, encode_pack(12, expected).value());
-        node_t leaf;
+        node_t     leaf;
         leaf.slots[0] = {slot_kind_t::page, pack, k_pack_header_bytes};
         commit_t commit;
         commit.root_node_id = round_trip(*client, immutable_kind_t::node, encode_node(leaf).value());
-        commit.height = 1;
-        commit.branch = "main";
+        commit.height       = 1;
+        commit.branch       = "main";
         commit.op_id.fill(1);
         commit.eof = expected.size();
-        tip = round_trip(*client, immutable_kind_t::commit, encode_commit(commit).value());
+        tip        = round_trip(*client, immutable_kind_t::commit, encode_commit(commit).value());
     }
 
     s3_store_config_t config;
-    config.bucket = "bucket";
-    config.region = "us-east-1";
+    config.bucket        = "bucket";
+    config.region        = "us-east-1";
     config.loopback_port = server.port;
-    auto reader = s3_store_t::open(config).value();
+    auto    reader       = s3_store_t::open(config).value();
     bytes_t image;
     CHECK(export_commit(*reader, tip, {}, [&](auto part) -> result_t<void> {
         image.insert(image.end(), part.begin(), part.end());
@@ -117,9 +117,9 @@ failures()
     server.start();
     auto client = m7_s3::connect("bucket", "us-east-1", server.port);
     CHECK(client);
-    const auto pack = encode_pack(12, bytes_t(4096)).value();
-    const auto key = "lineage/packs/" + sha256_hex(pack).value();
-    auto attempt = [&] { return upload(*client, immutable_kind_t::pack, pack); };
+    const auto pack    = encode_pack(12, bytes_t(4096)).value();
+    const auto key     = "lineage/packs/" + sha256_hex(pack).value();
+    auto       attempt = [&] { return upload(*client, immutable_kind_t::pack, pack); };
     for (auto fault : {fault_t::status_409, fault_t::status_503, fault_t::drop_before_apply,
                        fault_t::drop_reply_after_apply, fault_t::truncated_412}) {
         server.fault_next(fault);
@@ -135,7 +135,7 @@ failures()
     CHECK(!attempt()); // 412 for the same corrupt object, not a repair.
     {
         std::lock_guard guard(server.mu);
-        auto &body = server.objects.at(key).body;
+        auto           &body = server.objects.at(key).body;
         CHECK(body.size() == pack.size() && body.front() != static_cast<char>(pack.front()));
         body.front() ^= 1; // Isolate the length fault from the earlier byte corruption.
         body.pop_back();

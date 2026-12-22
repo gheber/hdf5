@@ -467,7 +467,7 @@ test_journal_recovery(char *exe, bool race)
     retained();
     // Retirement must read main again, not reuse the preceding reconciliation proof.
     const auto retire_start = log_size();
-    const auto retired = retire(s, binding, *journal, op, 2);
+    const auto retired      = retire(s, binding, *journal, op, 2);
     CHECK(retired.cleanup == cleanup_t::retired && retired.proof.outcome == recovery_outcome_t::ok);
     {
         std::lock_guard g(r.emu.mu);
@@ -480,7 +480,7 @@ test_journal_recovery(char *exe, bool race)
     CHECK(empty.complete() && empty.intents.empty());
     {
         std::lock_guard g(r.emu.mu);
-        std::size_t total_puts = 0;
+        std::size_t     total_puts = 0;
         for (const auto &request : r.emu.log) {
             if (request.method == "PUT") {
                 CHECK(request.key == "lineage/refs/main");
