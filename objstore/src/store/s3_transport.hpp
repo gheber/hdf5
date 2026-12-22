@@ -22,9 +22,9 @@ class transport_t {
     // Test-only conditional ref exchange for the offline writable-backend qualification. The default
     // refuses (empty response, ok == false). Only a loopback transport built with test hooks overrides it.
     // Any HTTP status is reported as received; status 0 means no complete response (lost reply).
-    virtual response_t ref_request(const std::string &method, const std::string &key,
-                                   const std::string &if_none_match, const std::string &if_match,
-                                   const std::string &body, size_t limit)
+    virtual response_t
+    ref_request(const std::string &method, const std::string &key, const std::string &if_none_match,
+                const std::string &if_match, const std::string &body, size_t limit)
     {
         (void)method, (void)key, (void)if_none_match, (void)if_match, (void)body, (void)limit;
         return {};

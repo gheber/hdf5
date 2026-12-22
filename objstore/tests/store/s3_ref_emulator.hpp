@@ -3,7 +3,8 @@
 // Test-only S3 conditional-write emulator on IPv4 loopback. It is EVIDENCE ABOUT THE CLIENT AND THE
 // QUALIFICATION HARNESS ONLY: every guarantee it shows (atomic conditional create or replace,
 // single-key read-after-write, token freshness) holds because a mutex and a counter say so here.
-// None of it is evidence about a live S3 service, bucket policy or IAM. See docs/m7-writable-qualification.md.
+// None of it is evidence about a live S3 service, bucket policy or IAM. See
+// docs/m7-writable-qualification.md.
 //
 // Only GET and PUT of /bucket/lineage/refs/<branch> are served. The server counts any signed request
 // and any other method or path as a violation instead of serving it.
@@ -36,7 +37,15 @@ struct s3_ref_emulator_t {
     enum class tokens_t { unique, content, recycle_third };
     // Deliberately broken servers. The qualifier must reject every one of them.
     enum class defect_t { none, ignore_if_match, ignore_if_none_match, stale_read };
-    enum class fault_t { none, drop_reply_after_apply, drop_before_apply, delay_until_retry, status_409, status_503, truncated_412 };
+    enum class fault_t {
+        none,
+        drop_reply_after_apply,
+        drop_before_apply,
+        delay_until_retry,
+        status_409,
+        status_503,
+        truncated_412
+    };
 
     struct entry_t {
         std::string body, token;
@@ -58,16 +67,17 @@ struct s3_ref_emulator_t {
         }
     };
 
-    tokens_t               tokens = tokens_t::unique;
-    defect_t               defect = defect_t::none;
+    tokens_t tokens = tokens_t::unique;
+    defect_t defect = defect_t::none;
 
     // Guarded by `mu` while the server runs; read after stop().
-    std::mutex                              mu;
-    std::map<std::string, entry_t>          objects, previous;
-    std::vector<std::pair<std::string, std::string>> history; // every (body, token) pair ever served or written
-    std::vector<observed_t>                 log;
-    unsigned                                violations = 0, signed_requests = 0;
-    std::uint64_t                           counter = 0;
+    std::mutex                     mu;
+    std::map<std::string, entry_t> objects, previous;
+    std::vector<std::pair<std::string, std::string>>
+                            history; // every (body, token) pair ever served or written
+    std::vector<observed_t> log;
+    unsigned                violations = 0, signed_requests = 0;
+    std::uint64_t           counter = 0;
 
     socket_t                 listener{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     unsigned                 port = 0;
@@ -138,7 +148,7 @@ struct s3_ref_emulator_t {
     }
 
   private:
-    fault_t next_fault = fault_t::none;
+    fault_t                   next_fault = fault_t::none;
     std::optional<observed_t> delayed;
 
     std::string
@@ -188,12 +198,12 @@ struct s3_ref_emulator_t {
                 return;
             request.append(buf, n);
         }
-        const auto  split = request.find("\r\n\r\n") + 4;
-        std::string head  = request.substr(0, split), body = request.substr(split);
+        const auto         split = request.find("\r\n\r\n") + 4;
+        std::string        head = request.substr(0, split), body = request.substr(split);
         std::istringstream in(head);
         std::string        method, path, line, if_none_match, if_match;
         in >> method >> path;
-        std::size_t length = 0;
+        std::size_t length     = 0;
         bool        signed_req = false;
         std::getline(in, line);
         while (std::getline(in, line)) {
@@ -262,11 +272,11 @@ struct s3_ref_emulator_t {
                 if (delayed) {
                     // Linearize the original immediately before the retry under the same lock.
                     auto retry = obs;
-                    obs = std::move(*delayed);
+                    obs        = std::move(*delayed);
                     delayed.reset();
                     apply_put(obs, fault_t::drop_reply_after_apply, out, drop);
                     log.push_back(obs);
-                    obs = std::move(retry);
+                    obs  = std::move(retry);
                     drop = false;
                 }
                 apply_put(obs, fault, out, drop);
@@ -282,9 +292,9 @@ struct s3_ref_emulator_t {
     {
         const auto &key = obs.key, &body = obs.body;
         const auto &if_match = obs.if_match, &if_none_match = obs.if_none_match;
-        auto           it      = objects.find(key);
-        bool           pass    = true;
-        int            code    = 200;
+        auto        it   = objects.find(key);
+        bool        pass = true;
+        int         code = 200;
         if (fault == fault_t::drop_before_apply) {
             drop = true;
         }
