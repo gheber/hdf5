@@ -56,6 +56,7 @@ struct s3_ref_emulator_t {
         int         status     = 0; // 0: connection closed without a reply.
         bool        applied    = false;
         std::string body;
+        std::size_t response_body_bytes = 0; // Framed payload, not advertised Content-Length.
     };
 
     struct socket_t {
@@ -333,6 +334,8 @@ struct s3_ref_emulator_t {
                 }
                 apply_put(obs, fault, out, drop);
             }
+            if (!drop)
+                obs.response_body_bytes = out.size() - (out.find("\r\n\r\n") + 4);
             log.push_back(obs);
         }
         if (!drop)

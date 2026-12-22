@@ -199,6 +199,17 @@ if(OBJSTORE_WITH_S3)
   # M7.6: test-only writable ref qualification against a loopback emulator. The conditional ref
   # exchange in the transport exists only under OBJSTORE_ENABLE_TEST_HOOKS.
   if(OBJSTORE_ENABLE_TEST_HOOKS)
+    # The M7.8d transport supplies connect_slots; the benchmark itself is loopback only.
+    if(OBJSTORE_LIVE_S3_SLOTS)
+      add_executable(bench_s3_discovery bench/s3_discovery.cpp)
+      target_link_libraries(bench_s3_discovery PRIVATE objstore_store Threads::Threads)
+      target_include_directories(bench_s3_discovery PRIVATE tests/store src/store)
+      target_compile_definitions(bench_s3_discovery PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_options(bench_s3_discovery PRIVATE -Wall -Wextra)
+      add_test(NAME bench_s3_discovery COMMAND bench_s3_discovery)
+      set_tests_properties(bench_s3_discovery PROPERTIES TIMEOUT 60)
+    endif()
+
     add_executable(test_store_s3_immutable tests/store/test_store_s3_immutable.cpp)
     target_link_libraries(test_store_s3_immutable PRIVATE objstore_engine Threads::Threads)
     target_include_directories(test_store_s3_immutable PRIVATE tests/store tests/engine src/store)
