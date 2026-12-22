@@ -390,24 +390,26 @@ growth(store_t &fixture, const sha256_t &id, const fixture_t &f)
 
 void
 edit_import(object_store_t &store, const sha256_t &id, const fixture_t &f, const node_t &leaf,
-            const sha256_t &binding, const char *branch)
+            const sha256_t &binding, const char *branch, map_policy_t policy)
 {
     objstore_test::test_journal_t owner;
     counted_store_t               calls(store);
     CHECK(fork_branch(calls, *owner.journal, id, branch).status == publish_status_t::published);
     CHECK(calls.refs == 1 && calls.writes() == 1);
-    auto             writer   = session_t::open_branch_write(calls, *owner.journal, branch, {}).value();
-    auto             expected = f.expected;
-    constexpr size_t pos      = 137 * 4096 + 9;
+    const engine_config_t config{.map_policy = policy};
+    auto writer   = session_t::open_branch_write(calls, *owner.journal, branch, config).value();
+    auto expected = f.expected;
+    const size_t pos = 137 * f.page_size + 9;
     expected[pos] ^= byte{1};
     CHECK(writer->set_eoa(expected.size()) && writer->write(pos, std::span(expected).subspan(pos, 1)));
     const auto result = writer->publish();
     CHECK(result.status == publish_status_t::published);
     CHECK(calls.ranges.size() == 1 && calls.ranges[0].offset == leaf.slots[137].byte_offset);
-    CHECK(calls.ranges[0].source.key == side_key && calls.ranges[0].length == 4096);
-    CHECK(calls.packs == 1 && calls.pack_sizes[0] == 4164);
+    CHECK(calls.ranges[0].source.key == side_key && calls.ranges[0].length == f.page_size);
+    CHECK(calls.packs == 1 && calls.pack_sizes[0] == k_pack_header_bytes + f.page_size + 4);
     const auto child = read_commit(store, format_hex64(result.commit_id)).value();
-    CHECK(child.parent_id == id && child.height == 1);
+    CHECK(child.parent_id == id && child.height == 1 && (1u << child.page_log2) == f.page_size);
+    CHECK(child.onion_v1 && onion_binding_id(*child.onion_v1).value() == binding);
     const auto after = read_node(store, format_hex64(child.root_node_id)).value();
     CHECK(after.slots[137].kind == slot_kind_t::page);
     for (size_t i = 0; i < 256; ++i)
@@ -459,9 +461,66 @@ m6(object_store_t &store, const sha256_t &id, const fixture_t &f, bool scattered
     }
     compare(store, hybrid, f.expected);
 
-    edit_import(store, id, f, leaf, binding, "edit");
-    if (!scattered)
-        edit_import(store, hybrid, f, leaf, binding, "edit-hybrid");
+    edit_import(store, id, f, leaf, binding, "edit", map_policy_t::fixed);
+    if (!scattered) {
+        edit_import(store, hybrid, f, leaf, binding, "edit-inherited", map_policy_t::fixed);
+        edit_import(store, hybrid, f, leaf, binding, "edit-hybrid", map_policy_t::hybrid);
+    }
+}
+
+// A full leaf of adjacent pages, as in the promotion case, but with 2 KiB pages.
+// Check both external and native runs: a partial edit alone breaks contiguity.
+void
+small_pages()
+{
+    constexpr size_t page = 2048, length = 256 * page;
+    fixture_t        f{page, {}, bytes_t(page), bytes_t(length)};
+    wire::revision_t revision{length, {}};
+    for (size_t pos = 0; pos < length; pos += page) {
+        revision.entries.emplace_back(pos, page + pos);
+        std::fill_n(f.expected.begin() + pos, page, byte(pos / page));
+    }
+    f.sidecar.insert(f.sidecar.end(), f.expected.begin(), f.expected.end());
+    wire::finish(f.sidecar, page, 0, {revision}, 2);
+    pin("adjacent-2k.onion", f.sidecar);
+    pin("adjacent-2k.r1", f.expected);
+
+    store_t    fixture;
+    auto      &store = *fixture.local;
+    auto       s     = fixture.install(f);
+    s.map_policy     = map_policy_t::hybrid;
+    const auto id    = import_onion(store, s).value();
+    const auto c     = read_commit(store, format_hex64(id)).value();
+    CHECK(c.page_log2 == 11 && c.height == 1 && c.eof == length);
+    const auto binding = onion_binding_id(c.onion_v1.value()).value();
+    const auto leaf    = read_node(store, format_hex64(c.root_node_id)).value();
+    for (size_t i = 0; i < leaf.slots.size(); ++i) {
+        const auto &slot = leaf.slots[i];
+        CHECK(slot.kind == slot_kind_t::external_page && slot.object_id == binding);
+        CHECK(slot.byte_offset == (i + 1) * page);
+    }
+    compare(store, id, f.expected);
+    edit_import(store, id, f, leaf, binding, "small", s.map_policy);
+
+    test_journal_t        owner;
+    const engine_config_t config{.map_policy = s.map_policy};
+    auto writer = session_t::open_branch_write(store, *owner.journal, "small", config).value();
+    auto fresh  = f.expected;
+    for (auto &b : fresh)
+        b ^= byte{0xa5};
+    CHECK(writer->set_eoa(length) && writer->write(0, fresh));
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    const auto child = read_commit(store, format_hex64(result.commit_id)).value();
+    CHECK(child.page_log2 == 11 && child.height == 1 && child.onion_v1);
+    const auto native = read_node(store, format_hex64(child.root_node_id)).value();
+    for (size_t i = 0; i < native.slots.size(); ++i) {
+        const auto &slot = native.slots[i];
+        CHECK(slot.kind == slot_kind_t::page && slot.object_id == native.slots[0].object_id);
+        CHECK(slot.byte_offset == k_pack_header_bytes + i * page);
+    }
+    compare(store, result.commit_id, fresh);
+    compare(store, id, f.expected);
 }
 
 void
@@ -563,6 +622,7 @@ main(int argc, char **argv)
         wide();
         verified_scratch();
         hdf5_images();
+        small_pages();
         if (argc == 2 && std::string_view(argv[1]) == "--manifest") {
             std::cout << manifest.str();
             return;

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -83,8 +84,23 @@ check_pin(object_store_t &store, const sha256_t &pin, const bytes_t &expected)
     auto reader = session_t::open_commit(store, pin, {}).value();
     CHECK(reader->pinned_commit() == pin && reader->eof() == expected.size());
     CHECK(reader->set_eoa(expected.size()));
-    bytes_t got(expected.size(), std::byte{0xa5});
-    CHECK(reader->read(0, got) && got == expected);
+    // No H5FD_mem_t reaches the engine. Read out of order and across both
+    // page and callback boundaries before requesting the complete image.
+    auto check = [&](size_t start, size_t count) {
+        bytes_t got(count, std::byte{0xa5});
+        CHECK(reader->read(start, got));
+        CHECK(std::ranges::equal(got, std::span(expected).subspan(start, count)));
+    };
+    if (!expected.empty()) {
+        check(length - 1, 1);
+        check(137 * page, 3 * page);
+        check(page - 5, 27);
+        check(0, page);
+        check(17, 2 * page + 3);
+        check(length - page, page - 1);
+        check(length - 13, 13);
+    }
+    check(0, expected.size());
     CHECK(replay::exported(store, pin) == expected);
 }
 
@@ -96,8 +112,9 @@ run(map_policy_t policy)
         image[i] = std::byte((i / page + 17 * i + i % 251) & 255);
 
     const engine_config_t        config{.map_policy = policy};
-    const auto                   node = expected_node(image, policy);
-    const auto                   root = sha256(encode_node(node).value()).value();
+    const auto                   node       = expected_node(image, policy);
+    const auto                   node_bytes = encode_node(node).value();
+    const auto                   root       = sha256(node_bytes).value();
     objstore_test::scratch_dir_t dir("mixed_types");
     const local_store_config_t   paths{dir.lineage_root(), dir.external_root()};
     os_store_t                   store{local_store_t::open(paths).value(),
@@ -112,8 +129,12 @@ run(map_policy_t policy)
         const char              *branch;
         std::span<const piece_t> pieces;
     };
-    constexpr variant_t   variants[] = {{"a", raw}, {"b", metadata}, {"c", mixed}, {"d", swapped}, {"e", {}}};
-    std::vector<sha256_t> pins;
+    constexpr variant_t variants[] = {{"a", raw}, {"b", metadata}, {"c", mixed}, {"d", swapped}, {"e", {}}};
+    struct publication_t {
+        sha256_t pin;
+        bytes_t  commit_bytes;
+    };
+    std::vector<publication_t> publications;
     for (auto [branch, pieces] : variants) {
         std::printf("branch=%s native writes=%zu\n", branch, pieces.size());
         CHECK(fork_branch(*store.backend, *store.journal, genesis.commit_id, branch).status ==
@@ -137,18 +158,25 @@ run(map_policy_t policy)
         expected.eof          = length;
         expected.height       = node.level + 1;
         expected.root_node_id = root;
-        CHECK(sha256(encode_commit(expected).value()).value() == result.commit_id);
-        pins.push_back(result.commit_id);
+        // The parent is shared. Only the requested branch and the independently
+        // minted operation ID may vary (and hence the checksum and commit ID).
+        publications.push_back({result.commit_id, encode_commit(expected).value()});
+        CHECK(sha256(publications.back().commit_bytes).value() == result.commit_id);
     }
 
     CHECK(!store.users);
     store.backend.reset();
     auto reopened = local_store_t::open({paths.lineage_root, paths.external_root, false}).value();
     check_pin(*reopened, genesis.commit_id, {});
-    for (const auto &pin : pins) {
-        std::printf("pin=%s\n", format_hex64(pin).c_str());
-        const auto c = read_commit(*reopened, format_hex64(pin)).value();
+    for (const auto &[pin, commit_bytes] : publications) {
+        const auto id = format_hex64(pin);
+        std::printf("pin=%s\n", id.c_str());
+        CHECK(reopened->get_immutable(immutable_kind_t::commit, id, k_max_commit_bytes).value() ==
+              commit_bytes);
+        const auto c = read_commit(*reopened, id).value();
         CHECK(c.root_node_id == root && c.height == node.level + 1);
+        CHECK(reopened->get_immutable(immutable_kind_t::node, format_hex64(c.root_node_id), k_max_node_bytes)
+                  .value() == node_bytes);
         const auto stored =
             read_node_with_extents(*reopened, format_hex64(c.root_node_id), c.page_log2).value();
         CHECK(stored.level == node.level && stored.slots[0].kind == node.slots[0].kind);

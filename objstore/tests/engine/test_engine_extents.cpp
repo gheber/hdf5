@@ -88,14 +88,42 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(create_ref(store, "edit", pin).outcome == cas_outcome_t::ok);
     const engine_config_t hybrid{.map_policy = map_policy_t::hybrid};
     CHECK(create_ref(store, "replace", pin).outcome == cas_outcome_t::ok);
-    auto original = session_t::open_commit(store, pin, {}).value();
+    // Compare complete stored objects, including pack headers and checksum tables.
+    // A pinned reader alone could return cached bytes or miss an unused slice.
+    const auto &source = f.root.slots[0];
+    auto        node_bytes = [&](const sha256_t &id) {
+        return store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes).value();
+    };
+    auto pack_bytes = [&](const sha256_t &id) {
+        return store.get_immutable(immutable_kind_t::pack, format_hex64(id), k_max_pack_bytes).value();
+    };
+    auto source_bytes = [&] {
+        if (source.kind == slot_kind_t::native_extent)
+            return pack_bytes(source.object_id);
+        const auto          &binding = f.snapshot.onion_v1.value();
+        const external_ref_t sidecar{binding.key, binding.version};
+        bytes_t              bytes(store.stat_external(sidecar).value().size);
+        CHECK(store.get_external_range(sidecar, 0, bytes));
+        return bytes;
+    };
+    const auto old_root = node_bytes(f.snapshot.root_node_id);
+    const auto old_data = source_bytes();
+    auto       original = session_t::open_commit(store, pin, {}).value();
     CHECK(original->set_eoa(span_bytes));
     auto edit = session_t::open_branch_write(store, *owner.journal, "replace", hybrid).value();
     CHECK(edit->set_eoa(span_bytes));
     CHECK(edit->write(42 * page, bytes_t(page, std::byte{0xc5})));
     const auto second = edit->publish();
     CHECK(second.status == publish_status_t::published && edit->stats().packs_uploaded == 1);
-    auto changed = f.expected;
+    CHECK(node_bytes(f.snapshot.root_node_id) == old_root);
+    CHECK(source_bytes() == old_data);
+    const auto demoted = read_commit(store, format_hex64(second.commit_id)).value();
+    CHECK(demoted.height == 1 && demoted.parent_id == pin);
+    const auto old_leaf = node_bytes(demoted.root_node_id);
+    const auto leaf     = read_node(store, format_hex64(demoted.root_node_id)).value();
+    CHECK(leaf.slots[42].kind == slot_kind_t::page && leaf.slots[42].object_id != source.object_id);
+    const auto edit_pack = pack_bytes(leaf.slots[42].object_id);
+    auto       changed   = f.expected;
     std::fill_n(changed.begin() + 42 * page, page, std::byte{0xc5});
     auto middle = session_t::open_commit(store, second.commit_id, {}).value();
     CHECK(middle->set_eoa(span_bytes));
@@ -109,6 +137,10 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(replace->write(page + 13, std::span(fresh).subspan(page + 13)));
     const auto third = replace->publish();
     CHECK(third.status == publish_status_t::published);
+    CHECK(node_bytes(f.snapshot.root_node_id) == old_root);
+    CHECK(source_bytes() == old_data);
+    CHECK(node_bytes(demoted.root_node_id) == old_leaf);
+    CHECK(pack_bytes(leaf.slots[42].object_id) == edit_pack);
     check_bytes(*original, 0, f.expected);
     check_bytes(*middle, 0, changed);
     bytes_t image;
@@ -119,18 +151,12 @@ check_writer(fixture_t &f, const sha256_t &pin)
     CHECK(promoted.height == 2 && promoted.parent_id == second.commit_id);
     const auto root = read_node_with_extents(store, format_hex64(promoted.root_node_id), 12).value();
     CHECK(root.slots[0].kind == slot_kind_t::native_extent && root.slots[0].byte_offset == 64);
-    const auto demoted = read_commit(store, format_hex64(second.commit_id)).value();
-    CHECK(demoted.height == 1 && demoted.parent_id == pin);
-    const auto  leaf   = read_node(store, format_hex64(demoted.root_node_id)).value();
-    const auto &source = f.root.slots[0];
-    const auto  kind =
+    const auto kind =
         source.kind == slot_kind_t::native_extent ? slot_kind_t::page : slot_kind_t::external_page;
     for (std::size_t i = 0; i < leaf.slots.size(); ++i) {
         const auto &slot = leaf.slots[i];
-        if (i == 42) {
-            CHECK(slot.kind == slot_kind_t::page && slot.object_id != source.object_id);
+        if (i == 42)
             CHECK(slot.byte_offset == 64);
-        }
         else {
             CHECK(slot.kind == kind && slot.object_id == source.object_id);
             CHECK(slot.byte_offset == source.byte_offset + i * page);

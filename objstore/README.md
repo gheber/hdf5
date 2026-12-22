@@ -43,7 +43,8 @@ holds code, fixture generators, tests and benchmark commands.
 | M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
 | M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
-| M6 to M7 | not started |
+| M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. |
+| M7 | not started |
 
 ## Building and testing M2 without HDF5
 
@@ -106,7 +107,7 @@ prefix=/path/to/objstore-install
 cmake -S objstore -B "$plain" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
       -DCMAKE_PREFIX_PATH="$h5" -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_ENABLE_TEST_HOOKS=OFF
 cmake --build "$plain" -j4 &&
-ctest --test-dir "$plain" -R '^native_smoke$' --output-on-failure --no-tests=error &&
+ctest --test-dir "$plain" -R '^native_smoke_(fixed|hybrid)$' --output-on-failure --no-tests=error &&
 cmake --install "$plain" --prefix "$prefix"
 ```
 
@@ -210,6 +211,47 @@ walk limit to check the outcome without writing. Only `os_retry_exact(t, &proof)
 authorizes another send. It checks the original evidence and branch condition
 again. Neither call permits recovery from `journal_uncertain` or retires the
 intent. See [live recovery](docs/publication-recovery.md#e4-live-recovery).
+
+## Testing M6 map policies
+
+M6.1 adds `os_begin_with_map` to the [C adapter](include/objstore_vfd.h).
+It takes the same arguments as `os_begin`, with `OS_MAP_FIXED` or
+`OS_MAP_HYBRID` immediately before the output pointer. **`os_begin` still
+selects `OS_MAP_FIXED`.** The policy controls how a writer builds the map.
+Readers can open either layout. The engine and Onion importer default to
+`map_policy_t::fixed`.
+
+Hybrid can represent a logically aligned run of 256 consecutive 4 KiB pages
+in one pack or sidecar as a 1 MiB extent. A partial replacement splits the
+extent into page mappings. A full contiguous replacement can form an extent
+again. Other page sizes retain their geometry and use page mappings. Neither
+the HDF5 free space map nor callback memory types select this policy.
+
+Set `b` to the standalone M2 and integrated M3 build directories above in
+turn. Run the full suite in each:
+
+```sh
+cmake --build "$b" -j4 && ctest --test-dir "$b" -j4 --output-on-failure
+```
+
+For focused checks after building, run the first command in either build.
+The second requires HDF5 and `OBJSTORE_ENABLE_TEST_HOOKS=ON`.
+
+```sh
+ctest --test-dir "$b" -R '^(engine_(extents|map_comparison|replay_.*|differential_.*)|onion_(import|corpus))$' --output-on-failure --no-tests=error
+ctest --test-dir "$b" -R '^native_(smoke|mixed_types|n[123]_.*)_(fixed|hybrid)$' --output-on-failure --no-tests=error
+```
+
+M6.2 checks complete old node and pack bytes (or the external sidecar) after
+both transitions. `onion_corpus` checks adjacent 2 KiB pages on import, after
+a one-byte edit and after a full rewrite. `native_mixed_types` compares raw,
+metadata and mixed callback writes with a direct engine write. After reopening,
+it reads aligned and unaligned ranges without hints and checks the stored node
+and commit bytes against an encoding that uses no memory types. Only the branch
+and operation ID vary between publications, so the commit checksums and IDs can
+differ. The native N1 isolation, N2 address reuse and N3 restart cases run
+under both policies. CTest sets `OBJSTORE_TEST_MAP` for these cases, including
+child processes. This is not an adapter configuration variable.
 
 ## Testing the M0 probe
 
