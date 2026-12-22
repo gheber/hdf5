@@ -14,6 +14,9 @@
 #include "objstore_vfd.h"
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
+#ifdef OBJSTORE_NATIVE_PROFILE
+#include "native_profile.hpp"
+#endif
 
 extern "C" int smoke_genesis(const char *, const char *, const char *);
 extern "C" int smoke_map(const char *, const char *, const char *, haddr_t, int);
@@ -86,6 +89,18 @@ struct run_t {
     os_txn_t *txn = nullptr;
     os_info_t info{};
     hid_t backing = H5I_INVALID_HID;
+#ifdef OBJSTORE_NATIVE_PROFILE
+    native_profile::timer_t timer{};
+#endif
+
+    void publish()
+    {
+        CHECK(os_decide(txn, 1) == OS_OK);
+#ifdef OBJSTORE_NATIVE_PROFILE
+        timer.publication();
+#endif
+        CHECK(os_publish(txn) == OS_OK);
+    }
 
     hid_t open(bool write, const char *branch)
     {
@@ -120,7 +135,7 @@ struct run_t {
         }
         CHECK(os_close(txn) == OS_OK);
         if (write)
-            CHECK(os_decide(txn, 1) == OS_OK && os_publish(txn) == OS_OK);
+            publish();
         else
             CHECK(os_abort(txn) == OS_OK);
     }
@@ -154,20 +169,37 @@ struct run_t {
             std::cout << nodes << ',' << node_bytes << ',' << packs << ',' << pack_bytes << ',' << extents;
         else
             std::cout << ",,,,";
+#ifdef OBJSTORE_NATIVE_PROFILE
+        timer.report(std::cout, store != nullptr);
+#endif
         std::cout << '\n';
+    }
+
+    auto measure(auto operation)
+    {
+#ifdef OBJSTORE_NATIVE_PROFILE
+        timer.start();
+#endif
+        const auto begin = clock_t::now();
+        operation();
+        const auto end = clock_t::now();
+#ifdef OBJSTORE_NATIVE_PROFILE
+        timer.stop(begin, end);
+#endif
+        return end - begin;
     }
 
     void phase(const char *name, auto write, auto check, const char *branch = "main")
     {
-        const auto begin = clock_t::now();
-        auto file = open(true, branch);
-        write(file);
-        close(file, true);
-        const auto elapsed = clock_t::now() - begin;
+        const auto elapsed = measure([&] {
+            auto file = open(true, branch);
+            write(file);
+            close(file, true);
+        });
         if (store) {
             CHECK(os_info(txn, &info) == OS_OK && os_free(&txn) == OS_OK);
         }
-        file = open(false, branch);
+        auto file = open(false, branch);
         check(file);
         close(file, false);
         if (store)
@@ -196,10 +228,10 @@ struct run_t {
                                     policy == OS_MAP_HYBRID) == 0);
         });
         if (store) {
-            const auto begin = clock_t::now();
-            CHECK(os_begin_with_map(store, OS_FORK, info.attempted, "left", nullptr, 0, policy, &txn) == OS_OK);
-            CHECK(os_decide(txn, 1) == OS_OK && os_publish(txn) == OS_OK);
-            const auto elapsed = clock_t::now() - begin;
+            const auto elapsed = measure([&] {
+                CHECK(os_begin_with_map(store, OS_FORK, info.attempted, "left", nullptr, 0, policy, &txn) == OS_OK);
+                publish();
+            });
             CHECK(os_free(&txn) == OS_OK);
             auto file = open(false, "left");
             verify(file, "dense", dense);
@@ -273,11 +305,22 @@ try {
         v = rng() % 16;
     auto edited = dense;
     std::fill_n(edited.begin() + start, length, 255);
-    std::cout << "trial,order,seed,driver,phase,elapsed_ns,nodes,node_bytes,packs,pack_bytes,extents\n";
+    std::cout << "trial,order,seed,driver,phase,elapsed_ns,nodes,node_bytes,packs,pack_bytes,extents";
+#ifdef OBJSTORE_NATIVE_PROFILE
+    native_profile::header(std::cout);
+#endif
+    std::cout << '\n';
     const char *drivers[] = {"fixed", "hybrid", "sec2", "onion"};
     for (int i = 0; i < trials; ++i)
         for (int j = 0; j < 4; ++j) {
             auto driver = drivers[j ^ (i % 2)];
+#ifdef OBJSTORE_NATIVE_PROFILE
+            if (auto only = std::getenv("OBJSTORE_MAP_ONLY")) {
+                CHECK(std::string_view(only) == "fixed" || std::string_view(only) == "hybrid");
+                if (std::string_view(only) != driver)
+                    continue;
+            }
+#endif
             run_t{fs::path(root) / std::to_string(i) / driver, driver, i + 1, j + 1}.run(base, dense, edited, compress);
         }
     return 0;

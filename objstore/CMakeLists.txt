@@ -274,6 +274,14 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_options(bench_map PRIVATE -Wall -Wextra)
     add_test(NAME bench_map_smoke COMMAND bench_map)
     set_tests_properties(bench_map_smoke PROPERTIES ENVIRONMENT "OBJSTORE_TRIALS=1")
+
+    add_executable(bench_store_trace bench/store_trace.cpp)
+    target_link_libraries(bench_store_trace PRIVATE objstore_onion objstore_onion_fixtures Threads::Threads)
+    target_compile_definitions(bench_store_trace PRIVATE
+      ONION_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles")
+    target_compile_options(bench_store_trace PRIVATE -Wall -Wextra)
+    add_test(NAME bench_store_trace_smoke COMMAND bench_store_trace "${CMAKE_CURRENT_BINARY_DIR}/store-smoke")
+    set_tests_properties(bench_store_trace_smoke PROPERTIES ENVIRONMENT "OBJSTORE_TRIALS=1;OBJSTORE_QUICK=1")
   endif()
 
   if(OBJSTORE_ENABLE_TEST_HOOKS)
