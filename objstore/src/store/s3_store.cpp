@@ -78,7 +78,7 @@ struct s3_store_t::impl_t {
         // S3's null version can be overwritten when bucket versioning is suspended.
         if (ext.version == "null" || (ext.version.empty() && !cfg.immutable_external_keys.contains(ext.key)))
             return fail(errc_t::unsupported, "S3 external key requires a retained version");
-        return external_ref_t{cfg.external_prefix + "/" + ext.key, ext.version};
+        return external_ref_t{cfg.external_prefix + "/" + ext.key, ext.version, ext.checked_size};
     }
 
     result_t<object_meta_t>
@@ -131,7 +131,10 @@ struct s3_store_t::impl_t {
     {
         if (out.size() > std::numeric_limits<std::uint64_t>::max() - offset)
             return fail(errc_t::invalid_argument, "S3 range overflow");
-        // A raw range has no expected total. Obtain it afresh even for empty ranges.
+        // Only a nonempty GET can confirm the checked total via Content-Range.
+        if (ref && ref->checked_size && !out.empty())
+            return fetch(*ref, *ref->checked_size, offset, out, true);
+        // Raw and empty ranges still require a fresh HEAD.
         auto meta = head(ref);
         if (!meta)
             return std::unexpected(meta.error());

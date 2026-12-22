@@ -6,6 +6,7 @@
 
 #include "s3_loopback.hpp"
 #include "objstore/s3_store.hpp"
+#include "objstore/store_io.hpp"
 #include "engine_fixture.hpp"
 
 namespace {
@@ -120,6 +121,9 @@ exercise(std::string_view test)
             const auto before = out;
             auto       result = store.get_external_range({"fault/" + name, "id"}, 2, out);
             CHECK(!result && result.error().code == code && out == before);
+            const commit_base_binding_t binding{"fault/" + name, "id", 6, {}};
+            result = read_base_range(store, binding, 2, out, base_verify_t::off, nullptr);
+            CHECK(!result && result.error().code == code && out == before);
         };
         reject("ignored", errc_t::corrupt);
         reject("oversized-ignored", errc_t::corrupt);
@@ -169,8 +173,8 @@ exercise(std::string_view test)
               requests.end());
     }
     else if (test == "ranges") {
-        CHECK(requests.size() == 18);
-        CHECK(server.early_closes == 3);
+        CHECK(requests.size() == 36); // One HEAD and one GET per raw or bound read.
+        CHECK(server.early_closes == 6);
     }
     else
         CHECK(requests.size() == (test == "status" ? 2u : 0u));

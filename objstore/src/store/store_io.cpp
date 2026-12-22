@@ -395,8 +395,8 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
         return fail(errc_t::invalid_argument, "external range overflow");
     if (!binding.version.empty() && !store.capabilities().supports_external_versions)
         return fail(errc_t::unsupported, "external versions not supported");
-    const external_ref_t ext{binding.key, binding.version};
-    auto                 meta = store.stat_external(ext);
+    external_ref_t ext{binding.key, binding.version};
+    auto           meta = store.stat_external(ext);
     if (!meta)
         return std::unexpected(std::move(meta.error()));
     if (meta->version != binding.version)
@@ -406,6 +406,7 @@ read_base_range(object_store_t &store, const commit_base_binding_t &binding, std
     if (offset > binding.size || out.size() > binding.size - offset)
         return fail(errc_t::short_object, "range exceeds bound external size");
 
+    ext.checked_size = meta->size;
     std::vector<std::byte> scratch(out.size());
     const bool             check_digest = verify == base_verify_t::on && binding.sha256.has_value();
     if (!check_digest || binding.version.empty())

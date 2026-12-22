@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,6 +21,8 @@ std::string_view kind_prefix(immutable_kind_t kind) noexcept;
 struct external_ref_t {
     std::string key;     // Required store-relative key outside the lineage.
     std::string version; // Optional exact store version; empty on unversioned disk.
+    // Freshly checked total for backends that validate it on the range response.
+    std::optional<std::uint64_t> checked_size = {};
 };
 
 struct object_meta_t {

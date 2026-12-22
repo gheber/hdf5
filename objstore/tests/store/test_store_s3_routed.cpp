@@ -480,7 +480,8 @@ exercise(map_policy_t policy, bool pinned)
     check_read_only(imported.writes);
     CHECK(imported.writes.nodes > 0 && imported.writes.commits == 1);
     const auto trusted = count(imported.log);
-    CHECK(trusted.gets > 0 && count(imported.log, s.side_path).gets == trusted.gets); // No base GET.
+    CHECK(trusted.heads == 9 && trusted.gets == 8 && trusted.get_bytes == 213);
+    CHECK(count(imported.log, s.side_path).gets == trusted.gets); // No base GET.
     CHECK(count(imported.log, s.base_path).heads == 1 && count(imported.log, s.base_path).gets == 0);
     for (const auto &r : imported.log) {
         CHECK(r.path == s.base_path || r.path == s.side_path);
