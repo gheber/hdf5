@@ -11,7 +11,7 @@ the server). No live AWS endpoint, credentials, signing or TLS are used.
 | Piece | Where | Status |
 | --- | --- | --- |
 | Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Refuses when the transport has a credentials provider, so it cannot sign or reach an AWS endpoint. |
-| Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. Serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
+| Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. In ref mode it serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
 | Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client; immutable objects go to a local store, so this does **not** test S3 object upload. |
 | Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,protocol_counter,protocol_content,protocol_recycle,lost_reply,journal_restart,retry_race,negative,read_only}`. |
 
@@ -72,6 +72,14 @@ The tests check the checksum, staged entry and local commit before cleanup, an e
 and no further PUTs to any ref. This covers neither abrupt death
 nor power loss, remote immutable storage, or native `os_publish` recovery.
 
+## M7.7a: immutable uploads on loopback
+
+`store_s3_immutable` runs the emulator in a separate mode that refuses refs. The test uses the CRT
+`ref_request` hook to PUT encoded packs, nodes and commits with `If-None-Match: *`. A complete 200
+(create) or 412 (duplicate) requires a full GET with matching length, bytes and SHA-256 before a
+receipt is returned. Corrupt duplicates and ambiguous responses yield no receipt. A new read-only
+`s3_store_t` exports the exact commit without a local store. This is not live service qualification.
+
 ## Operational restrictions
 
 Do not restore old ref bytes or promote a previous object version in place. Restore logical content by
@@ -120,7 +128,7 @@ open gates for any real bucket:
    settings, and retention of superseded objects.
 5. **SigV4 signing of conditional PUT**, TLS, retries with the same body, timeouts and request deadlines in
    the production transport (none exist: requests do not retry and have no deadline).
-6. **Immutable object upload** (packs, nodes, commits) with verified receipts. Not implemented over S3.
+6. **Immutable object upload** with verified receipts on a live endpoint. M7.7a covers loopback only.
 7. **Native writable path**: production VFD publication and journal recovery across restart over S3.
    The test store has not been routed through `os_publish`.
 8. **Power loss and process-kill** during publish with a remote store.
@@ -133,7 +141,7 @@ Same configuration as M7.4 (S3 and HDF5 on, `-DOBJSTORE_ENABLE_TEST_HOOKS=ON`, D
 
 ```sh
 cmake --build "$b" -j4
-ctest --test-dir "$b" -R '^store_s3_writable_' --output-on-failure
+ctest --test-dir "$b" -R '^store_s3_(writable_|immutable$)' --output-on-failure
 ctest --test-dir "$b" --output-on-failure
 ```
 

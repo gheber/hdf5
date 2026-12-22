@@ -174,6 +174,14 @@ if(OBJSTORE_WITH_S3)
   # M7.6: test-only writable ref qualification against a loopback emulator. The conditional ref
   # exchange in the transport exists only under OBJSTORE_ENABLE_TEST_HOOKS.
   if(OBJSTORE_ENABLE_TEST_HOOKS)
+    add_executable(test_store_s3_immutable tests/store/test_store_s3_immutable.cpp)
+    target_link_libraries(test_store_s3_immutable PRIVATE objstore_engine Threads::Threads)
+    target_include_directories(test_store_s3_immutable PRIVATE tests/store tests/engine src/store)
+    target_compile_definitions(test_store_s3_immutable PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_options(test_store_s3_immutable PRIVATE -Wall -Wextra)
+    add_test(NAME store_s3_immutable COMMAND test_store_s3_immutable)
+    set_tests_properties(store_s3_immutable PROPERTIES TIMEOUT 30)
+
     add_executable(test_store_s3_writable tests/store/test_store_s3_writable.cpp)
     target_link_libraries(test_store_s3_writable PRIVATE objstore_engine Threads::Threads)
     target_include_directories(test_store_s3_writable PRIVATE tests/store tests/publication src/store)

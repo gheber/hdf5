@@ -6,8 +6,7 @@
 // None of it is evidence about a live S3 service, bucket policy or IAM. See
 // docs/m7-writable-qualification.md.
 //
-// Only GET and PUT of /bucket/lineage/refs/<branch> are served. The server counts any signed request
-// and any other method or path as a violation instead of serving it.
+// Default mode serves refs only. Immutable mode refuses refs and accepts create-only PUT, HEAD and GET.
 
 #include <atomic>
 #include <cerrno>
@@ -39,6 +38,7 @@ struct s3_ref_emulator_t {
     enum class defect_t { none, ignore_if_match, ignore_if_none_match, stale_read };
     enum class fault_t {
         none,
+        corrupt_after_apply,
         drop_reply_after_apply,
         drop_before_apply,
         delay_until_retry,
@@ -67,6 +67,7 @@ struct s3_ref_emulator_t {
         }
     };
 
+    bool     immutable_only = false;
     tokens_t tokens = tokens_t::unique;
     defect_t defect = defect_t::none;
 
@@ -201,7 +202,7 @@ struct s3_ref_emulator_t {
         const auto         split = request.find("\r\n\r\n") + 4;
         std::string        head = request.substr(0, split), body = request.substr(split);
         std::istringstream in(head);
-        std::string        method, path, line, if_none_match, if_match;
+        std::string        method, path, line, if_none_match, if_match, range;
         in >> method >> path;
         std::size_t length     = 0;
         bool        signed_req = false;
@@ -218,6 +219,8 @@ struct s3_ref_emulator_t {
             value.erase(0, value.find_first_not_of(" \t"));
             if (name == "content-length")
                 length = std::stoul(value);
+            else if (name == "range")
+                range = value;
             else if (name == "if-none-match")
                 if_none_match = value;
             else if (name == "if-match")
@@ -242,16 +245,39 @@ struct s3_ref_emulator_t {
             std::lock_guard g(mu);
             if (signed_req)
                 ++signed_requests;
-            if ((method != "GET" && method != "PUT") || !key.starts_with("lineage/refs/")) {
+            const bool immutable = key.starts_with("lineage/packs/") || key.starts_with("lineage/nodes/") ||
+                                   key.starts_with("lineage/commits/");
+            const bool allowed = immutable_only
+                ? immutable && (method == "HEAD" || method == "GET" ||
+                                (method == "PUT" && if_none_match == "*" && if_match.empty()))
+                : key.starts_with("lineage/refs/") && (method == "GET" || method == "PUT");
+            if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");
                 obs.status = 403;
             }
-            else if (method == "GET") {
+            else if (method == "GET" || method == "HEAD") {
                 auto it = objects.find(key);
                 if (it == objects.end()) {
                     out        = reply(404, "Not Found", {}, "NoSuchKey");
                     obs.status = 404;
+                }
+                else if (immutable_only && !range.empty()) {
+                    const auto &bytes = it->second.body;
+                    std::size_t first, last;
+                    char extra;
+                    if (std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &extra) != 2 ||
+                        first > last || last >= bytes.size()) {
+                        ++violations;
+                        obs.status = 416;
+                        out = reply(416, "Invalid Range", {}, {});
+                    }
+                    else {
+                        obs.status = 206;
+                        out = reply(206, "Partial Content", it->second.token, bytes.substr(first, last - first + 1));
+                        out.insert(out.find("Content-Length:"), "Content-Range: bytes " + range.substr(6) +
+                                   "/" + std::to_string(bytes.size()) + "\r\n");
+                    }
                 }
                 else {
                     auto served = it->second;
@@ -261,6 +287,8 @@ struct s3_ref_emulator_t {
                     out        = reply(200, "OK", served.token, served.body);
                     obs.status = 200;
                 }
+                if (method == "HEAD")
+                    out.resize(out.find("\r\n\r\n") + 4);
             }
             else {
                 auto fault = std::exchange(next_fault, fault_t::none);
@@ -332,6 +360,8 @@ struct s3_ref_emulator_t {
                 if (it != objects.end())
                     previous[key] = it->second;
                 entry_t next{body, fresh_token(body)};
+                if (fault == fault_t::corrupt_after_apply && !next.body.empty())
+                    next.body.front() ^= 1;
                 objects[key] = next;
                 history.emplace_back(next.body, next.token);
                 obs.applied = true;
