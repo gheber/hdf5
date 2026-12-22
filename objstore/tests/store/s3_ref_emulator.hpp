@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -32,10 +33,10 @@ namespace objstore_test {
 struct s3_ref_emulator_t {
     // unique: a fresh counter token per write, never reused. content: token is a digest of the body, like a
     // single-part S3 ETag, so rewriting earlier bytes returns an earlier token (the RFC test 10 hazard).
-    enum class tokens_t { unique, content };
+    enum class tokens_t { unique, content, recycle_third };
     // Deliberately broken servers. The qualifier must reject every one of them.
     enum class defect_t { none, ignore_if_match, ignore_if_none_match, stale_read };
-    enum class fault_t { none, drop_reply_after_apply, drop_before_apply, status_409, status_503, truncated_412 };
+    enum class fault_t { none, drop_reply_after_apply, drop_before_apply, delay_until_retry, status_409, status_503, truncated_412 };
 
     struct entry_t {
         std::string body, token;
@@ -68,7 +69,7 @@ struct s3_ref_emulator_t {
     unsigned                                violations = 0, signed_requests = 0;
     std::uint64_t                           counter = 0;
 
-    socket_t                 listener{::socket(AF_INET, SOCK_STREAM, 0)};
+    socket_t                 listener{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     unsigned                 port = 0;
     std::vector<std::thread> workers;
     std::thread              acceptor;
@@ -92,7 +93,7 @@ struct s3_ref_emulator_t {
     {
         acceptor = std::thread([this] {
             while (!stopping) {
-                int fd = ::accept(listener.fd, nullptr, nullptr);
+                int fd = ::accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
                 if (fd < 0 || stopping) {
                     if (fd >= 0)
                         ::close(fd);
@@ -138,6 +139,7 @@ struct s3_ref_emulator_t {
 
   private:
     fault_t next_fault = fault_t::none;
+    std::optional<observed_t> delayed;
 
     std::string
     fresh_token(const std::string &body)
@@ -147,7 +149,11 @@ struct s3_ref_emulator_t {
             CHECK(hex.has_value());
             return "\"" + hex->substr(0, 32) + "\"";
         }
-        return "\"u" + std::to_string(++counter) + "\"";
+        ++counter;
+        // Reuse the first token on write three without weakening the If-Match check.
+        if (tokens == tokens_t::recycle_third && counter == 3)
+            return "\"u1\"";
+        return "\"u" + std::to_string(counter) + "\"";
     }
 
     static std::string
@@ -247,73 +253,95 @@ struct s3_ref_emulator_t {
                 }
             }
             else {
-                const auto     fault   = std::exchange(next_fault, fault_t::none);
-                auto           it      = objects.find(key);
-                bool           pass    = true;
-                int            code    = 200;
-                if (fault == fault_t::drop_before_apply) {
-                    drop = true;
+                auto fault = std::exchange(next_fault, fault_t::none);
+                if (fault == fault_t::delay_until_retry) {
+                    // Disconnect, but retain the parsed PUT. Let the retry's GET see the old head.
+                    delayed = obs;
+                    return;
                 }
-                else if (fault == fault_t::status_409) {
-                    out  = reply(409, "Conflict", {}, "ConditionalRequestConflict");
-                    code = 409;
+                if (delayed) {
+                    // Linearize the original immediately before the retry under the same lock.
+                    auto retry = obs;
+                    obs = std::move(*delayed);
+                    delayed.reset();
+                    apply_put(obs, fault_t::drop_reply_after_apply, out, drop);
+                    log.push_back(obs);
+                    obs = std::move(retry);
+                    drop = false;
                 }
-                else if (fault == fault_t::status_503) {
-                    out  = reply(503, "Service Unavailable", {}, "SlowDown");
-                    code = 503;
-                }
-                else {
-                    if (!if_none_match.empty()) {
-                        if (if_none_match != "*" || it != objects.end()) {
-                            pass = defect == defect_t::ignore_if_none_match && if_none_match == "*";
-                            code = 412;
-                        }
-                    }
-                    else if (!if_match.empty()) {
-                        if (it == objects.end()) {
-                            pass = defect == defect_t::ignore_if_match;
-                            code = 404;
-                        }
-                        else if (it->second.token != if_match) {
-                            pass = defect == defect_t::ignore_if_match;
-                            code = 412;
-                        }
-                    }
-                    else {
-                        pass = false; // Unconditional ref writes are never allowed.
-                        code = 428;
-                        ++violations;
-                    }
-                    if (pass) {
-                        if (it != objects.end())
-                            previous[key] = it->second;
-                        entry_t next{body, fresh_token(body)};
-                        objects[key] = next;
-                        history.emplace_back(next.body, next.token);
-                        obs.applied = true;
-                        code        = 200;
-                        if (fault == fault_t::drop_reply_after_apply)
-                            drop = true;
-                        else
-                            out = reply(200, "OK", next.token, {});
-                    }
-                    else if (code == 412) {
-                        out = reply(412, "Precondition Failed", {}, "PreconditionFailed");
-                        if (fault == fault_t::truncated_412)
-                            out.pop_back(); // Close one byte short of Content-Length.
-                    }
-                    else if (code == 404)
-                        out = reply(404, "Not Found", {}, "NoSuchKey");
-                    else
-                        out = reply(428, "Precondition Required", {}, "denied");
-                }
-                obs.status = drop ? 0 : code;
+                apply_put(obs, fault, out, drop);
             }
             log.push_back(obs);
         }
         if (!drop)
             send_all(client.fd, out);
-        // Leaving scope closes the socket; for a dropped reply the client sees EOF before any status.
+    }
+
+    void
+    apply_put(observed_t &obs, fault_t fault, std::string &out, bool &drop)
+    {
+        const auto &key = obs.key, &body = obs.body;
+        const auto &if_match = obs.if_match, &if_none_match = obs.if_none_match;
+        auto           it      = objects.find(key);
+        bool           pass    = true;
+        int            code    = 200;
+        if (fault == fault_t::drop_before_apply) {
+            drop = true;
+        }
+        else if (fault == fault_t::status_409) {
+            out  = reply(409, "Conflict", {}, "ConditionalRequestConflict");
+            code = 409;
+        }
+        else if (fault == fault_t::status_503) {
+            out  = reply(503, "Service Unavailable", {}, "SlowDown");
+            code = 503;
+        }
+        else {
+            if (!if_none_match.empty()) {
+                if (if_none_match != "*" || it != objects.end()) {
+                    pass = defect == defect_t::ignore_if_none_match && if_none_match == "*";
+                    code = 412;
+                }
+            }
+            else if (!if_match.empty()) {
+                if (it == objects.end()) {
+                    pass = defect == defect_t::ignore_if_match;
+                    code = 404;
+                }
+                else if (it->second.token != if_match) {
+                    pass = defect == defect_t::ignore_if_match;
+                    code = 412;
+                }
+            }
+            else {
+                pass = false; // Unconditional ref writes are never allowed.
+                code = 428;
+                ++violations;
+            }
+            if (pass) {
+                if (it != objects.end())
+                    previous[key] = it->second;
+                entry_t next{body, fresh_token(body)};
+                objects[key] = next;
+                history.emplace_back(next.body, next.token);
+                obs.applied = true;
+                code        = 200;
+                if (fault == fault_t::drop_reply_after_apply)
+                    drop = true;
+                else
+                    out = reply(200, "OK", next.token, {});
+            }
+            else if (code == 412) {
+                out = reply(412, "Precondition Failed", {}, "PreconditionFailed");
+                if (fault == fault_t::truncated_412)
+                    out.pop_back(); // Close one byte short of Content-Length.
+            }
+            else if (code == 404)
+                out = reply(404, "Not Found", {}, "NoSuchKey");
+            else
+                out = reply(428, "Precondition Required", {}, "denied");
+        }
+        obs.status = drop ? 0 : code;
     }
 };
 

@@ -12,11 +12,14 @@
 #include <thread>
 
 #include "objstore/local_store.hpp"
+#include "objstore/publication_recovery.hpp"
 #include "objstore/s3_store.hpp"
 #include "objstore/store_io.hpp"
 #include "recovery_oracle.hpp"
 #include "s3_ref_emulator.hpp"
 #include "s3_ref_store.hpp"
+#include "store_test_process.hpp"
+#include "test_journal.hpp"
 
 namespace {
 using namespace objstore;
@@ -49,12 +52,14 @@ struct rig_t {
         return s;
     }
     sha256_t
-    commit(const std::string &branch, std::optional<sha256_t> parent, id128_t *op_out = nullptr)
+    commit(const std::string &branch, std::optional<sha256_t> parent, id128_t *op_out = nullptr,
+           std::uint64_t eof = 0)
     {
         commit_t c;
         c.branch    = branch;
         c.op_id     = mint_id128().value();
         c.parent_id = parent;
+        c.eof       = eof;
         if (op_out)
             *op_out = c.op_id;
         auto w = write_commit(*local, c);
@@ -261,6 +266,205 @@ test_stale_and_aba()
     }
 }
 
+std::string
+wire_body(const frozen_ref_request_t &request)
+{
+    return {reinterpret_cast<const char *>(request.body().data()), request.body().size()};
+}
+
+void
+test_protocol(emu_t::tokens_t mode)
+{
+    const bool recycled = mode == emu_t::tokens_t::recycle_third;
+    rig_t r("m76b_protocol", mode, emu_t::defect_t::none, mode == emu_t::tokens_t::unique);
+    auto &s = *r.store;
+    const auto root = r.commit("main", {}, nullptr, 4096);
+    CHECK(is_ok(create_ref(s, "main", root)));
+    const auto a = read_ref(s, "main").value();
+    const auto first = r.truth("main");
+    CHECK(a.head.tip_commit_id == root && first.token == a.version_token);
+
+    const auto child = r.commit("main", root, nullptr, 8192);
+    const auto sibling = r.commit("main", root, nullptr, 1024);
+    const auto winner = prepare_advance_ref("main", a, child).value();
+    const auto delayed = prepare_advance_ref("main", a, sibling).value();
+    const auto frozen = wire_body(delayed);
+    CHECK(is_ok(submit_ref(s, winner)));
+    const auto b = read_ref(s, "main").value();
+    const auto second = r.truth("main");
+    CHECK(b.head == winner.head() && b.head.tip_commit_id == child && second.token == b.version_token);
+    const auto restored = r.commit("main", child, nullptr, 4096);
+    const auto advance = advance_ref(s, "main", b, restored);
+    CHECK(is_ok(advance));
+    const auto c = read_ref(s, "main").value();
+    const auto third = r.truth("main");
+    CHECK(c.head == advance.attempted_head && c.head.tip_commit_id == restored && third.token == c.version_token);
+    CHECK(a.head.incarnation == b.head.incarnation && b.head.incarnation == c.head.incarnation);
+    CHECK(a.head.generation != b.head.generation && b.head.generation != c.head.generation);
+    CHECK(a.head.generation != c.head.generation && restored != root && restored != child);
+    CHECK(first.body != second.body && second.body != third.body && first.body != third.body);
+    CHECK(first.token != second.token && second.token != third.token);
+    CHECK((third.token == first.token) == recycled);
+
+    const auto result = submit_ref(s, delayed);
+    const auto puts = r.puts_of();
+    CHECK(puts.size() == 4 && puts[1].if_match == first.token && puts[2].if_match == second.token);
+    CHECK(puts[3].body == frozen && puts[3].if_match == first.token && puts[3].if_none_match.empty());
+    const auto after = r.truth("main");
+    const auto tip = read_ref(s, "main").value();
+    CHECK(tip.version_token == after.token);
+    if (recycled) {
+        CHECK(is_ok(result) && puts[3].applied && puts[3].status == 200);
+        CHECK(after.body == frozen && after.body != third.body && after.token == result.version_token);
+        CHECK(tip.head == delayed.head() && tip.head.tip_commit_id == sibling);
+    }
+    else {
+        CHECK(is_lost(result) && !puts[3].applied && puts[3].status == 412);
+        CHECK(after.body == third.body && after.token == third.token && tip.head == c.head);
+    }
+
+    // With no base or map these are zero-filled files. Verify both possible chains from disk,
+    // including the two commits displaced from main when the old token worked again.
+    auto check_file = [&](sha256_t id, std::optional<sha256_t> parent, std::uint64_t size) {
+        const auto file = read_commit(*r.local, format_hex64(id)).value();
+        CHECK(file.branch == "main" && file.parent_id == parent && file.eof == size);
+        CHECK(!file.base && !file.base_limit && !file.height && file.root_node_id == sha256_t{});
+    };
+    check_file(root, {}, 4096);
+    check_file(child, root, 8192);
+    check_file(restored, child, 4096);
+    check_file(sibling, root, 1024);
+    r.clean_traffic();
+}
+
+void
+publish_uncertain(char **args)
+{
+    auto local = local_store_t::open({args[2], args[3]}).value();
+    s3_ref_store_t store(std::stoul(args[4]), *local, true);
+    CHECK(store.usable());
+    auto journal = local_journal_t::open(args[5], {"test", {1}}).value();
+    objstore_test::fd_t receipt(std::stoi(args[6]));
+    const auto prior = read_ref(store, "main").value();
+    commit_t target;
+    target.branch = "main";
+    target.parent_id = prior.head.tip_commit_id;
+    target.op_id = mint_id128().value();
+    target.eof = 4096;
+    const auto w = write_commit(store, target).value();
+    staged_ledger_t ledger;
+    CHECK(ledger.record(store, immutable_kind_t::commit, w.id, w.encoded_size, w.receipt));
+    const auto req = prepare_advance_ref("main", prior, w.id).value();
+    sha256_t installed;
+    CHECK(journal->persist(target.op_id, publication_kind_t::advance, req, ledger, &installed));
+    CHECK(is_unknown(submit_ref(store, req)));
+    receipt.send(installed); // Oracle only. Recovery discovers the operation from disk.
+}
+
+void
+test_journal_recovery(char *exe, bool race)
+{
+    rig_t r("m76b_recovery");
+    test_journal_t owner;
+    const auto binding = owner.journal->binding();
+    const auto path = owner.scratch.lineage_root().parent_path();
+    const auto root = r.commit("main", {});
+    CHECK(is_ok(create_ref(*r.store, "main", root)));
+    const auto prior = read_ref(*r.store, "main").value();
+    owner.journal.reset();
+    r.emu.fault_next(race ? emu_t::fault_t::delay_until_retry : emu_t::fault_t::drop_reply_after_apply);
+    children_t children;
+    objstore_test::pipe_t receipt;
+    char mode[] = "--publish";
+    auto lineage = r.dir.lineage_root().string(), external = r.dir.external_root().string();
+    auto port = std::to_string(r.emu.port), journal_dir = path.string();
+    const int fd = receipt.writer.fd;
+    auto output = std::to_string(fd);
+    char *args[] = {exe, mode, lineage.data(), external.data(), port.data(), journal_dir.data(),
+                    output.data(), nullptr};
+    // CRT and the emulator have live threads. Only async-signal-safe calls before exec.
+    children.start([&]() noexcept {
+        if (::fcntl(fd, F_SETFD, 0) == 0)
+            ::execv(exe, args);
+        ::_exit(127);
+    });
+    receipt.writer.close();
+    children.wait_all();
+    const auto installed = receipt.reader.receive<sha256_t>(children.deadline);
+    r.store.reset();
+    r.store = r.another();
+    auto &s = *r.store;
+    auto journal = local_journal_t::open(path, binding).value();
+    const auto scan = journal->scan();
+    CHECK(scan.complete() && scan.intents.size() == 1);
+    const auto &intent = scan.intents.front();
+    const auto op = intent.op;
+    const auto tip = intent.request.head().tip_commit_id;
+    CHECK(intent.staged.size() == 1 && intent.staged.front().kind == immutable_kind_t::commit);
+    CHECK(intent.staged.front().id == tip);
+    auto retained = [&] {
+        CHECK(journal->matches(op, installed));
+        CHECK(journal->load(op).value().staged == intent.staged);
+        const auto target = read_commit(s, format_hex64(tip)).value();
+        CHECK(target.op_id == op && target.parent_id == root && target.eof == 4096);
+    };
+    retained();
+    if (race) {
+        const auto pending = reconcile(s, binding, *journal, op, 8);
+        CHECK(pending.outcome == recovery_outcome_t::unknown && pending.retryable);
+        CHECK(!pending.backend_violation && !pending.attempted);
+        const auto refused = retire(s, binding, *journal, op, 8);
+        CHECK(refused.cleanup == cleanup_t::refused && refused.proof.retryable);
+        retained();
+        CHECK(r.truth("main").token == prior.version_token && r.puts_of().size() == 1);
+        const auto start = [&] {
+            std::lock_guard g(r.emu.mu);
+            return r.emu.log.size();
+        }();
+        const auto retry = retry_exact(s, binding, *journal, op);
+        CHECK(retry.attempted && retry.outcome == recovery_outcome_t::unknown);
+        CHECK(!retry.retryable && !retry.backend_violation);
+        {
+            std::lock_guard g(r.emu.mu);
+            // The delayed PUT is logged at apply time, not at disconnect.
+            CHECK(r.emu.log.size() == start + 3);
+            const auto &get = r.emu.log[start];
+            CHECK(get.method == "GET" && get.key == "lineage/refs/main" && get.status == 200);
+        }
+        retained();
+    }
+    const auto puts = r.puts_of();
+    CHECK(puts.size() == (race ? 3u : 2u));
+    CHECK(puts[1].applied && puts[1].status == 0 && puts[1].if_match == prior.version_token);
+    CHECK(puts[1].if_none_match.empty() && puts[1].body == wire_body(intent.request));
+    if (race) {
+        CHECK(!puts[2].applied && puts[2].status == 412);
+        CHECK(puts[2].if_none_match.empty() && puts[2].if_match == puts[1].if_match);
+        CHECK(puts[2].body == puts[1].body);
+    }
+    auto other = r.another();
+    const auto landed = read_ref(*other, "main").value();
+    CHECK(landed.head == intent.request.head() && landed.version_token != prior.version_token);
+    CHECK(r.truth("main").body == puts[1].body && r.truth("main").token == landed.version_token);
+    const auto descendant = r.commit("main", tip);
+    CHECK(is_ok(advance_ref(*other, "main", landed, descendant)));
+    const auto before = r.truth("main");
+    CHECK(reconcile(s, binding, *journal, op, 1).outcome == recovery_outcome_t::unknown);
+    CHECK(retire(s, binding, *journal, op, 1).cleanup == cleanup_t::refused);
+    retained();
+    CHECK(reconcile(s, binding, *journal, op, 2).outcome == recovery_outcome_t::ok);
+    retained();
+    const auto retired = retire(s, binding, *journal, op, 2);
+    CHECK(retired.cleanup == cleanup_t::retired && retired.proof.outcome == recovery_outcome_t::ok);
+    journal.reset();
+    const auto empty = local_journal_t::open(path, binding).value()->scan();
+    CHECK(empty.complete() && empty.intents.empty());
+    CHECK(r.puts_of().size() == puts.size() + 1);
+    CHECK(r.truth("main").body == before.body && r.truth("main").token == before.token);
+    CHECK(read_ref(s, "main")->head.tip_commit_id == descendant);
+    r.clean_traffic();
+}
+
 void
 test_lost_reply_and_reconcile()
 {
@@ -443,6 +647,8 @@ int
 main(int argc, char **argv)
 {
     return objstore_test::run_test_main([&] {
+        if (argc == 7 && std::string_view(argv[1]) == "--publish")
+            return publish_uncertain(argv);
         CHECK(argc == 2);
         const std::string_view which = argv[1];
         if (which == "create")
@@ -451,6 +657,14 @@ main(int argc, char **argv)
             test_competing_replace();
         else if (which == "aba")
             test_stale_and_aba();
+        else if (which == "protocol_counter")
+            test_protocol(emu_t::tokens_t::unique);
+        else if (which == "protocol_content")
+            test_protocol(emu_t::tokens_t::content);
+        else if (which == "protocol_recycle")
+            test_protocol(emu_t::tokens_t::recycle_third);
+        else if (which == "journal_restart" || which == "retry_race")
+            test_journal_recovery(argv[0], which == "retry_race");
         else if (which == "lost_reply")
             test_lost_reply_and_reconcile();
         else if (which == "negative")

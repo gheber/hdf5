@@ -13,14 +13,14 @@ the server). No live AWS endpoint, credentials, signing or TLS are used.
 | Conditional ref exchange (`PUT` with `If-None-Match: *` or `If-Match`, `GET` with `ETag`) | `ref_request` in `src/store/s3_transport.cpp`, compiled only with `OBJSTORE_ENABLE_TEST_HOOKS` | Test-only. Refuses when the transport has a credentials provider, so it cannot sign or reach an AWS endpoint. |
 | Emulator | `tests/store/s3_ref_emulator.hpp` | Test-only. Serves `GET`/`PUT` of `/bucket/lineage/refs/*`; counts any other method or path, any signed request and any unconditional ref write as a violation. |
 | Writable ref store | `tests/store/s3_ref_store.hpp` | Test-only `object_store_t`. Refs go over the CRT client; immutable objects go to a local store, so this does **not** test S3 object upload. |
-| Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,lost_reply,negative,read_only}`. |
+| Qualification tests | `tests/store/test_store_s3_writable.cpp` | CTest `store_s3_writable_{create,compete,aba,protocol_counter,protocol_content,protocol_recycle,lost_reply,journal_restart,retry_race,negative,read_only}`. |
 
 Everything on the wire is the real CRT HTTP client from M7. Everything above it is the real ref codec,
 `create_ref`, `advance_ref`, `submit_ref` and `read_ref`.
 
 ## Outcome mapping used by the test store
 
-One send, never retried. HTTP 200 with an `ETag` is `ok`. A first-send 412 is `lost`. HTTP 409, 5xx, a
+One send per transport call, no automatic retry. HTTP 200 with an `ETag` is `ok`. A first-send 412 is `lost`. HTTP 409, 5xx, a
 reply that never arrives and an unparsable reply are `unknown`. Malformed requests fail before any send
 (`failed_pre_cas`). This follows charter R6.
 
@@ -38,14 +38,57 @@ reply that never arrives and an unparsable reply are `unknown`. Malformed reques
 | Branch creation, lost reply | `lost_reply` | Readback by incarnation says ours is ok. A rival create gets 412 and its incarnation differs. Reconciliation writes nothing (`view.writes == 0`). |
 | Negative controls | `negative` | A server that ignores `If-Match` fails the stale and ABA checks and lets two writers both report ok. A server that ignores `If-None-Match: *` fails exclusive create. A server with stale reads fails read-after-write. An injected 503 leaves server state unchanged. Each is "not qualified". |
 
+## M7.6b: five additional cases
+
+The three protocol cases freeze a sibling advance at the first head. A competing writer advances the
+zero-filled file from 4096 to 8192 bytes and then back to 4096 with a **new child commit**, not by
+replaying old ref bytes. All three heads have the same incarnation but distinct generations and bodies.
+The tests check the delayed request on the wire, the resulting head and the local commit metadata for
+both chains. They do not export a file or exercise a native HDF5 writer.
+
+- `protocol_counter`: fresh counter tokens make the delayed `If-Match` fail with 412. The head stays put.
+- `protocol_content`: the three different bodies produce distinct content tokens in this sample. The
+  delayed request also loses. This does not undo the exact-byte replay failure in `aba`.
+- `protocol_recycle`: the emulator gives the third write the first token despite different bytes.
+  It enforces `If-Match` correctly, yet accepts the stale sibling and displaces both later commits from
+  the branch. This is a negative control, not an acceptable publication outcome.
+
+Both recovery cases use counter tokens. A fresh executable process opens the local store and journal,
+stages one commit, persists the intent, submits the advance, observes `unknown` and exits normally.
+The parent keeps the emulator running and waits for successful child exit before scanning the journal.
+Only the installed checksum crosses a pipe for test assertions. Recovery gets the operation and frozen
+request from disk, not from the writer's memory.
+
+- `journal_restart`: the emulator applies the original and drops the reply. Recovery needs no resend.
+- `retry_race`: the emulator disconnects but holds the original. The prior head is still retryable and
+  retirement is refused. After `retry_exact` makes a fresh GET, the emulator applies the original just
+  before evaluating the identical retry under the same lock. Only the original lands. The retry gets
+  412 and the operation stays `unknown`, not `lost`. This is a deterministic ordering, not a timing test.
+
+In both cases another client then publishes a descendant. At walk limit one, `reconcile` cannot prove
+success and `retire` refuses cleanup. At two, reconciliation proves success but retains the intent.
+Only retirement with a fresh proof clears it. The tests check the checksum, staged entry and local commit
+before cleanup, an empty scan after reopen, and no further ref writes. This covers neither abrupt death
+nor power loss, remote immutable storage, or native `os_publish` recovery.
+
+## Operational restrictions
+
+Do not restore old ref bytes or promote a previous object version in place. Restore logical content by
+publishing a new descendant. Do not delete and recreate a ref or reuse its namespace. If history must
+be rebuilt, fence old writers and retries and use a new isolated lineage and journal binding. Exclude
+refs and required immutable objects (including pending journal dependencies) from lifecycle expiration,
+rollback and removal. Prohibit out-of-band writers, including copy, replication and administrative tools
+that can replace refs outside the protocol. These are requirements, not policies tested here. They do
+not replace the backend guarantee of non-reusable tokens or relax any writable admission check.
+
 ## Design notes
 
 - The emulator is deliberately independent from the client: it parses raw HTTP and holds state under one
   mutex. Its own record of what it applied (`applied` in the log) is the oracle for "did the write land".
-- `run_probe` evaluates the emulator only. It does not enable writes in the public store. The test store takes `claim_non_reusable` from the caller, so the
+- `run_probe` evaluates the emulator only. It does not enable writes in the public store. The test store takes
   `claim_non_reusable` from the caller. The engine and native layers already refuse a store without
   `writable_refs` and `non_reusable_tokens`.
-- Fault injection is by global PUT ordinal so a competing writer can be scheduled around it.
+- Faults target the next PUT. The delayed PUT is logged when evaluated, not when received.
 - `any_status` in the transport lets a ref exchange report non-2xx statuses and error bodies. The
   read path keeps its strict status checks.
 
@@ -77,7 +120,7 @@ open gates for any real bucket:
 5. **SigV4 signing of conditional PUT**, TLS, retries with the same body, timeouts and request deadlines in
    the production transport (none exist: requests do not retry and have no deadline).
 6. **Immutable object upload** (packs, nodes, commits) with verified receipts. Not implemented over S3.
-7. **Native writable path**: the VFD publish path over S3 and the journal across restart with this store.
+7. **Native writable path**: production VFD publication and journal recovery across restart over S3.
    The test store has not been routed through `os_publish`.
 8. **Power loss and process-kill** during publish with a remote store.
 
