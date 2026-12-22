@@ -159,6 +159,17 @@ if(OBJSTORE_WITH_S3)
     add_test(NAME store_s3_exact_${case} COMMAND test_store_s3_exact ${case})
     set_tests_properties(store_s3_exact_${case} PROPERTIES TIMEOUT 30)
   endforeach()
+
+  # M7.3: import Onion from a read-only S3 source into a local destination via routed_store_t.
+  add_executable(test_store_s3_routed tests/store/test_store_s3_routed.cpp)
+  target_link_libraries(test_store_s3_routed PRIVATE objstore_onion objstore_onion_fixtures Threads::Threads)
+  target_include_directories(test_store_s3_routed PRIVATE tests/store tests/engine)
+  target_compile_definitions(test_store_s3_routed PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(test_store_s3_routed PRIVATE -Wall -Wextra)
+  foreach(case fixed hybrid)
+    add_test(NAME store_s3_routed_${case} COMMAND test_store_s3_routed ${case})
+    set_tests_properties(store_s3_routed_${case} PROPERTIES TIMEOUT 60)
+  endforeach()
 endif()
 
 target_link_libraries(test_engine_qualification PRIVATE objstore_engine Threads::Threads)
