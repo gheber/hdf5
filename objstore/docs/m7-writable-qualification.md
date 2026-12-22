@@ -102,7 +102,7 @@ This discovery test assumes non-reusable counter tokens. A test hook admits `H5F
 an armed update of the empty genesis; ordinary `os_open` still rejects zero EOF. The test does not
 qualify public creation, live S3 writes, crash recovery or journal replay.
 
-## M7.8: manual live qualification (not evidence of a live run)
+## M7.8: manual live qualification
 
 Use a separate **disposable** namespace in a regional general purpose bucket. The Linux build needs
 shared HDF5 and the AWS CRT. From the workspace root, with those dependencies configured:
@@ -135,6 +135,29 @@ checks stale rejection, then intentionally replays the original bytes and tries 
 Exit zero means the observations and readbacks are consistent, **not** that publication is safe.
 ETag reuse is negative evidence. Even without reuse, the adapter never advertises non-reusable tokens.
 An incomplete or unexpected outcome fails the run; no request is retried automatically.
+
+### Live result: writable admission rejected
+
+On 2026-12-22 UTC, the Debug qualifier at `0e2c1393d70` exited zero in `us-east-2`.
+The CLI reported bucket versioning `Enabled`. The run reserved and retained
+`experiments/publish/1797980045726985879/`. It wrote only the reservation marker, three
+synthetic immutable objects and the disposable probe. It did not delete or configure anything.
+
+- The pack (36,964 bytes), node (12,320 bytes) and commit (195 bytes) each passed creation
+  and duplicate rejection (412), with byte and digest checks after both attempts.
+- A fresh process verified all 8,192 values through `H5Dread` at commit
+  `62076f4c3dcf01a4e82049565ebbe84cf863de610494e8e01941f28ddc3fc11c`.
+  The public store refused `OS_UPDATE`.
+- The probe created the ref, rejected duplicate creation (412), and returned one 200 and
+  one 412 for competing replacements. The stale replacement returned 412. After restoring
+  the original bytes, S3 returned the original ETag and **accepted the delayed write with
+  the original `If-Match` (200)**. Readback verified the result.
+
+No ambiguous response or retry occurred. This was a deliberate byte replay, not a legal
+publication. It disproves ETag non-reuse for this case, not the correctness of conditional
+comparison. It did not test lost replies, recovery or production publication. The offline
+suite passed 246 of 248 tests with no failures; `store_s3_live_smoke` and `store_s3_live_read`
+skipped because the live key was unset.
 
 ## Operational restrictions
 
@@ -171,9 +194,7 @@ open gates for any real bucket:
 1. **S3 conditional write semantics.** Documented behaviour of `If-None-Match: *` and `If-Match` on `PutObject`
    for the target service and bucket type, including status codes for concurrent conditional writes
    (S3 can return 409 for a conflicting concurrent request, which this design treats as `unknown`).
-2. **ETag non-reuse.** Unverified here: ETags for some upload kinds are derived from content, and the
-   `content` mode of the emulator shows what that would mean. Whether a live ETag can recur after the body
-   returns to earlier bytes needs a live ABA probe. The design relies on a
+2. **ETag non-reuse.** M7.8 observed reuse on live S3. The design relies on a
    fresh generation in the body, but the RFC also needs the backend to invalidate old tokens, which a
    body ETag does not. A passing sample cannot establish a non-reuse guarantee. S3 `PutObject`
    takes an ETag for `If-Match`, not a version ID. Enabling bucket versioning alone cannot
@@ -184,7 +205,7 @@ open gates for any real bucket:
    settings, and retention of superseded objects.
 5. **SigV4 signing of conditional PUT**, TLS, retries with the same body, timeouts and request deadlines in
    the production transport (none exist: requests do not retry and have no deadline).
-6. **Immutable object upload** with verified receipts on a live endpoint. M7.7a and M7.7b cover loopback only.
+6. **Immutable object upload** in production. M7.8 verified live receipts with the test adapter only.
 7. **Native writable path**: production VFD publication and journal recovery across restart over S3.
    M7.7b exercises `os_publish` with a test adapter, not production writes or recovery.
 8. **Power loss and process-kill** during publish with a remote store.
