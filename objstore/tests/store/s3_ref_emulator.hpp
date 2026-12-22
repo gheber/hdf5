@@ -68,6 +68,9 @@ struct s3_ref_emulator_t {
     };
 
     std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
+    enum class missing_t { normal, truncated, other, denied };
+    missing_t missing = missing_t::normal;
+    bool     slots          = false; // No mutable refs; only a scoped marker and create-only objects.
     bool     mixed          = false; // Serve refs and create-only immutables together.
     bool     immutable_only = false;
     tokens_t tokens         = tokens_t::unique;
@@ -257,9 +260,11 @@ struct s3_ref_emulator_t {
                                    relative.starts_with("lineage/nodes/") ||
                                    relative.starts_with("lineage/commits/");
             const bool create = method == "PUT" && if_none_match == "*" && if_match.empty();
-            const bool allowed = (marker && create) ||
+            const bool slot = slots && !run_prefix.empty() && relative.starts_with("lineage/slots/");
+            const bool allowed = (marker && (create || (slots && method == "GET"))) ||
+                (slot && (create || method == "GET")) ||
                 ((immutable_only || mixed) && immutable && (method == "HEAD" || method == "GET" || create)) ||
-                (!immutable_only && relative.starts_with("lineage/refs/") && (method == "GET" || method == "PUT"));
+                (!slots && !immutable_only && relative.starts_with("lineage/refs/") && (method == "GET" || method == "PUT"));
             if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");
@@ -267,8 +272,16 @@ struct s3_ref_emulator_t {
             }
             else if (method == "GET" || method == "HEAD") {
                 auto it = objects.find(key);
-                if (it == objects.end()) {
-                    out        = reply(404, "Not Found", {}, "NoSuchKey");
+                if (it == objects.end() && slot && missing == missing_t::denied) {
+                    out = reply(403, "Forbidden", {}, "AccessDenied");
+                    obs.status = 403;
+                }
+                else if (it == objects.end()) {
+                    const char *error = missing == missing_t::other ? "<Error><Code>NoSuchBucket</Code></Error>"
+                                                                   : "<Error><Code>NoSuchKey</Code></Error>";
+                    out = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
+                    if (slot && missing == missing_t::truncated)
+                        out.pop_back();
                     obs.status = 404;
                 }
                 else if (immutable && !range.empty()) {

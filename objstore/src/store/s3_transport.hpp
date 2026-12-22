@@ -40,6 +40,9 @@ struct live_write_config_t {
 bool valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.
 std::unique_ptr<transport_t> connect_live_write(const live_write_config_t &config);
+// Separate test scope: create-only slots, never the ETag probe. With allow_write=false
+// only read access to an existing slot run is possible (fresh-process recovery).
+std::unique_ptr<transport_t> connect_slots(const live_write_config_t &config);
 
 std::unique_ptr<transport_t> connect(const std::string &bucket, const std::string &region,
                                      unsigned loopback_port);

@@ -62,6 +62,25 @@ immutable_path(std::string_view path)
     return false;
 }
 
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+bool
+slot_path(std::string_view path)
+{
+    constexpr std::string_view root = "lineage/slots/";
+    if (!path.starts_with(root))
+        return false;
+    path.remove_prefix(root.size());
+    const auto slash = path.find('/');
+    if (slash == path.npos || !objstore::validate_branch_name(path.substr(0, slash)))
+        return false;
+    path.remove_prefix(slash + 1);
+    uint64_t n{};
+    auto end = path.data() + path.size();
+    auto [ptr, ec] = std::from_chars(path.data(), end, n);
+    return ec == std::errc{} && ptr == end && n && path.front() != '0';
+}
+#endif
+
 struct completion_t {
     std::mutex              mutex;
     std::condition_variable cv;
@@ -131,6 +150,10 @@ struct request_t {
                     target = &out.range;
                 else if (aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-version-id"))
                     target = &out.version;
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+                else if (state.ref_exchange && aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-delete-marker"))
+                    return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
+#endif
                 else if (state.ref_exchange && aws_byte_cursor_eq_c_str_ignore_case(&field.name, "ETag"))
                     target = &out.etag;
                 if (target) {
@@ -224,6 +247,9 @@ class s3_transport_t final : public transport_t {
     async_owner_t<aws_http_connection_manager, aws_http_connection_manager_release> pool;
 
     bool              scoped = false, reserved = false;
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    bool slots = false, read_only = false;
+#endif
     std::atomic<bool> created_probe = false;
 
     bool
@@ -372,13 +398,33 @@ class s3_transport_t final : public transport_t {
         return pool.handle != nullptr;
     }
 
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    bool
+    init_slots(const live_write_config_t &config)
+    {
+        slots = true;
+        if (config.allow_write)
+            return reserve(config.prefix);
+        prefix += config.prefix + "/";
+        read_only = scoped = true;
+        const auto marker = ref_request("GET", "_reserved", {}, {}, {}, 4096);
+        reserved = marker.ok && marker.status == 200 && marker.range.empty() &&
+                   std::string(marker.body.begin(), marker.body.end()) == "M7.8d";
+        return reserved;
+    }
+#endif
 #ifdef OBJSTORE_LIVE_S3_WRITE
     bool
     reserve(const std::string &run)
     {
         prefix += run + "/";
         scoped = true;
-        const auto reply = ref_request("PUT", "_reserved", "*", {}, "M7.8", 4096);
+        const char *marker = "M7.8";
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+        if (slots)
+            marker = "M7.8d";
+#endif
+        const auto reply = ref_request("PUT", "_reserved", "*", {}, marker, 4096);
         reserved = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
         return reserved;
     }
@@ -434,6 +480,19 @@ class s3_transport_t final : public transport_t {
         const bool probe = key == "lineage/refs/etag-probe";
         if (scoped) {
             const bool create = method == "PUT" && if_none_match == "*" && if_match.empty();
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+            if (slots) {
+                const bool get = method == "GET" && if_none_match.empty() && if_match.empty();
+                if (!reserved) {
+                    if (key != "_reserved" || !(read_only ? get : create))
+                        return {};
+                }
+                else if (!((get && slot_path(key)) ||
+                           (!read_only && create && (slot_path(key) || immutable_path(key)))))
+                    return {};
+            }
+            else
+#endif
             if (!reserved) {
                 if (!create || key != "_reserved")
                     return {};
@@ -551,4 +610,16 @@ connect_live_write(const live_write_config_t &config)
     return nullptr;
 #endif
 }
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+std::unique_ptr<transport_t>
+connect_slots(const live_write_config_t &config)
+{
+    if (!valid_run(config))
+        return nullptr;
+    auto client = connect(config.bucket, config.region, config.loopback_port);
+    if (!client || !static_cast<s3_transport_t &>(*client).init_slots(config))
+        return nullptr;
+    return client;
+}
+#endif
 } // namespace m7_s3

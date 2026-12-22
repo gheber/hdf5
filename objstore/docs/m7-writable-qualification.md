@@ -159,6 +159,98 @@ comparison. It did not test lost replies, recovery or production publication. Th
 suite passed 246 of 248 tests with no failures; `store_s3_live_smoke` and `store_s3_live_read`
 skipped because the live key was unset.
 
+## M7.8d: append-only slot experiment (test only)
+
+This is a **different store**, not admission of the failed ETag design. It uses the
+M7.8 transport with an independent allowlist. The only writer must first win a
+create-only `_reserved` marker (`M7.8d`) under a fresh `experiments/publish/<unix-ns>/`.
+A collision or ambiguous result stops admission. The marker is not a lock against
+nonparticipants. Never resume a writer, list, overwrite, or delete in this namespace.
+All PUTs (marker, packs, nodes, commits and slots) use only `If-None-Match: *`.
+There is no mutable head, version promotion or `If-Match` request.
+
+`tests/store/s3_slot_store.hpp` stores an encoded ref in `lineage/slots/<branch>/<n>`.
+Creation targets 1. A read validates each ref starting at 1, stopping at the first
+complete `404 NoSuchKey`. This missing GET is the read's linearization point.
+The token includes region, bucket, run prefix, branch and canonical slot number,
+not the ETag or body. An advance must find the exact expected token in the chain
+and competes only for its successor, even if a later slot was already observed.
+Only the successful conditional creation advances the branch. A complete first-send
+412 loses; ambiguous sends (including 409) remain unknown. There are no implicit
+retries. Neither a failed GET nor corrupt data is an end marker. A missing expected
+slot or regression below history already observed by this adapter fails closed.
+
+**Required assumptions:** strong read-after-write consistency, atomic conditional
+create, an initially empty exclusive prefix and permanent retention. Exclude deletes,
+delete markers, lifecycle expiry, replacement, replication, rollback and all external
+writers. With these assumptions, induction from slot 1 gives a contiguous immutable
+prefix and unique tokens even for identical bytes. Without them a fresh reader cannot
+distinguish a deleted slot from the end of history. The marker cannot detect preexisting
+unmarked objects. Reads and advance checks cost linear GETs and storage grows forever.
+The endpoint must return a definite missing-key error (on S3 this can require
+`s3:ListBucket` permission even though no LIST is sent). A 403 is not absence.
+
+Build explicitly on Linux using the dependencies above. Only loopback tests enter CTest:
+
+```sh
+b=build/hdf5/debug/m78a-live-read
+cmake -S worktrees/hdf5/feature-object-store-vfd/objstore -B "$b" -DOBJSTORE_WITH_HDF5=ON \
+  -DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON -DOBJSTORE_LIVE_S3_WRITE=ON \
+  -DOBJSTORE_LIVE_S3_SLOTS=ON &&
+cmake --build "$b" --parallel 3 &&
+ctest --test-dir "$b" -R '^native_s3_slots_' --output-on-failure
+```
+
+The manual program has **no default write**. Only after separate authorization and
+with the assumptions above, the distinct runtime opt-in is:
+
+```sh
+"$b/qualify_s3_slots" --allow-live-s3-slots "${BUCKET:?}" "${REGION:?}"
+```
+
+The shared M7.7b fixture publishes `main`, forks it and closes two native HDF5 updates
+pinned to the same fork generation. Native calls are serialized. Only after a complete
+successful PUT of `fork/2` does the adapter suppress the first acknowledgement. The
+writer observes `OS_UNKNOWN`, detaches to the private local journal and the other
+transaction loses on that same slot. After writer teardown a fresh process opens the
+marker for reading only, verifies all 8,192 values on both branches, reconciles the
+journal and retires resolved intents without a remote write. The local journal is
+under the external build directory; use a private durable local filesystem. Preserve
+the printed paths on failure. Recovery must start within the transport's five-minute
+freshness window. Remote objects, including losing uploads, remain in place.
+
+The loopback protocol control also races two simultaneous raw slot requests, tests
+byte replay under content ETags and injects missing or corrupt history and transport
+errors. These controls do not run against live S3. This is not evidence of live
+semantics, crash or power-loss durability, public file creation or production writer
+support. The raw ETag adapter still fails admission and the public S3 store remains
+read-only.
+
+### M7.8d live result: append-only publication and recovery passed
+
+On 2026-12-22 UTC, the Debug build based on `7682af5a568` ran the slot qualifier
+once in `us-east-2` (exit 0). The CLI reported versioning `Enabled` for
+`gheber-hdf5-objstore-test`. The run reserved and retained
+`experiments/publish/1797980844724749545/`. It used only create-only PUTs for the
+marker, synthetic objects and slots. There were no deletes or bucket changes.
+
+- S3 returned 200 for `fork/2`. The adapter suppressed that acknowledgement for
+  `d600f4e6be4cb401a61825a1952de7d8`, so publication returned `OS_UNKNOWN`.
+  The second contender, `6a2d970b1d7383e93faf574651222e50`, received the expected
+  412 and returned `OS_LOST`.
+- A fresh process verified 8,192 values per branch. The `main` pin was
+  `aec52ac53c39f7dbbb91f47433bbb53fb381ff22d7cbbd2b7770e0edff525383`.
+  The `fork` pin was `21407b118b5b99043fe2388f7deb2ab0753a8bdfbc33f4453d377fc2e6448d53`.
+  Recovery proved one win and one loss and retired the journal without a remote write.
+- Full offline CTest: 249 passed, 0 failed, 2 skipped out of 251. All three slot
+  controls passed. `store_s3_live_smoke` and `store_s3_live_read` skipped with the
+  live key unset.
+
+This was a serialized conflict and an injected acknowledgement loss after a known
+success, not simultaneous live PUTs, a network failure or a crash. Versioning does
+not enforce the exclusivity or retention assumptions above. Live qualification stays
+opt-in. No production admission gate changed; the public S3 store remains read-only.
+
 ## Operational restrictions
 
 Do not restore old ref bytes or promote a previous object version in place. Restore logical content by
