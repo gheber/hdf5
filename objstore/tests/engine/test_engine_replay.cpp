@@ -21,8 +21,9 @@ replay(const trace_t &t)
         throw std::runtime_error(r.message);
     CHECK(r.ops_run == t.ops.size());
 
-    scratch_dir_t    engine_dir("session_replay");
-    auto             store = objstore::local_store_t::open({engine_dir.lineage_root(), engine_dir.external_root()}).value();
+    scratch_dir_t engine_dir("session_replay");
+    auto          store =
+        objstore::local_store_t::open({engine_dir.lineage_root(), engine_dir.external_root()}).value();
     const auto       genesis = init_trace(*store, engine_dir.external_root(), t);
     session_target_t target(*store, genesis, test_policy());
     const auto       actual = run_trace(t, target);

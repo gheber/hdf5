@@ -47,7 +47,7 @@ try {
     const auto commit = read_commit(*store, pin).value();
     if (commit.page_log2 != 12 || commit.height != 2)
         return -1;
-    const auto node = read_node_with_extents(*store, format_hex64(commit.root_node_id), 12).value();
+    const auto  node = read_node_with_extents(*store, format_hex64(commit.root_node_id), 12).value();
     const auto &slot = node.slots.at(offset >> 20);
     if (hybrid)
         return slot.kind == slot_kind_t::native_extent ? 0 : -1;

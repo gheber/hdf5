@@ -25,8 +25,9 @@ test_policy()
 inline trace_t
 regrow_trace()
 {
-    auto t = parse_trace(serialize_trace(trace_t{}) +
-                         "E 1048576\nW 0 ff\nP\nO\nE 4099\nT\nE 1048576\nT\nR 0 1048576\nP\nO\nE 1048576\nR 0 1048576\n");
+    auto t = parse_trace(
+        serialize_trace(trace_t{}) +
+        "E 1048576\nW 0 ff\nP\nO\nE 4099\nT\nE 1048576\nT\nR 0 1048576\nP\nO\nE 1048576\nR 0 1048576\n");
     auto &write = t.ops[1];
     write.len   = t.max_bytes;
     write.data.assign(write.len, std::byte{0xa5});

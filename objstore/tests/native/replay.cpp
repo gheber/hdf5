@@ -41,7 +41,7 @@ walk(object_store_t &store, const sha256_t &id, unsigned height, uint8_t page_lo
             CHECK(height == 2);
             // An extent replaces a full leaf, starting at the recorded pack offset.
             for (uint64_t j = 0; j < k_node_fanout_m1; ++j) {
-                const auto offset = slot.byte_offset + (j << page_log2);
+                const auto  offset = slot.byte_offset + (j << page_log2);
                 node_slot_t page{slot_kind_t::page, slot.object_id, offset};
                 CHECK(slots.emplace(index * k_node_fanout_m1 + j, page).second);
             }

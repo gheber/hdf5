@@ -12,9 +12,10 @@
 
 namespace native_profile {
 using clock = std::chrono::steady_clock;
-using ns = std::chrono::nanoseconds;
+using ns    = std::chrono::nanoseconds;
 
-inline ns cpu()
+inline ns
+cpu()
 {
     timespec t{};
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0)
@@ -24,47 +25,51 @@ inline ns cpu()
 
 struct sync_t {
     unsigned calls{};
-    ns wall{};
+    ns       wall{};
 };
 
 // Single-threaded fixture. Snapshot deltas exclude setup, validation and teardown.
 inline thread_local sync_t syncs;
 
-inline void header(std::ostream &out)
+inline void
+header(std::ostream &out)
 {
     out << ",cpu_ns,publish_ns,publish_cpu_ns,rest_ns,rest_cpu_ns,fsync_count,fsync_ns,"
            "publish_fsync_count,publish_fsync_ns";
 }
 
 struct timer_t {
-    ns initial{}, boundary{}, total{}, publication_cpu{}, publication_wall{}, wall{};
-    sync_t all{}, before{};
+    ns                initial{}, boundary{}, total{}, publication_cpu{}, publication_wall{}, wall{};
+    sync_t            all{}, before{};
     clock::time_point split{};
 
-    void start()
+    void
+    start()
     {
 #ifdef CALLGRIND_START_INSTRUMENTATION
         CALLGRIND_START_INSTRUMENTATION;
 #endif
-        syncs = {};
+        syncs   = {};
         initial = cpu();
     }
 
-    void publication()
+    void
+    publication()
     {
-        before = syncs;
+        before   = syncs;
         boundary = cpu();
-        split = clock::now();
+        split    = clock::now();
     }
 
-    void stop(clock::time_point begin, clock::time_point end)
+    void
+    stop(clock::time_point begin, clock::time_point end)
     {
         total = cpu() - initial;
-        wall = end - begin;
-        all = syncs;
+        wall  = end - begin;
+        all   = syncs;
         if (split >= begin) {
             publication_wall = end - split;
-            publication_cpu = total - (boundary - initial);
+            publication_cpu  = total - (boundary - initial);
         }
 #ifdef CALLGRIND_STOP_INSTRUMENTATION
         CALLGRIND_DUMP_STATS;
@@ -72,7 +77,8 @@ struct timer_t {
 #endif
     }
 
-    void report(std::ostream &out, bool store) const
+    void
+    report(std::ostream &out, bool store) const
     {
         out << ',' << total.count() << ',' << publication_wall.count() << ',' << publication_cpu.count()
             << ',' << (wall - publication_wall).count() << ',' << (total - publication_cpu).count();
@@ -86,12 +92,13 @@ struct timer_t {
 } // namespace native_profile
 
 extern "C" int __real_fsync(int);
-extern "C" int __wrap_fsync(int fd)
+extern "C" int
+__wrap_fsync(int fd)
 {
     using namespace native_profile;
     const auto begin = native_profile::clock::now();
-    const int rc = __real_fsync(fd);
-    const int saved = errno;
+    const int  rc    = __real_fsync(fd);
+    const int  saved = errno;
     syncs.wall += native_profile::clock::now() - begin;
     ++syncs.calls;
     errno = saved;
