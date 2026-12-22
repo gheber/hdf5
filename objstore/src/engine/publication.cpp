@@ -236,6 +236,8 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
 publish_result_t
 create_genesis(object_store_t &store, local_journal_t &journal, const genesis_spec_t &spec)
 {
+    if (!store.capabilities().writable_refs)
+        return refused({errc_t::unsupported, reason_t::ref_pre_cas, "read-only store"});
     auto prepared = prepare_genesis(store, spec);
     return prepared ? submit(store, journal, *prepared) : refused(std::move(prepared.error()));
 }
@@ -244,6 +246,8 @@ publish_result_t
 fork_branch(object_store_t &store, local_journal_t &journal, const sha256_t &commit,
             std::string_view new_branch)
 {
+    if (!store.capabilities().writable_refs)
+        return refused({errc_t::unsupported, reason_t::ref_pre_cas, "read-only store"});
     auto prepared = prepare_fork(store, commit, new_branch);
     return prepared ? submit(store, journal, *prepared) : refused(std::move(prepared.error()));
 }

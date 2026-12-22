@@ -1,0 +1,226 @@
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include "objstore/format.hpp"
+#include "objstore/s3_store.hpp"
+#include "format_internal.hpp"
+#include "s3_transport.hpp"
+
+namespace objstore {
+namespace {
+
+std::unexpected<error_t>
+fail(errc_t code, const char *message)
+{
+    return std::unexpected(error_t{code, message});
+}
+
+std::uint64_t
+class_max(immutable_kind_t kind)
+{
+    switch (kind) {
+        case immutable_kind_t::pack:
+            return k_max_pack_bytes;
+        case immutable_kind_t::node:
+            return k_max_node_bytes;
+        case immutable_kind_t::commit:
+            return k_max_commit_bytes;
+    }
+    return 0;
+}
+
+result_t<std::uint64_t>
+response_length(const m7_s3::response_t &response, int status, const std::string &version)
+{
+    if (response.status == 404)
+        return fail(errc_t::not_found, "S3 object not found");
+    if (response.status == 416 && status == 206)
+        return fail(errc_t::short_object, "S3 range no longer available");
+    if (response.status < 200 || response.status >= 300)
+        return fail(errc_t::io_error, "S3 request failed");
+    if (response.status != status || (status == 200 && !response.range.empty()))
+        return fail(errc_t::corrupt, "unexpected S3 response type");
+    if (!version.empty() && response.version != version)
+        return fail(errc_t::corrupt, "S3 version mismatch");
+    std::uint64_t length;
+    const auto   &text = response.length;
+    const auto    end  = text.data() + text.size();
+    auto [ptr, ec]     = std::from_chars(text.data(), end, length);
+    if (ec != std::errc{} || ptr != end)
+        return fail(errc_t::corrupt, "invalid S3 Content-Length");
+    return length;
+}
+
+} // namespace
+
+struct s3_store_t::impl_t {
+    s3_store_config_t                   cfg;
+    std::unique_ptr<m7_s3::transport_t> transport;
+
+    result_t<external_ref_t> immutable(immutable_kind_t kind, std::string_view id) const
+    {
+        if (kind_prefix(kind).empty() || !validate_object_id(id))
+            return fail(errc_t::invalid_argument, "invalid immutable kind or ID");
+        return external_ref_t{cfg.lineage_prefix + "/" + std::string(kind_prefix(kind)) + "/" +
+                                  std::string(id), {}};
+    }
+
+    result_t<external_ref_t> external(const external_ref_t &ext) const
+    {
+        if (!validate_external_key(ext.key) || cfg.external_prefix.size() + 1 + ext.key.size() > 1024 ||
+            !format_detail::valid_version_text(ext.version))
+            return fail(errc_t::invalid_argument, "invalid S3 external binding");
+        // S3's null version can be overwritten when bucket versioning is suspended.
+        if (ext.version == "null" || (ext.version.empty() && !cfg.immutable_external_keys.contains(ext.key)))
+            return fail(errc_t::unsupported, "S3 external key requires a retained version");
+        return external_ref_t{cfg.external_prefix + "/" + ext.key, ext.version};
+    }
+
+    result_t<object_meta_t> head(const result_t<external_ref_t> &ref) const
+    {
+        if (!ref)
+            return std::unexpected(ref.error());
+        const auto response = transport->request(true, ref->key, ref->version, {}, 0);
+        auto       size     = response_length(response, 200, ref->version);
+        if (!size)
+            return std::unexpected(size.error());
+        if (!response.ok || !response.body.empty())
+            return fail(errc_t::io_error, "S3 HEAD failed");
+        // The logical version of an explicitly immutable external key stays empty.
+        return object_meta_t{*size, ref->version};
+    }
+
+    result_t<void> fetch(const external_ref_t &ref, std::uint64_t total, std::uint64_t offset,
+                         std::span<std::byte> out, bool ranged) const
+    {
+        std::string interval;
+        if (ranged) {
+            if (offset > total || out.size() > total - offset)
+                return fail(errc_t::short_object, "S3 range exceeds object size");
+            if (out.empty())
+                return {};
+            interval = std::to_string(offset) + "-" + std::to_string(offset + out.size() - 1);
+        }
+        const auto response = transport->request(false, ref.key, ref.version,
+                                                 ranged ? "bytes=" + interval : "", out.size());
+        auto length = response_length(response, ranged ? 206 : 200, ref.version);
+        if (!length)
+            return std::unexpected(length.error());
+        if (ranged && response.range != "bytes " + interval + "/" + std::to_string(total))
+            return fail(errc_t::corrupt, "S3 Content-Range mismatch");
+        if (*length > out.size() || response.body.size() > out.size())
+            return fail(errc_t::corrupt, "excess S3 data");
+        if (*length < out.size() || response.body.size() < out.size())
+            return fail(errc_t::short_object, "short S3 read");
+        if (!response.ok)
+            return fail(errc_t::io_error, "S3 GET failed");
+        if (!out.empty())
+            std::memcpy(out.data(), response.body.data(), out.size());
+        return {};
+    }
+
+    result_t<void> range(const result_t<external_ref_t> &ref, std::uint64_t offset,
+                         std::span<std::byte> out) const
+    {
+        if (out.size() > std::numeric_limits<std::uint64_t>::max() - offset)
+            return fail(errc_t::invalid_argument, "S3 range overflow");
+        // A raw range has no expected total. Obtain it afresh even for empty ranges.
+        auto meta = head(ref);
+        if (!meta)
+            return std::unexpected(meta.error());
+        return fetch(*ref, meta->size, offset, out, true);
+    }
+};
+
+s3_store_t::s3_store_t(std::unique_ptr<impl_t> impl) noexcept : impl_(std::move(impl))
+{
+}
+
+s3_store_t::~s3_store_t() = default;
+
+result_t<std::unique_ptr<s3_store_t>>
+s3_store_t::open(const s3_store_config_t &cfg)
+{
+    if (!validate_external_key(cfg.lineage_prefix) || !validate_external_key(cfg.external_prefix) ||
+        cfg.lineage_prefix.size() + sizeof("/commits/") - 1 + 64 > 1024 ||
+        cfg.external_prefix.size() + 2 > 1024 || cfg.lineage_prefix == cfg.external_prefix ||
+        cfg.lineage_prefix.starts_with(cfg.external_prefix + "/") ||
+        cfg.external_prefix.starts_with(cfg.lineage_prefix + "/"))
+        return fail(errc_t::invalid_argument, "invalid or overlapping S3 prefixes");
+    for (const auto &key : cfg.immutable_external_keys)
+        if (!validate_external_key(key) || cfg.external_prefix.size() + 1 + key.size() > 1024)
+            return fail(errc_t::invalid_argument, "invalid immutable external key");
+    auto transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port);
+    if (!transport)
+        return fail(errc_t::io_error, "cannot initialize S3 transport");
+    return std::unique_ptr<s3_store_t>(new s3_store_t(std::make_unique<impl_t>(cfg, std::move(transport))));
+}
+
+store_capabilities_t
+s3_store_t::capabilities() const noexcept
+{
+    return {.supports_external_versions = true};
+}
+
+result_t<object_meta_t>
+s3_store_t::stat_immutable(immutable_kind_t kind, std::string_view id)
+{
+    return impl_->head(impl_->immutable(kind, id));
+}
+
+result_t<std::vector<std::byte>>
+s3_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t max_size)
+{
+    auto ref  = impl_->immutable(kind, id);
+    auto meta = impl_->head(ref);
+    if (!meta)
+        return std::unexpected(meta.error());
+    if (meta->size > std::min(max_size, class_max(kind)))
+        return fail(errc_t::corrupt, "S3 object exceeds size limit");
+    std::vector<std::byte> bytes(meta->size);
+    if (auto read = impl_->fetch(*ref, meta->size, 0, bytes, false); !read)
+        return std::unexpected(read.error());
+    return bytes;
+}
+
+result_t<void>
+s3_store_t::get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                                std::span<std::byte> out)
+{
+    return impl_->range(impl_->immutable(kind, id), offset, out);
+}
+
+result_t<object_meta_t>
+s3_store_t::stat_external(const external_ref_t &ext)
+{
+    return impl_->head(impl_->external(ext));
+}
+
+result_t<void>
+s3_store_t::get_external_range(const external_ref_t &ext, std::uint64_t offset, std::span<std::byte> out)
+{
+    return impl_->range(impl_->external(ext), offset, out);
+}
+
+result_t<put_receipt_t>
+s3_store_t::put_immutable(immutable_kind_t, std::string_view, std::span<const std::byte>)
+{
+    return fail(errc_t::unsupported, "read-only S3 store");
+}
+
+result_t<ref_object_t>
+s3_store_t::get_ref(std::string_view)
+{
+    return fail(errc_t::unsupported, "S3 requires an exact commit");
+}
+
+put_ref_result_t
+s3_store_t::put_ref(std::string_view, std::span<const std::byte>, const ref_condition_t &)
+{
+    return {cas_outcome_t::failed_pre_cas, errc_t::unsupported, {}, "read-only S3 store"};
+}
+
+} // namespace objstore

@@ -44,7 +44,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
 | M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
 | M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. M6.3 adds a local map benchmark. |
-| M7 | not started |
+| M7: S3 | [Read an exact commit from S3](docs/m7-s3.md) (experimental C++ store) |
 
 ## Building and testing M2 without HDF5
 

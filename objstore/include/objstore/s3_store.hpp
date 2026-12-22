@@ -1,0 +1,49 @@
+#pragma once
+
+#include <memory>
+#include <set>
+#include <string>
+
+#include "objstore/object_store.hpp"
+
+namespace objstore {
+
+struct s3_store_config_t {
+    std::string bucket;
+    std::string region;
+    std::string lineage_prefix  = "lineage"; // Retained immutable packs, nodes and commits.
+    std::string external_prefix = "external";
+    std::set<std::string> immutable_external_keys; // Relative keys allowed without a version ID.
+    unsigned loopback_port = 0; // Nonzero selects anonymous HTTP on 127.0.0.1 for fixtures.
+};
+
+class s3_store_t final : public object_store_t {
+  public:
+    static result_t<std::unique_ptr<s3_store_t>> open(const s3_store_config_t &cfg);
+    ~s3_store_t() override;
+
+    store_capabilities_t capabilities() const noexcept override;
+
+    result_t<put_receipt_t>          put_immutable(immutable_kind_t kind, std::string_view id,
+                                                   std::span<const std::byte> data) override;
+    result_t<object_meta_t>          stat_immutable(immutable_kind_t kind, std::string_view id) override;
+    result_t<std::vector<std::byte>> get_immutable(immutable_kind_t kind, std::string_view id,
+                                                   std::uint64_t max_size) override;
+    result_t<void> get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                                       std::span<std::byte> out) override;
+
+    result_t<object_meta_t> stat_external(const external_ref_t &ext) override;
+    result_t<void>          get_external_range(const external_ref_t &ext, std::uint64_t offset,
+                                               std::span<std::byte> out) override;
+
+    result_t<ref_object_t> get_ref(std::string_view branch) override;
+    put_ref_result_t       put_ref(std::string_view branch, std::span<const std::byte> body,
+                                   const ref_condition_t &cond) override;
+
+  private:
+    struct impl_t;
+    explicit s3_store_t(std::unique_ptr<impl_t> impl) noexcept;
+    std::unique_ptr<impl_t> impl_;
+};
+
+} // namespace objstore
