@@ -24,17 +24,17 @@ using namespace objstore_test;
 using emu_t = s3_ref_emulator_t;
 
 struct rig_t {
-    scratch_dir_t                     dir;
-    std::unique_ptr<local_store_t>    local;
-    emu_t                             emu;
-    std::unique_ptr<s3_ref_store_t>   store;
-    std::set<std::string>             seen_tokens;
+    scratch_dir_t                   dir;
+    std::unique_ptr<local_store_t>  local;
+    emu_t                           emu;
+    std::unique_ptr<s3_ref_store_t> store;
+    std::set<std::string>           seen_tokens;
 
     explicit rig_t(std::string_view name, emu_t::tokens_t t = emu_t::tokens_t::unique,
                    emu_t::defect_t d = emu_t::defect_t::none, bool claim = true)
         : dir(name)
     {
-        local = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+        local      = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
         emu.tokens = t;
         emu.defect = d;
         emu.start();
@@ -70,7 +70,7 @@ struct rig_t {
     std::vector<emu_t::observed_t>
     puts_of(const std::string &key = "lineage/refs/main")
     {
-        std::lock_guard g(emu.mu);
+        std::lock_guard                g(emu.mu);
         std::vector<emu_t::observed_t> out;
         for (auto &o : emu.log)
             if (o.method == "PUT" && o.key == key)
@@ -89,7 +89,8 @@ struct rig_t {
 bool
 is_lost(const write_ref_result_t &r)
 {
-    return r.outcome == cas_outcome_t::lost && r.err == errc_t::precondition_failed && r.version_token.empty();
+    return r.outcome == cas_outcome_t::lost && r.err == errc_t::precondition_failed &&
+           r.version_token.empty();
 }
 bool
 is_ok(const write_ref_result_t &r)
@@ -104,11 +105,12 @@ is_unknown(const write_ref_result_t &r)
 
 // The qualification probe. Every field must hold before a backend may claim non_reusable_tokens.
 struct probe_t {
-    bool create_exclusive  = false; // Second If-None-Match: * create is refused.
-    bool read_after_write  = false; // A read right after a write returns that write's body and token.
-    bool stale_rejected    = false; // A replace with a superseded token is refused.
-    bool tokens_fresh      = false; // Rewriting earlier body bytes yields a token never seen before.
-    bool aba_rejected      = false; // After that rewrite, the token from the earlier incarnation of the bytes is refused.
+    bool create_exclusive = false; // Second If-None-Match: * create is refused.
+    bool read_after_write = false; // A read right after a write returns that write's body and token.
+    bool stale_rejected   = false; // A replace with a superseded token is refused.
+    bool tokens_fresh     = false; // Rewriting earlier body bytes yields a token never seen before.
+    bool aba_rejected =
+        false; // After that rewrite, the token from the earlier incarnation of the bytes is refused.
     bool
     qualified() const
     {
@@ -134,7 +136,7 @@ run_probe(rig_t &r, const std::string &branch)
     auto               adv    = advance_ref(s, branch, head_a, c2);
     if (!is_ok(adv))
         return p;
-    auto b = read_ref(s, branch);
+    auto b             = read_ref(s, branch);
     p.read_after_write = b && b->version_token == adv.version_token && b->head == adv.attempted_head;
     p.stale_rejected   = is_lost(advance_ref(s, branch, head_a, c3));
 
@@ -145,7 +147,8 @@ run_probe(rig_t &r, const std::string &branch)
     auto rewrite = s.put_ref(branch, *earlier, if_match_t{b->version_token});
     if (rewrite.outcome != cas_outcome_t::ok)
         return p;
-    p.tokens_fresh = rewrite.version_token != head_a.version_token && rewrite.version_token != b->version_token;
+    p.tokens_fresh =
+        rewrite.version_token != head_a.version_token && rewrite.version_token != b->version_token;
     p.aba_rejected = is_lost(advance_ref(s, branch, head_a, c3));
     return p;
 }
@@ -207,11 +210,17 @@ test_competing_replace()
     sha256_t     tip = c0;
 
     for (std::size_t round = 0; round < 6; ++round) {
-        auto a = r.commit("main", tip), b = r.commit("main", tip);
+        auto               a = r.commit("main", tip), b = r.commit("main", tip);
         write_ref_result_t ra, rb;
         std::latch         go(2);
-        std::thread        ta([&] { go.arrive_and_wait(); ra = advance_ref(*sa, "main", cur, a); });
-        std::thread        tb([&] { go.arrive_and_wait(); rb = advance_ref(*sb, "main", cur, b); });
+        std::thread        ta([&] {
+            go.arrive_and_wait();
+            ra = advance_ref(*sa, "main", cur, a);
+        });
+        std::thread        tb([&] {
+            go.arrive_and_wait();
+            rb = advance_ref(*sb, "main", cur, b);
+        });
         ta.join();
         tb.join();
         // Exactly one winner; the loser gets a definite first-send 412, never ok.
@@ -269,7 +278,7 @@ test_lost_reply_and_reconcile()
     auto  c0 = r.commit("main", {});
     auto  g  = create_ref(*r.store, "main", c0);
     CHECK(is_ok(g));
-    const loaded_ref_t prior{g.attempted_head, g.version_token};
+    const loaded_ref_t       prior{g.attempted_head, g.version_token};
     oracle::read_only_view_t view(*r.store);
 
     // 1. Request dropped before the server applies it. Readback shows the prior head; an exact retry works.
@@ -322,7 +331,7 @@ test_lost_reply_and_reconcile()
 
     // 3. HTTP 409 and 503 are unknown and the server applied nothing.
     for (auto fault : {emu_t::fault_t::status_409, emu_t::fault_t::status_503}) {
-        auto cur = read_ref(*r.store, "main").value();
+        auto    cur = read_ref(*r.store, "main").value();
         id128_t op;
         auto    tip = r.commit("main", cur.head.tip_commit_id, &op);
         r.emu.fault_next(fault);
@@ -335,7 +344,7 @@ test_lost_reply_and_reconcile()
 
     // 4. A competing writer wins while our reply is lost: reconcile says lost, not ok.
     {
-        auto cur = read_ref(*r.store, "main").value();
+        auto    cur = read_ref(*r.store, "main").value();
         id128_t mine;
         auto    ours   = r.commit("main", cur.head.tip_commit_id, &mine);
         auto    theirs = r.commit("main", cur.head.tip_commit_id);
@@ -394,9 +403,9 @@ test_negative_controls()
     }
     // Two writers with the same token against a broken server: both report ok, the oracle sees two winners.
     {
-        rig_t r("m76_neg_race", emu_t::tokens_t::unique, emu_t::defect_t::ignore_if_match, true);
-        auto  c0 = r.commit("main", {});
-        auto  g  = create_ref(*r.store, "main", c0);
+        rig_t        r("m76_neg_race", emu_t::tokens_t::unique, emu_t::defect_t::ignore_if_match, true);
+        auto         c0 = r.commit("main", {});
+        auto         g  = create_ref(*r.store, "main", c0);
         loaded_ref_t cur{g.attempted_head, g.version_token};
         auto         a = r.commit("main", c0), b = r.commit("main", c0);
         CHECK(is_ok(advance_ref(*r.store, "main", cur, a)));
@@ -406,9 +415,9 @@ test_negative_controls()
     // The qualifier also needs the harness itself to be honest: a fault that changes nothing must leave
     // the server untouched, so a "lost reply" that still mutated would be caught here.
     {
-        rig_t r("m76_neg_fault", emu_t::tokens_t::unique);
-        auto  c0 = r.commit("main", {});
-        auto  g  = create_ref(*r.store, "main", c0);
+        rig_t        r("m76_neg_fault", emu_t::tokens_t::unique);
+        auto         c0 = r.commit("main", {});
+        auto         g  = create_ref(*r.store, "main", c0);
         loaded_ref_t cur{g.attempted_head, g.version_token};
         auto         before = r.truth("main");
         r.emu.fault_next(emu_t::fault_t::status_503);
@@ -421,7 +430,7 @@ test_negative_controls()
 void
 test_production_stays_read_only()
 {
-    rig_t r("m76_readonly");
+    rig_t             r("m76_readonly");
     s3_store_config_t cfg;
     cfg.bucket        = "bucket";
     cfg.region        = "us-west-2";

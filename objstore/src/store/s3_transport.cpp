@@ -149,7 +149,8 @@ struct request_t {
             size_t     length;
             const auto end = out.length.data() + out.length.size();
             auto [ptr, ec] = std::from_chars(out.length.data(), end, length);
-            if (ec != std::errc{} || ptr != end || (state.ref_exchange ? length > state.limit : length != state.limit))
+            if (ec != std::errc{} || ptr != end ||
+                (state.ref_exchange ? length > state.limit : length != state.limit))
                 return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
         }
         return AWS_OP_SUCCESS;
@@ -404,9 +405,9 @@ class s3_transport_t final : public transport_t {
             return {};
         if (!if_match.empty() && add("If-Match", if_match))
             return {};
-        aws_byte_cursor                                                              payload = cursor(body);
-        std::unique_ptr<aws_input_stream, decltype(&aws_input_stream_release)> stream(nullptr,
-                                                                                    aws_input_stream_release);
+        aws_byte_cursor                                                        payload = cursor(body);
+        std::unique_ptr<aws_input_stream, decltype(&aws_input_stream_release)> stream(
+            nullptr, aws_input_stream_release);
         if (method == "PUT") {
             if (body.empty() || add("Content-Length", std::to_string(body.size())))
                 return {};

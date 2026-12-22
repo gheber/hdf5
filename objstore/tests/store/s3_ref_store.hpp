@@ -59,7 +59,8 @@ class s3_ref_store_t final : public objstore::object_store_t {
         return imm_.stat_external(e);
     }
     objstore::result_t<void>
-    get_external_range(const objstore::external_ref_t &e, std::uint64_t off, std::span<std::byte> out) override
+    get_external_range(const objstore::external_ref_t &e, std::uint64_t off,
+                       std::span<std::byte> out) override
     {
         return imm_.get_external_range(e, off, out);
     }
@@ -84,8 +85,8 @@ class s3_ref_store_t final : public objstore::object_store_t {
         return out;
     }
 
-    // One send, never retried. 200 is ok, a complete first-send 412 is lost, every other outcome (409, 5xx, no
-    // reply, unparsable reply) is unknown and needs readback.
+    // One send, never retried. 200 is ok, a complete first-send 412 is lost, every other outcome (409, 5xx,
+    // no reply, unparsable reply) is unknown and needs readback.
     objstore::put_ref_result_t
     put_ref(std::string_view branch, std::span<const std::byte> body,
             const objstore::ref_condition_t &cond) override
