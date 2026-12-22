@@ -84,11 +84,14 @@ fork_at(os_store_t *store, const fixture_t &s, const char *branch, bool duplicat
     publish(t, branch, true, duplicate);
 }
 
+constexpr hsize_t span_bytes = page * k_node_fanout_m1;
+
 struct file_t {
     os_txn_t *txn;
     hid_t     file, data;
     uint64_t  serial;
-    file_t(os_store_t *store, os_mode_t mode, const char *selector, const std::string &pin)
+    file_t(os_store_t *store, os_mode_t mode, const char *selector, const std::string &pin,
+           hsize_t alignment = 0)
     {
         trace().phase = "begin";
         txn           = begin(store, mode, selector);
@@ -97,6 +100,8 @@ struct file_t {
         trace().phase = "open";
         auto p        = H5Pcreate(H5P_FILE_ACCESS);
         CHECK(p >= 0 && H5Pset_cache(p, 0, 0, 0, 0.0) >= 0 && H5Pset_page_buffer_size(p, 0, 0, 0) >= 0);
+        if (alignment)
+            CHECK(H5Pset_alignment(p, alignment, alignment) >= 0);
         CHECK(H5Pset_fapl_objstore(p, txn) >= 0 && os_open(txn, p, &file) == OS_OK);
         CHECK(H5Pclose(p) >= 0 && info(txn).attachments == 1);
         data = H5Dopen2(file, "data", H5P_DEFAULT);
@@ -216,6 +221,41 @@ isolation(os_store_t *store, const fixture_t &s, string_view test, fd_t ready, f
     return edits;
 }
 
+void
+aligned_replay(os_store_t *store, const fixture_t &s)
+{
+    fork_at(store, s, "aligned");
+    file_t writer(store, OS_UPDATE, "aligned", s.id(), span_bytes);
+    auto   space = H5Screate_simple(1, &span_bytes, nullptr);
+    CHECK(space >= 0);
+    auto d = H5Dcreate2(writer.file, "span", H5T_STD_U8LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    CHECK(d >= 0 && H5Sclose(space) >= 0);
+    nt::bytes_t payload(span_bytes);
+    for (size_t i = 0; i < payload.size(); ++i)
+        payload[i] = std::byte(1 + i % 251);
+    CHECK(H5Dwrite(d, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, payload.data()) >= 0);
+    const auto offset = H5Dget_offset(d);
+    CHECK(offset != HADDR_UNDEF && offset && offset % span_bytes == 0 && H5Dclose(d) >= 0);
+    writer.close();
+    // The small-edit publication helper expects exactly one node.
+    CHECK(os_decide(writer.txn, 1) == OS_OK && os_publish(writer.txn) == OS_OK);
+    const auto published = info(writer.txn);
+    CHECK(published.state == OS_PUBLISHED && os_free(&writer.txn) == OS_OK);
+    auto backend = local_store_t::open({fs::absolute("lineage"), fs::absolute("external"), false}).value();
+    const auto child = read_commit(*backend, published.attempted).value();
+    CHECK(child.height == 2 && child.page_log2 == 12);
+    const auto root =
+        read_node_with_extents(*backend, format_hex64(child.root_node_id), child.page_log2).value();
+    const auto map    = std::getenv("OBJSTORE_TEST_MAP");
+    const bool hybrid = map && string_view(map) == "hybrid";
+    const auto kind   = root.slots.at(offset / span_bytes).kind;
+    CHECK(kind == (hybrid ? slot_kind_t::native_extent : slot_kind_t::child));
+    const auto result = replay::check(trace(), writer.serial, *backend, s.root.head.tip_commit_id,
+                                      contents(base_path), parse_hex64(published.attempted).value());
+    CHECK(result.image.size() >= offset + span_bytes);
+    CHECK(std::ranges::equal(payload, std::span(result.image).subspan(offset, span_bytes)));
+}
+
 edits_t
 staging(os_store_t *store, const fixture_t &s, string_view test, const char *self)
 {
@@ -235,7 +275,9 @@ staging(os_store_t *store, const fixture_t &s, string_view test, const char *sel
         execl(self, self, "discard", nullptr);
         CHECK(false);
     }
-    return {writer.finish_edit(branch, left_value, test)};
+    auto edit = writer.finish_edit(branch, left_value, test);
+    aligned_replay(store, s);
+    return {edit};
 }
 
 using replay::exported;

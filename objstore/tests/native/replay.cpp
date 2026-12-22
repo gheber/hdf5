@@ -23,22 +23,32 @@ compare(const char *what, uint64_t start, view_t expected, view_t actual)
 
 // Walk the stored radix directly, without using the session's lookup or overlay.
 void
-walk(object_store_t &store, const sha256_t &id, unsigned height, uint64_t prefix, slots_t &slots)
+walk(object_store_t &store, const sha256_t &id, unsigned height, uint8_t page_log2, uint64_t prefix,
+     slots_t &slots)
 {
     if (!height) {
         CHECK(is_all_zero(id));
         return;
     }
-    const auto node = read_node(store, format_hex64(id)).value();
+    const auto node = read_node_with_extents(store, format_hex64(id), page_log2).value();
     CHECK(node.level + 1u == height);
     for (size_t i = 0; i < node.slots.size(); ++i) {
         const auto &slot = node.slots[i];
         if (slot.kind == slot_kind_t::empty)
             continue;
         const auto index = prefix * k_node_fanout_m1 + i;
-        if (height > 1) {
+        if (slot.kind == slot_kind_t::native_extent) {
+            CHECK(height == 2);
+            // An extent replaces a full leaf, starting at the recorded pack offset.
+            for (uint64_t j = 0; j < k_node_fanout_m1; ++j) {
+                const auto offset = slot.byte_offset + (j << page_log2);
+                node_slot_t page{slot_kind_t::page, slot.object_id, offset};
+                CHECK(slots.emplace(index * k_node_fanout_m1 + j, page).second);
+            }
+        }
+        else if (height > 1) {
             CHECK(slot.kind == slot_kind_t::child);
-            walk(store, slot.object_id, height - 1, index, slots);
+            walk(store, slot.object_id, height - 1, page_log2, index, slots);
         }
         else
             CHECK(slot.kind == slot_kind_t::page && slots.emplace(index, slot).second);
@@ -78,7 +88,7 @@ struct pages_t {
         : size(size_t{1} << parent.page_log2), base_limit(parent.base_limit), image(bytes)
     {
         slots_t inherited;
-        walk(store, parent.root_node_id, parent.height, 0, inherited);
+        walk(store, parent.root_node_id, parent.height, parent.page_log2, 0, inherited);
         for (const auto &[index, slot] : inherited)
             mapped.emplace(index, version_t{slot});
     }
@@ -204,7 +214,7 @@ struct pages_t {
             std::printf("page=%zu in-T=%d raw=%d metadata=%d %s payload submitted=%zu stored=%zu\n",
                         size_t(index), int(result.touched.contains(index)), int(t.raw), int(t.metadata),
                         t.partition(), t.submitted, t.stored);
-        walk(store, child.root_node_id, child.height, 0, result.slots);
+        walk(store, child.root_node_id, child.height, child.page_log2, 0, result.slots);
         CHECK(result.slots.size() == mapped.size());
         for (const auto &[p, v] : mapped) {
             CHECK((!v.event || v.stage) && result.slots.contains(p));
