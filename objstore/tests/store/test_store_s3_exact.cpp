@@ -14,7 +14,7 @@
 namespace {
 using namespace objstore;
 using namespace objstore_test;
-namespace fs = std::filesystem;
+namespace fs  = std::filesystem;
 using bytes_t = std::vector<std::byte>;
 using files_t = std::map<std::string, std::string>; // Absolute request path to object bytes.
 
@@ -24,7 +24,7 @@ constexpr auto onion     = "pair.h5.onion";
 enum class mutation_t { none, missing, truncate, corrupt, trailing, version };
 constexpr std::array bad_mutations{mutation_t::missing, mutation_t::truncate, mutation_t::corrupt,
                                    mutation_t::trailing};
-const char          *
+const char *
 name(mutation_t m)
 {
     constexpr std::array names{"none", "missing", "truncate", "corrupt", "trailing", "version"};
@@ -40,19 +40,20 @@ slurp(const fs::path &path)
 }
 
 struct scenario_t {
-    files_t          objects;
-    sha256_t         commit;
-    bytes_t          expected;
-    bool             versioned = false;
+    files_t  objects;
+    sha256_t commit;
+    bytes_t  expected;
+    bool     versioned = false;
 };
 
 constexpr engine_config_t verified{.base_verify = base_verify_t::on};
 
 scenario_t
-stage(const scratch_dir_t &dir, object_store_t &store, const sha256_t &id, bytes_t expected, bool pinned = false)
+stage(const scratch_dir_t &dir, object_store_t &store, const sha256_t &id, bytes_t expected,
+      bool pinned = false)
 {
     scenario_t s{{}, id, std::move(expected), pinned};
-    bytes_t local;
+    bytes_t    local;
     CHECK(export_commit(store, id, verified, [&](auto part) -> result_t<void> {
         local.insert(local.end(), part.begin(), part.end());
         return {};
@@ -65,7 +66,7 @@ stage(const scratch_dir_t &dir, object_store_t &store, const sha256_t &id, bytes
             if (kind == "lineage/commits" && key != format_hex64(id))
                 continue; // No parent, journal or ref is needed to open the exact snapshot.
             auto bytes = slurp(entry.path());
-            auto path = "/bucket/" + kind + "/" + key;
+            auto path  = "/bucket/" + kind + "/" + key;
             if (kind != "external")
                 CHECK(sha256_hex(std::as_bytes(std::span(bytes))).value() == key);
             else if (pinned)
@@ -96,17 +97,17 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
         CHECK(s.objects.contains(path)); // Includes exact version queries; no refs, listings or fallback.
         if (path == target && fault == mutation_t::missing)
             return "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-        const auto &bytes = path == target ? damaged : s.objects.at(path);
+        const auto      &bytes = path == target ? damaged : s.objects.at(path);
         std::string_view body(bytes); // Do not copy an entire pack for every range request.
-        std::string status = "200 OK", headers;
+        std::string      status = "200 OK", headers;
         const bool ranged = method == "GET" && (path.contains("/packs/") || path.contains("/external/"));
         CHECK(ranged == !range.empty());
         if (ranged) {
             std::size_t first, last;
-            char end;
+            char        end;
             CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
             CHECK(first <= last && last < bytes.size());
-            status = "206 Partial Content";
+            status  = "206 Partial Content";
             headers = "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
                       std::to_string(bytes.size()) + "\r\n";
             body = body.substr(first, last - first + 1);
@@ -117,18 +118,19 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
                 pin = "other";
             headers += "x-amz-version-id: " + pin + "\r\n";
         }
-        return "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers + "Content-Length: " +
-               std::to_string(body.size()) + "\r\n\r\n" + (method == "HEAD" ? "" : std::string(body));
+        return "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers +
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+               (method == "HEAD" ? "" : std::string(body));
     });
     s3_store_config_t config;
-    config.bucket = "bucket";
-    config.region = "us-east-1";
+    config.bucket        = "bucket";
+    config.region        = "us-east-1";
     config.loopback_port = server.port;
     if (!s.versioned)
         config.immutable_external_keys = {"base", canonical, onion};
-    auto store = s3_store_t::open(config).value();
+    auto    store = s3_store_t::open(config).value();
     bytes_t image;
-    auto result = export_commit(*store, s.commit, verified, [&](auto part) -> result_t<void> {
+    auto    result = export_commit(*store, s.commit, verified, [&](auto part) -> result_t<void> {
         image.insert(image.end(), part.begin(), part.end());
         return {};
     });
@@ -216,17 +218,21 @@ scenario_t
 onion_pair(map_policy_t policy, bool pinned)
 {
     scratch_dir_t dir("s3_exact_onion");
-    auto disk = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-    auto pair = onion_fixtures::make_hdf5(onion_fixtures::layout_t::unaligned);
+    auto          disk = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    auto          pair = onion_fixtures::make_hdf5(onion_fixtures::layout_t::unaligned);
     pair.write_pair(dir.external_root() / canonical);
-    versioned_t versions(*disk);
-    object_store_t &store = pinned ? static_cast<object_store_t &>(versions) : *disk;
+    versioned_t         versions(*disk);
+    object_store_t     &store = pinned ? static_cast<object_store_t &>(versions) : *disk;
     onion_import_spec_t spec{
         {onion, pinned ? "sidecar-id" : "", pair.sidecar.size(), sha256(pair.sidecar).value()},
-        commit_base_binding_t{canonical, pinned ? "base-id" : "", pair.base.size(), sha256(pair.base).value()},
-        1, "label", base_verify_t::on, policy};
+        commit_base_binding_t{canonical, pinned ? "base-id" : "", pair.base.size(),
+                              sha256(pair.base).value()},
+        1,
+        "label",
+        base_verify_t::on,
+        policy};
     const auto id = import_onion(store, spec).value();
-    const auto c = read_commit(store, format_hex64(id)).value();
+    const auto c  = read_commit(store, format_hex64(id)).value();
     CHECK(c.base && c.base->version == spec.base->version);
     CHECK(c.onion_v1 && c.onion_v1->version == spec.sidecar.version);
     return stage(dir, store, id, std::move(pair.expected), pinned);
@@ -265,7 +271,7 @@ dense(map_policy_t policy)
     const auto r = writer->publish();
     CHECK(r.status == publish_status_t::published);
     writer.reset();
-    const auto c = read_commit(*store, format_hex64(r.commit_id)).value();
+    const auto c    = read_commit(*store, format_hex64(r.commit_id)).value();
     const auto root = read_node_with_extents(*store, format_hex64(c.root_node_id), 12).value();
     if (policy == map_policy_t::fixed) {
         CHECK(c.height == 1);
@@ -281,7 +287,7 @@ void
 exercise(std::string_view test)
 {
     if (test == "dense") {
-        const auto fixed = dense(map_policy_t::fixed);
+        const auto fixed  = dense(map_policy_t::fixed);
         const auto hybrid = dense(map_policy_t::hybrid);
         CHECK(fixed.expected == hybrid.expected);
         matrix(fixed);

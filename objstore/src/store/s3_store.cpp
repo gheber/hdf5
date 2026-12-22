@@ -60,15 +60,17 @@ struct s3_store_t::impl_t {
     s3_store_config_t                   cfg;
     std::unique_ptr<m7_s3::transport_t> transport;
 
-    result_t<external_ref_t> immutable(immutable_kind_t kind, std::string_view id) const
+    result_t<external_ref_t>
+    immutable(immutable_kind_t kind, std::string_view id) const
     {
         if (kind_prefix(kind).empty() || !validate_object_id(id))
             return fail(errc_t::invalid_argument, "invalid immutable kind or ID");
-        return external_ref_t{cfg.lineage_prefix + "/" + std::string(kind_prefix(kind)) + "/" +
-                                  std::string(id), {}};
+        return external_ref_t{
+            cfg.lineage_prefix + "/" + std::string(kind_prefix(kind)) + "/" + std::string(id), {}};
     }
 
-    result_t<external_ref_t> external(const external_ref_t &ext) const
+    result_t<external_ref_t>
+    external(const external_ref_t &ext) const
     {
         if (!validate_external_key(ext.key) || cfg.external_prefix.size() + 1 + ext.key.size() > 1024 ||
             !format_detail::valid_version_text(ext.version))
@@ -79,7 +81,8 @@ struct s3_store_t::impl_t {
         return external_ref_t{cfg.external_prefix + "/" + ext.key, ext.version};
     }
 
-    result_t<object_meta_t> head(const result_t<external_ref_t> &ref) const
+    result_t<object_meta_t>
+    head(const result_t<external_ref_t> &ref) const
     {
         if (!ref)
             return std::unexpected(ref.error());
@@ -93,8 +96,9 @@ struct s3_store_t::impl_t {
         return object_meta_t{*size, ref->version};
     }
 
-    result_t<void> fetch(const external_ref_t &ref, std::uint64_t total, std::uint64_t offset,
-                         std::span<std::byte> out, bool ranged) const
+    result_t<void>
+    fetch(const external_ref_t &ref, std::uint64_t total, std::uint64_t offset, std::span<std::byte> out,
+          bool ranged) const
     {
         std::string interval;
         if (ranged) {
@@ -104,8 +108,8 @@ struct s3_store_t::impl_t {
                 return {};
             interval = std::to_string(offset) + "-" + std::to_string(offset + out.size() - 1);
         }
-        const auto response = transport->request(false, ref.key, ref.version,
-                                                 ranged ? "bytes=" + interval : "", out.size());
+        const auto response =
+            transport->request(false, ref.key, ref.version, ranged ? "bytes=" + interval : "", out.size());
         auto length = response_length(response, ranged ? 206 : 200, ref.version);
         if (!length)
             return std::unexpected(length.error());
@@ -122,8 +126,8 @@ struct s3_store_t::impl_t {
         return {};
     }
 
-    result_t<void> range(const result_t<external_ref_t> &ref, std::uint64_t offset,
-                         std::span<std::byte> out) const
+    result_t<void>
+    range(const result_t<external_ref_t> &ref, std::uint64_t offset, std::span<std::byte> out) const
     {
         if (out.size() > std::numeric_limits<std::uint64_t>::max() - offset)
             return fail(errc_t::invalid_argument, "S3 range overflow");

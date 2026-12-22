@@ -18,7 +18,8 @@ constexpr auto encoded = "/bucket/external/a%20b/file%23?versionId=v%2B%2F%3D%25
 struct responder_t {
     std::map<std::string, std::string> objects;
 
-    std::string operator()(const std::string &method, const std::string &path, const std::string &range) const
+    std::string
+    operator()(const std::string &method, const std::string &path, const std::string &range) const
     {
         auto error = [](std::string status) {
             return "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
@@ -30,22 +31,22 @@ struct responder_t {
 
         const bool fault = path.starts_with("/bucket/external/fault/") && path.ends_with("?versionId=id");
         CHECK(fault || path == encoded || objects.contains(path));
-        std::string bytes = fault || path == encoded ? "abcdef" : objects.at(path);
-        std::string pin   = path == encoded ? version : "id";
+        std::string bytes  = fault || path == encoded ? "abcdef" : objects.at(path);
+        std::string pin    = path == encoded ? version : "id";
         std::string status = "200 OK", headers;
         if ((fault || path == encoded) && method == "GET")
             CHECK(range == "bytes=2-4\r");
         if (!range.empty()) {
             CHECK(method == "GET");
             std::size_t first, last;
-            char end;
+            char        end;
             CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
             CHECK(first <= last && last < bytes.size());
             if (path.contains("/oversized-")) {
                 if (path.contains("/oversized-error?"))
                     status = "403 Forbidden";
                 if (path.contains("/oversized-partial?")) {
-                    status = "206 Partial Content";
+                    status  = "206 Partial Content";
                     headers = "Content-Range: bytes 2-4/6\r\n";
                 }
                 return "HTTP/1.1 " + status + "\r\nx-amz-version-id: id\r\n" + headers +
@@ -54,9 +55,9 @@ struct responder_t {
             if (path.contains("/unavailable?"))
                 return error("416 Range Not Satisfiable");
             if (!path.contains("/ignored?")) {
-                status = "206 Partial Content";
+                status     = "206 Partial Content";
                 auto total = bytes.size();
-                bytes = bytes.substr(first, last - first + 1);
+                bytes      = bytes.substr(first, last - first + 1);
                 if (path.contains("/wrong-total?"))
                     ++total;
                 if (path.contains("/short?"))
@@ -69,7 +70,8 @@ struct responder_t {
             }
         }
         return "HTTP/1.1 " + status + "\r\nConnection: close\r\nx-amz-version-id: " + pin + "\r\n" + headers +
-               "Content-Length: " + std::to_string(bytes.size()) + "\r\n\r\n" + (method == "HEAD" ? "" : bytes);
+               "Content-Length: " + std::to_string(bytes.size()) + "\r\n\r\n" +
+               (method == "HEAD" ? "" : bytes);
     }
 };
 
@@ -78,10 +80,10 @@ exercise(std::string_view test)
 {
     responder_t   respond;
     s3_loopback_t server;
-    sha256_t commit{};
+    sha256_t      commit{};
     if (test == "commit") {
         c1_fixture_t fixture;
-        commit = fixture.c1;
+        commit          = fixture.c1;
         const auto root = fixture.dir.lineage_root().parent_path();
         for (auto kind : {"lineage/commits", "lineage/nodes", "lineage/packs", "external"}) {
             for (const auto &entry : std::filesystem::directory_iterator(root / kind)) {
@@ -94,13 +96,13 @@ exercise(std::string_view test)
     }
     server.start(std::cref(respond));
     s3_store_config_t config;
-    config.bucket = "bucket";
-    config.region = "us-east-1";
+    config.bucket        = "bucket";
+    config.region        = "us-east-1";
     config.loopback_port = server.port;
     config.immutable_external_keys.insert("base");
     auto opened = s3_store_t::open(config);
     CHECK(opened);
-    auto &store = **opened;
+    auto                    &store = **opened;
     std::array<std::byte, 3> out{};
     if (test == "commit") {
         auto reader = session_t::open_commit(store, commit, {.base_verify = base_verify_t::on});
@@ -116,7 +118,7 @@ exercise(std::string_view test)
             std::fprintf(stderr, "range fault: %s\n", name.c_str());
             out.fill(std::byte{0xa5});
             const auto before = out;
-            auto result = store.get_external_range({"fault/" + name, "id"}, 2, out);
+            auto       result = store.get_external_range({"fault/" + name, "id"}, 2, out);
             CHECK(!result && result.error().code == code && out == before);
         };
         reject("ignored", errc_t::corrupt);
@@ -163,7 +165,8 @@ exercise(std::string_view test)
         CHECK(requests[0] == std::string("HEAD ") + encoded && requests[1] == std::string("GET ") + encoded);
     }
     else if (test == "commit") {
-        CHECK(std::ranges::find(requests, "GET /bucket/lineage/commits/" + format_hex64(commit)) != requests.end());
+        CHECK(std::ranges::find(requests, "GET /bucket/lineage/commits/" + format_hex64(commit)) !=
+              requests.end());
     }
     else if (test == "ranges") {
         CHECK(requests.size() == 18);

@@ -24,7 +24,10 @@ namespace objstore_test {
 struct s3_loopback_t {
     struct socket_t {
         int fd;
-        ~socket_t() { ::close(fd); }
+        ~socket_t()
+        {
+            ::close(fd);
+        }
     };
 
     socket_t                 listener{::socket(AF_INET, SOCK_STREAM, 0)};
@@ -72,7 +75,8 @@ struct s3_loopback_t {
                     while (std::getline(input, line)) {
                         for (auto &c : line)
                             c = std::tolower(static_cast<unsigned char>(c));
-                        CHECK(!line.starts_with("authorization:") && !line.starts_with("x-amz-security-token:"));
+                        CHECK(!line.starts_with("authorization:") &&
+                              !line.starts_with("x-amz-security-token:"));
                         if (line.starts_with("range:"))
                             range = line.substr(line.find_first_not_of(" \t", 6));
                     }
@@ -86,7 +90,8 @@ struct s3_loopback_t {
                     if (request.starts_with("GET /bucket/external/fault/oversized-")) {
                         // Withhold the rest. A streaming client cancels without waiting for EOF.
                         timeval timeout{5, 0};
-                        CHECK(::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+                        CHECK(::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ==
+                              0);
                         char byte;
                         auto n = ::recv(client.fd, &byte, 1, 0);
                         CHECK(n == 0 || (n < 0 && errno == ECONNRESET));
@@ -110,7 +115,10 @@ struct s3_loopback_t {
             worker.join();
         }
     }
-    ~s3_loopback_t() { stop(); }
+    ~s3_loopback_t()
+    {
+        stop();
+    }
 };
 
 } // namespace objstore_test

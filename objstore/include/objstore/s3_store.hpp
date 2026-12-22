@@ -9,12 +9,12 @@
 namespace objstore {
 
 struct s3_store_config_t {
-    std::string bucket;
-    std::string region;
-    std::string lineage_prefix  = "lineage"; // Retained immutable packs, nodes and commits.
-    std::string external_prefix = "external";
+    std::string           bucket;
+    std::string           region;
+    std::string           lineage_prefix  = "lineage"; // Retained immutable packs, nodes and commits.
+    std::string           external_prefix = "external";
     std::set<std::string> immutable_external_keys; // Relative keys allowed without a version ID.
-    unsigned loopback_port = 0; // Nonzero selects anonymous HTTP on 127.0.0.1 for fixtures.
+    unsigned              loopback_port = 0; // Nonzero selects anonymous HTTP on 127.0.0.1 for fixtures.
 };
 
 class s3_store_t final : public object_store_t {
