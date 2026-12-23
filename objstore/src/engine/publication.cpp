@@ -308,7 +308,7 @@ export_commit(object_store_t &store, const sha256_t &commit, const engine_config
     // A shared hit could hide same-size node corruption from the export.
     auto export_config              = config;
     export_config.shared_node_cache = nullptr;
-    auto opened = session_t::open_commit(store, commit, export_config);
+    auto opened                     = session_t::open_commit(store, commit, export_config);
     if (!opened)
         return std::unexpected(std::move(opened.error()));
     auto &reader = **opened;

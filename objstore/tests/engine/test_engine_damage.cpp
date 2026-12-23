@@ -520,7 +520,7 @@ shared_node_damage()
                 reason_t::bad_config);
 
     // The same digest is now requested as an internal node, not a leaf.
-    commit.height = 2;
+    commit.height    = 2;
     const auto wrong = write_commit(*f.store, commit).value().id;
     auto       bad   = session_t::open_commit(calls, wrong, cfg).value();
     CHECK(bad->set_eoa(commit.eof));
@@ -553,11 +553,11 @@ shared_node_eviction()
 {
     c1_fixture_t                  f;
     objstore_test::test_journal_t owner;
-    const auto snaps = reference_snapshots();
-    node_cache_t cache(*f.store, 1);
-    engine_config_t cfg;
+    const auto                    snaps = reference_snapshots();
+    node_cache_t                  cache(*f.store, 1);
+    engine_config_t               cfg;
     cfg.shared_node_cache = &cache;
-    auto check = [&](const sha256_t &id, unsigned index) {
+    auto check            = [&](const sha256_t &id, unsigned index) {
         auto reader = session_t::open_commit(*f.store, id, cfg).value();
         CHECK(reader->set_eoa(reader->eof()));
         check_bytes(*reader, 8192, std::span(snaps[index]).subspan(8192, 32));

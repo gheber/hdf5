@@ -82,7 +82,7 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
         return std::unexpected(store_error(std::move(ref.error())));
     auto writer_config              = config;
     writer_config.shared_node_cache = nullptr;
-    auto session = open_commit(store, ref->head.tip_commit_id, writer_config);
+    auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
     auto      &s        = *(*session)->impl_;

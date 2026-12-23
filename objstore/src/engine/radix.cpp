@@ -80,7 +80,9 @@ admit(std::map<Key, std::shared_ptr<const node_t>> &cache, std::deque<Key> &fifo
 struct node_cache_t::impl_t {
     // Extent decoding depends on page size. Binding checks run again on every shared hit.
     using key_t = std::pair<sha256_t, std::uint8_t>;
-    explicit impl_t(std::size_t max_nodes) : capacity(max_nodes) {}
+    explicit impl_t(std::size_t max_nodes) : capacity(max_nodes)
+    {
+    }
 
     const std::size_t                              capacity;
     std::mutex                                     mutex;
@@ -143,8 +145,8 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
         return found->second;
     }
 
-    const auto key = std::pair{id, geometry_.log2()};
-    auto *pool = shared ? shared->impl_.get() : nullptr;
+    const auto key  = std::pair{id, geometry_.log2()};
+    auto      *pool = shared ? shared->impl_.get() : nullptr;
     node_ptr_t ptr;
     if (pool) {
         std::lock_guard lock(pool->mutex);
@@ -156,7 +158,7 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
         // not discard a replacement installed after this entry was evicted.
         auto evict = [&] {
             std::lock_guard lock(pool->mutex);
-            auto it = pool->nodes.find(key);
+            auto            it = pool->nodes.find(key);
             if (it != pool->nodes.end() && it->second == ptr) {
                 pool->nodes.erase(it);
                 std::erase(pool->fifo, key);
@@ -166,9 +168,11 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
         if (!meta || meta->size != k_node_total_bytes_m1) {
             evict();
             if (!meta)
-                return std::unexpected(engine_error_t{meta.error().code, reason_t::none, meta.error().message});
+                return std::unexpected(
+                    engine_error_t{meta.error().code, reason_t::none, meta.error().message});
             if (meta->size < k_node_total_bytes_m1)
-                return std::unexpected(engine_error_t{errc_t::short_object, reason_t::none,
+                return std::unexpected(engine_error_t{
+                    errc_t::short_object, reason_t::none,
                     meta->size < k_node_header_bytes ? "short node header" : "object shorter than expected"});
             return corrupt("object longer than expected");
         }

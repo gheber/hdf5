@@ -347,8 +347,8 @@ open_dense_store(s3_loopback_t &server, const files_t &objects, auto observe)
         const auto      &bytes = objects.at(path);
         std::string_view body(bytes);
         std::string      status = "200 OK", headers;
-        std::size_t      first = 0;
-        const bool ranged = method == "GET" && path.contains("/packs/");
+        std::size_t      first  = 0;
+        const bool       ranged = method == "GET" && path.contains("/packs/");
         CHECK(ranged == !range.empty());
         if (ranged) {
             std::size_t last;
@@ -381,20 +381,20 @@ coalesce(const scenario_t &s)
     std::array<std::vector<std::string>, phases> trace;
     constexpr std::uint64_t pages = 9, crc_page = 5; // Corrupt the CRC of the sixth page of the run.
     s3_loopback_t           server;
-    auto store = open_dense_store(server, s.objects, [&](const auto &method, const auto &path,
-                                                         std::size_t first, std::string &body) {
-        if (!path.contains("/packs/"))
-            return;
-        const auto i = phase.load();
-        if (method == "HEAD")
-            trace.at(i).push_back("HEAD");
-        else {
-            const auto last = first + body.size() - 1;
-            trace.at(i).push_back("GET " + std::to_string(first) + "-" + std::to_string(last));
-            if (i == bad && first >= k_pack_header_bytes + span_pages * page)
-                body.at(4 * crc_page) ^= 1;
-        }
-    });
+    auto                    store = open_dense_store(
+        server, s.objects, [&](const auto &method, const auto &path, std::size_t first, std::string &body) {
+            if (!path.contains("/packs/"))
+                return;
+            const auto i = phase.load();
+            if (method == "HEAD")
+                trace.at(i).push_back("HEAD");
+            else {
+                const auto last = first + body.size() - 1;
+                trace.at(i).push_back("GET " + std::to_string(first) + "-" + std::to_string(last));
+                if (i == bad && first >= k_pack_header_bytes + span_pages * page)
+                    body.at(4 * crc_page) ^= 1;
+            }
+        });
     auto options           = verified;
     options.page_cache_max = 16;
     auto reader            = session_t::open_commit(*store, s.commit, options).value();
@@ -462,12 +462,12 @@ shared_nodes()
     // Sparse writes keep both children as leaves even with hybrid promotion enabled.
     constexpr auto            right = span_pages * page;
     constexpr engine_config_t options{.map_policy = map_policy_t::hybrid};
-    scratch_dir_t  dir("s3_exact_nodes");
-    auto           disk = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
-    test_journal_t owner;
+    scratch_dir_t             dir("s3_exact_nodes");
+    auto                      disk = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    test_journal_t            owner;
     CHECK(create_genesis(*disk, *owner.journal, {"main", 12, {}, {}}).status == publish_status_t::published);
     bytes_t expected(right + page);
-    auto publish = [&](bool initial) {
+    auto    publish = [&](bool initial) {
         auto writer = session_t::open_branch_write(*disk, *owner.journal, "main", options).value();
         CHECK(writer->set_eoa(expected.size()));
         auto write = [&](std::size_t offset, std::uint64_t seed) {
@@ -489,7 +489,7 @@ shared_nodes()
     b.objects.merge(a.objects); // Serve both exact commits from the same endpoint.
 
     using paths_t = std::vector<std::string>;
-    auto nodes = [&](const scenario_t &s) {
+    auto nodes    = [&](const scenario_t &s) {
         const auto c = read_commit(*disk, format_hex64(s.commit)).value();
         CHECK(c.height == 2);
         const auto root = read_node(*disk, format_hex64(c.root_node_id)).value();
@@ -508,20 +508,20 @@ shared_nodes()
     std::array<traffic_t, phases> trace;
     std::atomic<phase_t>          phase{phases};
     s3_loopback_t                 server;
-    auto store = open_dense_store(server, b.objects, [&](const auto &method, const auto &path,
-                                                         std::size_t, const std::string &body) {
-        auto      &t    = trace.at(phase.load());
-        const bool head = method == "HEAD";
-        ++(head ? t.heads : t.gets);
-        t.bytes += body.size();
-        if (path.contains("/nodes/")) {
-            (head ? t.node_heads : t.node_gets).push_back(path);
-            t.node_bytes += body.size();
-        }
-    });
+    auto                          store = open_dense_store(
+        server, b.objects, [&](const auto &method, const auto &path, std::size_t, const std::string &body) {
+            auto      &t    = trace.at(phase.load());
+            const bool head = method == "HEAD";
+            ++(head ? t.heads : t.gets);
+            t.bytes += body.size();
+            if (path.contains("/nodes/")) {
+                (head ? t.node_heads : t.node_gets).push_back(path);
+                t.node_bytes += body.size();
+            }
+        });
     constexpr std::size_t capacity = 5; // Both roots and all three distinct leaves.
     node_cache_t          cache(*store, capacity);
-    auto read = [&](phase_t p, const scenario_t &s, node_cache_t *shared) {
+    auto                  read = [&](phase_t p, const scenario_t &s, node_cache_t *shared) {
         phase                 = p;
         auto cfg              = options;
         cfg.shared_node_cache = shared;
@@ -542,10 +542,10 @@ shared_nodes()
 
     auto check = [&](phase_t p, phase_t control, const paths_t &gets) {
         constexpr std::array labels{"A-off", "A-cold", "A-warm", "B-mixed", "B-warm", "B-off"};
-        const auto &t = trace[p], &base = trace[control];
-        std::printf("nodes[%zu] %s HEAD/GET/body-bytes: nodes=%zu/%zu/%zu all=%zu/%zu/%zu\n",
-                    capacity, labels[p], t.node_heads.size(), t.node_gets.size(), t.node_bytes,
-                    t.heads, t.gets, t.bytes);
+        const auto          &t = trace[p], &base = trace[control];
+        std::printf("nodes[%zu] %s HEAD/GET/body-bytes: nodes=%zu/%zu/%zu all=%zu/%zu/%zu\n", capacity,
+                    labels[p], t.node_heads.size(), t.node_gets.size(), t.node_bytes, t.heads, t.gets,
+                    t.bytes);
         CHECK(t.node_heads == (control == off_a ? na : nb));
         CHECK(t.node_gets == gets && t.node_bytes == gets.size() * k_node_total_bytes_m1);
         CHECK(t.heads == base.heads && t.gets - gets.size() == base.gets - base.node_gets.size());
