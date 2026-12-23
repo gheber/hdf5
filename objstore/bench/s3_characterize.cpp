@@ -67,7 +67,7 @@ seed(s3_ref_emulator_t &server)
 
     server.immutable_only = true;
     server.run_prefix     = std::string(prefix) + "/";
-    auto add = [&](immutable_kind_t kind, const bytes_t &body, size_t expected) {
+    auto add              = [&](immutable_kind_t kind, const bytes_t &body, size_t expected) {
         CHECK(body.size() == expected);
         const auto digest = sha256(body).value();
         const auto id     = format_hex64(digest);
@@ -159,8 +159,8 @@ measure(http_collector_t &collector, const char *bucket, unsigned port, const ch
             csv << '\n';
             return row.response_2xx_bytes;
         };
-        os_txn_t *txn = nullptr;
-        hid_t     d = -1, space = -1;
+        os_txn_t  *txn = nullptr;
+        hid_t      d = -1, space = -1;
         const auto opened = phase("open", 0, [&] {
             CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
             hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
@@ -171,7 +171,7 @@ measure(http_collector_t &collector, const char *bucket, unsigned port, const ch
             space = H5Dget_space(d);
             CHECK(space >= 0);
         });
-        os_info_t info{};
+        os_info_t  info{};
         CHECK(opened > 0 && os_info(txn, &info) == OS_OK && std::string_view(info.pin) == tip);
         hsize_t n = 0;
         CHECK(H5Sget_simple_extent_ndims(space) == 1 && H5Sget_simple_extent_dims(space, &n, nullptr) == 1 &&

@@ -202,8 +202,8 @@ class http_collector_t {
         const auto t0 = std::chrono::steady_clock::now();
         fn();
         const auto dt = std::chrono::steady_clock::now() - t0;
-        const auto ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
+        const auto ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
         return summarize_http(take_phase(), ns ? ns : 1);
     }
 
