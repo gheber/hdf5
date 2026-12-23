@@ -1,9 +1,10 @@
-// M7.9a.3: offline accounting of one native HDF5 read-then-update workload on a local store.
+// M7.9a.3/.4: offline accounting of one native HDF5 read-then-update workload on a local store.
 // Joins three layers per phase: logical dataset calls (counted here, around H5Dread and H5Dwrite),
 // VFD callbacks and engine-to-store requests (both from the existing native test hooks). Counts only.
 // No network, no credentials. See docs/m79a-native-traffic.md for the columns and the limits.
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -532,12 +534,239 @@ run_once()
     validate(run);
     return run;
 }
+
+// ---- M7.9a.4: repeated trials and per-phase statistics -------------------------------------
+constexpr unsigned max_measured = 1000, max_warmup = 100;
+
+struct trials_args_t {
+    unsigned measured{}, warmup{};
+};
+
+unsigned
+parse_count(const std::string &text, unsigned lo, unsigned hi, const char *what)
+{
+    if (text.empty() || text.size() > 9 || text.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(what) + " must be a decimal integer");
+    const unsigned v = unsigned(std::stoul(text));
+    if (v < lo || v > hi)
+        throw std::invalid_argument(std::string(what) + " must be in [" + std::to_string(lo) + ", " +
+                                    std::to_string(hi) + "]");
+    return v;
+}
+
+// Arguments after the mode word: --measured N --warmup W, both required, each once, any order.
+trials_args_t
+parse_trials(const std::vector<std::string> &args)
+{
+    trials_args_t out;
+    bool          have_m = false, have_w = false;
+    for (size_t i = 0; i < args.size(); i += 2) {
+        if (i + 1 >= args.size())
+            throw std::invalid_argument("missing value after " + args[i]);
+        if (args[i] == "--measured" && !have_m) {
+            out.measured = parse_count(args[i + 1], 1, max_measured, "--measured");
+            have_m       = true;
+        }
+        else if (args[i] == "--warmup" && !have_w) {
+            out.warmup = parse_count(args[i + 1], 0, max_warmup, "--warmup");
+            have_w     = true;
+        }
+        else
+            throw std::invalid_argument("unknown or repeated option " + args[i]);
+    }
+    if (!have_m || !have_w)
+        throw std::invalid_argument("trials needs --measured N and --warmup W");
+    return out;
+}
+
+struct stats_t {
+    uint64_t count{}, min{}, median{}, p95{}, max{};
+    bool operator==(const stats_t &) const = default;
+};
+
+// median: middle sample, or for an even count the floor of the mean of the two middle samples.
+// p95: nearest rank, the sample at 1-based rank ceil(0.95 * count) of the sorted samples.
+stats_t
+summarize(std::vector<uint64_t> v)
+{
+    if (v.empty())
+        throw std::invalid_argument("no samples");
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    stats_t      s;
+    s.count  = n;
+    s.min    = v.front();
+    s.max    = v.back();
+    s.median = n % 2 ? v[n / 2] : v[n / 2 - 1] / 2 + v[n / 2] / 2 + ((v[n / 2 - 1] & v[n / 2]) & 1);
+    s.p95    = v[(95 * n + 99) / 100 - 1];
+    return s;
+}
+
+uint64_t
+phase_ns(const run_t &run, const std::string &phase)
+{
+    auto it = run.elapsed.find(phase);
+    return it == run.elapsed.end() ? 0 : uint64_t(it->second.count());
+}
+
+// Rows are in the phase order of the first run. Every run must have the same phases in that order.
+std::string
+stats_csv(const std::vector<run_t> &runs)
+{
+    if (runs.empty())
+        throw std::invalid_argument("no runs");
+    std::ostringstream out;
+    out << "run,phase,samples,min_ns,median_ns,p95_ns,max_ns\n";
+    for (const auto &r : runs)
+        if (r.phases != runs[0].phases)
+            throw std::runtime_error("phase lists differ between runs");
+    for (const auto &phase : runs[0].phases) {
+        std::vector<uint64_t> v;
+        for (const auto &r : runs)
+            v.push_back(phase_ns(r, phase));
+        const auto s = summarize(v);
+        out << "native_read_update," << phase << ',' << s.count << ',' << s.min << ',' << s.median << ','
+            << s.p95 << ',' << s.max << '\n';
+    }
+    return out.str();
+}
+
+// Counts and bytes, never time. Empty string means equal, else the first difference.
+std::string
+accounting_diff(const run_t &a, const run_t &b)
+{
+    if (csv(a, false) != csv(b, false))
+        return "csv accounting differs";
+    if (amplification_csv(a) != amplification_csv(b))
+        return "amplification accounting differs";
+    return {};
+}
+
+template <class F>
+bool
+throws(F &&f)
+{
+    try {
+        f();
+    }
+    catch (const std::exception &) {
+        return true;
+    }
+    return false;
+}
+
+void
+check_trials()
+{
+    auto st = [](std::vector<uint64_t> v) { return summarize(std::move(v)); };
+    // Known answers, unsorted input on purpose.
+    CHECK((st({5, 1, 3, 2, 4}) == stats_t{5, 1, 3, 5, 5}));
+    CHECK((st({4, 1, 3, 2}) == stats_t{4, 1, 2, 4, 4}));          // even: floor((2+3)/2)
+    CHECK((st({7}) == stats_t{1, 7, 7, 7, 7}));
+    CHECK((st({9, 9, 9}) == stats_t{3, 9, 9, 9, 9}));
+    CHECK((st({10, 20}) == stats_t{2, 10, 15, 20, 20}));
+    std::vector<uint64_t> seq;
+    for (uint64_t i = 20; i >= 1; --i)
+        seq.push_back(i);
+    CHECK((st(seq) == stats_t{20, 1, 10, 19, 20}));               // rank ceil(19.0) = 19
+    seq.push_back(21);
+    CHECK((st(seq) == stats_t{21, 1, 11, 20, 21}));               // rank ceil(19.95) = 20
+    constexpr uint64_t big = std::numeric_limits<uint64_t>::max();
+    CHECK((st({big, big - 1}) == stats_t{2, big - 1, big - 1, big, big}));
+    CHECK((st({big, big}).median == big));
+    CHECK(throws([] { summarize({}); }));
+
+    // Argument parsing.
+    auto ok = parse_trials({"--measured", "5", "--warmup", "2"});
+    CHECK(ok.measured == 5 && ok.warmup == 2);
+    ok = parse_trials({"--warmup", "0", "--measured", "1000"});
+    CHECK(ok.measured == 1000 && ok.warmup == 0);
+    const std::vector<std::vector<std::string>> bad = {
+        {},
+        {"--measured", "5"},
+        {"--warmup", "1"},
+        {"--measured", "0", "--warmup", "0"},
+        {"--measured", "1001", "--warmup", "0"},
+        {"--measured", "1", "--warmup", "101"},
+        {"--measured", "-1", "--warmup", "0"},
+        {"--measured", "+1", "--warmup", "0"},
+        {"--measured", "1x", "--warmup", "0"},
+        {"--measured", "", "--warmup", "0"},
+        {"--measured", "9999999999", "--warmup", "0"},
+        {"--measured", "1", "--warmup"},
+        {"--measured", "1", "--measured", "2", "--warmup", "0"},
+        {"--measured", "1", "--warmup", "0", "extra"},
+        {"--count", "1", "--warmup", "0"},
+        {"5", "2"},
+    };
+    for (const auto &a : bad)
+        CHECK(throws([&] { parse_trials(a); }));
+
+    // Aggregation over synthetic runs uses exactly the runs it is given, per phase.
+    std::vector<run_t> runs(3);
+    const uint64_t     ns[3][2] = {{30, 5}, {10, 7}, {20, 6}};
+    for (int i = 0; i < 3; ++i) {
+        runs[i].index("a");
+        runs[i].index("b");
+        runs[i].elapsed["a"] = std::chrono::nanoseconds(ns[i][0]);
+        runs[i].elapsed["b"] = std::chrono::nanoseconds(ns[i][1]);
+    }
+    CHECK(stats_csv(runs) == "run,phase,samples,min_ns,median_ns,p95_ns,max_ns\n"
+                             "native_read_update,a,3,10,20,30,30\n"
+                             "native_read_update,b,3,5,6,7,7\n");
+    runs[2].index("c");
+    CHECK(throws([&] { stats_csv(runs); }));
+    CHECK(throws([] { stats_csv({}); }));
+
+    // Accounting comparison ignores time and catches a one-byte or one-call change.
+    run_t x, y;
+    for (auto *r : {&x, &y}) {
+        r->add("base_full", logical, "H5Dread", 8);
+        r->add("base_full", store, "get_external_range", 5);
+    }
+    x.elapsed["base_full"] = std::chrono::nanoseconds(1);
+    y.elapsed["base_full"] = std::chrono::nanoseconds(999);
+    CHECK(accounting_diff(x, y).empty());
+    y.add("base_full", store, "get_external_range", 0);
+    CHECK(!accounting_diff(x, y).empty());
+    y = x;
+    y.add("base_full", logical, "H5Dread", 1);
+    x.add("base_full", logical, "H5Dread", 2);
+    CHECK(!accounting_diff(x, y).empty());
+}
+
+std::string
+run_trials(const trials_args_t &args)
+{
+    std::vector<run_t> measured;
+    run_t              first;
+    bool               have_first = false;
+    for (unsigned i = 0; i < args.warmup + args.measured; ++i) {
+        auto r = run_once();
+        if (!have_first) {
+            first      = r;
+            have_first = true;
+        }
+        else
+            CHECK(accounting_diff(first, r).empty());
+        if (i >= args.warmup)
+            measured.push_back(std::move(r));
+    }
+    return stats_csv(measured);
+}
 } // namespace
 
 int
 main(int argc, char **argv)
 try {
     const std::string mode = argc > 1 ? argv[1] : "csv";
+    const std::vector<std::string> rest(argv + std::min(argc, 2), argv + argc);
+    if (mode == "trials") {
+        std::cout << run_trials(parse_trials(rest));
+        return 0;
+    }
+    if (!rest.empty())
+        throw std::invalid_argument("unexpected argument " + rest[0]);
     if (mode == "csv") {
         std::cout << csv(run_once(), true);
         return 0;
@@ -546,8 +775,10 @@ try {
         std::cout << amplification_csv(run_once());
         return 0;
     }
-    CHECK(mode == "check");
+    if (mode != "check")
+        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, check)");
     check_amplification();
+    check_trials();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -556,6 +787,13 @@ try {
     std::cout << "bench_native_traffic: two runs, " << std::count(first.begin(), first.end(), '\n') - 1
               << " accounting rows each, identical\n";
     return 0;
+}
+catch (const std::invalid_argument &e) {
+    std::fprintf(stderr,
+                 "bench_native_traffic: %s\nusage: bench_native_traffic [csv|amplification|check]\n"
+                 "       bench_native_traffic trials --measured N --warmup W\n",
+                 e.what());
+    return 2;
 }
 catch (const std::exception &e) {
     std::fprintf(stderr, "bench_native_traffic: %s\n", e.what());

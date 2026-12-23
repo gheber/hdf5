@@ -91,6 +91,41 @@ close, decide, publish and release, so deferred puts count. Neither `pin` nor `e
 synthetic rows, including excluded open traffic, both directions, deferred work, duplicate puts,
 ref bodies and zero denominators. No observed amplification value is a performance threshold.
 
+## Repeated trials (`trials`, M7.9a.4)
+
+```sh
+./bench_native_traffic trials --measured N --warmup W
+```
+
+Both options are required, each once, in any order. `N` is the number of measured runs, 1 to
+1000. `W` is the number of excluded warmup runs, 0 to 100. Values must be plain decimal digits.
+Any other argument, a missing or repeated option, an out-of-range value or an unknown mode
+prints a usage line to stderr and exits with status 2. The other modes reject extra arguments.
+
+The benchmark runs the whole workload `W + N` times, each in a fresh scratch directory. The
+first `W` runs are discarded from the statistics. Every run, warmup included, is compared with
+the first run for logical, VFD and store counts and bytes, and for the amplification report.
+Any difference fails the command. Timing is the only column allowed to differ.
+
+Output columns: `run,phase,samples,min_ns,median_ns,p95_ns,max_ns`. There is one row per phase,
+in workload order. The sample is the `elapsed` value of that phase (defined above) in each
+measured run, so `samples` equals `N`.
+
+* `min_ns`, `max_ns`: smallest and largest sample.
+* `median_ns`: the middle sample of the sorted samples. For an even count, the mean of the two
+  middle samples, rounded down.
+* `p95_ns`: nearest rank. The sample at 1-based rank `ceil(0.95 * N)` of the sorted samples. No
+  interpolation. With fewer than 20 samples it equals the maximum.
+
+With small `N` these are descriptive numbers of a debug build on one machine, not confidence
+intervals. A phase that is entered twice in one run adds both spans into one sample.
+
+`check` also tests these definitions with known-answer inputs (odd and even counts, ties,
+unsorted input, a single sample, the largest 64-bit values, the rank boundaries at 20 and 21
+samples), the argument rejections, the per-phase aggregation, and that the accounting
+comparison ignores time but detects a changed call count or byte count. It does not run
+`trials` and asserts no timing value.
+
 ## Checks (CTest, no speed assertions)
 
 No put in any read phase; no VFD write in a read phase or in publication; logical read bytes
