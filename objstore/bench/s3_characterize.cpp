@@ -94,19 +94,19 @@ seed(s3_ref_emulator_t &server)
 // Exercise the actual transport gate. Only the rejected calls reach the client;
 // check_server below would see any dispatch outside the measured phases.
 void
-check_admission(unsigned port, const std::string &key)
+check_admission(unsigned port, const std::string &key, size_t max_calls)
 {
     auto client = m7_s3::connect("bucket", region, port);
     CHECK(client);
     for (bool put : {false, true}) {
-        http_collector_t       collector;
+        http_collector_t       collector(false, max_calls);
         http_telemetry_scope_t scope(collector);
         if (!put) {
-            for (unsigned i = 0; i < 512; ++i) {
+            for (size_t i = 0; i < max_calls; ++i) {
                 CHECK(http_collector_t::admit(m7_s3::http_method_t::get, &collector));
                 http_collector_t::on_exchange({}, &collector);
             }
-            CHECK(collector.all_exchanges().size() == 512);
+            CHECK(collector.all_exchanges().size() == max_calls);
         }
         const auto reply = put ? client->ref_request("PUT", key, "*", {}, "denied", 4096)
                                : client->request(true, key, {}, {}, 0);
@@ -204,39 +204,156 @@ measure(http_collector_t &collector, const char *bucket, unsigned port, const ch
     // No unaccounted requests in setup, verification or teardown.
     CHECK(calls == collector.all_exchanges().size());
 }
+
+// Opt-in --sweep. Fixed hard bounds, far below any budget: the collector refuses the 2049th HTTP
+// request before dispatch (8 sessions of 186 requests = 1488 expected), PUT is never admitted, and
+// the cumulative successful response body (about 1.3 MB expected) is checked after every phase.
+constexpr size_t sweep_page = 4096, sweep_trials = 7, sweep_max_requests = 2048, sweep_max_body = 4u << 20;
+struct sweep_read_t {
+    const char *label;
+    size_t      byte, ints, reads; // absolute file byte of the first int; ints per read; adjacent reads
+};
+// Page 0 holds HDF5 metadata in 0..2047 (read by open) and dataset bytes 2048..4095; pages 1..8
+// hold the rest of the dataset (4096..34815). Each geometry read before full32k targets disjoint
+// pages in 1..8 so phases stay independent even if a lower layer ever caches pages.
+constexpr sweep_read_t sweep_reads[] = {
+    {"within64", 2 * sweep_page + 256, 16, 1},   {"straddle64", 5 * sweep_page - 32, 16, 1},
+    {"aligned4k", 6 * sweep_page, 1024, 1},      {"shifted4k", 7 * sweep_page + 4, 1024, 1},
+    {"small16x64", sweep_page + 512, 16, 16},    {"contig1024", 3 * sweep_page + 512, 256, 1},
+};
+
+void
+measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, const char *tip, std::ostream &csv)
+{
+    CHECK(validate_object_id(tip) && !native_test::trace().enabled);
+    const auto lineage = std::string(prefix) + "/lineage", external = std::string(prefix) + "/external";
+    const os_s3_config_t cfg{bucket, region, lineage.c_str(), external.c_str(), nullptr, 0, port};
+    os_store_t          *store = nullptr;
+    CHECK(os_store_open_s3(&cfg, nullptr, nullptr, &store) == OS_OK);
+    size_t calls = 0, body = 0;
+    csv << "trial,phase,logical_bytes,file_offset," << k_http_csv_header << '\n';
+    for (unsigned trial = 0; trial <= sweep_trials; ++trial) { // trial 0 is the excluded warmup
+        auto phase = [&](const char *label, size_t logical_bytes, size_t file_offset, auto fn) {
+            const auto row = collector.measure_phase(fn);
+            CHECK(!row.s3_put_total_calls && !row.request_body_bytes && !row.s3_get_404_calls &&
+                  !row.s3_read_other_calls);
+            calls += row.s3_http_total_calls;
+            body += row.response_2xx_bytes;
+            CHECK(calls <= sweep_max_requests && body <= sweep_max_body);
+            csv << trial << ',' << label << ',' << logical_bytes << ',' << file_offset << ',';
+            row.write_csv(csv);
+            csv << '\n';
+            return row.response_2xx_bytes;
+        };
+        os_txn_t *txn = nullptr;
+        hid_t     d = -1, space = -1;
+        const auto opened = phase("open", 0, 0, [&] {
+            CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
+            hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
+            CHECK(p >= 0 && H5Pset_fapl_objstore(p, txn) >= 0);
+            CHECK(os_open(txn, p, &file) == OS_OK && H5Pclose(p) >= 0);
+            d = H5Dopen2(file, "values", H5P_DEFAULT);
+            CHECK(d >= 0);
+            space = H5Dget_space(d);
+            CHECK(space >= 0);
+        });
+        os_info_t info{};
+        CHECK(opened > 0 && os_info(txn, &info) == OS_OK && std::string_view(info.pin) == tip);
+        hsize_t n = 0;
+        CHECK(H5Sget_simple_extent_ndims(space) == 1 && H5Sget_simple_extent_dims(space, &n, nullptr) == 1 &&
+              n == count);
+        hid_t type = H5Dget_type(d);
+        CHECK(type >= 0 && H5Tequal(type, H5T_STD_I32LE) > 0 && H5Tclose(type) >= 0);
+        // The data are one contiguous extent at this file address; every phase below is derived from it.
+        const haddr_t off = H5Dget_offset(d);
+        CHECK(off != HADDR_UNDEF && off == 2048 && off % sizeof(int) == 0 &&
+              H5Dget_storage_size(d) == count * sizeof(int));
+        unsigned touched_pages = 1u; // page 0 is read by open; geometry reads partition pages 1..8
+        for (const auto &r : sweep_reads) {
+            const size_t bytes = r.ints * r.reads * sizeof(int), last = r.byte + bytes - 1;
+            CHECK(r.byte >= off && last < off + count * sizeof(int) && r.reads <= 16 &&
+                  (r.byte - off) % sizeof(int) == 0);
+            for (size_t page = r.byte / sweep_page; page <= last / sweep_page; ++page) {
+                CHECK(page < 9 && !(touched_pages & (1u << page)));
+                touched_pages |= 1u << page;
+            }
+            if (std::string_view(r.label) == "within64")
+                CHECK(r.byte / sweep_page == last / sweep_page);
+            if (std::string_view(r.label) == "straddle64")
+                CHECK(r.byte / sweep_page + 1 == last / sweep_page);
+            if (std::string_view(r.label) == "aligned4k")
+                CHECK(r.byte % sweep_page == 0 && last % sweep_page == sweep_page - 1);
+            if (std::string_view(r.label) == "shifted4k")
+                CHECK(r.byte % sweep_page == sizeof(int));
+            const size_t     first = (r.byte - off) / sizeof(int);
+            const hsize_t    len   = r.ints;
+            hid_t            mem   = H5Screate_simple(1, &len, nullptr);
+            std::vector<int> values(r.ints * r.reads, 0);
+            CHECK(mem >= 0);
+            phase(r.label, bytes, r.byte, [&] { // Selection calls are inside the timed region.
+                for (size_t k = 0; k < r.reads; ++k) {
+                    const hsize_t at = first + k * r.ints;
+                    CHECK(H5Sselect_hyperslab(space, H5S_SELECT_SET, &at, nullptr, &len, nullptr) >= 0);
+                    CHECK(H5Dread(d, H5T_NATIVE_INT, mem, space, H5P_DEFAULT,
+                                  values.data() + k * r.ints) >= 0);
+                }
+            });
+            for (size_t i = 0; i < values.size(); ++i)
+                CHECK(values[i] == 3 * int(first + i) - 100);
+            CHECK(H5Sclose(mem) >= 0);
+        }
+        CHECK(touched_pages == (1u << 9) - 1);
+        std::array<int, count> full;
+        full.fill(0);
+        phase("full32k", full.size() * sizeof(int), off, [&] {
+            CHECK(H5Dread(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, full.data()) >= 0);
+        });
+        for (size_t i = 0; i < full.size(); ++i)
+            CHECK(full[i] == 3 * int(i) - 100);
+        phase("close", 0, 0, [&] {
+            CHECK(H5Sclose(space) >= 0 && H5Dclose(d) >= 0);
+            CHECK(os_close(txn) == OS_OK && os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
+        });
+    }
+    CHECK(os_store_free(&store) == OS_OK);
+    CHECK(calls == collector.all_exchanges().size());
+}
 } // namespace
 
 int
 main(int argc, char **argv)
 {
 #ifdef OBJSTORE_LIVE_S3_BENCH
-    if (argc != 4 || std::string_view(argv[1]) != "--allow-live-s3-read" || !valid_bucket(argv[2]) ||
+    if ((argc != 4 && !(argc == 5 && std::string_view(argv[4]) == "--sweep")) ||
+        std::string_view(argv[1]) != "--allow-live-s3-read" || !valid_bucket(argv[2]) ||
         std::string_view(argv[3]) != region) {
-        std::fputs("usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2\n", stderr);
+        std::fputs("usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2 [--sweep]\n", stderr);
         return 2;
     }
+    const bool sweep = argc == 5;
 #else
-    (void)argv;
-    if (argc != 1) {
-        std::fputs("usage: bench_s3_loopback (no arguments)\n", stderr);
+    if (argc != 1 && !(argc == 2 && std::string_view(argv[1]) == "--sweep")) {
+        std::fputs("usage: bench_s3_loopback [--sweep]\n", stderr);
         return 2;
     }
+    const bool sweep = argc == 2;
 #endif
     try {
         CHECK(H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
         std::ostringstream csv;
         csv.exceptions(std::ios::failbit | std::ios::badbit);
-        http_collector_t       collector;
+        const size_t           max_calls = sweep ? sweep_max_requests : 512;
+        http_collector_t       collector(false, max_calls);
         http_telemetry_scope_t scope(collector);
 #ifdef OBJSTORE_LIVE_S3_BENCH
-        measure(collector, argv[2], 0, pin, csv);
+        (sweep ? measure_sweep : measure)(collector, argv[2], 0, pin, csv);
 #else
         s3_ref_emulator_t server;
         const auto        pin = seed(server);
         const auto        key = server.objects.begin()->first;
         server.start();
-        check_admission(server.port, key);
-        measure(collector, "bucket", server.port, pin.c_str(), csv);
+        check_admission(server.port, key, max_calls);
+        (sweep ? measure_sweep : measure)(collector, "bucket", server.port, pin.c_str(), csv);
         server.stop();
         check_server(server, collector.all_exchanges());
 #endif

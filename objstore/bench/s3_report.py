@@ -35,6 +35,24 @@ PHASES = {
 }
 TIMERS = HEADER.split(",")[-5:]
 
+# --sweep: same fixture, 1 warmup + 7 measured sessions. Offsets are absolute file bytes; the benchmark
+# verifies the dataset data start at 2048. Phase tuple: logical bytes, HEAD, GET 200, GET 206, body.
+SWEEP_HEADER = HEADER.replace("logical_bytes,", "logical_bytes,file_offset,", 1)
+SWEEP_TRIALS = 7
+SWEEP_OFFSETS = {"open": 0, "within64": 8448, "straddle64": 20448, "aligned4k": 24576, "shifted4k": 28676,
+                 "small16x64": 4608, "contig1024": 12800, "full32k": 2048, "close": 0}
+SWEEP_PHASES = {
+    "open": PHASES["open"],
+    "within64": (64, 3, 0, 2, 4100),
+    "straddle64": (64, 6, 0, 4, 8200),
+    "aligned4k": (4096, 3, 0, 2, 4100),
+    "shifted4k": (4096, 6, 0, 4, 8200),
+    "small16x64": (1024, 48, 0, 32, 65600),  # 16 adjacent 64 byte reads
+    "contig1024": (1024, 3, 0, 2, 4100),     # equal length (1024 bytes), disjoint pages, one read
+    "full32k": (32768, 27, 0, 18, 36900),
+    "close": PHASES["close"],
+}
+
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -51,6 +69,7 @@ def arguments(argv):
     parser.add_argument("--bucket")
     parser.add_argument("--region", choices=[REGION])
     parser.add_argument("--profile", help="Live only: select the CRT default chain profile via AWS_PROFILE")
+    parser.add_argument("--sweep", action="store_true", help="Run the fixed read-geometry sweep (1+7 sessions)")
     options = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
     if len(options) != len(set(options)):
         parser.error("duplicate option")
@@ -91,18 +110,21 @@ def check_build(cache, build, live):
         raise ValueError("incomplete build")
 
 
-def samples(raw):
+def samples(raw, sweep=False):
     # Only the collector's canonical ASCII representation can reach the output file.
+    phase_table = SWEEP_PHASES if sweep else PHASES
+    count = SWEEP_TRIALS + 1 if sweep else 4
     lines = raw.decode("ascii").split("\n")
-    if len(lines) != 4 * len(PHASES) + 2 or lines[0] != HEADER or lines[-1]:
+    if len(lines) != count * len(phase_table) + 2 or lines[0] != (SWEEP_HEADER if sweep else HEADER) or lines[-1]:
         raise ValueError("invalid header or incomplete run")
     trials = []
     rows = iter(lines[1:-1])
-    for trial in range(4):
+    for trial in range(count):
         phases = {}
-        for phase, (logical, heads, gets, ranges, body) in PHASES.items():
+        for phase, (logical, heads, gets, ranges, body) in phase_table.items():
             calls = heads + gets + ranges
-            prefix = [trial, phase, logical, calls, 0, 0, 0, 0, calls, heads, gets, ranges, 0, 0, 0, body, 0]
+            prefix = [trial, phase, logical, *([SWEEP_OFFSETS[phase]] if sweep else []),
+                      calls, 0, 0, 0, 0, calls, heads, gets, ranges, 0, 0, 0, body, 0]
             fields = next(rows).split(",")
             if fields[:-5] != list(map(str, prefix)) or not all(
                     re.fullmatch(r"0|[1-9][0-9]{0,11}", t) for t in fields[-5:]):
@@ -132,14 +154,15 @@ def cost(count):
     return format(RATE * count, "f")
 
 
-def summary(trials):
+def summary(trials, sweep=False):
+    phase_table = SWEEP_PHASES if sweep else PHASES
     text = io.StringIO()
     writer = csv.writer(text, lineterminator="\n")
     writer.writerow(["phase", "logical_bytes", "s3_head_200_calls", "s3_get_200_calls", "s3_get_206_calls",
                      "response_2xx_bytes", "s3_read_total_calls", "request_usd"] +
                     [f"{timer}_{stat}" for timer in TIMERS for stat in ("min", "median", "max")])
-    totals = tuple(map(sum, zip(*PHASES.values())))
-    for phase, counts in [*PHASES.items(), ("session", totals)]:
+    totals = tuple(map(sum, zip(*phase_table.values())))
+    for phase, counts in [*phase_table.items(), ("session", totals)]:
         calls = sum(counts[1:4])
         row = [phase, *counts, calls, cost(calls)]
         for i, timer in enumerate(TIMERS):
@@ -151,7 +174,8 @@ def summary(trials):
                 continue
             else:
                 values = [sum(t[i] for t in trial.values()) for trial in trials[1:]]
-            row.extend(sorted(values))  # Exactly three measured trials.
+            values.sort()  # Odd count (3 or 7) of measured trials: the middle value is the median.
+            row.extend([values[0], values[len(values) // 2], values[-1]])
         writer.writerow(row)
     return text.getvalue().encode(), sum(totals[1:4])
 
@@ -181,8 +205,11 @@ def run(args):
     cmd = [binary]
     if live:
         cmd.extend(["--allow-live-s3-read", args.bucket, REGION])
+    if args.sweep:
+        cmd.append("--sweep")
+    measured = SWEEP_TRIALS if args.sweep else 3
     manifest = {"mode": "live" if live else "loopback", "source": provenance(),
-                "warmup_trial": 0, "measured_trials": [1, 2, 3], "binary": binary.name,
+                "warmup_trial": 0, "measured_trials": list(range(1, measured + 1)), "binary": binary.name,
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "runner_sha256": hashlib.sha256(RUNNER.read_bytes()).hexdigest(),
                 "cmake_cache_sha256": hashlib.sha256(cache).hexdigest()}
@@ -193,7 +220,7 @@ def run(args):
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     manifest["end_utc"] = utc()
     raw = result.stdout
-    report, calls = summary(samples(raw))
+    report, calls = summary(samples(raw, args.sweep), args.sweep)
     manifest["pricing"] = {
         "scope": "Request-only estimate; no transfer costs or invoice amounts",
         "basis": "live reads" if live else "modeled loopback reads",
@@ -201,9 +228,11 @@ def run(args):
         "url": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-2/index.json",
         "publicationDate": "2026-12-14T23:07:27Z", "usd_per_get_or_head": cost(1),
         "measured_session": {"requests": calls, "usd": cost(calls)},
-        "measured_trials": {"requests": 3 * calls, "usd": cost(3 * calls)},
-        "full_run_including_warmup": {"requests": 4 * calls, "usd": cost(4 * calls)},
+        "measured_trials": {"requests": measured * calls, "usd": cost(measured * calls)},
+        "full_run_including_warmup": {"requests": (measured + 1) * calls, "usd": cost((measured + 1) * calls)},
     }
+    if args.sweep:
+        manifest["experiment"] = "sweep"
     manifest["files"] = {}
     for name, data in (("samples.csv", raw), ("summary.csv", report)):
         with (output / name).open("xb") as f:

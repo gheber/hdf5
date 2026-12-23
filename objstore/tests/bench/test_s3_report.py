@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench"))
@@ -28,9 +29,11 @@ def refusal(test, binary, args, usage):
 class LiveRefusals(unittest.TestCase):
     def test_usage_only(self):
         for args in ([], ["bucket", "us-east-2"], ["--wrong", "bucket", "us-east-2"],
-                     [LIVE[0], "bad/bucket", "us-east-2"], [LIVE[0], "bucket", "us-west-2"]):
+                     [LIVE[0], "bad/bucket", "us-east-2"], [LIVE[0], "bucket", "us-west-2"],
+                     [LIVE[0], "bucket", "us-east-2", "--sweeps"],
+                     ["--wrong", "bucket", "us-east-2", "--sweep"]):
             with self.subTest(args=args):
-                refusal(self, "bench_s3_live", args, b"usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2\n")
+                refusal(self, "bench_s3_live", args, b"usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2 [--sweep]\n")
 
 
 def invoke(build, out, *args):
@@ -144,7 +147,7 @@ class Report(unittest.TestCase):
                     report.check_build(self.cache.replace(line, bad), BUILD, False)
 
     def test_usage(self):
-        refusal(self, "bench_s3_loopback", [LIVE[0], LIVE[2], LIVE[4]], b"usage: bench_s3_loopback (no arguments)\n")
+        refusal(self, "bench_s3_loopback", [LIVE[0], LIVE[2], LIVE[4]], b"usage: bench_s3_loopback [--sweep]\n")
         out = self.root / "unused"
         for args in (LIVE[1:], LIVE[:1], LIVE[:1] + LIVE[3:], LIVE[:3] + LIVE[5:], LIVE[:-2],
                      ["--allow-live", *LIVE[1:]], [*LIVE[:-1], ""], [*LIVE[:4], "private-region", *LIVE[5:]],
@@ -218,7 +221,142 @@ sys.exit(int(Path('status').read_text()))
         self.assertFalse((out / "manifest.json").exists())
 
 
+class Sweep(unittest.TestCase):
+    """The opt-in --sweep experiment: loopback only; the live binary is never run."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(dir=BUILD, prefix="private-path-")
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name)
+        cls.out = cls.root / "sweep"
+        result = invoke(BUILD, cls.out, "--sweep")
+        if result.returncode or result.stderr or result.stdout:
+            raise AssertionError("loopback sweep failed or printed diagnostics")
+        cls.raw = (cls.out / "samples.csv").read_bytes()
+        cls.cache = (BUILD / "CMakeCache.txt").read_bytes()
+        cls.rows = list(csv.DictReader(io.StringIO(cls.raw.decode())))
+
+    def test_report(self):
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertEqual((manifest["mode"], manifest["experiment"]), ("loopback", "sweep"))
+        self.assertEqual(manifest["warmup_trial"], 0)
+        self.assertEqual(manifest["measured_trials"], list(range(1, 8)))
+        for name in ("samples.csv", "summary.csv"):
+            self.assertEqual(manifest["files"][name]["sha256"], digest(self.out / name))
+        for name, path in (("runner", report.RUNNER), ("binary", BUILD / "bench_s3_loopback")):
+            self.assertEqual(manifest[name + "_sha256"], digest(path))
+        pricing = manifest["pricing"]
+        self.assertIn("modeled", pricing["basis"])
+        self.assertEqual(pricing["measured_session"], {"requests": 186, "usd": "0.0000744000"})
+        self.assertEqual(pricing["measured_trials"], {"requests": 1302, "usd": "0.0005208000"})
+        self.assertEqual(pricing["full_run_including_warmup"], {"requests": 1488, "usd": "0.0005952000"})
+        # Fixed hard bounds: the benchmark admits at most 2048 requests, so the worst case stays far
+        # below one cent at the modeled request price.
+        self.assertLess(2048 * report.RATE, Decimal("0.001"))
+        self.assertEqual(len(self.rows), 8 * 9)
+        for key, total in (("s3_read_total_calls", 1488), ("response_2xx_bytes", 1281432), ("s3_put_total_calls", 0),
+                           ("request_body_bytes", 0), ("s3_get_404_calls", 0), ("s3_read_other_calls", 0)):
+            self.assertEqual(sum(int(r[key]) for r in self.rows), total)
+        summary = list(csv.DictReader((self.out / "summary.csv").read_text().splitlines()))
+        self.assertEqual([r["phase"] for r in summary], [*report.SWEEP_PHASES, "session"])
+        for line in summary:
+            phase = line["phase"]
+            for timer in report.TIMERS:
+                values = [line[f"{timer}_{stat}"] for stat in ("min", "median", "max")]
+                if phase == "session" and timer.startswith("ttfb_"):
+                    self.assertEqual(values, [""] * 3)
+                    continue
+                sums = sorted(sum(int(r[timer]) for r in self.rows if r["trial"] == str(t) and phase in ("session", r["phase"]))
+                              for t in range(1, 8))
+                self.assertEqual(list(map(int, values)), [sums[0], sums[3], sums[-1]])  # min, median of 7, max
+        self.assertEqual(summary[-1]["request_usd"], "0.0000744000")
+
+    def test_geometry(self):
+        phases = report.SWEEP_PHASES
+        page = 4096
+        # Offsets from the benchmark: equal 64 byte reads, one inside a page and one across a boundary.
+        within, straddle = report.SWEEP_OFFSETS["within64"], report.SWEEP_OFFSETS["straddle64"]
+        self.assertEqual(within // page, (within + 63) // page)
+        self.assertEqual(straddle // page + 1, (straddle + 63) // page)
+        self.assertEqual(phases["within64"][0], phases["straddle64"][0])
+        self.assertLess(phases["within64"][1], phases["straddle64"][1])
+        self.assertEqual(report.SWEEP_OFFSETS["aligned4k"] % page, 0)
+        self.assertEqual(report.SWEEP_OFFSETS["shifted4k"] % page, 4)
+        self.assertEqual(phases["aligned4k"][0], phases["shifted4k"][0])
+        self.assertLess(phases["aligned4k"][1], phases["shifted4k"][1])
+        self.assertEqual(phases["small16x64"][0], phases["contig1024"][0])  # equal lengths, disjoint pages
+        self.assertGreater(phases["small16x64"][4], phases["contig1024"][4])
+        self.assertEqual(phases["full32k"][0], 32768)
+        # Every measured read lies inside the 32 KiB dataset that starts at file byte 2048.
+        for name, offset in report.SWEEP_OFFSETS.items():
+            if phases[name][0]:
+                self.assertTrue(2048 <= offset and offset + phases[name][0] <= 2048 + 32768, name)
+        # The CSV rows carry the same offsets.
+        for r in self.rows:
+            self.assertEqual(int(r["file_offset"]), report.SWEEP_OFFSETS[r["phase"]])
+
+    def test_bad_samples(self):
+        lines = self.raw.splitlines(keepends=True)
+        for bad in (self.raw[:-1], self.raw + b"\n", self.raw + b"private-error", self.raw.replace(b"trial", b"phase"),
+                    b"".join(lines[:-1]), b"".join(lines[:2] + [lines[3], lines[2]] + lines[4:])):
+            with self.assertRaises(ValueError):
+                report.samples(bad, True)
+        with self.assertRaises(ValueError):
+            report.samples(self.raw)  # The baseline parser must not accept the sweep.
+        def reject(index, column, value):
+            fields = lines[index].rstrip().split(b",")
+            fields[column] = value
+            with self.subTest(row=index, column=column, value=value), self.assertRaises(ValueError):
+                report.samples(self.raw.replace(lines[index], b",".join(fields) + b"\n"), True)
+        for column in range(18):  # a counted, non-timing column, including file_offset
+            reject(2, column, b"1" if column != 1 else b"full32k")
+        reject(len(lines) - 1, -1, b"180000000000")
+        reject(len(lines) - 1, 3, b"1")
+
+    def test_guards(self):
+        for binary, args in (("bench_s3_loopback", ["--sweep", "--sweep"]), ("bench_s3_loopback", ["--sweeps"]),
+                             ("bench_s3_loopback", ["--sweep", "x"]), ("bench_s3_loopback", [LIVE[0], "--sweep"])):
+            refusal(self, binary, args, b"usage: bench_s3_loopback [--sweep]\n")
+        out = self.root / "unused"
+        for args in (["--sweep", "--sweep"], ["--sweep", *LIVE[1:]], ["--sweep=1"], ["--swee"]):
+            result = invoke(BUILD, out, *args)
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(result.stderr.startswith(b"usage: s3_report.py"))
+            self.assertNotIn(b"private-", result.stderr + result.stdout)
+            self.assertFalse(out.exists())
+        self.assertEqual(invoke(BUILD, out, "--sweep", *LIVE).returncode, 1)  # Offline cache, even with full opt-in.
+        self.assertFalse(out.exists())
+
+    def test_fake_live_child(self):
+        # The only live-mode child is a local script; it sees exactly the opt-ins plus --sweep.
+        build = self.root / "fake"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_bytes(self.cache.replace(bytes(BUILD), bytes(build)).replace(
+            b"OBJSTORE_LIVE_S3_BENCH:BOOL=OFF", b"OBJSTORE_LIVE_S3_BENCH:BOOL=ON"))
+        child = build / "bench_s3_live"
+        child.write_text(f'''#!{sys.executable} -I
+import sys
+from pathlib import Path
+with open('attempts', 'a') as f: f.write('x')
+assert sys.argv[1:] == ['--allow-live-s3-read', 'private-bucket', 'us-east-2', '--sweep']
+sys.stdout.buffer.write(Path('reply').read_bytes())
+''')
+        child.chmod(0o700)
+        (build / "reply").write_bytes(self.raw[:300])
+        self.assertEqual(invoke(build, self.root / "short", "--sweep", *LIVE).returncode, 1)
+        (build / "reply").write_bytes(self.raw)
+        out = self.root / "live"
+        self.assertEqual(invoke(build, out, "--sweep", *LIVE).returncode, 0)
+        self.assertEqual((build / "attempts").read_text(), "xx")
+        manifest = json.loads((out / "manifest.json").read_bytes())
+        self.assertEqual((manifest["mode"], manifest["experiment"]), ("live", "sweep"))
+        self.assertEqual(manifest["pricing"]["basis"], "live reads")
+        for path in out.iterdir():
+            self.assertNotIn(b"private-", path.read_bytes())
+
+
 if __name__ == "__main__":
     # Never discover live tests by default. Manual mode only checks usage errors.
-    suite = LiveRefusals if sys.argv[1:] == ["--live-refusals"] else Report
-    unittest.main(argv=[sys.argv[0]], defaultTest=suite.__name__)
+    suites = [LiveRefusals] if sys.argv[1:] == ["--live-refusals"] else [Report, Sweep]
+    unittest.main(argv=[sys.argv[0]], defaultTest=[suite.__name__ for suite in suites])

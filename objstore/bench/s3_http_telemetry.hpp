@@ -126,9 +126,11 @@ summarize_http(std::vector<m7_s3::http_exchange_t> evs, std::uint64_t elapsed_ns
 
 class http_collector_t {
   public:
-    explicit http_collector_t(bool allow_put = false) : allow_put_(allow_put)
+    // max_calls is the hard pre-dispatch admission cap for the whole process lifetime.
+    explicit http_collector_t(bool allow_put = false, std::size_t max_calls = 512)
+        : allow_put_(allow_put), max_calls_(max_calls)
     {
-        all_.reserve(max_calls);
+        all_.reserve(max_calls_);
     }
 
     static bool
@@ -137,7 +139,7 @@ class http_collector_t {
         auto &self = *static_cast<http_collector_t *>(user);
         try {
             std::lock_guard lock(self.mu_);
-            if (!self.failed_ && self.admitted_ < max_calls &&
+            if (!self.failed_ && self.admitted_ < self.max_calls_ &&
                 (method != m7_s3::http_method_t::put || self.allow_put_)) {
                 ++self.admitted_;
                 return true;
@@ -213,9 +215,9 @@ class http_collector_t {
             throw std::runtime_error("S3 HTTP request denied or telemetry incomplete");
     }
 
-    static constexpr std::size_t       max_calls = 512;
     mutable std::mutex                  mu_;
     const bool                          allow_put_;
+    const std::size_t                   max_calls_;
     std::atomic<bool>                   failed_{false};
     std::size_t                         admitted_{}, phase_start_{};
     std::vector<m7_s3::http_exchange_t> all_;
