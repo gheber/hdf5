@@ -200,8 +200,8 @@ class http_collector_t {
         const auto t0 = std::chrono::steady_clock::now();
         fn();
         const auto dt = std::chrono::steady_clock::now() - t0;
-        const auto ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
+        const auto ns =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count());
         return summarize_http(take_phase(), ns ? ns : 1);
     }
 
@@ -213,7 +213,7 @@ class http_collector_t {
             throw std::runtime_error("S3 HTTP request denied or telemetry incomplete");
     }
 
-    static constexpr std::size_t       max_calls = 512;
+    static constexpr std::size_t        max_calls = 512;
     mutable std::mutex                  mu_;
     const bool                          allow_put_;
     std::atomic<bool>                   failed_{false};
