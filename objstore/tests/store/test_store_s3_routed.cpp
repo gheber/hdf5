@@ -358,8 +358,10 @@ native_read(const scenario_t &s, local_t &local, const sha256_t &id, map_policy_
     CHECK(os_begin(store, OS_BRANCH, "main", nullptr, "logical.h5", 1, &denied) == OS_REFUSED && !denied);
     CHECK(os_begin(store, OS_UPDATE, "main", nullptr, "logical.h5", 1, &denied) == OS_REFUSED && !denied);
     CHECK(os_begin(store, OS_FORK, hex.c_str(), "forked", nullptr, 1, &denied) == OS_REFUSED && !denied);
-    CHECK(os_begin_read_cached(store, OS_BRANCH, "main", "logical.h5", 1, 4, &denied) == OS_REFUSED && !denied);
-    CHECK(os_begin_read_cached(store, OS_UPDATE, "main", "logical.h5", 1, 4, &denied) == OS_INVALID && !denied);
+    CHECK(os_begin_read_cached(store, OS_BRANCH, "main", "logical.h5", 1, 4, &denied) == OS_REFUSED &&
+          !denied);
+    CHECK(os_begin_read_cached(store, OS_UPDATE, "main", "logical.h5", 1, 4, &denied) == OS_INVALID &&
+          !denied);
     CHECK(os_store_bind_journal(store, lineage.c_str(), "ns", "00000000000000000000000000000001") ==
           OS_REFUSED);
 

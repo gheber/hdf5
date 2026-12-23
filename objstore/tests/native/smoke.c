@@ -50,7 +50,7 @@ read_view(os_store_t *store, os_mode_t mode, const char *selector, int edited)
 static int
 cached_args(os_store_t *s, const char *tip)
 {
-    os_txn_t    *t = NULL;
+    os_txn_t    *t       = NULL;
     const size_t sizes[] = {0, 1, span_bytes / 4096};
     for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
         CHECK(os_begin_read_cached(s, OS_BRANCH, "main", "logical.h5", 1, sizes[i], &t) == OS_OK && t);
