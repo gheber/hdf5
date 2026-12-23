@@ -26,18 +26,18 @@ void
 child(unsigned port, bool writer)
 {
     s3_store_config_t cfg;
-    cfg.bucket = "bucket";
-    cfg.region = "us-west-2";
+    cfg.bucket        = "bucket";
+    cfg.region        = "us-west-2";
     cfg.loopback_port = port;
     os_store_t store;
     store.source = s3_store_t::open(cfg).value();
     auto backend = std::make_unique<s3_ref_store_t>(port, *store.source, true, writer ? put : nullptr);
     CHECK(backend->usable());
     store.backend = std::move(backend);
-    auto head = [&](const char *name) { return tip(store.backend->get_ref(name).value().body); };
+    auto head     = [&](const char *name) { return tip(store.backend->get_ref(name).value().body); };
     if (writer) {
         scratch_dir_t dir("native_s3_publish", false);
-        auto journal = dir.lineage_root().parent_path() / "journal";
+        auto          journal = dir.lineage_root().parent_path() / "journal";
         CHECK(::mkdir(journal.c_str(), 0700) == 0);
         CHECK(os_store_bind_journal(&store, journal.c_str(), "loopback",
                                     "00000000000000000000000000000001") == OS_OK);
@@ -56,7 +56,7 @@ child(unsigned port, bool writer)
     }
     else {
         auto original = access_file(store, "main", false, false);
-        auto edited = access_file(store, "fork", false, true);
+        auto edited   = access_file(store, "fork", false, true);
         CHECK(original != edited && head("main") == original && head("fork") == edited);
     }
     CHECK(!store.users);
@@ -69,7 +69,7 @@ exercise(char *exe)
     server.mixed = true;
     server.start();
     auto run = [&](std::string role) {
-        auto port = std::to_string(server.port);
+        auto  port   = std::to_string(server.port);
         char *args[] = {exe, role.data(), port.data(), nullptr};
         pid_t pid;
         CHECK(posix_spawn(&pid, exe, nullptr, nullptr, args, environ) == 0);
@@ -85,9 +85,9 @@ exercise(char *exe)
     run("reader");
     server.stop();
     CHECK(!server.violations && !server.signed_requests);
-    std::vector<size_t> refs;
+    std::vector<size_t>   refs;
     std::set<std::string> fetched;
-    size_t ranges = 0, uploads = 0, immutable_bytes = 0, ref_bytes = 0;
+    size_t                ranges = 0, uploads = 0, immutable_bytes = 0, ref_bytes = 0;
     for (size_t i = 0; i < server.log.size(); ++i) {
         const auto &r = server.log[i];
         if (r.method == "PUT") {
