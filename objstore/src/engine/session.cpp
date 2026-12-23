@@ -3,6 +3,13 @@
 #include <optional>
 #include <utility>
 
+#ifdef OBJSTORE_WITH_S3
+#include <array>
+#include <functional>
+#include <future>
+
+#include "objstore/s3_store.hpp"
+#endif
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
 
@@ -380,7 +387,7 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const loca
 // consecutive logical pages that are also consecutive in one pack, share one mapping (one extent, or
 // plain page slots) and are either all warm or all cold. A warm run costs one fresh size and extent
 // check. A cold run costs one fresh size, a header read if needed, and two exact range reads. Every
-// CRC is validated before any page is admitted. A run of one page takes the established path.
+// CRC is validated before any page is admitted. Isolated pages take the established path.
 // Cached readers never have dirty or staged pages, so the radix result is the whole mapping.
 eresult_t<void>
 session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
@@ -422,15 +429,101 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             return nullptr;
         return &it->second.bytes;
     };
-    auto fail_pack = [&](const sha256_t &pack, error_t error) -> eresult_t<void> {
+    auto evict_pack = [&](const sha256_t &pack, const std::string &id) {
         std::erase_if(clean, [&](const auto &entry) { return entry.second.pack == pack; });
-        headers.by_pack_id.erase(format_hex64(pack));
-        return std::unexpected(store_error(std::move(error)));
+        headers.by_pack_id.erase(id);
     };
+    auto admit = [&](std::uint64_t first, const sha256_t &pack, std::uint64_t offset,
+                     std::span<const std::byte> all) {
+        const auto count = all.size() / psize;
+        // Earlier entries would be overwritten by later pages of this run anyway.
+        for (std::size_t k = count > cache_slots ? count - cache_slots : 0; k < count; ++k) {
+            const auto page = all.subspan(k * psize, psize);
+            clean.insert_or_assign((first + k) % cache_slots,
+                                   cached_page_t{pack, offset + k * std::uint64_t{psize},
+                                                 bytes_t(page.begin(), page.end())});
+        }
+    };
+
+#ifdef OBJSTORE_WITH_S3
+    constexpr std::size_t max_width = 4;
+    std::size_t           width     = 1;
+    if (config.pack_read_concurrency > 1) {
+        const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
+        if (s3 && s3->allows_parallel_pack_reads())
+            width = std::min(max_width, config.pack_read_concurrency);
+    }
+    struct run_t {
+        std::uint64_t                 first, offset;
+        sha256_t                      pack;
+        std::string                   id;
+        bytes_t                       pages;
+        pack_header_cache_t           cache;
+        std::optional<result_t<void>> outcome = std::nullopt;
+    };
+    std::vector<run_t> wave;
+    auto fetch_wave = [&]() -> eresult_t<void> {
+        // Planning is complete. No vector relocation until all futures have joined, even on unwind.
+        std::array<std::future<result_t<void>>, max_width> jobs;
+        auto fetch = [&backend = store, psize](run_t &run) {
+            return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize,
+                                   run.pages, &run.cache);
+        };
+        for (std::size_t i = 0; i + 1 < wave.size(); ++i) {
+            try {
+                jobs[i] = std::async(std::launch::async, fetch, std::ref(wave[i]));
+            }
+            catch (...) {
+                // Avoid further future allocations. The caller handles all unlaunched runs.
+                break;
+            }
+        }
+        // Run the caller's work before waiting. Defer even diagnostic string allocation
+        // until all workers have joined and all failed packs have been evicted.
+        for (auto i = wave.size(); i-- > 0;) {
+            auto &run = wave[i];
+            try {
+                run.outcome = jobs[i].valid() ? jobs[i].get() : fetch(run);
+            }
+            catch (...) {
+                run.outcome.reset();
+            }
+        }
+        run_t *failed = nullptr;
+        for (auto &run : wave) {
+            if (!run.outcome || !*run.outcome) {
+                evict_pack(run.pack, run.id);
+                if (!failed)
+                    failed = &run;
+            }
+        }
+        if (failed) {
+            if (!failed->outcome)
+                return std::unexpected(store_error(error_t{errc_t::io_error, "pack read worker failed"}));
+            return std::unexpected(store_error(std::move(failed->outcome->error())));
+        }
+        for (auto &run : wave) {
+            headers.by_pack_id.merge(run.cache.by_pack_id);
+            admit(run.first, run.pack, run.offset, run.pages);
+            const auto bytes = std::span(run.pages).subspan(geometry.offset_of(addr));
+            const auto n = std::min<std::uint64_t>({bytes.size(), out.size(), eof - addr});
+            std::ranges::copy(bytes.first(n), out.begin());
+            addr += n;
+            out = out.subspan(n);
+        }
+        wave.clear();
+        return {};
+    };
+#endif
 
     while (!out.empty() && addr < eof) {
         const auto total = std::min<std::uint64_t>(out.size(), eof - addr);
+#ifdef OBJSTORE_WITH_S3
+        // Only queue another run when the stashed lookup already proves it is a cold page.
+        const auto first = wave.empty() ? geometry.page_of(addr) : stash->first;
+#else
         const auto first = geometry.page_of(addr);
+#endif
         const auto last  = geometry.page_of(addr + total - 1);
         const auto off0  = geometry.offset_of(addr);
 
@@ -478,6 +571,37 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             }
         }
 
+#ifdef OBJSTORE_WITH_S3
+        if (width > 1 && head_off && !warm && (**head).kind == slot_kind_t::page) {
+            const auto &pack = (**head).object_id;
+            // A pack boundary can coincide with the coalescing cap, leaving no lookahead.
+            if (!stash && first + count <= last && wave.size() + 1 < width)
+                stash.emplace(first + count, locate(first + count));
+            auto can_extend = [&] {
+                if (wave.size() + 1 >= width || !stash || !stash->second || !*stash->second)
+                    return false;
+                const auto &next = **stash->second;
+                if (next.kind != slot_kind_t::page || next.object_id == pack ||
+                    warm_at(stash->first, next.byte_offset, next.object_id))
+                    return false;
+                return std::ranges::none_of(wave, [&](const run_t &r) { return r.pack == next.object_id; });
+            };
+            const bool more = can_extend();
+            if (more || !wave.empty()) {
+                auto &run = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
+                                              bytes_t(count * psize), pack_header_cache_t{});
+                run.cache.reuse_page_stat = true;
+                if (auto it = headers.by_pack_id.find(run.id); it != headers.by_pack_id.end())
+                    run.cache.by_pack_id.insert(*it);
+                if (!more) {
+                    if (auto read = fetch_wave(); !read)
+                        return read;
+                }
+                continue;
+            }
+        }
+#endif
+
         if (count == 1) {
             const auto n = geometry.piece_len(off0, out.size());
             if (auto read = resolve(addr, out.first(n), &*head); !read)
@@ -503,26 +627,24 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 
         if (warm) {
             auto checked = check_pack_range(store, id, *head_off, psize, std::max(required, count), &headers);
-            if (!checked)
-                return fail_pack(hs.object_id, std::move(checked.error()));
+            if (!checked) {
+                evict_pack(hs.object_id, id);
+                return std::unexpected(store_error(std::move(checked.error())));
+            }
             for (std::size_t k = 0; k < count; ++k)
                 emit(k, *hits[k]);
         }
         else {
             bytes_t buffer(count * psize);
             auto    read = read_pack_pages(store, id, *head_off, psize, count, buffer, &headers, required);
-            if (!read)
-                return fail_pack(hs.object_id, std::move(read.error()));
+            if (!read) {
+                evict_pack(hs.object_id, id);
+                return std::unexpected(store_error(std::move(read.error())));
+            }
             const std::span<const std::byte> all(buffer);
             for (std::size_t k = 0; k < count; ++k)
                 emit(k, all.subspan(k * psize, psize));
-            // Entries beyond the capacity would be overwritten by later pages of this run anyway.
-            for (std::size_t k = count > cache_slots ? count - cache_slots : 0; k < count; ++k) {
-                const auto page = all.subspan(k * psize, psize);
-                clean.insert_or_assign((first + k) % cache_slots,
-                                       cached_page_t{hs.object_id, *head_off + k * std::uint64_t{psize},
-                                                     bytes_t(page.begin(), page.end())});
-            }
+            admit(first, hs.object_id, *head_off, all);
         }
         addr += delivered;
         out = out.subspan(delivered);

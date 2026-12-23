@@ -25,6 +25,7 @@
 #include <aws/s3/s3_client.h>
 
 #include "objstore/object_store.hpp"
+#include "objstore/s3_store.hpp"
 
 namespace m7_s3 {
 #if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
@@ -690,3 +691,16 @@ connect_slots(const live_write_config_t &config)
 }
 #endif
 } // namespace m7_s3
+
+bool
+objstore::s3_store_t::allows_parallel_pack_reads() const noexcept
+{
+    // Request, signing and lease state are per exchange. The CRT manager pools four connections.
+    // Workers cannot inherit the caller's admission and recording hooks.
+#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+    const auto &sink = m7_s3::http_sink;
+    return !sink.record && !sink.admit && !sink.user;
+#else
+    return true;
+#endif
+}

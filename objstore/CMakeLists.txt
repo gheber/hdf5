@@ -154,6 +154,16 @@ endif()
 
 find_package(Threads REQUIRED)
 if(OBJSTORE_WITH_S3)
+  target_link_libraries(objstore_engine PRIVATE Threads::Threads)
+
+  add_executable(bench_s3_pack_reads bench/s3_pack_reads.cpp)
+  target_link_libraries(bench_s3_pack_reads PRIVATE objstore_engine Threads::Threads)
+  target_include_directories(bench_s3_pack_reads PRIVATE tests/store)
+  target_compile_definitions(bench_s3_pack_reads PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(bench_s3_pack_reads PRIVATE -Wall -Wextra)
+  add_test(NAME bench_s3_pack_reads COMMAND bench_s3_pack_reads)
+  set_tests_properties(bench_s3_pack_reads PROPERTIES TIMEOUT 30)
+
   add_executable(test_store_s3 tests/store/test_store_s3.cpp)
   target_link_libraries(test_store_s3 PRIVATE objstore_engine Threads::Threads)
   target_include_directories(test_store_s3 PRIVATE tests/store tests/engine)

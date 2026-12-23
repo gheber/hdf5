@@ -64,8 +64,8 @@ in cache state (either all warm hits or all cold misses):
   up that page twice.
 * **Hit/miss splits**: any transition between a warm hit and a cold miss (or any pack
   change, non-contiguous offset, unmapped hole or external slot) terminates the current
-  run and starts a new run with its own fresh stat. A single-page run uses the established
-  one-page path.
+  run and starts a new run with its own fresh stat. In serial mode, a single-page run
+  uses the established one-page path.
 * **Warm and cold runs**: a warm run of `count` pages performs one fresh pack size and
   range check (`HEAD` on S3) before copying from the direct-mapped slots. A cold run of
   `count` pages performs one fresh pack size check (`HEAD`, plus one 64-byte header GET
@@ -86,6 +86,10 @@ The default store implementation falls back to ordinary range reads. The S3
 backend uses the supplied size, and the native test hooks forward it. Raw range
 reads and external object reads are unchanged. Rebuild C++ store implementations
 against the updated `object_store_t` interface. The C API is unchanged.
+
+For the C++ option to overlap cold runs from distinct packs in one call, see
+[Concurrent cold pack reads](concurrent-cold-pack-reads.md). The comparisons below
+use the serial default.
 
 ## Compare identical reads on loopback
 

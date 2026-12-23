@@ -23,6 +23,7 @@ class s3_store_t final : public object_store_t {
     ~s3_store_t() override;
 
     store_capabilities_t capabilities() const noexcept override;
+    bool allows_parallel_pack_reads() const noexcept;
 
     result_t<put_receipt_t>          put_immutable(immutable_kind_t kind, std::string_view id,
                                                    std::span<const std::byte> data) override;

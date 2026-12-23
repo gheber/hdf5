@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <exception>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -19,8 +20,8 @@
 
 namespace objstore_test {
 
-// A synchronous, anonymous HTTP fixture. Configure the responder before start(),
-// and inspect its observations only after stop() has joined the worker.
+// Anonymous HTTP fixture. Multiple workers require a thread-safe responder.
+// Inspect fixture observations only after stop() has joined all workers.
 struct s3_loopback_t {
     struct socket_t {
         int fd;
@@ -35,7 +36,8 @@ struct s3_loopback_t {
     std::vector<std::string> requests;
     unsigned                 early_closes = 0;
     std::exception_ptr       failure;
-    std::jthread             worker;
+    std::mutex                mutex;
+    std::vector<std::jthread> workers;
 
     s3_loopback_t()
     {
@@ -51,15 +53,21 @@ struct s3_loopback_t {
     }
 
     void
-    start(auto respond)
+    start(auto respond, unsigned concurrency = 1)
     {
-        worker = std::jthread([this, respond](std::stop_token stop) {
+        CHECK(workers.empty() && concurrency >= 1 && concurrency <= 4);
+        auto serve = [this, respond, concurrency](std::stop_token stop) {
             try {
                 while (!stop.stop_requested()) {
                     socket_t client{::accept(listener.fd, nullptr, nullptr)};
                     if (stop.stop_requested())
                         break;
                     CHECK(client.fd >= 0);
+                    if (concurrency > 1) {
+                        timeval timeout{5, 0};
+                        for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
+                            CHECK(::setsockopt(client.fd, SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0);
+                    }
                     std::string request;
                     while (!request.contains("\r\n\r\n")) {
                         char buf[4096];
@@ -70,7 +78,10 @@ struct s3_loopback_t {
                     std::istringstream input(request);
                     std::string        method, path, line, range;
                     CHECK(input >> method >> path);
-                    requests.push_back(method + " " + path);
+                    {
+                        std::lock_guard lock(mutex);
+                        requests.push_back(method + " " + path);
+                    }
                     CHECK(method == "HEAD" || method == "GET");
                     while (std::getline(input, line)) {
                         for (auto &c : line)
@@ -95,24 +106,30 @@ struct s3_loopback_t {
                         char byte;
                         auto n = ::recv(client.fd, &byte, 1, 0);
                         CHECK(n == 0 || (n < 0 && errno == ECONNRESET));
+                        std::lock_guard lock(mutex);
                         ++early_closes;
                     }
                 }
             }
             catch (...) {
-                failure = std::current_exception();
+                std::lock_guard lock(mutex);
+                if (!failure)
+                    failure = std::current_exception();
                 ::shutdown(listener.fd, SHUT_RDWR);
             }
-        });
+        };
+        for (unsigned i = 0; i < concurrency; ++i)
+            workers.emplace_back(serve);
     }
 
     void
     stop()
     {
-        if (worker.joinable()) {
-            worker.request_stop();
+        if (!workers.empty()) {
+            for (auto &worker : workers)
+                worker.request_stop();
             ::shutdown(listener.fd, SHUT_RDWR);
-            worker.join();
+            workers.clear();
         }
     }
     ~s3_loopback_t()

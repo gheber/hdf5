@@ -61,6 +61,8 @@ struct engine_config_t {
     // Verified native pages per reader, direct-mapped by logical page modulo capacity.
     // Zero disables caching. Writers ignore this setting.
     std::size_t page_cache_max = 0;
+    // Concurrent cold runs in distinct packs for cached direct S3 readers only (clamped to 1..4).
+    std::size_t pack_read_concurrency = 1;
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };
