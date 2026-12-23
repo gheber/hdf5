@@ -200,6 +200,16 @@ s3_store_t::get_immutable_range(immutable_kind_t kind, std::string_view id, std:
     return impl_->range(impl_->immutable(kind, id), offset, out);
 }
 
+result_t<void>
+s3_store_t::get_checked_pack_range(std::string_view id, std::uint64_t checked_size, std::uint64_t offset,
+                                   std::span<std::byte> out)
+{
+    auto ref = impl_->immutable(immutable_kind_t::pack, id);
+    if (ref)
+        ref->checked_size = checked_size;
+    return impl_->range(ref, offset, out);
+}
+
 result_t<object_meta_t>
 s3_store_t::stat_external(const external_ref_t &ext)
 {

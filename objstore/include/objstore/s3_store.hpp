@@ -31,6 +31,8 @@ class s3_store_t final : public object_store_t {
                                                    std::uint64_t max_size) override;
     result_t<void> get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
                                        std::span<std::byte> out) override;
+    result_t<void> get_checked_pack_range(std::string_view id, std::uint64_t checked_size,
+                                          std::uint64_t offset, std::span<std::byte> out) override;
 
     result_t<object_meta_t> stat_external(const external_ref_t &ext) override;
     result_t<void>          get_external_range(const external_ref_t &ext, std::uint64_t offset,

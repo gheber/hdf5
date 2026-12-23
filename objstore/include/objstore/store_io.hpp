@@ -30,6 +30,7 @@ struct pack_object_t {
 // Per session, externally synchronized. A hit skips only the header read, never stat.
 struct pack_header_cache_t {
     std::unordered_map<std::string, pack_header_t> by_pack_id;
+    bool reuse_page_stat = false; // Only within one page access, never across hits.
 };
 
 struct loaded_ref_t {

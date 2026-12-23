@@ -91,8 +91,18 @@ pack_size(const pack_header_t &header)
     return k_pack_header_bytes + header.page_count * ((1ULL << header.page_log2) + 4);
 }
 
+result_t<void>
+pack_range(object_store_t &store, std::string_view id, std::optional<std::uint64_t> checked_size,
+           std::uint64_t offset, std::span<std::byte> out)
+{
+    if (checked_size)
+        return store.get_checked_pack_range(id, *checked_size, offset, out);
+    return store.get_immutable_range(immutable_kind_t::pack, id, offset, out);
+}
+
 result_t<pack_header_t>
-read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cache)
+read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cache,
+            std::optional<std::uint64_t> checked_size)
 {
     std::string key;
     if (cache) {
@@ -101,7 +111,7 @@ read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cac
             return it->second;
     }
     std::array<std::byte, k_pack_header_bytes> bytes;
-    if (auto read = store.get_immutable_range(immutable_kind_t::pack, id, 0, bytes); !read)
+    if (auto read = pack_range(store, id, checked_size, 0, bytes); !read)
         return std::unexpected(std::move(read.error()));
     auto header = decode_pack_header(bytes);
     if (header && cache)
@@ -194,18 +204,29 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
         page_size > (1ULL << k_max_page_log2) || !required_pages)
         return fail(errc_t::invalid_argument, "invalid page size or count");
 
-    auto header = read_header(store, pack_id_hex, hdr_cache);
+    // Share this access's stat even with a cold header GET. Keep header-first
+    // error ordering for ordinary reads.
+    std::optional<std::uint64_t> size;
+    if (hdr_cache && hdr_cache->reuse_page_stat) {
+        auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
+        if (!meta)
+            return std::unexpected(std::move(meta.error()));
+        size = meta->size;
+    }
+    auto header = read_header(store, pack_id_hex, hdr_cache, size);
     if (!header)
         return std::unexpected(std::move(header.error()));
-    constexpr auto kind = immutable_kind_t::pack;
-    auto           meta = store.stat_immutable(kind, pack_id_hex);
-    if (!meta)
-        return std::unexpected(std::move(meta.error()));
+    if (!size) {
+        auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
+        if (!meta)
+            return std::unexpected(std::move(meta.error()));
+        size = meta->size;
+    }
     // The public cache can also be populated by callers. Guard the shift and product.
     if (header->page_log2 < k_min_page_log2 || header->page_log2 > k_max_page_log2 ||
         header->page_count == 0 || header->page_count > (k_max_pack_payload_bytes >> header->page_log2))
         return fail(errc_t::corrupt, "invalid cached pack geometry");
-    if (auto checked = check_size(meta->size, pack_size(*header)); !checked)
+    if (auto checked = check_size(*size, pack_size(*header)); !checked)
         return std::unexpected(std::move(checked.error()));
     if ((1ULL << header->page_log2) != page_size)
         return fail(errc_t::corrupt, "pack page size mismatch");
@@ -228,15 +249,17 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
     if (!header)
         return std::unexpected(std::move(header.error()));
 
-    constexpr auto kind  = immutable_kind_t::pack;
-    const auto     index = (byte_offset - k_pack_header_bytes) / page_size;
+    std::optional<std::uint64_t> checked_size;
+    if (hdr_cache && hdr_cache->reuse_page_stat)
+        checked_size = pack_size(*header); // Equal to the fresh stat checked above.
+    const auto index = (byte_offset - k_pack_header_bytes) / page_size;
 
     std::vector<std::byte>   page(page_size);
     std::array<std::byte, 4> crc;
     const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
-    if (auto read = store.get_immutable_range(kind, pack_id_hex, byte_offset, page); !read)
+    if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, page); !read)
         return read;
-    if (auto read = store.get_immutable_range(kind, pack_id_hex, crc_offset, crc); !read)
+    if (auto read = pack_range(store, pack_id_hex, checked_size, crc_offset, crc); !read)
         return read;
     if (crc32c(page) != read_le<std::uint32_t>(crc))
         return fail(errc_t::corrupt, "pack page checksum mismatch");

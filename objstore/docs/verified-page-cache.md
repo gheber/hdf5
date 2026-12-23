@@ -1,9 +1,10 @@
 # Verified pages in a pinned reader
 
-A second read of the same 64 bytes needs one HEAD instead of three HEADs and two
-range GETs. The reader still checks that the pack exists and has the expected size.
-This is a loopback result, not a live S3 latency measurement. The [M7.9d live
-measurements](m79d-s3.md) used the uncached driver.
+For a 64-byte selection on a cold page with a known header, the cached reader
+sends one HEAD and two range GETs instead of three HEADs and two range GETs.
+A second read of that page needs only one HEAD to check that the pack still
+exists and has the expected size. These are loopback counts, not live S3 latency
+measurements. The [M7.9d live measurements](m79d-s3.md) used the uncached driver.
 
 ## Opt in
 
@@ -30,6 +31,21 @@ The cache assumes immutable packs: a same-size overwrite in storage cannot be de
 by a size check. Hits return the bytes verified on fill. Do not use this mode to audit
 stored data for later changes.
 
+## Reuse the pack size within one page access
+
+When the page cache is enabled, one fresh pack size check covers the header (if
+needed), page and checksum. Each S3 range GET must return status 206, the requested
+interval, the exact byte count and the same total size in `Content-Range`. The
+reader also compares the size with the decoded pack geometry. A mismatch fails
+the read. The decoded header can survive between accesses, but the observed size
+cannot replace the next HEAD, even when the next page belongs to the same pack.
+This keeps missing, truncated and enlarged packs detectable on repeated reads.
+
+The default store implementation falls back to ordinary range reads. The S3
+backend uses the supplied size, and the native test hooks forward it. Raw range
+reads and external object reads are unchanged. Rebuild C++ store implementations
+against the updated `object_store_t` interface. The C API is unchanged.
+
 ## Compare identical reads on loopback
 
 Use the offline build from [M7.9d](m79d-s3.md). Run the binary directly. `--cache`
@@ -47,20 +63,29 @@ The cache holds all nine 4 KiB file pages (36 KiB of payload). Counts are per se
 including open and close in each total. Response bytes exclude headers. Each pair uses
 the same file offsets, call order and value checks, with a fresh reader for each trial.
 
-| Workload | Requests off | Requests on | Response bytes off | Response bytes on |
-|---|---:|---:|---:|---:|
-| Open (both workloads) | 26 | 14 | 28,979 | 16,679 |
-| First 64 B selection | 5 | 5 | 4,100 | 4,100 |
-| Repeat that selection | 5 | 1 | 4,100 | 0 |
-| Baseline scan | 45 | 37 | 36,900 | 28,700 |
-| **Baseline total** | **81** | **57** | **74,079** | **49,479** |
-| Sixteen adjacent 64 B reads in the sweep | 80 | 20 | 65,600 | 4,100 |
-| Sweep scan | 45 | 9 | 36,900 | 0 |
-| **Sweep total** | **186** | **78** | **160,179** | **49,479** |
+The middle column records the page cache alone at `81553f89035`. The current
+`--cache` option also reuses the validated size. The last two columns show bytes
+without caching and with either cache implementation, respectively.
 
-The sixteen calls still execute separately. The first uses five requests and each
-of the other fifteen uses one HEAD. This saves 75% of requests, not the 93.75%
-that M7.9d measured by replacing sixteen calls with one. The other sweep selections
+| Workload | Requests off | Pages only | Pages and size | Bytes off | Bytes on |
+|---|---:|---:|---:|---:|---:|
+| Open (both workloads) | 26 | 14 | 11 | 28,979 | 16,679 |
+| First 64 B selection | 5 | 5 | 3 | 4,100 | 4,100 |
+| Repeat that selection | 5 | 1 | 1 | 4,100 | 0 |
+| Baseline scan | 45 | 37 | 23 | 36,900 | 28,700 |
+| **Baseline total** | **81** | **57** | **38** | **74,079** | **49,479** |
+| Sixteen adjacent 64 B reads in the sweep | 80 | 20 | 18 | 65,600 | 4,100 |
+| Sweep scan | 45 | 9 | 9 | 36,900 | 0 |
+| **Sweep total** | **186** | **78** | **59** | **160,179** | **49,479** |
+
+Both workloads fill nine pages in one pack. Sharing the size eliminates one HEAD
+for the header and two per fill. In the baseline, HEAD requests fell from 36 to 17.
+In the sweep they fell from 57 to 38. Both still used 21 GETs and transferred
+49,479 body bytes.
+
+The sixteen calls still execute separately. The first uses three requests and each
+of the other fifteen uses one HEAD. That saves 77.5% of the original requests.
+M7.9d saved 93.75% by replacing sixteen calls with one instead. The other sweep selections
 remain cold. The final scan benefits from the earlier reads: all nine pages are warm
 in the sweep, but only two are warm in the baseline. Neither result predicts the
 cost of a cold scan on a larger file.

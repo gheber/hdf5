@@ -1,6 +1,7 @@
 // M7.2: read-only exact-commit exports through the S3 adapter against a loopback fixture server.
 // See docs/m7-s3.md.
 #include <array>
+#include <atomic>
 #include <fstream>
 #include <map>
 #include <span>
@@ -78,8 +79,11 @@ stage(const scratch_dir_t &dir, object_store_t &store, const sha256_t &id, bytes
     return s;
 }
 
+enum class pack_step_t { bad_page, bad_crc, cold, warm, missing, retry };
+
 void
-run(const scenario_t &s, const std::string &target = {}, mutation_t fault = mutation_t::none)
+run(const scenario_t &s, const std::string &target = {}, mutation_t fault = mutation_t::none,
+    bool cached = false)
 {
     // Change only a private copy of the chosen object, never the staged source.
     std::string damaged;
@@ -92,10 +96,18 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
         if (fault == mutation_t::corrupt)
             damaged.at(k_pack_header_bytes) ^= 1; // Hit the first pack page, not an unused slice.
     }
+    using enum pack_step_t;
+    constexpr std::array steps{bad_page, bad_crc, cold, warm, missing, retry};
+    std::atomic<std::size_t> access{0};
+    std::array<std::string, steps.size()> trace;
     s3_loopback_t server;
     server.start([&](const auto &method, const auto &path, const auto &range) -> std::string {
         CHECK(s.objects.contains(path)); // Includes exact version queries; no refs, listings or fallback.
-        if (path == target && fault == mutation_t::missing)
+        const bool pack = cached && path.contains("/packs/");
+        const auto i    = access.load();
+        if (pack && method == "HEAD")
+            trace.at(i) += "HEAD";
+        if ((pack && steps.at(i) == missing) || (path == target && fault == mutation_t::missing))
             return "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         const auto      &bytes = path == target ? damaged : s.objects.at(path);
         std::string_view body(bytes); // Do not copy an entire pack for every range request.
@@ -107,9 +119,18 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
             char        end;
             CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
             CHECK(first <= last && last < bytes.size());
+            auto total = bytes.size();
+            if (pack) {
+                const auto length = last - first + 1;
+                trace.at(i) += first == 0 ? " header" : length == 4 ? " crc" : " page";
+                // Keep the stat, payload and checksum valid. Only the GET total disagrees.
+                if ((steps.at(i) == bad_page && first == k_pack_header_bytes) ||
+                    (steps.at(i) == bad_crc && length == 4))
+                    ++total;
+            }
             status  = "206 Partial Content";
             headers = "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
-                      std::to_string(bytes.size()) + "\r\n";
+                      std::to_string(total) + "\r\n";
             body = body.substr(first, last - first + 1);
         }
         if (s.versioned && path.contains("/external/")) {
@@ -128,7 +149,35 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
     config.loopback_port = server.port;
     if (!s.versioned)
         config.immutable_external_keys = {"base", canonical, onion};
-    auto    store = s3_store_t::open(config).value();
+    auto store = s3_store_t::open(config).value();
+    if (cached) {
+        auto options = verified;
+        options.page_cache_max = 1;
+        auto reader = session_t::open_commit(*store, s.commit, options).value();
+        CHECK(reader->set_eoa(s.expected.size()));
+        const bytes_t sentinel(32, std::byte{0xa5});
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            access = i;
+            auto out = sentinel;
+            auto result = reader->read(0, out);
+            if (steps[i] == bad_page || steps[i] == bad_crc || steps[i] == missing) {
+                check_error(result, steps[i] == missing ? errc_t::not_found : errc_t::corrupt);
+                CHECK(out == sentinel);
+            }
+            else
+                CHECK(result && std::ranges::equal(out, std::span(s.expected).first(out.size())));
+        }
+        server.stop();
+        if (server.failure)
+            std::rethrow_exception(server.failure);
+        CHECK(trace[0] == "HEAD header page");
+        CHECK(trace[1] == "HEAD header page crc");
+        CHECK(trace[2] == "HEAD header page crc");
+        CHECK(trace[3] == "HEAD");
+        CHECK(trace[4] == "HEAD");
+        CHECK(trace[5] == "HEAD header page crc");
+        return;
+    }
     bytes_t image;
     auto    result = export_commit(*store, s.commit, verified, [&](auto part) -> result_t<void> {
         image.insert(image.end(), part.begin(), part.end());
@@ -290,6 +339,8 @@ exercise(std::string_view test)
         const auto fixed  = dense(map_policy_t::fixed);
         const auto hybrid = dense(map_policy_t::hybrid);
         CHECK(fixed.expected == hybrid.expected);
+        for (const auto *s : {&fixed, &hybrid})
+            run(*s, {}, mutation_t::none, true);
         matrix(fixed);
         matrix(hybrid);
     }

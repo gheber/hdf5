@@ -96,6 +96,13 @@ class object_store_t {
     virtual result_t<void> get_immutable_range(immutable_kind_t kind, std::string_view id,
                                                std::uint64_t offset, std::span<std::byte> out) = 0;
 
+    // Only reuse the fresh pack stat if the response confirms the total.
+    virtual result_t<void> get_checked_pack_range(std::string_view id, std::uint64_t /*checked_size*/,
+                                                 std::uint64_t offset, std::span<std::byte> out)
+    {
+        return get_immutable_range(immutable_kind_t::pack, id, offset, out);
+    }
+
     // External objects support metadata and exact range reads only.
     virtual result_t<object_meta_t> stat_external(const external_ref_t &ext)     = 0;
     virtual result_t<void>          get_external_range(const external_ref_t &ext, std::uint64_t offset,

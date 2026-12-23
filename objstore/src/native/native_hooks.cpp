@@ -217,6 +217,12 @@ class observed_t final : public object_store_t, public stage_observer_t {
         auto r = start("get_immutable_range", id, k, off, out.size());
         return done(r, backend.get_immutable_range(k, id, off, out), out);
     }
+    result_t<void>
+    get_checked_pack_range(std::string_view id, uint64_t checked_size, uint64_t off, output_t out) override
+    {
+        auto r = start("get_immutable_range", id, kind_t::pack, off, out.size());
+        return done(r, backend.get_checked_pack_range(id, checked_size, off, out), out);
+    }
     result_t<object_meta_t>
     stat_external(const external_ref_t &ext) override
     {
