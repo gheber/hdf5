@@ -30,6 +30,8 @@ session_t::~session_t() = default;
 session_t::opened_t
 session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_config_t &config)
 {
+    if (config.shared_node_cache && &config.shared_node_cache->store_ != &store)
+        return std::unexpected(argument_error(reason_t::bad_config));
     auto commit = read_commit(store, format_hex64(id));
     if (!commit)
         return std::unexpected(store_error(std::move(commit.error())));
@@ -56,6 +58,8 @@ session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_c
 session_t::opened_t
 session_t::open_branch_read(object_store_t &store, std::string_view branch, const engine_config_t &config)
 {
+    if (config.shared_node_cache && &config.shared_node_cache->store_ != &store)
+        return std::unexpected(argument_error(reason_t::bad_config));
     auto ref = read_ref(store, branch);
     if (!ref)
         return std::unexpected(store_error(std::move(ref.error())));
@@ -76,7 +80,9 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto ref = read_ref(store, branch);
     if (!ref)
         return std::unexpected(store_error(std::move(ref.error())));
-    auto session = open_commit(store, ref->head.tip_commit_id, config);
+    auto writer_config              = config;
+    writer_config.shared_node_cache = nullptr;
+    auto session = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
     auto      &s        = *(*session)->impl_;
@@ -297,7 +303,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     else {
         if (page >= mask_from)
             return false;
-        auto inherited = radix.lookup(root(), page);
+        auto inherited = radix.lookup(root(), page, config.shared_node_cache);
         if (!inherited)
             return std::unexpected(std::move(inherited.error()));
         if (!*inherited)
@@ -408,7 +414,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         if (pg >= mask_from)
             return located_t{};
-        return radix.lookup(root(), pg);
+        return radix.lookup(root(), pg, config.shared_node_cache);
     };
     auto native = [](const located_t &l) {
         return l && (l->kind == slot_kind_t::page || l->kind == slot_kind_t::native_extent);

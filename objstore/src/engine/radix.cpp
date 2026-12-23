@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <mutex>
 #include <utility>
 
 #include "publication.hpp"
@@ -51,7 +52,48 @@ invalid(const char *message)
     return std::unexpected(engine_error_t{errc_t::invalid_argument, reason_t::none, message});
 }
 
+template <class Key>
+void
+admit(std::map<Key, std::shared_ptr<const node_t>> &cache, std::deque<Key> &fifo, std::size_t capacity,
+      const Key &key, const std::shared_ptr<const node_t> &node)
+{
+    if (!capacity)
+        return;
+    auto [entry, inserted] = cache.emplace(key, node);
+    if (!inserted) // Concurrent cold reads may finish in either order.
+        return;
+    try {
+        fifo.push_back(key);
+    }
+    catch (...) {
+        cache.erase(entry);
+        throw;
+    }
+    if (cache.size() > capacity) {
+        cache.erase(fifo.front());
+        fifo.pop_front();
+    }
+}
+
 } // namespace
+
+struct node_cache_t::impl_t {
+    // Extent decoding depends on page size. Binding checks run again on every shared hit.
+    using key_t = std::pair<sha256_t, std::uint8_t>;
+    explicit impl_t(std::size_t max_nodes) : capacity(max_nodes) {}
+
+    const std::size_t                              capacity;
+    std::mutex                                     mutex;
+    std::map<key_t, std::shared_ptr<const node_t>> nodes;
+    std::deque<key_t>                              fifo;
+};
+
+node_cache_t::node_cache_t(object_store_t &store, std::size_t max_nodes)
+    : store_(store), impl_(std::make_unique<impl_t>(max_nodes))
+{
+}
+
+node_cache_t::~node_cache_t() = default;
 
 bool
 radix_t::valid_page(const node_slot_t &slot) const
@@ -67,25 +109,16 @@ radix_t::valid_page(const node_slot_t &slot) const
            (offset - k_pack_header_bytes) % geometry_.size() == 0;
 }
 
-eresult_t<radix_t::node_ptr_t>
-radix_t::load(const sha256_t &id, std::uint8_t level)
+eresult_t<void>
+radix_t::validate(const node_t &node, std::uint8_t level) const
 {
-    if (auto found = cache_.find(id); found != cache_.end()) {
-        if (found->second->level != level)
-            return corrupt("unexpected radix node level");
-        return found->second;
-    }
-
-    auto node = read_node_with_extents(store_, format_hex64(id), geometry_.log2());
-    if (!node)
-        return std::unexpected(engine_error_t{node.error().code, reason_t::none, node.error().message});
-    if (node->level != level)
+    if (node.level != level)
         return corrupt("unexpected radix node level");
 
     // The domain is a power of two. Ancestors have checked all higher digits, so this check is
     // independent of the path and remains valid in the cache for this geometry.
-    for (std::uint64_t i = 0; i < node->slots.size(); ++i) {
-        const auto &slot = node->slots[i];
+    for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
+        const auto &slot = node.slots[i];
         if (slot.kind == slot_kind_t::empty)
             continue;
         if ((i << (8 * level)) >= geometry_.page_limit())
@@ -98,28 +131,73 @@ radix_t::load(const sha256_t &id, std::uint8_t level)
             return corrupt("invalid radix extent binding or offset");
     }
 
-    // Do not expose references into a cache that the next descent may evict.
-    auto ptr = std::make_shared<const node_t>(std::move(*node));
-    if (capacity_) {
-        const auto entry = cache_.emplace(id, ptr).first;
-        try {
-            fifo_.push_back(id);
+    return {};
+}
+
+eresult_t<radix_t::node_ptr_t>
+radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
+{
+    if (auto found = cache_.find(id); found != cache_.end()) {
+        if (found->second->level != level)
+            return corrupt("unexpected radix node level");
+        return found->second;
+    }
+
+    const auto key = std::pair{id, geometry_.log2()};
+    auto *pool = shared ? shared->impl_.get() : nullptr;
+    node_ptr_t ptr;
+    if (pool) {
+        std::lock_guard lock(pool->mutex);
+        if (auto it = pool->nodes.find(key); it != pool->nodes.end())
+            ptr = it->second;
+    }
+    if (ptr) {
+        // Pin the immutable value, not the lock, across store calls. A late failure must
+        // not discard a replacement installed after this entry was evicted.
+        auto evict = [&] {
+            std::lock_guard lock(pool->mutex);
+            auto it = pool->nodes.find(key);
+            if (it != pool->nodes.end() && it->second == ptr) {
+                pool->nodes.erase(it);
+                std::erase(pool->fifo, key);
+            }
+        };
+        auto meta = store_.stat_immutable(immutable_kind_t::node, format_hex64(id));
+        if (!meta || meta->size != k_node_total_bytes_m1) {
+            evict();
+            if (!meta)
+                return std::unexpected(engine_error_t{meta.error().code, reason_t::none, meta.error().message});
+            if (meta->size < k_node_total_bytes_m1)
+                return std::unexpected(engine_error_t{errc_t::short_object, reason_t::none,
+                    meta->size < k_node_header_bytes ? "short node header" : "object shorter than expected"});
+            return corrupt("object longer than expected");
         }
-        catch (...) {
-            cache_.erase(entry);
-            throw;
-        }
-        if (cache_.size() > capacity_) {
-            cache_.erase(fifo_.front());
-            fifo_.pop_front();
+        if (auto checked = validate(*ptr, level); !checked) {
+            evict();
+            return std::unexpected(checked.error());
         }
     }
+    else {
+        auto node = read_node_with_extents(store_, format_hex64(id), geometry_.log2());
+        if (!node)
+            return std::unexpected(engine_error_t{node.error().code, reason_t::none, node.error().message});
+        if (auto checked = validate(*node, level); !checked)
+            return std::unexpected(checked.error());
+        ptr = std::make_shared<const node_t>(std::move(*node));
+        if (pool) {
+            std::lock_guard lock(pool->mutex);
+            admit(pool->nodes, pool->fifo, pool->capacity, key, ptr);
+        }
+    }
+    admit(cache_, fifo_, capacity_, id, ptr);
     return ptr;
 }
 
 eresult_t<std::optional<node_slot_t>>
-radix_t::lookup(radix_root_t root, std::uint64_t page)
+radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
 {
+    if (shared && &shared->store_ != &store_)
+        return invalid("node cache belongs to another store");
     if (!valid_root(root))
         return corrupt("invalid radix root");
     if (page >= geometry_.page_limit())
@@ -131,7 +209,7 @@ radix_t::lookup(radix_root_t root, std::uint64_t page)
     auto level = root.height;
     for (;;) {
         --level;
-        auto node = load(id, level);
+        auto node = load(id, level, shared);
         if (!node)
             return std::unexpected(node.error());
         const auto &slot = (*node)->slots[(page >> (8 * level)) & 255];
@@ -205,7 +283,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     node.level           = height - 1;
     const bool inherited = old.height == height;
     if (inherited) {
-        auto loaded = load(old.root_node_id, node.level);
+        auto loaded = load(old.root_node_id, node.level, nullptr);
         if (!loaded)
             return std::unexpected(loaded.error());
         node = **loaded;

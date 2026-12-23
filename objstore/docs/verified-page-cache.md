@@ -16,6 +16,9 @@ S3 still requires an exact commit. The engine setting is `engine_config_t::page_
 Zero disables the cache. `os_begin` and `os_begin_with_map` retain their old behavior.
 Writers never use the cache, including when they read inherited or staged data.
 
+[Shared index nodes](shared-index-nodes.md) are a separate C++ opt-in. Enabling
+the page cache does not share decoded nodes across readers.
+
 Each reader starts empty and owns its pages until eviction, abort or destruction.
 A branch reader keeps the commit it opened even if the branch advances. The cache
 allocates slots on demand. It retains at most `max_pages` complete pages plus bookkeeping;

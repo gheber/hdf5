@@ -153,9 +153,9 @@ if(OBJSTORE_ENABLE_TEST_HOOKS)
 endif()
 
 find_package(Threads REQUIRED)
-if(OBJSTORE_WITH_S3)
-  target_link_libraries(objstore_engine PRIVATE Threads::Threads)
+target_link_libraries(objstore_engine PUBLIC Threads::Threads)
 
+if(OBJSTORE_WITH_S3)
   add_executable(bench_s3_pack_reads bench/s3_pack_reads.cpp)
   target_link_libraries(bench_s3_pack_reads PRIVATE objstore_engine Threads::Threads)
   target_include_directories(bench_s3_pack_reads PRIVATE tests/store)

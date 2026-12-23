@@ -26,7 +26,7 @@ struct radix_edit_t {
     node_slot_t   slot;
 };
 
-// A cache belongs to one immutable binding and geometry, never to the store at large.
+// Private cache entries belong to one immutable binding and geometry.
 struct radix_binding_t {
     sha256_t      id;
     std::uint64_t size;
@@ -43,7 +43,8 @@ class radix_t {
 
     // Return the terminal slot as stored (extent offsets name the first page).
     // Only a successful nullopt denotes a hole. No pack I/O.
-    eresult_t<std::optional<node_slot_t>> lookup(radix_root_t root, std::uint64_t page);
+    eresult_t<std::optional<node_slot_t>> lookup(radix_root_t root, std::uint64_t page,
+                                                 node_cache_t *shared = nullptr);
 
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
@@ -54,7 +55,8 @@ class radix_t {
   private:
     bool valid_page(const node_slot_t &slot) const;
     using node_ptr_t = std::shared_ptr<const node_t>;
-    eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level);
+    eresult_t<void>         validate(const node_t &node, std::uint8_t level) const;
+    eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level, node_cache_t *shared);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       staged_ledger_t *ledger, map_policy_t policy, bool at_root,

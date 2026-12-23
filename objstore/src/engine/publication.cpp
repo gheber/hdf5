@@ -305,7 +305,10 @@ export_commit(object_store_t &store, const sha256_t &commit, const engine_config
     if (!sink)
         return std::unexpected(
             engine_error_t{errc_t::invalid_argument, reason_t::none, "missing export sink"});
-    auto opened = session_t::open_commit(store, commit, config);
+    // A shared hit could hide same-size node corruption from the export.
+    auto export_config              = config;
+    export_config.shared_node_cache = nullptr;
+    auto opened = session_t::open_commit(store, commit, export_config);
     if (!opened)
         return std::unexpected(std::move(opened.error()));
     auto &reader = **opened;

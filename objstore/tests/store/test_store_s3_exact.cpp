@@ -339,6 +339,39 @@ dense(map_policy_t policy)
     return stage(dir, *store, r.commit_id, std::move(expected));
 }
 
+// Observe the actual response body after slicing pack ranges. HEAD advertises size but sends no body.
+auto
+open_dense_store(s3_loopback_t &server, const files_t &objects, auto observe)
+{
+    server.start([&objects, observe](const auto &method, const auto &path, const auto &range) {
+        const auto      &bytes = objects.at(path);
+        std::string_view body(bytes);
+        std::string      status = "200 OK", headers;
+        std::size_t      first = 0;
+        const bool ranged = method == "GET" && path.contains("/packs/");
+        CHECK(ranged == !range.empty());
+        if (ranged) {
+            std::size_t last;
+            char        end;
+            CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
+            CHECK(first <= last && last < bytes.size());
+            body    = body.substr(first, last - first + 1);
+            status  = "206 Partial Content";
+            headers = "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
+                      std::to_string(bytes.size()) + "\r\n";
+        }
+        std::string payload = method == "HEAD" ? "" : std::string(body);
+        observe(method, path, first, payload);
+        return "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers +
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + payload;
+    });
+    s3_store_config_t config;
+    config.bucket        = "bucket";
+    config.region        = "us-east-1";
+    config.loopback_port = server.port;
+    return s3_store_t::open(config).value();
+}
+
 // One cold read of nine adjacent pages must cost one HEAD, one payload range and one CRC range.
 void
 coalesce(const scenario_t &s)
@@ -348,47 +381,23 @@ coalesce(const scenario_t &s)
     std::array<std::vector<std::string>, phases> trace;
     constexpr std::uint64_t pages = 9, crc_page = 5; // Corrupt the CRC of the sixth page of the run.
     s3_loopback_t           server;
-    server.start([&](const auto &method, const auto &path, const auto &range) -> std::string {
-        CHECK(s.objects.contains(path));
-        const auto      &bytes = s.objects.at(path);
-        const bool       pack  = path.contains("/packs/");
-        const auto       i     = phase.load();
-        std::string_view body(bytes);
-        std::string      status = "200 OK", headers;
-        std::string      copy;
-        if (pack && method == "HEAD")
+    auto store = open_dense_store(server, s.objects, [&](const auto &method, const auto &path,
+                                                         std::size_t first, std::string &body) {
+        if (!path.contains("/packs/"))
+            return;
+        const auto i = phase.load();
+        if (method == "HEAD")
             trace.at(i).push_back("HEAD");
-        if (method == "GET" && pack) {
-            std::size_t first, last;
-            char        end;
-            CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
-            CHECK(first <= last && last < bytes.size());
+        else {
+            const auto last = first + body.size() - 1;
             trace.at(i).push_back("GET " + std::to_string(first) + "-" + std::to_string(last));
-            body = body.substr(first, last - first + 1);
-            if (i == bad && first >= k_pack_header_bytes + span_pages * page) {
-                copy = std::string(body);
-                copy.at(4 * crc_page) ^= 1;
-                body = copy;
-            }
-            status  = "206 Partial Content";
-            headers = "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
-                      std::to_string(bytes.size()) + "\r\n";
+            if (i == bad && first >= k_pack_header_bytes + span_pages * page)
+                body.at(4 * crc_page) ^= 1;
         }
-        else if (method == "GET")
-            CHECK(range.empty() || !pack);
-        return "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers +
-               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
-               (method == "HEAD" ? "" : std::string(body));
     });
-    s3_store_config_t config;
-    config.bucket                  = "bucket";
-    config.region                  = "us-east-1";
-    config.loopback_port           = server.port;
-    config.immutable_external_keys = {"base", canonical, onion};
-    auto store                     = s3_store_t::open(config).value();
-    auto options                   = verified;
-    options.page_cache_max         = 16;
-    auto reader                    = session_t::open_commit(*store, s.commit, options).value();
+    auto options           = verified;
+    options.page_cache_max = 16;
+    auto reader            = session_t::open_commit(*store, s.commit, options).value();
     CHECK(reader->set_eoa(s.expected.size()));
 
     std::size_t packs = 0, pack_size = 0;
@@ -448,9 +457,113 @@ coalesce(const scenario_t &s)
 }
 
 void
+shared_nodes()
+{
+    // Sparse writes keep both children as leaves even with hybrid promotion enabled.
+    constexpr auto            right = span_pages * page;
+    constexpr engine_config_t options{.map_policy = map_policy_t::hybrid};
+    scratch_dir_t  dir("s3_exact_nodes");
+    auto           disk = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
+    test_journal_t owner;
+    CHECK(create_genesis(*disk, *owner.journal, {"main", 12, {}, {}}).status == publish_status_t::published);
+    bytes_t expected(right + page);
+    auto publish = [&](bool initial) {
+        auto writer = session_t::open_branch_write(*disk, *owner.journal, "main", options).value();
+        CHECK(writer->set_eoa(expected.size()));
+        auto write = [&](std::size_t offset, std::uint64_t seed) {
+            const auto data = contents(seed);
+            CHECK(writer->write(offset, data));
+            std::ranges::copy(data, expected.begin() + offset);
+        };
+        if (initial)
+            write(0, 0);
+        write(right, initial ? 1 : 2);
+        const auto r = writer->publish();
+        CHECK(r.status == publish_status_t::published);
+        writer.reset();
+        return stage(dir, *disk, r.commit_id, expected);
+    };
+    auto a = publish(true);
+    auto b = publish(false);
+    CHECK(!std::ranges::equal(std::span(a.expected).last(page), std::span(b.expected).last(page)));
+    b.objects.merge(a.objects); // Serve both exact commits from the same endpoint.
+
+    using paths_t = std::vector<std::string>;
+    auto nodes = [&](const scenario_t &s) {
+        const auto c = read_commit(*disk, format_hex64(s.commit)).value();
+        CHECK(c.height == 2);
+        const auto root = read_node(*disk, format_hex64(c.root_node_id)).value();
+        CHECK(root.slots[0].kind == slot_kind_t::child && root.slots[1].kind == slot_kind_t::child);
+        auto path = [](const auto &id) { return "/bucket/lineage/nodes/" + format_hex64(id); };
+        return paths_t{path(c.root_node_id), path(root.slots[0].object_id), path(root.slots[1].object_id)};
+    };
+    const auto na = nodes(a), nb = nodes(b);
+    CHECK(na[0] != nb[0] && na[1] == nb[1] && na[2] != nb[2]);
+
+    enum phase_t { off_a, cold_a, warm_a, mixed_b, warm_b, off_b, phases };
+    struct traffic_t {
+        paths_t     node_heads, node_gets;
+        std::size_t node_bytes = 0, heads = 0, gets = 0, bytes = 0;
+    };
+    std::array<traffic_t, phases> trace;
+    std::atomic<phase_t>          phase{phases};
+    s3_loopback_t                 server;
+    auto store = open_dense_store(server, b.objects, [&](const auto &method, const auto &path,
+                                                         std::size_t, const std::string &body) {
+        auto      &t    = trace.at(phase.load());
+        const bool head = method == "HEAD";
+        ++(head ? t.heads : t.gets);
+        t.bytes += body.size();
+        if (path.contains("/nodes/")) {
+            (head ? t.node_heads : t.node_gets).push_back(path);
+            t.node_bytes += body.size();
+        }
+    });
+    constexpr std::size_t capacity = 5; // Both roots and all three distinct leaves.
+    node_cache_t          cache(*store, capacity);
+    auto read = [&](phase_t p, const scenario_t &s, node_cache_t *shared) {
+        phase                 = p;
+        auto cfg              = options;
+        cfg.shared_node_cache = shared;
+        auto reader           = session_t::open_commit(*store, s.commit, cfg).value();
+        CHECK(reader->pinned_commit() == s.commit && reader->set_eoa(s.expected.size()));
+        check_bytes(*reader, 0, std::span(s.expected).first(page));
+        check_bytes(*reader, right, std::span(s.expected).last(page));
+    }; // Destroy the session (including its private node and pack header caches) before the next open.
+    read(off_a, a, nullptr);
+    read(cold_a, a, &cache);
+    read(warm_a, a, &cache);
+    read(mixed_b, b, &cache);
+    read(warm_b, b, &cache);
+    read(off_b, b, nullptr);
+    server.stop();
+    if (server.failure)
+        std::rethrow_exception(server.failure);
+
+    auto check = [&](phase_t p, phase_t control, const paths_t &gets) {
+        constexpr std::array labels{"A-off", "A-cold", "A-warm", "B-mixed", "B-warm", "B-off"};
+        const auto &t = trace[p], &base = trace[control];
+        std::printf("nodes[%zu] %s HEAD/GET/body-bytes: nodes=%zu/%zu/%zu all=%zu/%zu/%zu\n",
+                    capacity, labels[p], t.node_heads.size(), t.node_gets.size(), t.node_bytes,
+                    t.heads, t.gets, t.bytes);
+        CHECK(t.node_heads == (control == off_a ? na : nb));
+        CHECK(t.node_gets == gets && t.node_bytes == gets.size() * k_node_total_bytes_m1);
+        CHECK(t.heads == base.heads && t.gets - gets.size() == base.gets - base.node_gets.size());
+        CHECK(t.bytes - t.node_bytes == base.bytes - base.node_bytes);
+    };
+    check(off_a, off_a, na);
+    check(cold_a, off_a, na);
+    check(warm_a, off_a, {});
+    check(mixed_b, off_b, {nb[0], nb[2]});
+    check(warm_b, off_b, {});
+    check(off_b, off_b, nb);
+}
+
+void
 exercise(std::string_view test)
 {
     if (test == "dense") {
+        shared_nodes();
         const auto fixed  = dense(map_policy_t::fixed);
         const auto hybrid = dense(map_policy_t::hybrid);
         CHECK(fixed.expected == hybrid.expected);

@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <fstream>
+#include <future>
 
 #include "test_journal.hpp"
 #include "counted_store.hpp"
@@ -454,6 +455,137 @@ failed_resolution(bool shrink)
     CHECK(result.error.code == errc_t::not_found && writer->state() == session_state_t::refused);
 }
 
+struct node_reads_t : counted_store_t {
+    using counted_store_t::counted_store_t;
+    unsigned gets = 0, stats = 0;
+
+    result_t<object_meta_t>
+    stat_immutable(immutable_kind_t kind, std::string_view id) override
+    {
+        stats += kind == immutable_kind_t::node;
+        return counted_store_t::stat_immutable(kind, id);
+    }
+    result_t<std::vector<std::byte>>
+    get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t limit) override
+    {
+        gets += kind == immutable_kind_t::node;
+        return counted_store_t::get_immutable(kind, id, limit);
+    }
+};
+
+void
+shared_node_damage()
+{
+    c1_fixture_t    f;
+    node_reads_t    calls(*f.store);
+    node_cache_t    cache(calls, 1), disabled(calls, 0);
+    engine_config_t cfg;
+    cfg.shared_node_cache = &cache;
+    const auto expected   = reference_snapshots().front();
+    auto       commit     = read_commit(*f.store, format_hex64(f.c1)).value();
+    const auto path       = f.dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id);
+    const auto saved      = f.dir.external_root() / "saved_node";
+    CHECK(fs::copy_file(path, saved));
+
+    auto open = [&](const engine_config_t &config) {
+        auto reader = session_t::open_commit(calls, f.c1, config).value();
+        CHECK(reader->set_eoa(expected.size()));
+        return reader;
+    };
+    auto read = [&](session_t &reader, bool warm) {
+        calls.gets = calls.stats = 0;
+        check_bytes(reader, 4096, std::span(expected).subspan(4096, 32));
+        CHECK(calls.gets == !warm && calls.stats == warm);
+    };
+    read(*open(cfg), false);
+    read(*open(cfg), true);
+    for (auto code : {errc_t::not_found, errc_t::short_object, errc_t::corrupt}) {
+        if (code == errc_t::corrupt)
+            fs::resize_file(path, fs::file_size(path) + 1);
+        else
+            damage(path, code, 0);
+        auto reader = session_t::open_branch_read(calls, "main", cfg).value();
+        CHECK(reader->pinned_commit() == f.c1 && reader->set_eoa(expected.size()));
+        calls.gets = calls.stats = 0;
+        failed_read(*reader, 4096, code);
+        CHECK(!calls.gets && calls.stats == 1);
+        CHECK(fs::copy_file(saved, path, fs::copy_options::overwrite_existing));
+        read(*reader, false); // Failed stat must evict; retry in the same session.
+        read(*open(cfg), true);
+    }
+
+    // A second store object cannot borrow the cache, even for the same lineage.
+    check_error(session_t::open_commit(*f.store, f.c1, cfg), errc_t::invalid_argument, reason_t::bad_config);
+    check_error(session_t::open_branch_read(*f.store, "main", cfg), errc_t::invalid_argument,
+                reason_t::bad_config);
+
+    // The same digest is now requested as an internal node, not a leaf.
+    commit.height = 2;
+    const auto wrong = write_commit(*f.store, commit).value().id;
+    auto       bad   = session_t::open_commit(calls, wrong, cfg).value();
+    CHECK(bad->set_eoa(commit.eof));
+    calls.gets = calls.stats = 0;
+    failed_read(*bad, 0, errc_t::corrupt);
+    CHECK(!calls.gets && calls.stats == 1);
+
+    engine_config_t zero;
+    zero.shared_node_cache = &disabled;
+    read(*open(zero), false);
+    read(*open(zero), false);
+    cfg.node_cache_max = 0;
+    read(*open(cfg), false);
+    read(*open(cfg), true);
+    // Same-size damage distinguishes a shared hit from a fresh digest check.
+    damage(path, errc_t::corrupt, k_node_header_bytes);
+    read(*open(cfg), true);
+    failed_read(*open({}), 4096, errc_t::corrupt);
+    failed_read(*open(zero), 4096, errc_t::corrupt);
+    failed_export(calls, f.c1, errc_t::corrupt, cfg);
+    objstore_test::test_journal_t owner;
+    auto writer = session_t::open_branch_write(calls, *owner.journal, "main", cfg).value();
+    CHECK(writer->set_eoa(commit.eof));
+    failed_read(*writer, 4096, errc_t::corrupt);
+    CHECK(writer->abort());
+}
+
+void
+shared_node_eviction()
+{
+    c1_fixture_t                  f;
+    objstore_test::test_journal_t owner;
+    const auto snaps = reference_snapshots();
+    node_cache_t cache(*f.store, 1);
+    engine_config_t cfg;
+    cfg.shared_node_cache = &cache;
+    auto check = [&](const sha256_t &id, unsigned index) {
+        auto reader = session_t::open_commit(*f.store, id, cfg).value();
+        CHECK(reader->set_eoa(reader->eof()));
+        check_bytes(*reader, 8192, std::span(snaps[index]).subspan(8192, 32));
+    };
+    check(f.c1, 0);
+    auto       writer = session_t::open_branch_write(*f.store, *owner.journal, "main", {}).value();
+    const auto c2     = write_c2(*writer);
+    const auto root   = read_commit(*f.store, format_hex64(f.c1)).value().root_node_id;
+    const auto path   = f.dir.lineage_root() / "nodes" / format_hex64(root);
+    damage(path, errc_t::corrupt, k_node_header_bytes);
+    check(f.c1, 0);
+    check(c2, 1); // The second root displaces C1, forcing a digest check.
+    auto cold = session_t::open_commit(*f.store, f.c1, cfg).value();
+    CHECK(cold->set_eoa(cold->eof()));
+    failed_read(*cold, 8192, errc_t::corrupt);
+    damage(path, errc_t::corrupt, k_node_header_bytes);
+
+    auto alternate = [&](unsigned start) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto index = (start + i) % 2;
+            check(index ? c2 : f.c1, index);
+        }
+    };
+    auto other = std::async(std::launch::async, alternate, 1);
+    alternate(0);
+    other.get();
+}
+
 void
 page_cache()
 {
@@ -799,6 +931,8 @@ main()
         export_failures();
         failed_resolution(false);
         failed_resolution(true);
+        shared_node_damage();
+        shared_node_eviction();
         page_cache();
     });
 }

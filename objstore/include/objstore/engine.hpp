@@ -53,16 +53,38 @@ template <class T> using eresult_t = std::expected<T, engine_error_t>;
 
 enum class map_policy_t : std::uint8_t { fixed, hybrid };
 
+// Thread-safe second level for pinned readers of one immutable store. The store must
+// outlive the cache, and the cache must outlive all sessions using it. Zero disables it.
+// Hits check existence and size, not the digest again: same-size mutation is not supported.
+class node_cache_t {
+  public:
+    node_cache_t(object_store_t &store, std::size_t max_nodes);
+    ~node_cache_t();
+    node_cache_t(const node_cache_t &)            = delete;
+    node_cache_t &operator=(const node_cache_t &) = delete;
+
+  private:
+    friend class session_t;
+    friend class radix_t;
+    struct impl_t;
+    object_store_t         &store_;
+    std::unique_ptr<impl_t> impl_;
+};
+
 struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;
     base_verify_t base_verify       = base_verify_t::off;
-    std::size_t   node_cache_max    = 1024;                // Decoded nodes; zero disables caching.
+    std::size_t   node_cache_max    = 1024;                // Private decoded nodes; zero disables this level.
     map_policy_t  map_policy        = map_policy_t::fixed; // Promotion only. Readers follow stored slots.
     // Verified native pages per reader, direct-mapped by logical page modulo capacity.
     // Zero disables caching. Writers ignore this setting.
     std::size_t page_cache_max = 0;
     // Concurrent cold runs in distinct packs for cached direct S3 readers only (clamped to 1..4).
     std::size_t pack_read_concurrency = 1;
+    // Borrowed by readers only, independent of node_cache_max. Writers and exports ignore it.
+    // The cache must belong to the same store and stay alive from open through reader destruction.
+    // After cache destruction, clear this pointer in each config copy before reusing it for a reader.
+    node_cache_t *shared_node_cache = nullptr;
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };
