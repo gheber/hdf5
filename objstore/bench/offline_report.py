@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md and docs/m79b-layout.md.
+docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md and docs/m79b-reads.md.
 """
 import argparse
 import csv
@@ -548,7 +548,6 @@ def validate_layout(text, policy, layout, workload):
         need(r["tree_nodes"] == 1 and r["leaf_nodes"] == 1 and r["native_extents"] == 0 and mapped_pages <= 256,
              case + ": height-1 tree")
     elif height == 2:
-        # Level-1 root slots partition the 1 MiB regions into leaves and native extents.
         need(r["tree_nodes"] == 1 + r["leaf_nodes"] and r["leaf_nodes"] + r["native_extents"] <= regions,
              case + ": height-2 tree")
     else:
@@ -632,6 +631,172 @@ def run_layout(traffic, measured, warmup, execute):
     return {"native_layout_samples.csv": raw.getvalue(), "native_layout.csv": summary.getvalue()}
 
 
+# M7.9b.5: read patterns and cache modes. Mirrors the tables of bench_native_traffic reads.
+READ_LAYOUTS = ("contiguous", "chunk_64k", "scaleoffset_64k")
+READ_CACHES = ("default", "raw_off")
+# pattern: (logical calls, logical bytes)
+READ_PATTERNS = {"seq_full": (16, 4194304), "hot_tile": (16, 262144), "strided_col": (16, 65536),
+                 "random_4k": (32, 131072)}
+READS_SCOPE_FIELDS = ("vfd_draw_read_bytes", "vfd_meta_read_bytes", "get_calls", "get_bytes", "node_get_calls",
+                      "node_get_bytes", "stat_calls", "stat_bytes")
+READS_HEADER = (
+    ["policy", "layout", "cache", "pattern", "filter", "dataset_bytes", "chunk_rows", "chunk_cols", "chunk_bytes",
+     "storage_bytes", "commit_eof", "commit_height", "tree_nodes", "leaf_nodes", "native_extents",
+     "logical_calls", "logical_bytes", "cold_open_get_calls", "cold_open_get_bytes"] +
+    [s + "_" + f for s in ("cold", "warm", "reopen") for f in READS_SCOPE_FIELDS] +
+    ["cold_ns", "warm_ns", "reopen_ns"])
+READS_COMMIT = ("storage_bytes", "commit_eof", "commit_height", "tree_nodes", "leaf_nodes", "native_extents")
+READS_LOGICAL = ("filter", "dataset_bytes", "chunk_rows", "chunk_cols", "chunk_bytes", "storage_bytes", "commit_eof",
+                 "logical_calls", "logical_bytes", "cold_vfd_draw_read_bytes", "cold_vfd_meta_read_bytes",
+                 "warm_vfd_draw_read_bytes", "warm_vfd_meta_read_bytes", "reopen_vfd_draw_read_bytes",
+                 "reopen_vfd_meta_read_bytes")
+
+
+def validate_reads(text, policy, layout, cache, pattern):
+    case = f"reads {policy} {layout} {cache} {pattern}"
+    rows = rows_of(text, READS_HEADER, case)
+    need(len(rows) == 1, case + ": expected one row")
+    row = rows[0]
+    filt, crows, ccols, cbytes = LAYOUTS[layout]
+    need(row[:5] == [policy, layout, cache, pattern, filt], case + ": wrong policy, layout, cache, pattern or filter")
+    r = dict(zip(READS_HEADER[5:], (integer(c, case) for c in row[5:])))
+    need(r["dataset_bytes"] == LAYOUT_DATASET_BYTES
+         and (r["chunk_rows"], r["chunk_cols"], r["chunk_bytes"]) == (crows, ccols, cbytes),
+         case + ": dataset or chunk shape")
+    need((r["logical_calls"], r["logical_bytes"]) == READ_PATTERNS[pattern], case + ": logical reads")
+    storage = r["storage_bytes"]
+    if filt == "none":
+        need(storage == LAYOUT_DATASET_BYTES, case + ": uncompressed storage")
+    else:
+        need(0 < storage < LAYOUT_DATASET_BYTES, case + ": compressed storage")
+    need(r["commit_eof"] > storage, case + ": end of file")
+    mapped_pages = (r["commit_eof"] + PAGE - 1) // PAGE
+    regions, whole_extents = (mapped_pages + 255) // 256, mapped_pages // 256
+    height = r["commit_height"]
+    need(1 <= height <= MAX_TREE_HEIGHT and 1 <= r["leaf_nodes"] <= r["tree_nodes"], case + ": tree shape")
+    if height == 1:
+        need(r["tree_nodes"] == 1 and r["leaf_nodes"] == 1 and r["native_extents"] == 0 and mapped_pages <= 256,
+             case + ": height-1 tree")
+    elif height == 2:
+        need(r["tree_nodes"] == 1 + r["leaf_nodes"] and r["leaf_nodes"] + r["native_extents"] <= regions,
+             case + ": height-2 tree")
+        need(mapped_pages <= 1 << 16, case + ": height-2 page ceiling")
+    else:
+        need((1 << (8 * (height - 1))) < mapped_pages <= (1 << (8 * height)),
+             case + ": height-%d page range" % height)
+        need(r["leaf_nodes"] + r["native_extents"] <= regions, case + ": height-%d leaf coverage" % height)
+        need(r["tree_nodes"] >= (height - 1) + r["leaf_nodes"],
+             case + ": height-%d interior lower bound" % height)
+        # Interior level lv holds ceil(pages / 2^(8 * (lv + 1))) nodes: a level-lv node spans 2^(8 * (lv + 1)) pages.
+        max_interior = sum((mapped_pages + (1 << (8 * (lv + 1))) - 1) // (1 << (8 * (lv + 1)))
+                           for lv in range(1, height))
+        need(r["tree_nodes"] <= r["leaf_nodes"] + max_interior,
+             case + ": height-%d interior-node upper bound" % height)
+    if policy == "fixed":
+        need(r["native_extents"] == 0, case + ": fixed map with native extents")
+    else:
+        need(r["native_extents"] <= whole_extents, case + ": native extents")
+    # Cold pass: open and read of the first session.
+    need(r["cold_open_get_calls"] >= 1 and r["cold_open_get_bytes"] > 0, case + ": cold open traffic")
+    need(r["cold_vfd_draw_read_bytes"] > 0 and r["cold_vfd_meta_read_bytes"] > 0, case + ": cold VFD reads")
+    need(r["cold_get_calls"] > r["cold_open_get_calls"] and r["cold_get_bytes"] > r["cold_open_get_bytes"],
+         case + ": cold read traffic")
+    need(1 <= r["cold_node_get_calls"] <= r["tree_nodes"], case + ": cold node GETs above tree nodes")
+    need(r["cold_node_get_calls"] <= r["cold_get_calls"], case + ": cold node GETs above cold GETs")
+    need(r["cold_node_get_bytes"] == r["cold_node_get_calls"] * NODE_BYTES, case + ": cold node GET bytes")
+    need(r["cold_node_get_bytes"] < r["cold_get_bytes"], case + ": node bytes not below total GET bytes")
+    if pattern == "seq_full":
+        need(r["cold_get_bytes"] >= storage, case + ": full read smaller than the storage")
+    need(r["cold_stat_calls"] >= 1 and r["cold_stat_bytes"] == 0, case + ": cold STAT")
+    # Warm pass: same session, after the cold pass.
+    need(r["warm_node_get_calls"] == 0 and r["warm_node_get_bytes"] == 0, case + ": warm node GETs")
+    need(r["warm_stat_bytes"] == 0, case + ": warm STAT bytes")
+    need((r["warm_get_calls"] == 0) == (r["warm_get_bytes"] == 0)
+         and (r["warm_stat_calls"] == 0) == (r["warm_get_calls"] == 0), case + ": warm GET and STAT agreement")
+    need(r["warm_get_calls"] <= r["cold_get_calls"] - r["cold_open_get_calls"]
+         and r["warm_get_bytes"] <= r["cold_get_bytes"] - r["cold_open_get_bytes"], case + ": warm above cold read")
+    need(r["warm_vfd_draw_read_bytes"] <= r["cold_vfd_draw_read_bytes"]
+         and r["warm_vfd_meta_read_bytes"] <= r["cold_vfd_meta_read_bytes"], case + ": warm VFD above cold")
+    if layout != "contiguous" and cache == "default" and pattern == "hot_tile":
+        need(r["warm_vfd_draw_read_bytes"] == 0 and r["warm_vfd_meta_read_bytes"] == 0
+             and r["warm_get_calls"] == 0 and r["warm_get_bytes"] == 0 and r["warm_stat_calls"] == 0,
+             case + ": chunk cache did not serve the warm hot tile")
+    if cache == "raw_off" or (layout == "contiguous" and pattern == "seq_full"):
+        need(r["warm_vfd_draw_read_bytes"] > 0 and r["warm_get_calls"] > 0 and r["warm_get_bytes"] > 0
+             and r["warm_stat_calls"] > 0, case + ": warm read must reach the store")
+    # The native pack fixture has no other source for raw data below the VFD than a store GET.
+    need(r["warm_vfd_draw_read_bytes"] == 0 or r["warm_get_calls"] > 0,
+         case + ": warm VFD raw read without store GET")
+    # Reopen pass: fresh session on the same store, so it repeats the cold pass.
+    for k in READS_SCOPE_FIELDS:
+        need(r["reopen_" + k] == r["cold_" + k], case + ": reopen_%s differs from cold" % k)
+    need(r["cold_ns"] > 0 and r["warm_ns"] > 0 and r["reopen_ns"] > 0, case + ": time")
+    return {"policy": policy, "layout": layout, "cache": cache, "pattern": pattern, "filter": filt, **r}
+
+
+def run_reads(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + READS_HEADER)
+    results.writerow(READS_HEADER[:-3] + [
+        "storage_ratio", "cold_read_amplification", "cold_data_read_amplification", "warm_read_amplification",
+        "reopen_read_amplification", "cold_node_get_share", "warm_vs_cold_get_ratio",
+        "warm_vs_cold_data_get_ratio", "reopen_vs_cold_get_ratio", "cold_get_bytes_vs_default",
+        "cold_get_bytes_vs_contiguous", "cold_get_bytes_vs_fixed", "samples", "median_cold_ns", "p95_cold_ns",
+        "median_warm_ns", "p95_warm_ns", "median_reopen_ns", "p95_reopen_ns"])
+    timers = ("cold_ns", "warm_ns", "reopen_ns")
+    done = {}
+    for policy in POLICIES:
+        for layout in READ_LAYOUTS:
+            for cache in READ_CACHES:
+                for pattern in READ_PATTERNS:
+                    what = f"reads {policy} {layout} {cache} {pattern}"
+                    argv = [traffic, "reads", layout, cache, pattern]
+                    baseline, times = None, {k: [] for k in timers}
+                    for i in range(-warmup, measured):
+                        stage = "warmup" if i < 0 else "measured"
+                        trial = i + 1 + (warmup if i < 0 else 0)
+                        text = execute("native_reads_samples.csv", policy, argv, stage=stage, trial=trial)
+                        r = validate_reads(text, policy, layout, cache, pattern)
+                        elapsed = [r.pop(k) for k in timers]
+                        if baseline is None:
+                            baseline = r
+                        need(r == baseline, what + ": non-timing fields changed")
+                        samples.writerow([stage, trial, *r.values(), *elapsed])
+                        if i >= 0:
+                            for k, v in zip(timers, elapsed):
+                                times[k].append(v)
+                    stats = []
+                    for k in timers:
+                        t = sorted(times[k])
+                        stats += [(t[(measured - 1) // 2] + t[measured // 2]) // 2, t[(95 * measured + 99) // 100 - 1]]
+                    done[(policy, layout, cache, pattern)] = r
+                    # Rows are visited in (cache, pattern) order, so the default row of the same
+                    # pattern and the contiguous / fixed rows of earlier loops already exist.
+                    default = done[(policy, layout, "default", pattern)]
+                    flat = done[(policy, "contiguous", cache, pattern)]
+                    fixed = done[("fixed", layout, cache, pattern)]
+                    logical, cold, openb = r["logical_bytes"], r["cold_get_bytes"], r["cold_open_get_bytes"]
+                    warm = r["warm_get_bytes"]
+                    results.writerow([
+                        *r.values(), r["storage_bytes"] / r["dataset_bytes"], cold / logical,
+                        (cold - openb) / logical, warm / logical, r["reopen_get_bytes"] / logical,
+                        r["cold_node_get_bytes"] / cold, warm / cold, warm / (cold - openb),
+                        r["reopen_get_bytes"] / cold, cold / default["cold_get_bytes"],
+                        cold / flat["cold_get_bytes"], cold / fixed["cold_get_bytes"], measured, *stats])
+            group = [done[(policy, layout, c, p)] for c in READ_CACHES for p in READ_PATTERNS]
+            need(all(g[k] == group[0][k] for g in group for k in READS_COMMIT),
+                 f"reads {policy} {layout}: commit fields differ between cache and pattern cases")
+    for layout in READ_LAYOUTS:
+        for cache in READ_CACHES:
+            for pattern in READ_PATTERNS:
+                f, h = done[("fixed", layout, cache, pattern)], done[("hybrid", layout, cache, pattern)]
+                need(all(f[k] == h[k] for k in READS_LOGICAL),
+                     f"reads {layout} {cache} {pattern}: logical fields differ by policy")
+    return {"native_reads_samples.csv": raw.getvalue(), "native_reads.csv": summary.getvalue()}
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -712,6 +877,7 @@ def main(argv=None):
     ap.add_argument("--locality", action="store_true", help="also run the 14 M7.9b.2 locality cases")
     ap.add_argument("--scaling", action="store_true", help="also run the 36 M7.9b.3 dataset size cases")
     ap.add_argument("--layout", action="store_true", help="also run the 48 M7.9b.4 dataset layout cases")
+    ap.add_argument("--reads", action="store_true", help="also run the 48 M7.9b.5 read pattern and cache cases")
     args = ap.parse_args(argv)
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
@@ -770,6 +936,8 @@ def main(argv=None):
             outputs.update(run_scaling(traffic, args.measured, args.warmup, execute))
         if args.layout:
             outputs.update(run_layout(traffic, args.measured, args.warmup, execute))
+        if args.reads:
+            outputs.update(run_reads(traffic, args.measured, args.warmup, execute))
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
@@ -825,6 +993,16 @@ def main(argv=None):
                 "VFD and PUT accounting, tile and full-read traffic, non-timing repeat stability "
                 "and policy agreement"
             )
+        if args.reads:
+            manifest["milestone"] = "M7.9b.5"
+            manifest["parameters"].update(
+                reads=True, read_layouts=list(READ_LAYOUTS), read_caches=list(READ_CACHES),
+                read_patterns={k: {"calls": v[0], "logical_bytes": v[1]} for k, v in READ_PATTERNS.items()})
+            manifest["validation"] += (
+                ", reads storage and EOF bounds, tree and extent bounds, cold, warm and reopen store and VFD "
+                "accounting, cache effects, " +
+                ("non-timing repeat stability" if args.measured + args.warmup >= 2
+                 else "single-trial schema and cross-pass checks") + " and policy agreement")
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete

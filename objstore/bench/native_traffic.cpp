@@ -200,20 +200,86 @@ check_values(const std::vector<int32_t> &data, hsize_t start, value_t expect)
         CHECK(data[i] == expect(start + i));
 }
 
+// Owned HDF5 handle, closed on unwind. close() is the checked normal-path close.
+struct h5_guard_t {
+    hid_t id{-1};
+    herr_t (*closer)(hid_t);
+    h5_guard_t(hid_t i, herr_t (*c)(hid_t)) : id(i), closer(c) {}
+    h5_guard_t(const h5_guard_t &)            = delete;
+    h5_guard_t &operator=(const h5_guard_t &) = delete;
+    ~h5_guard_t()
+    {
+        if (id >= 0)
+            closer(id);
+    }
+    operator hid_t() const { return id; }
+    void close()
+    {
+        const hid_t i = id;
+        id            = -1;
+        CHECK(closer(i) >= 0);
+    }
+};
+
+// keep_dir, when set and true, says a transaction could not be released. Its journal may be live,
+// so the store and the directory under it must outlive the process unwind.
+struct store_guard_t {
+    os_store_t *&s;
+    const bool  *keep_dir{nullptr};
+    ~store_guard_t()
+    {
+        if (s && !(keep_dir && *keep_dir))
+            os_store_free(&s);
+    }
+};
+
+// Unwind-only cleanup of a transaction (and the dataset opened through it) that is still live. The
+// file id from os_open is borrowed from the transaction and is never closed here.
+struct txn_guard_t {
+    os_txn_t *&t;
+    hid_t      d{-1};
+    bool      *keep_dir{nullptr};
+    ~txn_guard_t()
+    {
+        if (!t)
+            return;
+        if (d >= 0)
+            H5Dclose(d);
+        os_info_t i;
+        auto      query = [&] { return os_info(t, &i) == OS_OK; };
+        if (query() && (i.state == OS_OPENING || i.state == OS_ACTIVE))
+            os_close(t);
+        if (query() && i.state == OS_FAILED)
+            os_release(t); // drops the retained primary file attachment
+        if (query() && (i.state == OS_READY || i.state == OS_CLOSED || i.state == OS_ELIGIBLE ||
+                        i.state == OS_FAILED))
+            os_abort(t);
+        if (query() && i.state == OS_UNRESOLVED)
+            os_detach(t);
+        os_free(&t);
+        if (t && keep_dir)
+            *keep_dir = true;
+    }
+};
+
 os_txn_t *
 begin(os_store_t *store, os_mode_t mode, const std::string &selector, os_info_t &info)
 {
-    os_txn_t *t{};
+    os_txn_t   *t{};
+    txn_guard_t guard{t};
     CHECK(test_begin(store, mode, selector.c_str(), nullptr, "logical.h5", 0, &t) == OS_OK);
     CHECK(os_info(t, &info) == OS_OK && info.state == OS_READY);
-    return t;
+    auto out = t;
+    t        = nullptr; // disarm: the caller owns the transaction now
+    return out;
 }
 
 hid_t
 open(os_txn_t *t, hid_t &file)
 {
-    auto p = valid(H5Pcreate(H5P_FILE_ACCESS));
-    CHECK(H5Pset_fapl_objstore(p, t) >= 0 && os_open(t, p, &file) == OS_OK && H5Pclose(p) >= 0);
+    h5_guard_t p(valid(H5Pcreate(H5P_FILE_ACCESS)), H5Pclose); // a leaked FAPL keeps the borrow on t
+    CHECK(H5Pset_fapl_objstore(p, t) >= 0 && os_open(t, p, &file) == OS_OK);
+    p.close();
     return valid(H5Dopen2(file, "data", H5P_DEFAULT));
 }
 
@@ -1550,57 +1616,6 @@ parse_layout(const std::vector<std::string> &args)
     throw std::invalid_argument("unknown layout " + args[0]);
 }
 
-// Owned HDF5 handle, closed on unwind. close() is the checked normal-path close.
-struct h5_guard_t {
-    hid_t id{-1};
-    herr_t (*closer)(hid_t);
-    h5_guard_t(hid_t i, herr_t (*c)(hid_t)) : id(i), closer(c) {}
-    h5_guard_t(const h5_guard_t &)            = delete;
-    h5_guard_t &operator=(const h5_guard_t &) = delete;
-    ~h5_guard_t()
-    {
-        if (id >= 0)
-            closer(id);
-    }
-    operator hid_t() const { return id; }
-    void close()
-    {
-        const hid_t i = id;
-        id            = -1;
-        CHECK(closer(i) >= 0);
-    }
-};
-
-struct store_guard_t {
-    os_store_t *&s;
-    ~store_guard_t()
-    {
-        if (s)
-            os_store_free(&s);
-    }
-};
-
-// Unwind-only cleanup of a transaction (and the dataset opened through it) that is still live. The
-// file id from os_open is borrowed from the transaction and is never closed here.
-struct txn_guard_t {
-    os_txn_t *&t;
-    hid_t      d{-1};
-    ~txn_guard_t()
-    {
-        if (!t)
-            return;
-        if (d >= 0)
-            H5Dclose(d);
-        os_info_t i;
-        if (os_info(t, &i) == OS_OK && (i.state == OS_OPENING || i.state == OS_ACTIVE))
-            os_close(t);
-        if (os_info(t, &i) == OS_OK && (i.state == OS_READY || i.state == OS_CLOSED ||
-                                        i.state == OS_ELIGIBLE || i.state == OS_FAILED))
-            os_abort(t);
-        os_free(&t);
-    }
-};
-
 int32_t
 layout_expected(const layout_args_t &a, uint32_t r, uint32_t c, bool child)
 {
@@ -1629,7 +1644,7 @@ slab_io_2d(run_t &run, hid_t d, uint32_t row0, uint32_t col0, uint32_t rows, uin
 }
 
 uint64_t
-setup_layout(const fs::path &dir, const layout_t &l)
+setup_layout(const fs::path &dir, const layout_t &l, int32_t (*fill)(uint32_t, uint32_t) = layout_original)
 {
     fs::create_directories(dir / "external");
     const auto base = dir / "external" / "base.h5";
@@ -1655,7 +1670,7 @@ setup_layout(const fs::path &dir, const layout_t &l)
     std::vector<int32_t> v(size_t(layout_rows) * layout_cols);
     for (uint32_t r = 0; r < layout_rows; ++r)
         for (uint32_t c = 0; c < layout_cols; ++c)
-            v[size_t(r) * layout_cols + c] = layout_original(r, c);
+            v[size_t(r) * layout_cols + c] = fill(r, c);
     CHECK(H5Dwrite(d, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, v.data()) >= 0);
     CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
     CHECK((H5Dget_offset(d) != HADDR_UNDEF) == (l.chunk_rows == 0));
@@ -1990,6 +2005,529 @@ check_layout()
     CHECK(std::stoull(chunked[39]) < std::stoull(flat[39]));
 }
 
+// ---- M7.9b.5: native read patterns and cache effects ------------------------------------------
+struct slab_t {
+    uint32_t row0, col0, rows, cols;
+    uint64_t
+    bytes() const
+    {
+        return uint64_t(rows) * cols * word;
+    }
+};
+
+const char *const reads_layout_names[]  = {"contiguous", "chunk_64k", "scaleoffset_64k"};
+const char *const reads_cache_names[]   = {"default", "raw_off"};
+const char *const reads_pattern_names[] = {"seq_full", "hot_tile", "strided_col", "random_4k"};
+
+struct reads_args_t {
+    layout_t    l;
+    std::string cache, pattern;
+    bool
+    raw_off() const
+    {
+        return cache == "raw_off";
+    }
+};
+
+template <size_t N>
+bool
+one_of(const std::string &v, const char *const (&names)[N])
+{
+    return std::find(std::begin(names), std::end(names), v) != std::end(names);
+}
+
+reads_args_t
+parse_reads(const std::vector<std::string> &args)
+{
+    if (args.size() != 3)
+        throw std::invalid_argument("reads needs LAYOUT default|raw_off PATTERN");
+    if (!one_of(args[0], reads_layout_names))
+        throw std::invalid_argument("unknown reads layout " + args[0]);
+    if (!one_of(args[1], reads_cache_names))
+        throw std::invalid_argument("unknown reads cache " + args[1]);
+    if (!one_of(args[2], reads_pattern_names))
+        throw std::invalid_argument("unknown reads pattern " + args[2]);
+    for (const auto &l : layouts)
+        if (args[0] == l.name)
+            return {l, args[1], args[2]};
+    throw std::invalid_argument("unknown reads layout " + args[0]);
+}
+
+std::vector<slab_t>
+reads_plan(const std::string &pattern)
+{
+    std::vector<slab_t> plan;
+    if (pattern == "seq_full")
+        for (uint32_t k = 0; k < 16; ++k)
+            plan.push_back({k * 64, 0, 64, 1024});
+    else if (pattern == "hot_tile")
+        for (uint32_t k = 0; k < 16; ++k) {
+            const uint32_t q = k % 4;
+            plan.push_back({256 + (q / 2) * 64, 256 + (q % 2) * 64, 64, 64});
+        }
+    else if (pattern == "strided_col")
+        for (uint32_t k = 0; k < 16; ++k)
+            plan.push_back({256, k * 64, 128, 8});
+    else if (pattern == "random_4k")
+        for (uint32_t k = 0; k < 32; ++k) {
+            const uint32_t c_idx = (k * 19 + 7) % 64, sub = (k * 3) % 16;
+            plan.push_back({(c_idx / 8) * 128 + (sub / 4) * 32, (c_idx % 8) * 128 + (sub % 4) * 32, 32, 32});
+        }
+    else
+        throw std::invalid_argument("unknown reads pattern " + pattern);
+    return plan;
+}
+
+uint64_t
+reads_bytes(const std::vector<slab_t> &plan)
+{
+    uint64_t total = 0;
+    for (const auto &s : plan)
+        total += s.bytes();
+    return total;
+}
+
+using buffers_t = std::vector<std::vector<int32_t>>;
+
+// The dataset is opened through the requested cache mode. default keeps HDF5's default FAPL and DAPL.
+// raw_off sets the sieve buffer size to 0 and the chunk cache to 0 slots and 0 bytes, and leaves the
+// driver and the engine alone. objstore_vfd reports *flags = 0, so H5FD_FEAT_DATA_SIEVE is not
+// advertised and HDF5 never sieves contiguous raw data in either mode: contiguous is a control, and
+// only chunked and filtered layouts see the 1 MiB rdcc chunk cache go away. The file id is borrowed
+// from the transaction.
+hid_t
+open_reads(os_txn_t *t, bool raw_off, hid_t &file)
+{
+    h5_guard_t fapl(valid(H5Pcreate(H5P_FILE_ACCESS)), H5Pclose);
+    CHECK(H5Pset_fapl_objstore(fapl, t) >= 0);
+    if (raw_off) {
+        CHECK(H5Pset_sieve_buf_size(fapl, 0) >= 0);
+        size_t size = 1;
+        CHECK(H5Pget_sieve_buf_size(fapl, &size) >= 0 && size == 0);
+    }
+    CHECK(os_open(t, fapl, &file) == OS_OK);
+    fapl.close();
+    if (!raw_off)
+        return valid(H5Dopen2(file, "data", H5P_DEFAULT));
+    h5_guard_t dapl(valid(H5Pcreate(H5P_DATASET_ACCESS)), H5Pclose);
+    CHECK(H5Pset_chunk_cache(dapl, 0, 0, 0.0) >= 0);
+    size_t slots = 1, nbytes = 1;
+    double w0 = 1.0;
+    CHECK(H5Pget_chunk_cache(dapl, &slots, &nbytes, &w0) >= 0);
+    CHECK(slots == 0 && nbytes == 0 && w0 == 0.0);
+    return valid(H5Dopen2(file, "data", dapl));
+}
+
+void
+read_plan(run_t &run, hid_t d, const std::vector<slab_t> &plan, buffers_t &buffers)
+{
+    for (size_t i = 0; i < plan.size(); ++i)
+        slab_io_2d(run, d, plan[i].row0, plan[i].col0, plan[i].rows, plan[i].cols, buffers[i], false);
+}
+
+void
+verify_reads(const std::vector<slab_t> &plan, const buffers_t &buffers)
+{
+    for (size_t i = 0; i < plan.size(); ++i)
+        for (uint32_t r = 0; r < plan[i].rows; ++r)
+            for (uint32_t c = 0; c < plan[i].cols; ++c)
+                CHECK(buffers[i][size_t(r) * plan[i].cols + c] ==
+                      layout_original(plan[i].row0 + r, plan[i].col0 + c));
+}
+
+void
+clear_reads(buffers_t &buffers)
+{
+    for (auto &b : buffers)
+        std::fill(b.begin(), b.end(), 0);
+}
+
+struct reads_run_t {
+    run_t               run;
+    std::vector<slab_t> plan;
+    uint64_t            storage{}, commit_eof{}, cold_ns{}, warm_ns{}, reopen_ns{};
+    tree_t              tree;
+};
+
+uint64_t
+ns_since(steady::time_point t)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - t).count();
+}
+
+reads_run_t
+run_reads(const reads_args_t &a)
+{
+    // The trace is global. Start clean and never leave it enabled for a later caller.
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = false;
+    struct trace_off_t {
+        ~trace_off_t() { nt::trace().enabled = false; }
+    } trace_off;
+
+    char tmpl[] = "native-traffic-XXXXXX";
+    CHECK(mkdtemp(tmpl));
+    struct guard_t {
+        fs::path d;
+        bool     keep{false}; // an unreleased transaction may own a live journal in d
+        ~guard_t()
+        {
+            if (keep)
+                return;
+            std::error_code ec;
+            fs::remove_all(d, ec);
+        }
+    } guard{[&] {
+        std::error_code ec;
+        auto            abs = fs::absolute(tmpl, ec);
+        return ec ? fs::path(tmpl) : abs;
+    }()};
+    const auto &dir = guard.d;
+
+    reads_run_t out;
+    out.plan = reads_plan(a.pattern);
+    setup_layout(dir, a.l, layout_compact);
+
+    // Untraced: publish the whole dataset as one child, then ask its storage size in a session of
+    // its own so that the traced sessions never see that metadata walk.
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = false;
+    std::string child;
+    {
+        os_store_t   *store{};
+        store_guard_t store_guard{store, &guard.keep};
+        CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+        CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+        os_info_t info;
+        {
+            auto        txn = begin(store, OS_UPDATE, "main", info);
+            txn_guard_t tg{txn, -1, &guard.keep};
+            hid_t       file{};
+            auto        d = open(txn, file);
+            tg.d          = d;
+            std::vector<int32_t> v(size_t(layout_rows) * layout_cols);
+            for (uint32_t r = 0; r < layout_rows; ++r)
+                for (uint32_t c = 0; c < layout_cols; ++c)
+                    v[size_t(r) * layout_cols + c] = layout_original(r, c);
+            CHECK(H5Dwrite(d, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, v.data()) >= 0);
+            tg.d = -1;
+            CHECK(H5Dclose(d) >= 0);
+            CHECK(os_close(txn) == OS_OK);
+            CHECK(os_decide(txn, 1) == OS_OK);
+            CHECK(os_publish(txn) == OS_OK);
+            CHECK(os_info(txn, &info) == OS_OK && info.state == OS_PUBLISHED);
+            child = info.attempted;
+            CHECK(child.size() == 64);
+            CHECK(os_free(&txn) == OS_OK);
+        }
+        {
+            auto        txn = begin(store, OS_COMMIT, child, info);
+            txn_guard_t tg{txn, -1, &guard.keep};
+            hid_t       file{};
+            auto        d = open(txn, file);
+            tg.d          = d;
+            out.storage   = H5Dget_storage_size(d);
+            CHECK(out.storage > 0);
+            tg.d = -1;
+            CHECK(H5Dclose(d) >= 0);
+            CHECK(os_close(txn) == OS_OK);
+            CHECK(os_abort(txn) == OS_OK);
+            CHECK(os_free(&txn) == OS_OK);
+        }
+        CHECK(os_store_free(&store) == OS_OK);
+    }
+    {
+        auto local     = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+        out.commit_eof = read_commit(*local, child).value().eof;
+        out.tree       = inspect_tree(*local, child);
+    }
+
+    buffers_t buffers;
+    for (const auto &s : out.plan)
+        buffers.emplace_back(size_t(s.rows) * s.cols);
+
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = true;
+    auto         &run   = out.run;
+    os_store_t   *store{};
+    store_guard_t store_guard{store, &guard.keep};
+    CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+    os_info_t info;
+    {
+        clear_reads(buffers);
+        const auto  cold_started = steady::now();
+        run.enter("cold_open");
+        auto        txn1 = begin(store, OS_COMMIT, child, info);
+        txn_guard_t guard1{txn1, -1, &guard.keep};
+        CHECK(child == info.pin);
+        hid_t file1{};
+        auto  d1   = open_reads(txn1, a.raw_off(), file1);
+        guard1.d   = d1;
+        run.enter("cold_read");
+        read_plan(run, d1, out.plan, buffers);
+        out.cold_ns = ns_since(cold_started);
+        run.enter("verify");
+        verify_reads(out.plan, buffers);
+        clear_reads(buffers);
+        const auto warm_started = steady::now();
+        run.enter("warm_read");
+        read_plan(run, d1, out.plan, buffers);
+        out.warm_ns = ns_since(warm_started);
+        run.enter("verify");
+        verify_reads(out.plan, buffers);
+        clear_reads(buffers);
+        run.enter("cold_close");
+        guard1.d = -1;
+        CHECK(H5Dclose(d1) >= 0);
+        CHECK(os_close(txn1) == OS_OK);
+        CHECK(os_abort(txn1) == OS_OK);
+        CHECK(os_free(&txn1) == OS_OK);
+    }
+    {
+        const auto reopen_started = steady::now();
+        run.enter("reopen_open");
+        auto        txn2 = begin(store, OS_COMMIT, child, info);
+        txn_guard_t guard2{txn2, -1, &guard.keep};
+        CHECK(child == info.pin);
+        hid_t file2{};
+        auto  d2   = open_reads(txn2, a.raw_off(), file2);
+        guard2.d   = d2;
+        run.enter("reopen_read");
+        read_plan(run, d2, out.plan, buffers);
+        out.reopen_ns = ns_since(reopen_started);
+        run.enter("verify");
+        verify_reads(out.plan, buffers);
+        run.enter("reopen_close");
+        guard2.d = -1;
+        CHECK(H5Dclose(d2) >= 0);
+        CHECK(os_close(txn2) == OS_OK);
+        CHECK(os_abort(txn2) == OS_OK);
+        CHECK(os_free(&txn2) == OS_OK);
+    }
+    run.stop();
+    CHECK(os_store_free(&store) == OS_OK);
+    aggregate(run);
+    return out;
+}
+
+struct scope_stats_t {
+    uint64_t draw{}, meta{}, get_calls{}, get_bytes{}, node_calls{}, node_bytes{}, stat_calls{}, stat_bytes{};
+    bool     operator==(const scope_stats_t &) const = default;
+};
+
+scope_stats_t
+scope_stats(const run_t &run, const std::vector<std::string> &phases)
+{
+    scope_stats_t s;
+    for (const auto &p : phases) {
+        const auto draw = run.sum(vfd, p, "read_DRAW");
+        s.draw += draw;
+        s.meta += run.sum_prefix(vfd, p, "read_") - draw;
+        s.get_calls += run.sum_any(store, p, "get_");
+        s.get_bytes += run.sum_prefix(store, p, "get_");
+        s.node_calls += run.sum_any(store, p, "get_immutable_node");
+        s.node_bytes += run.sum_prefix(store, p, "get_immutable_node");
+        s.stat_calls += run.sum_any(store, p, "stat_");
+        s.stat_bytes += run.sum_prefix(store, p, "stat_");
+    }
+    return s;
+}
+
+void
+append_scope(std::ostream &out, const scope_stats_t &s)
+{
+    out << ',' << s.draw << ',' << s.meta << ',' << s.get_calls << ',' << s.get_bytes << ',' << s.node_calls
+        << ',' << s.node_bytes << ',' << s.stat_calls << ',' << s.stat_bytes;
+}
+
+std::string
+reads_csv(const reads_args_t &a)
+{
+    const std::string policy = map_policy();
+    const auto        r      = run_reads(a);
+    const auto       &run    = r.run;
+    const auto       &l      = a.l;
+    const uint64_t    want   = reads_bytes(r.plan);
+    const auto        cold   = scope_stats(run, {"cold_open", "cold_read"});
+    const auto        warm   = scope_stats(run, {"warm_read"});
+    const auto        reopen = scope_stats(run, {"reopen_open", "reopen_read"});
+    const auto        open_s = scope_stats(run, {"cold_open"});
+
+    // Reads never write, and closing a session never touches the store or the driver.
+    CHECK(run.total(store, "put_") == 0 && run.total(store, "put_", true) == 0);
+    CHECK(run.total(vfd, "write_") == 0 && run.total(vfd, "write_", true) == 0);
+    for (const char *p : {"cold_close", "reopen_close"}) {
+        CHECK(run.sum_any(vfd, p, "read_") == 0 && run.sum_any(vfd, p, "write_") == 0);
+        for (const char *op : {"get_", "put_", "stat_"})
+            CHECK(run.sum_any(store, p, op) == 0);
+    }
+    CHECK(run.sum_any(vfd, "verify", "") == 0 && run.sum_any(store, "verify", "") == 0);
+    for (const char *p : {"cold_read", "warm_read", "reopen_read"}) {
+        CHECK(run.sum(logical, p, "H5Dread", false) == r.plan.size());
+        CHECK(run.sum(logical, p, "H5Dread") == want);
+    }
+    if (!l.scaleoffset)
+        CHECK(r.storage == layout_dataset_bytes);
+    else
+        CHECK(r.storage > 0 && r.storage < layout_dataset_bytes);
+    CHECK(r.commit_eof > r.storage);
+    CHECK(policy == "hybrid" || r.tree.native_extents == 0);
+    CHECK(open_s.get_calls >= 1 && open_s.get_bytes > 0);
+    CHECK(cold.get_calls > open_s.get_calls && cold.get_bytes > open_s.get_bytes);
+    CHECK(cold.node_calls >= 1 && cold.node_bytes == cold.node_calls * 12320);
+    CHECK(warm.node_calls == 0 && warm.node_bytes == 0);
+    CHECK(warm.get_bytes <= cold.get_bytes - open_s.get_bytes);
+    const bool chunked = l.chunk_rows != 0;
+    if (chunked && a.cache == "default" && a.pattern == "hot_tile")
+        CHECK(warm.draw == 0 && warm.get_calls == 0 && warm.get_bytes == 0 && warm.stat_calls == 0);
+    if (a.raw_off() || (!chunked && a.pattern == "seq_full"))
+        CHECK(warm.draw > 0 && warm.get_calls > 0 && warm.get_bytes > 0);
+    CHECK(reopen == cold);
+    CHECK(cold.stat_bytes == 0 && warm.stat_bytes == 0 && reopen.stat_bytes == 0);
+    CHECK(r.cold_ns > 0 && r.warm_ns > 0 && r.reopen_ns > 0);
+
+    std::ostringstream out;
+    out << "policy,layout,cache,pattern,filter,dataset_bytes,chunk_rows,chunk_cols,chunk_bytes,"
+           "storage_bytes,commit_eof,commit_height,tree_nodes,leaf_nodes,native_extents,logical_calls,"
+           "logical_bytes,cold_open_get_calls,cold_open_get_bytes";
+    for (const char *scope : {"cold", "warm", "reopen"})
+        for (const char *field : {"vfd_draw_read_bytes", "vfd_meta_read_bytes", "get_calls", "get_bytes",
+                                  "node_get_calls", "node_get_bytes", "stat_calls", "stat_bytes"})
+            out << ',' << scope << '_' << field;
+    out << ",cold_ns,warm_ns,reopen_ns\n";
+    out << policy << ',' << l.name << ',' << a.cache << ',' << a.pattern << ',' << l.filter() << ','
+        << layout_dataset_bytes << ',' << l.chunk_rows << ',' << l.chunk_cols << ',' << l.chunk_bytes() << ','
+        << r.storage << ',' << r.commit_eof << ',' << r.tree.height << ',' << r.tree.tree_nodes << ','
+        << r.tree.leaf_nodes << ',' << r.tree.native_extents << ',' << r.plan.size() << ',' << want << ','
+        << open_s.get_calls << ',' << open_s.get_bytes;
+    append_scope(out, cold);
+    append_scope(out, warm);
+    append_scope(out, reopen);
+    out << ',' << r.cold_ns << ',' << r.warm_ns << ',' << r.reopen_ns << '\n';
+    return out.str();
+}
+
+// Drops the three trailing timing columns of every line.
+std::string
+without_reads_time(const std::string &csv_text)
+{
+    std::string        out;
+    std::istringstream in(csv_text);
+    for (std::string line; std::getline(in, line);) {
+        for (int i = 0; i < 3; ++i)
+            line.resize(line.rfind(','));
+        out += line + '\n';
+    }
+    return out;
+}
+
+void
+check_reads()
+{
+    size_t tuples = 0;
+    for (const auto *ln : reads_layout_names)
+        for (const auto *cn : reads_cache_names)
+            for (const auto *pn : reads_pattern_names) {
+                const auto p = parse_reads({ln, cn, pn});
+                CHECK(std::string(p.l.name) == ln && p.cache == cn && p.pattern == pn);
+                const auto        plan  = reads_plan(pn);
+                const std::string name  = pn;
+                const size_t      calls = name == "random_4k" ? 32 : 16;
+                const uint64_t    bytes = name == "seq_full"      ? 4194304
+                                          : name == "hot_tile"    ? 262144
+                                          : name == "strided_col" ? 65536
+                                                                  : 131072;
+                CHECK(plan.size() == calls && reads_bytes(plan) == bytes);
+                std::set<std::pair<uint32_t, uint32_t>> chunks;
+                for (const auto &s : plan) {
+                    CHECK(s.rows && s.cols);
+                    CHECK(s.row0 + s.rows <= layout_rows && s.col0 + s.cols <= layout_cols);
+                    chunks.emplace(s.row0 / 128, s.col0 / 128);
+                }
+                // Coordinates and coverage are checked here independently of reads_plan().
+                if (name == "seq_full") {
+                    std::vector<uint8_t> seen(size_t(layout_rows) * layout_cols, 0);
+                    for (size_t k = 0; k < plan.size(); ++k) {
+                        const auto &s = plan[k];
+                        CHECK(s.row0 == k * 64 && s.col0 == 0 && s.rows == 64 && s.cols == 1024);
+                        for (uint32_t r = 0; r < s.rows; ++r)
+                            for (uint32_t c = 0; c < s.cols; ++c)
+                                ++seen[size_t(s.row0 + r) * layout_cols + s.col0 + c];
+                    }
+                    CHECK(std::all_of(seen.begin(), seen.end(), [](uint8_t n) { return n == 1; }));
+                }
+                else if (name == "hot_tile") {
+                    const uint32_t quad[4][2] = {{256, 256}, {256, 320}, {320, 256}, {320, 320}};
+                    unsigned       visits[4]  = {};
+                    for (size_t k = 0; k < plan.size(); ++k) {
+                        const auto &s = plan[k];
+                        CHECK(s.row0 == quad[k % 4][0] && s.col0 == quad[k % 4][1]);
+                        CHECK(s.rows == 64 && s.cols == 64);
+                        for (int q = 0; q < 4; ++q)
+                            visits[q] += s.row0 == quad[q][0] && s.col0 == quad[q][1];
+                    }
+                    for (const auto v : visits)
+                        CHECK(v == 4);
+                }
+                else if (name == "strided_col") {
+                    for (size_t k = 0; k < plan.size(); ++k) {
+                        const auto &s = plan[k];
+                        CHECK(s.row0 == 256 && s.col0 == k * 64 && s.rows == 128 && s.cols == 8);
+                    }
+                }
+                else {
+                    for (size_t k = 0; k < plan.size(); ++k) {
+                        const auto &s     = plan[k];
+                        const auto  c_idx = (k * 19 + 7) % 64, sub = (k * 3) % 16;
+                        CHECK(s.row0 == (c_idx / 8) * 128 + (sub / 4) * 32);
+                        CHECK(s.col0 == (c_idx % 8) * 128 + (sub % 4) * 32);
+                        CHECK(s.rows == 32 && s.cols == 32);
+                    }
+                    CHECK(chunks.size() == 32);
+                }
+                ++tuples;
+            }
+    CHECK(tuples == 24);
+    CHECK(throws([] { parse_reads({}); }));
+    CHECK(throws([] { parse_reads({"contiguous"}); }));
+    CHECK(throws([] { parse_reads({"contiguous", "default"}); }));
+    CHECK(throws([] { parse_reads({"contiguous", "default", "seq_full", "extra"}); }));
+    for (const auto *b : {"", "CONTIGUOUS", "chunk_4k", "unknown"})
+        CHECK(throws([&] { parse_reads({b, "default", "seq_full"}); }));
+    for (const auto *b : {"", "DEFAULT", "unknown"})
+        CHECK(throws([&] { parse_reads({"contiguous", b, "seq_full"}); }));
+    for (const auto *b : {"", "SEQ_FULL", "unknown"})
+        CHECK(throws([&] { parse_reads({"contiguous", "default", b}); }));
+
+    struct case_t {
+        const char *layout, *cache, *pattern;
+    };
+    const std::string policy = map_policy();
+    std::map<std::string, std::map<std::string, std::string>> rows;
+    for (const auto &c :
+         {case_t{"contiguous", "default", "hot_tile"}, case_t{"chunk_64k", "default", "hot_tile"},
+          case_t{"scaleoffset_64k", "raw_off", "random_4k"}}) {
+        const auto        args = parse_reads({c.layout, c.cache, c.pattern});
+        const std::string x    = reads_csv(args), y = reads_csv(args);
+        CHECK(without_reads_time(x) == without_reads_time(y));
+        std::istringstream in(x);
+        std::string        header, row, extra;
+        CHECK(std::getline(in, header) && std::getline(in, row) && !std::getline(in, extra));
+        const auto names = split_csv(header), v = split_csv(row);
+        CHECK(names.size() == 46 && v.size() == 46);
+        CHECK(names[0] == "policy" && names[19] == "cold_vfd_draw_read_bytes" &&
+              names[30] == "warm_get_bytes" && names[43] == "cold_ns" && names[45] == "reopen_ns");
+        auto &m = rows[std::string(c.layout) + "/" + c.cache + "/" + c.pattern];
+        for (size_t i = 0; i < names.size(); ++i)
+            m[names[i]] = v[i];
+        CHECK(m.at("policy") == policy && m.at("layout") == c.layout && m.at("cache") == c.cache &&
+              m.at("pattern") == c.pattern);
+    }
+    CHECK(rows.at("chunk_64k/default/hot_tile").at("warm_get_bytes") == "0");
+    CHECK(std::stoull(rows.at("scaleoffset_64k/raw_off/random_4k").at("warm_get_bytes")) > 0);
+}
+
 void
 check_trials()
 {
@@ -2113,6 +2651,10 @@ try {
         std::cout << layout_csv(parse_layout(rest));
         return 0;
     }
+    if (mode == "reads") {
+        std::cout << reads_csv(parse_reads(rest));
+        return 0;
+    }
     if (mode == "trials") {
         std::cout << run_trials(parse_trials(rest));
         return 0;
@@ -2129,13 +2671,15 @@ try {
     }
     if (mode != "check")
         throw std::invalid_argument("unknown mode " + mode +
-                                    " (csv, amplification, trials, sweep, locality, scaling, layout, check)");
+                                    " (csv, amplification, trials, sweep, locality, scaling, layout, reads, "
+                                    "check)");
     check_amplification();
     check_trials();
     check_sweep();
     check_locality();
     check_scaling();
     check_layout();
+    check_reads();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -2152,7 +2696,8 @@ catch (const std::invalid_argument &e) {
                  "       bench_native_traffic locality CASE\n"
                  "       bench_native_traffic scaling BYTES tail_4k|full_rewrite|demote_4k\n"
                  "       bench_native_traffic trials --measured N --warmup W\n"
-                 "       bench_native_traffic layout LAYOUT WORKLOAD\n",
+                 "       bench_native_traffic layout LAYOUT WORKLOAD\n"
+                 "       bench_native_traffic reads LAYOUT default|raw_off PATTERN\n",
                  e.what());
     return 2;
 }
