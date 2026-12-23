@@ -14,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -469,13 +470,40 @@ check_amplification()
 constexpr hsize_t sweep_elements = 6 * k_extent_bytes / word;
 constexpr unsigned sweep_sizes[] = {4, 64, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576, 4194304};
 
+using write_list_t = std::vector<std::pair<uint64_t, unsigned>>;
+
 struct sweep_t {
     unsigned bytes{}, shift{};
+    // Byte offset from the first file address and length of each H5Dwrite, in call order. Empty
+    // means the single write of `bytes` used by M7.9b.1.
+    write_list_t writes{};
     haddr_t  offset{}, address{};
     uint64_t extents{}, transaction_ns{};
 
     hsize_t start() const { return (address - offset) / word; }
+    write_list_t
+    plan() const
+    {
+        if (!writes.empty())
+            return writes;
+        write_list_t one;
+        one.emplace_back(0, bytes);
+        return one;
+    }
 };
+
+// The writes must be ascending, disjoint, whole elements, and add up to the stated logical bytes.
+void
+check_plan(const sweep_t &s)
+{
+    uint64_t end = 0, total = 0;
+    for (const auto &w : s.plan()) {
+        CHECK(w.second && w.first % word == 0 && w.second % word == 0 && w.first >= end);
+        end = w.first + w.second;
+        total += w.second;
+    }
+    CHECK(total == s.bytes);
+}
 
 void
 verify_sweep(run_t &run, os_store_t *store, const std::string &pin, const sweep_t &s, bool child)
@@ -489,12 +517,15 @@ verify_sweep(run_t &run, os_store_t *store, const std::string &pin, const sweep_
     auto space = valid(H5Dget_space(d));
     CHECK(H5Sget_simple_extent_npoints(space) == static_cast<hssize_t>(sweep_elements));
     CHECK(H5Sclose(space) >= 0);
+    // Every element of the dataset is compared, so holes between the writes must still be original.
+    std::vector<char> changed(sweep_elements, 0);
+    if (child)
+        for (const auto &w : s.plan())
+            std::fill_n(changed.begin() + (s.start() + w.first / word), w.second / word, char(1));
     std::vector<int32_t> data(sweep_elements);
     slab_io(run, d, 0, sweep_elements, data, false);
-    for (hsize_t i = 0; i < sweep_elements; ++i) {
-        const bool changed = child && i >= s.start() && i < s.start() + s.bytes / word;
-        CHECK(data[i] == (changed ? -int32_t(i) - 1 : original(i)));
-    }
+    for (hsize_t i = 0; i < sweep_elements; ++i)
+        CHECK(data[i] == (changed[i] ? -int32_t(i) - 1 : original(i)));
     CHECK(H5Dclose(d) >= 0 && os_close(txn) == OS_OK);
     CHECK(os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
 }
@@ -502,6 +533,8 @@ verify_sweep(run_t &run, os_store_t *store, const std::string &pin, const sweep_
 run_t
 run_once(sweep_t *s = nullptr)
 {
+    if (s)
+        check_plan(*s);
     char tmpl[] = "native-traffic-XXXXXX";
     CHECK(mkdtemp(tmpl));
     const auto dir = fs::absolute(tmpl);
@@ -515,14 +548,18 @@ run_once(sweep_t *s = nullptr)
     } guard{dir};
 
     const auto offset = setup(dir, s ? sweep_elements : elements);
-    std::vector<int32_t> payload;
+    std::vector<std::vector<int32_t>> payloads; // built before the timed transaction
     if (s) {
         s->offset = offset;
         s->address = ((offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes + s->shift;
-        CHECK(offset % word == 0 && s->start() + s->bytes / word <= sweep_elements);
-        payload.resize(s->bytes / word);
-        for (size_t i = 0; i < payload.size(); ++i)
-            payload[i] = -int32_t(s->start() + i) - 1;
+        CHECK(offset % word == 0);
+        for (const auto &w : s->plan()) {
+            const hsize_t first = s->start() + w.first / word;
+            CHECK(first + w.second / word <= sweep_elements);
+            auto &p = payloads.emplace_back(w.second / word);
+            for (size_t i = 0; i < p.size(); ++i)
+                p[i] = -int32_t(first + i) - 1;
+        }
     }
     nt::trace()         = nt::trace_t{};
     nt::trace().enabled = true;
@@ -551,7 +588,9 @@ run_once(sweep_t *s = nullptr)
     run.enter("update_write");
     if (s) {
         CHECK(H5Dget_offset(d) == offset);
-        slab_io(run, d, s->start(), payload.size(), payload, true);
+        const auto writes = s->plan();
+        for (size_t i = 0; i < writes.size(); ++i)
+            slab_io(run, d, s->start() + writes[i].first / word, payloads[i].size(), payloads[i], true);
     }
     else {
         for (const auto &e : edits) {
@@ -661,6 +700,34 @@ parse_sweep(const std::vector<std::string> &args)
     return {bytes, args[1] == "aligned" ? 0u : 4u};
 }
 
+// Calls and bytes of the store requests whose name starts with `prefix`, over phases starting with `scope`.
+void
+append_traffic(std::ostream &out, const run_t &run, const std::string &scope, const std::string &prefix)
+{
+    uint64_t calls = 0, bytes = 0;
+    for (const auto &phase : run.phases)
+        if (phase.starts_with(scope)) {
+            calls += run.sum_any(store, phase, prefix);
+            bytes += run.sum_prefix(store, phase, prefix);
+        }
+    out << ',' << calls << ',' << bytes;
+}
+
+// New immutable bytes. Every store write must belong to the update.
+uint64_t
+created_bytes(const run_t &run)
+{
+    uint64_t created = 0;
+    for (const auto &[key, c] : run.cells) {
+        const auto &[index, kind, name] = key;
+        if (kind == store && name.starts_with("put_")) {
+            CHECK(run.phases[index].starts_with("update_"));
+            created += c.stored;
+        }
+    }
+    return created;
+}
+
 std::string
 sweep_csv(sweep_t s)
 {
@@ -674,14 +741,7 @@ sweep_csv(sweep_t s)
     CHECK(run.sum(logical, "update_write", "H5Dwrite") == s.bytes);
     CHECK(run.sum(logical, "update_write", "H5Dwrite", false) == 1);
     CHECK(policy == "hybrid" || !s.extents);
-    uint64_t created = 0;
-    for (const auto &[key, c] : run.cells) {
-        const auto &[index, kind, name] = key;
-        if (kind == store && name.starts_with("put_")) {
-            CHECK(run.phases[index].starts_with("update_"));
-            created += c.stored;
-        }
-    }
+    const uint64_t created = created_bytes(run);
     CHECK(run.total(store, "put_immutable_pack") && run.total(store, "put_immutable_node"));
     CHECK(run.total(store, "put_immutable_commit") == 1 && run.total(store, "put_ref") == 1);
     std::ostringstream out;
@@ -693,13 +753,7 @@ sweep_csv(sweep_t s)
     out << policy << ',' << (s.shift ? "shifted" : "aligned") << ',' << s.offset << ',' << s.start() << ','
         << s.address << ',' << first << ',' << last << ',' << last - first + 1 << ',' << s.bytes;
     auto traffic = [&](const std::string &scope, const std::string &prefix) {
-        uint64_t calls = 0, bytes = 0;
-        for (const auto &phase : run.phases)
-            if (phase.starts_with(scope)) {
-                calls += run.sum_any(store, phase, prefix);
-                bytes += run.sum_prefix(store, phase, prefix);
-            }
-        out << ',' << calls << ',' << bytes;
+        append_traffic(out, run, scope, prefix);
     };
     for (const auto *op : {"get_", "put_", "stat_"})
         traffic("update_", op);
@@ -711,6 +765,126 @@ sweep_csv(sweep_t s)
     traffic("post", "stat_");
     out << ',' << s.transaction_ns << '\n';
     return out.str();
+}
+
+// ---- M7.9b.2: locality of 64 KiB of logical writes in one transaction ----------------------
+constexpr unsigned locality_bytes = 65536;
+
+struct locality_case_t {
+    std::string  name;
+    write_list_t writes;
+};
+
+// Every case writes locality_bytes in total, from the first extent boundary, in ascending order.
+const std::vector<locality_case_t> &
+locality_cases()
+{
+    static const auto cases = [] {
+        auto make = [](const char *name, unsigned count, unsigned size, auto at) {
+            locality_case_t c{name, {}};
+            for (unsigned i = 0; i < count; ++i)
+                c.writes.emplace_back(at(i), size);
+            return c;
+        };
+        std::vector<locality_case_t> v;
+        v.push_back(make("single_64k", 1, 65536, [](uint64_t) { return uint64_t{0}; }));
+        v.push_back(make("adjacent_4k_x16", 16, 4096, [](uint64_t i) { return i * 4096; }));
+        // 16 KiB stride: 61 pages from first to last, all inside one 256 KiB-aligned run of one extent.
+        v.push_back(make("strided_4k_x16", 16, 4096, [](uint64_t i) { return i * 16384; }));
+        // Four regions 256 KiB apart, four adjacent 4 KiB writes in each.
+        v.push_back(make("regions_4k_x16", 16, 4096,
+                         [](uint64_t i) { return (i / 4) * 262144 + (i % 4) * 4096; }));
+        v.push_back(make("adjacent_256b_x256", 256, 256, [](uint64_t i) { return i * 256; }));
+        v.push_back(make("page_strided_256b_x256", 256, 256, [](uint64_t i) { return i * 4096; }));
+        // 256 KiB stride across four 1 MiB regions (four 4 KiB writes per extent).
+        v.push_back(make("spread_4k_x16", 16, 4096, [](uint64_t i) { return i * 262144; }));
+        return v;
+    }();
+    return cases;
+}
+
+const locality_case_t &
+find_locality(const std::string &name)
+{
+    for (const auto &c : locality_cases())
+        if (c.name == name)
+            return c;
+    throw std::invalid_argument("unknown locality case " + name);
+}
+
+sweep_t
+parse_locality(const std::vector<std::string> &args)
+{
+    if (args.size() != 1)
+        throw std::invalid_argument("locality needs exactly one CASE");
+    sweep_t s;
+    s.bytes  = locality_bytes;
+    s.writes = find_locality(args[0]).writes;
+    return s;
+}
+
+std::string
+locality_csv(const std::string &name)
+{
+    const char *map = std::getenv("OBJSTORE_TEST_MAP");
+    const std::string policy = map ? map : "fixed";
+    if (policy != "fixed" && policy != "hybrid")
+        throw std::invalid_argument("OBJSTORE_TEST_MAP must be fixed or hybrid");
+    auto       s    = parse_locality({name});
+    const auto run  = run_once(&s);
+    const auto plan = s.plan();
+    // Geometry comes from the plan and the real file address, not from the traffic.
+    std::set<uint64_t> pages, extent_ids;
+    uint64_t           lo = std::numeric_limits<uint64_t>::max(), hi = 0;
+    for (const auto &w : plan) {
+        const auto begin = s.address + w.first, end = begin + w.second - 1;
+        lo = std::min(lo, begin);
+        hi = std::max(hi, end);
+        for (auto p = begin >> k_extent_page_log2; p <= end >> k_extent_page_log2; ++p)
+            pages.insert(p);
+        for (auto e = begin / k_extent_bytes; e <= end / k_extent_bytes; ++e)
+            extent_ids.insert(e);
+    }
+    const auto first = lo >> k_extent_page_log2, last = hi >> k_extent_page_log2;
+    CHECK(run.sum(logical, "update_write", "H5Dwrite") == s.bytes);
+    CHECK(run.sum(logical, "update_write", "H5Dwrite", false) == plan.size());
+    CHECK(policy == "hybrid" || !s.extents);
+    CHECK(s.extents <= extent_ids.size());
+    const uint64_t created = created_bytes(run);
+    CHECK(run.total(store, "put_immutable_pack") && run.total(store, "put_immutable_node"));
+    CHECK(run.total(store, "put_immutable_commit") == 1 && run.total(store, "put_ref") == 1);
+    std::ostringstream out;
+    out << "policy,case,dataset_offset,start_element,file_address,logical_calls,logical_bytes,span_bytes,"
+           "first_page,last_page,span_pages,unique_pages,touched_extents,native_extents,"
+           "update_get_calls,update_get_bytes,update_put_calls,update_put_bytes,update_stat_calls,"
+           "update_stat_bytes,created_immutable_bytes,pack_calls,pack_bytes,node_calls,node_bytes,"
+           "commit_calls,commit_bytes,ref_calls,ref_bytes,post_logical_bytes,post_get_calls,"
+           "post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
+    out << policy << ',' << name << ',' << s.offset << ',' << s.start() << ',' << s.address << ','
+        << run.sum(logical, "update_write", "H5Dwrite", false) << ',' << run.sum(logical, "update_write", "H5Dwrite")
+        << ',' << hi - lo + 1 << ',' << first << ',' << last << ',' << last - first + 1 << ',' << pages.size()
+        << ',' << extent_ids.size() << ',' << s.extents;
+    for (const auto *op : {"get_", "put_", "stat_"})
+        append_traffic(out, run, "update_", op);
+    out << ',' << created;
+    for (const auto *op : {"put_immutable_pack", "put_immutable_node", "put_immutable_commit", "put_ref"})
+        append_traffic(out, run, "update_", op);
+    out << ',' << run.sum(logical, "post", "H5Dread");
+    append_traffic(out, run, "post", "get_");
+    append_traffic(out, run, "post", "stat_");
+    out << ',' << s.transaction_ns << '\n';
+    return out.str();
+}
+
+// Everything but the last column, which is the only timing.
+std::string
+without_time(const std::string &csv_text)
+{
+    std::string out;
+    std::istringstream in(csv_text);
+    for (std::string line; std::getline(in, line);)
+        out += line.substr(0, line.rfind(',')) + '\n';
+    return out;
 }
 
 struct stats_t {
@@ -819,6 +993,94 @@ check_sweep()
             CHECK(n(24) == (v[0] == "hybrid" ? 1u : 0u));
         CHECK(n(25) == sweep_elements * word && n(26) && n(27) && n(30));
     }
+}
+
+void
+check_locality()
+{
+    struct want_t {
+        const char *name;
+        size_t      calls;
+        uint64_t    span_bytes, span_pages, unique_pages, touched_extents;
+    };
+    const want_t table[] = {{"single_64k", 1, 65536, 16, 16, 1},
+                            {"adjacent_4k_x16", 16, 65536, 16, 16, 1},
+                            {"strided_4k_x16", 16, 249856, 61, 16, 1},
+                            {"regions_4k_x16", 16, 802816, 196, 16, 1},
+                            {"adjacent_256b_x256", 256, 65536, 16, 16, 1},
+                            {"page_strided_256b_x256", 256, 1044736, 256, 256, 1},
+                            {"spread_4k_x16", 16, 3936256, 961, 16, 4}};
+    CHECK(locality_cases().size() == std::size(table));
+    for (size_t i = 0; i < std::size(table); ++i) {
+        const auto &c = locality_cases()[i];
+        CHECK(c.name == table[i].name && c.writes.size() == table[i].calls);
+        const auto s = parse_locality({c.name});
+        CHECK(s.bytes == locality_bytes && s.writes == c.writes);
+        check_plan(s);
+        uint64_t total = 0;
+        std::set<uint64_t> pages, extents;
+        for (const auto &w : c.writes) {
+            total += w.second;
+            for (auto p = w.first >> k_extent_page_log2; p <= (w.first + w.second - 1) >> k_extent_page_log2; ++p)
+                pages.insert(p);
+            for (auto e = w.first / k_extent_bytes; e <= (w.first + w.second - 1) / k_extent_bytes; ++e)
+                extents.insert(e);
+        }
+        const auto span = c.writes.back().first + c.writes.back().second - c.writes.front().first;
+        CHECK(total == locality_bytes && span == table[i].span_bytes);
+        CHECK(((span - 1) >> k_extent_page_log2) + 1 == table[i].span_pages && pages.size() == table[i].unique_pages);
+        CHECK(extents.size() == table[i].touched_extents);
+        CHECK(c.writes.back().first + c.writes.back().second <= table[i].touched_extents * k_extent_bytes);
+    }
+    // Negative: arguments and plans that must be refused.
+    CHECK(throws([] { parse_locality({}); }));
+    CHECK(throws([] { parse_locality({"single_64k", "extra"}); }));
+    CHECK(throws([] { parse_locality({"single"}); }));
+    CHECK(throws([] { parse_locality({""}); }));
+    CHECK(throws([] { parse_locality({"SINGLE_64K"}); }));
+    auto bad = [](unsigned bytes, write_list_t w) {
+        sweep_t s;
+        s.bytes  = bytes;
+        s.writes = std::move(w);
+        return throws([&] { check_plan(s); });
+    };
+    CHECK(!bad(8, {{0, 4}, {4, 4}}));
+    CHECK(bad(8, {{0, 4}, {2, 4}}));      // overlap and unaligned
+    CHECK(bad(8, {{4, 4}, {0, 4}}));      // descending
+    CHECK(bad(8, {{0, 4}, {4, 8}}));      // wrong total
+    CHECK(bad(8, {{0, 4}, {4, 2}, {6, 2}})); // partial element
+    CHECK(bad(4, {{0, 0}, {0, 4}}));      // empty write
+
+    // Positive: single-extent spread, dense, and multi-extent spread cases, with exact write
+    // geometry. A second run of each must match in everything but time.
+    for (const size_t idx : {size_t{3}, size_t{5}, size_t{6}}) {
+        const auto &want = table[idx];
+        const std::string a = locality_csv(want.name), b = locality_csv(want.name);
+        CHECK(without_time(a) == without_time(b));
+        std::istringstream in(a);
+        std::string header, row;
+        CHECK(std::getline(in, header) && std::getline(in, row) && !std::getline(in, header));
+        std::istringstream hs(a.substr(0, a.find('\n')));
+        std::vector<std::string> names, v;
+        for (std::string f; std::getline(hs, f, ',');)
+            names.push_back(f);
+        std::istringstream fields(row);
+        for (std::string f; std::getline(fields, f, ',');)
+            v.push_back(f);
+        CHECK(names.size() == 35 && v.size() == 35 && names[1] == "case" && v[1] == want.name);
+        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
+        const std::string policy = std::getenv("OBJSTORE_TEST_MAP") ? std::getenv("OBJSTORE_TEST_MAP") : "fixed";
+        CHECK(v[0] == policy);
+        CHECK(n(2) + n(3) * word == n(4) && n(4) == k_extent_bytes);
+        CHECK(n(5) == want.calls && n(6) == locality_bytes && n(7) == want.span_bytes);
+        CHECK(n(8) == 256u && n(9) == 256u + want.span_pages - 1 && n(10) == want.span_pages);
+        CHECK(n(11) == want.unique_pages && n(12) == want.touched_extents);
+        CHECK(n(13) <= (policy == "hybrid" ? n(12) : 0u));
+        CHECK(n(16) == n(21) + n(23) + n(25) + n(27) && n(17) == n(22) + n(24) + n(26) + n(28));
+        CHECK(n(25) == 1 && n(27) == 1 && n(28) == 80 && n(21) && n(23) && n(22) && n(24));
+        CHECK(n(20) > 0 && n(20) <= n(17) - n(28) && n(29) == sweep_elements * word && n(30) && n(31) && n(34));
+    }
+    CHECK(throws([] { locality_csv("nonsense"); }));
 }
 
 void
@@ -931,6 +1193,11 @@ try {
         std::cout << sweep_csv(parse_sweep(rest));
         return 0;
     }
+    if (mode == "locality") {
+        parse_locality(rest);
+        std::cout << locality_csv(rest[0]);
+        return 0;
+    }
     if (mode == "trials") {
         std::cout << run_trials(parse_trials(rest));
         return 0;
@@ -946,10 +1213,11 @@ try {
         return 0;
     }
     if (mode != "check")
-        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, sweep, check)");
+        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, sweep, locality, check)");
     check_amplification();
     check_trials();
     check_sweep();
+    check_locality();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -963,6 +1231,7 @@ catch (const std::invalid_argument &e) {
     std::fprintf(stderr,
                  "bench_native_traffic: %s\nusage: bench_native_traffic [csv|amplification|check]\n"
                  "       bench_native_traffic sweep BYTES aligned|shifted\n"
+                 "       bench_native_traffic locality CASE\n"
                  "       bench_native_traffic trials --measured N --warmup W\n",
                  e.what());
     return 2;

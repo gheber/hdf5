@@ -147,6 +147,128 @@ for field in ("policy", "alignment", "logical_bytes", "file_address", "pages", "
     except report["ReportError"]:
         pass
 
+# 7. M7.9b.2 locality: hand-written geometry, independent of the runner's own plan table.
+# case: (logical calls, span bytes, first page, last page, unique pages, touched extents)
+GEOMETRY = {
+    "single_64k": (1, 65536, 256, 271, 16, 1),
+    "adjacent_4k_x16": (16, 65536, 256, 271, 16, 1),
+    "strided_4k_x16": (16, 249856, 256, 316, 16, 1),
+    "regions_4k_x16": (16, 802816, 256, 451, 16, 1),
+    "adjacent_256b_x256": (256, 65536, 256, 271, 16, 1),
+    "page_strided_256b_x256": (256, 1044736, 256, 511, 256, 1),
+    "spread_4k_x16": (16, 3936256, 256, 1216, 16, 4),
+}
+check(list(report["LOCALITY_CASES"]) == list(GEOMETRY), "locality case list and order")
+lheader = report["LOCALITY_HEADER"]
+
+
+def locality_row(policy_, case_, elapsed=5, **override):
+    calls, span, first, last, unique, extents = GEOMETRY[case_]
+    v = dict(policy=policy_, case=case_, dataset_offset=2048, start_element=261632, file_address=1048576,
+             logical_calls=calls, logical_bytes=65536, span_bytes=span, first_page=first, last_page=last,
+             span_pages=last - first + 1, unique_pages=unique, touched_extents=extents, native_extents=0,
+             update_get_calls=2, update_get_bytes=32, update_put_calls=4, update_put_bytes=512,
+             update_stat_calls=1, update_stat_bytes=0, created_immutable_bytes=400, pack_calls=1,
+             pack_bytes=256, node_calls=1, node_bytes=112, commit_calls=1, commit_bytes=64, ref_calls=1,
+             ref_bytes=80, post_logical_bytes=6291456, post_get_calls=2, post_get_bytes=9437184,
+             post_stat_calls=1, post_stat_bytes=0, transaction_ns=elapsed)
+    v.update(override)
+    return ",".join(lheader) + "\n" + ",".join(str(v[k]) for k in lheader) + "\n"
+
+
+def synthetic_locality(name, policy, argv, stage, trial):
+    check(argv[1] == "locality" and len(argv) == 3, "locality argv")
+    return locality_row(policy, argv[2], 999 if stage == "warmup" else 21 - trial)
+
+
+lfiles = report["run_locality"]("bench_native_traffic", 20, 1, synthetic_locality)
+lsummary = list(csv.DictReader(io.StringIO(lfiles["native_locality.csv"])))
+lraw = list(csv.DictReader(io.StringIO(lfiles["native_locality_samples.csv"])))
+check(len(lsummary) == 14 and len(lraw) == 14 * 21, "locality matrix and raw samples")
+check([(r["policy"], r["case"]) for r in lsummary] == [(p, c) for p in ("fixed", "hybrid") for c in GEOMETRY],
+      "locality row order")
+check(all((r["samples"], r["median_transaction_ns"], r["p95_transaction_ns"]) == ("20", "10", "19")
+          for r in lsummary), "locality warmup exclusion, floor median and nearest rank")
+regions = lsummary[3]
+check(float(regions["span_amplification"]) == 802816 / 65536 and float(regions["page_density"]) == 16 / 196
+      and float(regions["transfer_amplification"]) == 512 / 65536 and float(regions["put_bytes_vs_single"]) == 1.0
+      and float(regions["post_read_amplification"]) == 1.5, "locality ratios")
+spread = lsummary[6]
+check(spread["case"] == "spread_4k_x16" and int(spread["span_pages"]) == 961
+      and int(spread["unique_pages"]) == 16 and int(spread["touched_extents"]) == 4
+      and float(spread["span_amplification"]) == 3936256 / 65536
+      and float(spread["page_density"]) == 16 / 961, "spread_4k_x16 geometry and ratios")
+
+
+def locality_fails(field, value, case="regions_4k_x16", policy="fixed", mode="always"):
+    def corrupt(name, pol, argv, stage, trial):
+        if mode == "later" and trial == 1 and stage == "warmup":
+            return locality_row(pol, argv[2])
+        extra = {field: value} if pol == policy and argv[2] == case else {}
+        return locality_row(pol, argv[2], **extra)
+    try:
+        report["run_locality"]("bench_native_traffic", 1, 1 if mode == "later" else 0, corrupt)
+    except report["ReportError"]:
+        return True
+    return False
+
+
+for field, value in (("logical_calls", 15), ("logical_bytes", 65535), ("span_bytes", 65536), ("first_page", 255),
+                     ("last_page", 450), ("span_pages", 195), ("unique_pages", 17), ("touched_extents", 2),
+                     ("native_extents", 2), ("dataset_offset", 0), ("file_address", 2097152),
+                     ("post_logical_bytes", 1), ("update_put_calls", 5), ("update_put_bytes", 511),
+                     ("pack_calls", 0), ("ref_bytes", 81), ("commit_calls", 2), ("created_immutable_bytes", 0),
+                     ("created_immutable_bytes", 600), ("update_get_calls", 0), ("post_get_bytes", 0),
+                     ("update_stat_bytes", 1), ("transaction_ns", 0)):
+    check(locality_fails(field, value), "accepted invalid locality " + field)
+check(locality_fails("update_get_bytes", 33, mode="later"), "accepted a locality repeat with changed non-timing fields")
+check(locality_fails("policy", "hybrid"), "accepted the wrong policy")
+# Logical writes must agree between map policies.
+check(locality_fails("unique_pages", 16, case="strided_4k_x16", policy="hybrid") is False,
+      "identical policies are accepted")
+check(locality_fails("native_extents", 1, policy="fixed"), "fixed policy cannot report native extents")
+check(locality_fails("touched_extents", 1, case="spread_4k_x16"), "wrong touched_extents for spread_4k_x16")
+check(locality_fails("span_pages", 960, case="spread_4k_x16"), "wrong span_pages for spread_4k_x16")
+check(locality_fails("native_extents", 5, case="spread_4k_x16", policy="hybrid"),
+      "hybrid native_extents above touched_extents refused")
+check(locality_fails("native_extents", 1, case="spread_4k_x16", policy="fixed"),
+      "fixed policy cannot report native extents on spread_4k_x16")
+try:
+    report["run_locality"]("bench_native_traffic", 1, 0, lambda name, pol, argv, stage, trial:
+                           locality_row(pol, argv[2], **({"native_extents": GEOMETRY[argv[2]][5]}
+                                                         if pol == "hybrid" else {})))
+    check(True, "hybrid native extent within touched extents accepted")
+except report["ReportError"]:
+    check(False, "hybrid native extent within touched extents accepted")
+
+# 8. Real locality run: smallest trial counts, both policies, and the native CLI refusals.
+out = os.path.join(scratch, "locality")
+r = run(build, out, "--locality", "--measured", "1", "--warmup", "0", env=env)
+check(r.returncode == 0, "real locality run exits 0: " + r.stderr)
+if r.returncode == 0:
+    m = json.load(open(os.path.join(out, "manifest.json")))
+    check(m["milestone"] == "M7.9b.2" and m["parameters"]["locality"] is True
+          and set(m["parameters"]["locality_cases"]) == set(GEOMETRY), "locality manifest")
+    check("native_locality.csv" in m["files"] and "native_locality_samples.csv" in m["files"]
+          and "native_sweep.csv" not in m["files"], "locality files digested, sweep absent")
+    check(all(c["argv"][1] == "locality" for c in m["commands"] if c["output"].startswith("native_locality")
+              and len(c["argv"]) == 3), "locality commands recorded")
+    check(sum(c["output"] == "native_locality_samples.csv" for c in m["commands"]) == 14, "fourteen locality commands")
+    rows = list(csv.DictReader(open(os.path.join(out, "native_locality.csv"))))
+    check(len(rows) == 14 and all(int(x["logical_bytes"]) == 65536 for x in rows), "real locality rows")
+    spread_rows = [x for x in rows if x["case"] == "spread_4k_x16"]
+    check(len(spread_rows) == 2 and all((int(x["unique_pages"]), int(x["span_pages"]), int(x["touched_extents"]))
+                                        == (16, 961, 4) for x in spread_rows), "real spread_4k_x16 geometry")
+    check("AWS_" not in json.dumps(m) and secret not in json.dumps(m), "no credentials in the locality manifest")
+    check(all(float(x["update_put_bytes"]) > 0 for x in rows), "real locality put traffic")
+traffic = os.path.join(build, "bench_native_traffic")
+for bad in ([], ["nonsense"], ["single_64k", "x"], ["SINGLE_64K"], [""]):
+    p = subprocess.run([traffic, "locality", *bad], capture_output=True, text=True, timeout=60, cwd=scratch)
+    check(p.returncode == 2 and p.stdout == "", "native locality refuses " + repr(bad))
+p = subprocess.run([traffic, "locality", "single_64k"], capture_output=True, text=True, timeout=60, cwd=scratch,
+                   env=dict(os.environ, OBJSTORE_TEST_MAP="other"))
+check(p.returncode == 2, "native locality refuses an unknown map policy")
+
 if failures:
     sys.exit(1)
 print("offline_report: all checks passed")

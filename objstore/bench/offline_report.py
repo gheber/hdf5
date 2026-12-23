@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md and docs/m79b-modification.md for the optional modification sweep.
+docs/m79a-report.md, docs/m79b-modification.md and docs/m79b-locality.md.
 """
 import argparse
 import csv
@@ -223,6 +223,116 @@ def validate_sweep(text, policy, alignment, size):
     return {"policy": policy, "alignment": alignment, **r}
 
 
+# M7.9b.2: 64 KiB of logical writes in one transaction, placed differently. Offsets are bytes from
+# the first 1 MiB file boundary. They are written out again here, independently of the C++ table.
+LOCALITY_BYTES = 65536
+LOCALITY_CASES = {
+    "single_64k": [(0, 65536)],
+    "adjacent_4k_x16": [(i * 4096, 4096) for i in range(16)],
+    "strided_4k_x16": [(i * 16384, 4096) for i in range(16)],
+    "regions_4k_x16": [((i // 4) * 262144 + (i % 4) * 4096, 4096) for i in range(16)],
+    "adjacent_256b_x256": [(i * 256, 256) for i in range(256)],
+    "page_strided_256b_x256": [(i * 4096, 256) for i in range(256)],
+    "spread_4k_x16": [(i * 262144, 4096) for i in range(16)],
+}
+LOCALITY_HEADER = (
+    "policy case dataset_offset start_element file_address logical_calls logical_bytes span_bytes first_page "
+    "last_page span_pages unique_pages touched_extents native_extents update_get_calls update_get_bytes "
+    "update_put_calls update_put_bytes update_stat_calls update_stat_bytes created_immutable_bytes pack_calls "
+    "pack_bytes node_calls node_bytes commit_calls commit_bytes ref_calls ref_bytes post_logical_bytes "
+    "post_get_calls post_get_bytes post_stat_calls post_stat_bytes transaction_ns").split()
+
+
+def locality_geometry(case, address):
+    writes = LOCALITY_CASES[case]
+    pages, extents = set(), set()
+    for off, size in writes:
+        pages.update(range((address + off) // PAGE, (address + off + size - 1) // PAGE + 1))
+        extents.update(range((address + off) // EXTENT, (address + off + size - 1) // EXTENT + 1))
+    lo, hi = address + writes[0][0], address + writes[-1][0] + writes[-1][1] - 1
+    return {"calls": len(writes), "span": hi - lo + 1, "first": lo // PAGE, "last": hi // PAGE,
+            "unique": len(pages), "extents": len(extents)}
+
+
+def validate_locality(text, policy, case):
+    what = f"locality {policy} {case}"
+    rows = rows_of(text, LOCALITY_HEADER, what)
+    need(len(rows) == 1, what + ": expected one row")
+    row = rows[0]
+    need(row[:2] == [policy, case], what + ": wrong policy or case")
+    r = dict(zip(LOCALITY_HEADER[2:], (integer(c, what) for c in row[2:])))
+    offset = r["dataset_offset"]
+    address = ((offset + EXTENT - 1) // EXTENT) * EXTENT
+    g = locality_geometry(case, address)
+    need(offset > 0 and offset % WORD == 0 and r["file_address"] == address
+         and offset + WORD * r["start_element"] == address
+         and address + g["span"] <= offset + 6 * EXTENT, what + ": address")
+    need(r["logical_calls"] == g["calls"] and r["logical_bytes"] == LOCALITY_BYTES, what + ": logical writes")
+    need(r["post_logical_bytes"] == 6 * EXTENT, what + ": post read size")
+    need((r["span_bytes"], r["first_page"], r["last_page"]) == (g["span"], g["first"], g["last"]), what + ": span")
+    need(r["span_pages"] == g["last"] - g["first"] + 1 and r["unique_pages"] == g["unique"], what + ": pages")
+    need(r["unique_pages"] <= r["span_pages"] and r["touched_extents"] == g["extents"], what + ": extents")
+    need(r["native_extents"] <= (r["touched_extents"] if policy == "hybrid" else 0), what + ": native extents")
+    parts = ("pack", "node", "commit", "ref")
+    for unit in ("calls", "bytes"):
+        values = [r[p + "_" + unit] for p in parts]
+        need(all(values) and sum(values) == r["update_put_" + unit], what + ": PUT " + unit)
+    need(r["commit_calls"] == r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE, what + ": publication")
+    need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], what + ": storage")
+    for scope in ("update", "post"):
+        need(r[scope + "_get_calls"] and r[scope + "_get_bytes"] and not r[scope + "_stat_bytes"],
+             what + ": " + scope + " traffic")
+    need(r["transaction_ns"] > 0, what + ": transaction time")
+    return {"policy": policy, "case": case, **r}
+
+
+def run_locality(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + LOCALITY_HEADER)
+    results.writerow(LOCALITY_HEADER[:-1] + ["span_amplification", "page_density", "transfer_amplification",
+                     "immutable_storage_amplification", "update_get_amplification", "total_amplification",
+                     "post_read_amplification", "put_bytes_vs_single", "created_bytes_vs_single",
+                     "samples", "median_transaction_ns", "p95_transaction_ns"])
+    logical = {}
+    for policy in POLICIES:
+        single = None
+        for case in LOCALITY_CASES:
+            argv = [traffic, "locality", case]
+            baseline, times = None, []
+            for i in range(-warmup, measured):
+                stage = "warmup" if i < 0 else "measured"
+                trial = i + 1 + (warmup if i < 0 else 0)
+                text = execute("native_locality_samples.csv", policy, argv, stage=stage, trial=trial)
+                r = validate_locality(text, policy, case)
+                elapsed = r.pop("transaction_ns")
+                if baseline is None:
+                    baseline = r
+                need(r == baseline, f"locality {policy} {case}: non-timing fields changed")
+                samples.writerow([stage, trial, *r.values(), elapsed])
+                if i >= 0:
+                    times.append(elapsed)
+            times.sort()
+            median = (times[(measured - 1) // 2] + times[measured // 2]) // 2
+            p95 = times[(95 * measured + 99) // 100 - 1]
+            if single is None:
+                single = r
+            put, get = r["update_put_bytes"], r["update_get_bytes"]
+            results.writerow([*r.values(), r["span_bytes"] / LOCALITY_BYTES, r["unique_pages"] / r["span_pages"],
+                              put / LOCALITY_BYTES, r["created_immutable_bytes"] / LOCALITY_BYTES,
+                              get / LOCALITY_BYTES, (put + get) / LOCALITY_BYTES,
+                              r["post_get_bytes"] / r["post_logical_bytes"], put / single["update_put_bytes"],
+                              r["created_immutable_bytes"] / single["created_immutable_bytes"],
+                              measured, median, p95])
+            logical[(policy, case)] = {k: r[k] for k in ("dataset_offset", "logical_calls", "logical_bytes",
+                                                         "span_bytes", "span_pages", "unique_pages",
+                                                         "touched_extents")}
+    for case in LOCALITY_CASES:
+        need(logical[("fixed", case)] == logical[("hybrid", case)], f"locality {case}: logical fields differ by policy")
+    return {"native_locality_samples.csv": raw.getvalue(), "native_locality.csv": summary.getvalue()}
+
+
 def run_sweep(traffic, measured, warmup, execute):
     raw, summary = io.StringIO(), io.StringIO()
     samples = csv.writer(raw, lineterminator="\n")
@@ -335,6 +445,7 @@ def main(argv=None):
     ap.add_argument("--measured", type=int, default=5, help="measured trials, 1..%d" % MAX_MEASURED)
     ap.add_argument("--warmup", type=int, default=1, help="excluded warmup trials, 0..%d" % MAX_WARMUP)
     ap.add_argument("--sweep", action="store_true", help="also run all 48 M7.9b.1 modification cases")
+    ap.add_argument("--locality", action="store_true", help="also run the 14 M7.9b.2 locality cases")
     args = ap.parse_args(argv)
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
@@ -387,6 +498,8 @@ def main(argv=None):
 
         if args.sweep:
             outputs.update(run_sweep(traffic, args.measured, args.warmup, execute))
+        if args.locality:
+            outputs.update(run_locality(traffic, args.measured, args.warmup, execute))
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
@@ -416,6 +529,12 @@ def main(argv=None):
             manifest["milestone"] = "M7.9b.1"
             manifest["parameters"].update(sweep=True, sizes=SWEEP_SIZES, alignments=ALIGNMENTS)
             manifest["validation"] += ", sweep geometry, accounting and repeat stability"
+        if args.locality:
+            manifest["milestone"] = "M7.9b.2"
+            manifest["parameters"].update(locality=True, locality_bytes=LOCALITY_BYTES,
+                                          locality_cases={k: v for k, v in LOCALITY_CASES.items()})
+            manifest["validation"] += (", locality write plan, span and unique pages, extents, PUT breakdown, "
+                                       "non-timing repeat stability and policy agreement")
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete
