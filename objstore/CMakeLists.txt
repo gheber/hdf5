@@ -470,6 +470,18 @@ if(OBJSTORE_BUILD_PROBE)
                            ENVIRONMENT "OBJSTORE_TEST_MAP=${policy}")
     endforeach()
 
+    # M7.9a.5: end-to-end regression of the consolidated offline report runner (stdlib Python).
+    if(OBJSTORE_LIVE_S3_SLOTS)
+      find_package(Python3 COMPONENTS Interpreter)
+      if(Python3_FOUND)
+        add_test(NAME bench_offline_report
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/test_offline_report.py
+                         ${CMAKE_CURRENT_SOURCE_DIR}/bench/offline_report.py ${CMAKE_CURRENT_BINARY_DIR}
+                         ${CMAKE_CURRENT_BINARY_DIR}/offline-report-test)
+        set_tests_properties(bench_offline_report PROPERTIES TIMEOUT 300)
+      endif()
+    endif()
+
     add_executable(test_native_mixed_types tests/native/mixed_types.cpp)
     target_link_libraries(test_native_mixed_types PRIVATE native_replay)
     target_compile_options(test_native_mixed_types PRIVATE -Wall -Wextra)

@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""M7.9a.5: one offline command that runs the M7.9a benchmarks and records a validated report.
+
+Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
+existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
+no endpoint or credential input and passes the children a minimal environment. See
+docs/m79a-report.md.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+
+SCHEMA = 1
+POLICIES = ("fixed", "hybrid")
+MAX_MEASURED, MAX_WARMUP = 100, 20
+TIMEOUT_S = 900
+
+# These mirror the fixed workload of the benchmarks (docs/m79a-*.md). The benchmarks check the same
+# values themselves; checking them again here catches a truncated or edited output file.
+REF_SIZE, MARKER, MISS = 80, 5, 37
+SLOT_CASES = (0, 1, 10, 100)
+DISCOVERY_HEADER = ["slots", "operation", "selected_slot", "get", "head", "put", "request_body_bytes",
+                    "response_body_bytes", "elapsed_ns"]
+CSV_HEADER = ["run", "kind", "phase", "name", "calls", "bytes", "stored_bytes", "elapsed_ns"]
+AMP_HEADER = ["policy", "scope", "direction", "logical_calls", "logical_bytes", "get_calls", "get_bytes",
+              "put_calls", "put_bytes", "stat_calls", "created_immutable_bytes", "byte_amplification"]
+TRIAL_HEADER = ["run", "phase", "samples", "min_ns", "median_ns", "p95_ns", "max_ns"]
+RUN_NAME = "native_read_update"
+READ_SUFFIXES = ("begin", "open", "full", "slab", "close", "release")
+UPDATE_STEPS = ("begin", "open", "write", "close", "decide", "publish", "release")
+PHASES = (["pin"] + ["base_" + s for s in READ_SUFFIXES] + ["update_" + s for s in UPDATE_STEPS] +
+          ["new_" + s for s in READ_SUFFIXES] + ["old_" + s for s in READ_SUFFIXES] + ["end"])
+DATASET_BYTES, SLAB_BYTES, WRITE_BYTES = 262144, 4096, 4096
+SCOPES = ("base_full", "base_slab", "update", "new_full", "new_slab", "old_full", "old_slab")
+LIVE_SWITCHES = ("OBJSTORE_LIVE_S3_READ", "OBJSTORE_LIVE_S3_SMOKE")
+LIVE_BINARIES = ("test_store_s3_live_read", "test_store_s3_live_smoke")
+
+
+class ReportError(Exception):
+    pass
+
+
+def need(cond, message):
+    if not cond:
+        raise ReportError(message)
+
+
+def rows_of(text, header, what):
+    need(text.endswith("\n"), what + ": output does not end with a newline")
+    rows = list(csv.reader(io.StringIO(text)))
+    need(rows and rows[0] == header, what + ": unexpected header")
+    for r in rows[1:]:
+        need(len(r) == len(header), what + ": wrong column count in row " + repr(r))
+    return rows[1:]
+
+
+def integer(text, what):
+    need(text.isascii() and text.isdigit() and len(text) <= 19, what + ": not a plain integer: " + repr(text))
+    return int(text)
+
+
+def validate_discovery(text):
+    rows = rows_of(text, DISCOVERY_HEADER, "discovery")
+    need(len(rows) == 2 * len(SLOT_CASES), "discovery: expected %d rows" % (2 * len(SLOT_CASES)))
+    for i, n in enumerate(SLOT_CASES):
+        setup, scan = ([integer(c, "discovery") if j != 1 else c for j, c in enumerate(r)]
+                       for r in rows[2 * i:2 * i + 2])
+        need(setup[:2] == [n, "setup"] and scan[:2] == [n, "get_ref"], "discovery: case order for %d" % n)
+        need(setup[2] == 0, "discovery: setup selects no slot")
+        need(scan[2] == n, "discovery: wrong selected slot for %d" % n)
+        need(setup[3:8] == [1, 0, n + 1, MARKER + n * REF_SIZE, MARKER], "discovery: setup counts for %d" % n)
+        need(scan[3:8] == [n + 1, 0, 0, 0, n * REF_SIZE + MISS], "discovery: get_ref counts for %d" % n)
+        need(setup[8] > 0 and scan[8] > 0, "discovery: elapsed must be positive")
+
+
+def parse_csv(text):
+    rows = rows_of(text, CSV_HEADER, "csv")
+    seen, phases, cells = set(), [], []
+    for r in rows:
+        need(r[0] == RUN_NAME, "csv: unexpected run name")
+        kind, phase, name = r[1], r[2], r[3]
+        need(kind in ("logical", "vfd", "store", "phase"), "csv: unknown kind " + kind)
+        need((kind, phase, name) not in seen, "csv: duplicate row %s/%s/%s" % (kind, phase, name))
+        seen.add((kind, phase, name))
+        calls, nbytes, stored = (integer(c, "csv") for c in r[4:7])
+        if kind == "phase":
+            need(name == "elapsed" and calls == nbytes == stored == 0, "csv: malformed phase row")
+            integer(r[7], "csv")
+            phases.append(phase)
+        else:
+            need(r[7] == "", "csv: timing on a counting row")
+            need(stored <= nbytes, "csv: stored bytes exceed bytes")
+            cells.append((kind, phase, name, calls, nbytes, stored))
+    need(phases == PHASES, "csv: phase list or order differs from the workload")
+    for c in cells:
+        need(c[1] in PHASES, "csv: counted row in unknown phase " + c[1])
+    return cells
+
+
+def validate_csv(text):
+    cells = parse_csv(text)
+    logical = {(c[1], c[2]): c[3:5] for c in cells if c[0] == "logical"}
+    want = {}
+    for r in ("base", "new", "old"):
+        want[(r + "_full", "H5Dread")] = (1, DATASET_BYTES)
+        want[(r + "_slab", "H5Dread")] = (1, SLAB_BYTES)
+    want[("update_write", "H5Dwrite")] = (2, WRITE_BYTES)
+    need(logical == want, "csv: logical calls differ from the workload")
+    refs = [c for c in cells if c[0] == "store" and c[2] == "put_ref"]
+    need(len(refs) == 1 and refs[0][1] == "update_publish" and refs[0][3] == 1, "csv: expected one put_ref in update_publish")
+    for c in cells:
+        if c[0] == "store" and c[2].startswith("put_"):
+            need(not c[1].startswith(("base_", "new_", "old_")), "csv: store put in a read phase")
+        if c[0] == "vfd" and c[2].startswith("write_"):
+            need(not c[1].startswith(("base_", "new_", "old_")), "csv: VFD write in a read phase")
+        if not (c[0] == "store" and c[2].startswith("put_immutable")):
+            need(c[5] == 0, "csv: stored bytes on a row that cannot create objects")
+    need(any(c[0] == "store" and c[2].startswith("get_") and c[1].endswith("_full") for c in cells),
+         "csv: no store get in a full read")
+    return cells
+
+
+def recompute_amplification(cells):
+    out = {}
+    for scope in SCOPES:
+        write = scope == "update"
+        app = [0, 0]
+        gets, puts, stats, created = [0, 0], [0, 0], 0, 0
+        for kind, phase, name, calls, nbytes, stored in cells:
+            if not (phase.startswith("update_") if write else phase == scope):
+                continue
+            if kind == "logical" and name == ("H5Dwrite" if write else "H5Dread"):
+                app[0] += calls
+                app[1] += nbytes
+            elif kind == "store" and name.startswith("get_"):
+                gets[0] += calls
+                gets[1] += nbytes
+            elif kind == "store" and name.startswith("put_"):
+                puts[0] += calls
+                puts[1] += nbytes
+                if name.startswith("put_immutable"):
+                    created += stored
+            elif kind == "store" and name.startswith("stat_"):
+                stats += calls
+        out[scope] = ("write" if write else "read", app, gets, puts, stats, created)
+    return out
+
+
+def validate_amplification(text, cells, policy):
+    rows = rows_of(text, AMP_HEADER, "amplification")
+    need([r[1] for r in rows] == list(SCOPES), "amplification: scope list or order differs")
+    want = recompute_amplification(cells)
+    for r in rows:
+        need(r[0] == policy, "amplification: policy column is not " + policy)
+        direction, app, gets, puts, stats, created = want[r[1]]
+        got = [integer(c, "amplification") for c in r[3:11]]
+        need(r[2] == direction, "amplification: wrong direction in " + r[1])
+        need(got == [app[0], app[1], gets[0], gets[1], puts[0], puts[1], stats, created],
+             "amplification: %s does not match the csv rows" % r[1])
+        need(app[1] > 0 and r[11] != "", "amplification: ratio missing in " + r[1])
+        ratio = float(r[11])
+        expect = (puts[1] if direction == "write" else gets[1]) / app[1]
+        need(abs(ratio - expect) <= 1e-12 * max(1.0, expect), "amplification: ratio mismatch in " + r[1])
+
+
+def validate_trials(text, measured):
+    rows = rows_of(text, TRIAL_HEADER, "trials")
+    need([r[1] for r in rows] == PHASES, "trials: phase list or order differs")
+    for r in rows:
+        need(r[0] == RUN_NAME, "trials: unexpected run name")
+        samples, lo, med, p95, hi = (integer(c, "trials") for c in r[2:7])
+        need(samples == measured, "trials: %s has %d samples, expected %d" % (r[1], samples, measured))
+        need(lo <= med <= p95 <= hi, "trials: statistics out of order in " + r[1])
+        need(measured >= 20 or p95 == hi, "trials: p95 must equal max below 20 samples")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_cache(build):
+    values = {}
+    with open(os.path.join(build, "CMakeCache.txt"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line[:1] in "/#\n" or "=" not in line or ":" not in line.split("=", 1)[0]:
+                continue
+            key, value = line.rstrip("\n").split("=", 1)
+            values[key.split(":", 1)[0]] = value
+    return values
+
+
+def check_build(build):
+    need(os.path.isdir(build), "build directory not found: " + build)
+    cache = read_cache(build)
+    for name in LIVE_SWITCHES:
+        need(cache.get(name, "OFF").upper() in ("OFF", "FALSE", "NO", "0", "N", ""),
+             name + " is not OFF in CMakeCache.txt; refusing")
+    for name in LIVE_BINARIES:
+        need(not os.path.exists(os.path.join(build, name)), "live executable present, refusing: " + name)
+    for name in ("OBJSTORE_ENABLE_TEST_HOOKS", "OBJSTORE_LIVE_S3_SLOTS"):
+        need(cache.get(name, "OFF").upper() in ("ON", "TRUE", "YES", "1", "Y"), name + " must be ON in the build")
+    return cache
+
+
+def git_state(source):
+    def git(*args):
+        r = subprocess.run(("git", "-C", source) + args, capture_output=True, text=True, timeout=60,
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"})
+        return r.stdout.strip() if r.returncode == 0 else None
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    return {"commit": git("rev-parse", "HEAD"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+            "dirty": None if status is None else bool(status)}
+
+
+def child_env(policy):
+    # Only what a dynamically linked binary needs. Nothing else is inherited or recorded.
+    env = {"LC_ALL": "C"}
+    for name in ("PATH", "LD_LIBRARY_PATH"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if policy:
+        env["OBJSTORE_TEST_MAP"] = policy
+    return env
+
+
+def run_command(argv, policy, cwd):
+    start = time.monotonic()
+    p = subprocess.run(argv, cwd=cwd, env=child_env(policy), capture_output=True, text=True, timeout=TIMEOUT_S)
+    return p, time.monotonic() - start
+
+
+def create_new(path, text):
+    with open(path, "x", encoding="utf-8", newline="") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Run the offline M7.9a benchmarks and write a validated report.")
+    ap.add_argument("--build-dir", required=True, help="existing M7.9a build directory")
+    ap.add_argument("--output", required=True, help="new report directory (must not exist)")
+    ap.add_argument("--measured", type=int, default=5, help="measured trials, 1..%d" % MAX_MEASURED)
+    ap.add_argument("--warmup", type=int, default=1, help="excluded warmup trials, 0..%d" % MAX_WARMUP)
+    args = ap.parse_args(argv)
+    try:
+        need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
+        need(0 <= args.warmup <= MAX_WARMUP, "--warmup must be in [0, %d]" % MAX_WARMUP)
+        build = os.path.abspath(args.build_dir)
+        out = os.path.abspath(args.output)
+        cache = check_build(build)
+        binaries = {n: os.path.join(build, n) for n in ("bench_s3_discovery", "bench_native_traffic")}
+        for n, p in binaries.items():
+            need(os.path.isfile(p) and os.access(p, os.X_OK), "missing benchmark executable: " + n)
+        need(not os.path.lexists(out), "output already exists, refusing to overwrite: " + out)
+        need(os.path.isdir(os.path.dirname(out)), "parent of the output directory does not exist")
+        os.mkdir(out)  # fails if another process created it meanwhile
+        work = os.path.join(out, ".work")
+        os.mkdir(work)
+
+        started = utc_now()
+        binary_info = {n: {"path": p, "sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+                       for n, p in binaries.items()}
+        trial_args = ["--measured", str(args.measured), "--warmup", str(args.warmup)]
+        plan = [("discovery.csv", None, [binaries["bench_s3_discovery"]], validate_discovery, "discovery")]
+        for policy in POLICIES:
+            traffic = binaries["bench_native_traffic"]
+            plan += [("native_traffic_%s.csv" % policy, policy, [traffic, "csv"], None, "csv"),
+                     ("native_amplification_%s.csv" % policy, policy, [traffic, "amplification"], None, "amp"),
+                     ("native_trials_%s.csv" % policy, policy, [traffic, "trials"] + trial_args, None, "trials")]
+        outputs, commands = {}, []
+        for name, policy, argv_, _, tag in plan:
+            p, seconds = run_command(argv_, policy, work)
+            need(p.returncode == 0, "%s exited with status %d: %s" % (os.path.basename(argv_[0]), p.returncode,
+                                                                   p.stderr.strip()[-500:]))
+            need(p.stderr == "", "%s wrote to stderr: %s" % (os.path.basename(argv_[0]), p.stderr.strip()[-500:]))
+            outputs[name] = p.stdout
+            commands.append({"output": name, "argv": [os.path.basename(argv_[0])] + argv_[1:],
+                             "env": {"OBJSTORE_TEST_MAP": policy} if policy else {}, "exit_status": p.returncode,
+                             "seconds": round(seconds, 3)})
+        need(not os.listdir(work), "benchmarks left files in the scratch directory")
+
+        validate_discovery(outputs["discovery.csv"])
+        logical = {}
+        for policy in POLICIES:
+            cells = validate_csv(outputs["native_traffic_%s.csv" % policy])
+            validate_amplification(outputs["native_amplification_%s.csv" % policy], cells, policy)
+            validate_trials(outputs["native_trials_%s.csv" % policy], args.measured)
+            logical[policy] = [c for c in cells if c[0] == "logical"]
+        need(logical["fixed"] == logical["hybrid"], "logical calls differ between map policies")
+
+        os.rmdir(work)
+        files = {}
+        for name, text in outputs.items():
+            create_new(os.path.join(out, name), text)
+            files[name] = {"sha256": hashlib.sha256(text.encode()).hexdigest(), "bytes": len(text.encode())}
+        source = cache.get("CMAKE_HOME_DIRECTORY", "")
+        manifest = {
+            "schema": SCHEMA, "status": "complete", "milestone": "M7.9a.5",
+            "started_utc": started, "finished_utc": utc_now(),
+            "invocation": ["offline_report.py"] + list(sys.argv[1:] if argv is None else argv),
+            "parameters": {"measured": args.measured, "warmup": args.warmup, "policies": list(POLICIES)},
+            "build": {"dir": build, "type": cache.get("CMAKE_BUILD_TYPE"),
+                      "live_switches": {n: cache.get(n, "OFF") for n in LIVE_SWITCHES},
+                      "test_hooks": cache.get("OBJSTORE_ENABLE_TEST_HOOKS"),
+                      "cmake_source": source, "cmake_cache_sha256": sha256_file(os.path.join(build, "CMakeCache.txt"))},
+            "source": git_state(source) if source else None,
+            "binaries": binary_info,
+            "runner": {"sha256": sha256_file(os.path.abspath(__file__)), "python": platform.python_version()},
+            "host": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
+                     "cpus": os.cpu_count()},
+            "commands": commands, "files": files,
+            "validation": "discovery counts, csv coverage and workload, amplification recomputed from csv, "
+                          "trials coverage and ordering",
+        }
+        tmp = os.path.join(out, "manifest.json.tmp")
+        create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete
+        print("report complete: " + out)
+        return 0
+    except (ReportError, subprocess.TimeoutExpired, OSError) as e:
+        print("offline_report: " + str(e), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
