@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 runner, build, scratch = (os.path.abspath(a) for a in sys.argv[1:4])
 shutil.rmtree(scratch, ignore_errors=True)
@@ -268,6 +269,208 @@ for bad in ([], ["nonsense"], ["single_64k", "x"], ["SINGLE_64K"], [""]):
 p = subprocess.run([traffic, "locality", "single_64k"], capture_output=True, text=True, timeout=60, cwd=scratch,
                    env=dict(os.environ, OBJSTORE_TEST_MAP="other"))
 check(p.returncode == 2, "native locality refuses an unknown map policy")
+
+# 9. M7.9b.3 scaling: synthetic rows from a small model of the tree, then corruption and CLI refusals.
+SIZES = (262144, 524288, 1048576, 4194304, 16777216, 33554432)
+WORKLOADS = ("tail_4k", "full_rewrite", "demote_4k")
+check(tuple(report["SCALING_SIZES"]) == SIZES and tuple(report["SCALING_WORKLOADS"]) == WORKLOADS
+      and report["NODE_BYTES"] == 12320, "scaling constants")
+sheader = report["SCALING_HEADER"]
+check(len(sheader) == 39 and sheader[0] == "policy" and sheader[-1] == "transaction_ns", "scaling header width")
+MIB = 1 << 20
+
+
+def scaling_model(policy, size, workload, offset):
+    """Independent of the runner: geometry and a made-up but self-consistent tree."""
+    if workload == "tail_4k":
+        nbytes, address = 4096, offset + size - 4096
+    elif workload == "full_rewrite":
+        nbytes, address = size, offset
+    else:
+        unit = MIB if size >= 4 * MIB else 4096
+        nbytes, address = 4096, -(-offset // unit) * unit
+    last = (address + nbytes - 1) // 4096
+    big = policy == "hybrid" and size >= 4 * MIB
+    if workload != "demote_4k":
+        height = 1 if last < 256 else 2
+        leaf = 1 if height == 1 or workload == "tail_4k" or big else 1 + size // MIB
+        whole = max(0, (offset + size) // MIB - -(-offset // MIB))
+        native = whole if big and workload == "full_rewrite" else 0
+        nodes = 1 if height == 1 else 1 + leaf
+    else:
+        parent = scaling_model(policy, size, "full_rewrite", offset)["child"]
+        height = parent[0]
+        leaf = parent[2] + (1 if big else 0)
+        native = parent[3] - 1 if big else 0
+        nodes = 1 if height == 1 else 1 + leaf
+    return {"nbytes": nbytes, "address": address, "child": (height, nodes, leaf, native)}
+
+
+def scaling_row(policy_, size_, workload_, elapsed=5, offset=2048, **override):
+    policy, size, workload = policy_, size_, workload_
+    m = scaling_model(policy, size, workload, offset)
+    nbytes, address = m["nbytes"], m["address"]
+    height, nodes, leaf, native = m["child"]
+    if workload == "demote_4k":
+        full = scaling_model(policy, size, "full_rewrite", offset)["child"]
+        parent = (full[0], full[1], full[3])
+    else:
+        parent = (0, 0, 0)
+    first, last = address // 4096, (address + nbytes - 1) // 4096
+    pack, commit, ref = nbytes + 100, 64, 80
+    node = nodes * 12320
+    put = pack + node + commit + ref
+    v = dict(policy=policy, dataset_bytes=size, workload=workload, dataset_offset=offset,
+             start_element=(address - offset) // 4, file_address=address, logical_calls=1, logical_bytes=nbytes,
+             first_page=first, last_page=last, pages=last - first + 1, parent_height=parent[0],
+             parent_tree_nodes=parent[1], parent_native_extents=parent[2], commit_height=height,
+             tree_nodes=nodes, leaf_nodes=leaf, native_extents=native, update_get_calls=2, update_get_bytes=32,
+             update_put_calls=3 + nodes, update_put_bytes=put, update_stat_calls=1, update_stat_bytes=0,
+             created_immutable_bytes=put - ref, pack_calls=1, pack_bytes=pack, node_calls=nodes, node_bytes=node,
+             commit_calls=1, commit_bytes=commit, ref_calls=1, ref_bytes=ref, post_logical_bytes=size,
+             post_get_calls=2, post_get_bytes=size * 3 // 2, post_stat_calls=1, post_stat_bytes=0,
+             transaction_ns=elapsed)
+    v.update(override)
+    return ",".join(sheader) + "\n" + ",".join(str(v[k]) for k in sheader) + "\n"
+
+
+def synthetic_scaling(name, policy, argv, stage, trial):
+    check(argv[1] == "scaling" and len(argv) == 4, "scaling argv")
+    return scaling_row(policy, int(argv[2]), argv[3], 999 if stage == "warmup" else 21 - trial)
+
+
+sfiles = report["run_scaling"]("bench_native_traffic", 20, 1, synthetic_scaling)
+ssum = list(csv.DictReader(io.StringIO(sfiles["native_scaling.csv"])))
+sraw = list(csv.DictReader(io.StringIO(sfiles["native_scaling_samples.csv"])))
+check(len(ssum) == 36 and len(sraw) == 36 * 21 and sum(r["stage"] == "warmup" for r in sraw) == 36,
+      "scaling matrix and raw samples")
+check(list(sraw[0])[:2] == ["stage", "trial"] and list(sraw[0])[2:] == sheader, "scaling samples header")
+check(list(ssum[0])[:38] == sheader[:-1] and list(ssum[0])[38:] == [
+    "write_fraction", "transfer_amplification", "immutable_storage_amplification", "update_get_amplification",
+    "total_amplification", "node_put_share", "post_read_amplification", "put_bytes_vs_fixed",
+    "node_bytes_vs_fixed", "post_get_bytes_vs_fixed", "samples", "median_transaction_ns",
+    "p95_transaction_ns"], "scaling summary header")
+check([(r["policy"], int(r["dataset_bytes"]), r["workload"]) for r in ssum]
+      == [(p, n, w) for p in ("fixed", "hybrid") for n in SIZES for w in WORKLOADS], "scaling row order")
+check(all((r["samples"], r["median_transaction_ns"], r["p95_transaction_ns"]) == ("20", "10", "19")
+          for r in ssum), "scaling warmup exclusion, floor median and nearest rank")
+by = {(r["policy"], int(r["dataset_bytes"]), r["workload"]): r for r in ssum}
+for (pol, n, w), r in by.items():
+    put, node = int(r["update_put_bytes"]), int(r["node_bytes"])
+    fx = by[("fixed", n, w)]
+    nb = int(r["logical_bytes"])
+    check(float(r["write_fraction"]) == nb / n and float(r["node_put_share"]) == node / put
+          and float(r["transfer_amplification"]) == put / nb
+          and float(r["total_amplification"]) == (put + 32) / nb
+          and float(r["put_bytes_vs_fixed"]) == put / int(fx["update_put_bytes"])
+          and float(r["node_bytes_vs_fixed"]) == node / int(fx["node_bytes"])
+          and float(r["post_get_bytes_vs_fixed"]) == 1.0 and float(r["post_read_amplification"]) == 1.5
+          and int(r["node_bytes"]) == int(r["node_calls"]) * 12320, f"scaling ratios {pol} {n} {w}")
+    if w == "demote_4k":
+        full = by[(pol, n, "full_rewrite")]
+        check((r["parent_height"], r["parent_tree_nodes"], r["parent_native_extents"])
+              == (full["commit_height"], full["tree_nodes"], full["native_extents"]), f"lineage {pol} {n}")
+        if pol == "hybrid" and n >= 4 * MIB:
+            check(int(full["native_extents"]) > 0 and int(r["native_extents"]) == int(r["parent_native_extents"]) - 1
+                  and int(r["leaf_nodes"]) == int(full["leaf_nodes"]) + 1, f"demotion {pol} {n}")
+check(float(by[("hybrid", 33554432, "full_rewrite")]["put_bytes_vs_fixed"]) != 1.0
+      and by[("fixed", 33554432, "tail_4k")]["put_bytes_vs_fixed"] == "1.0", "hybrid differs from fixed in put bytes")
+
+
+def scaling_fails(field=None, value=None, case=("hybrid", 16777216, "demote_4k"), mode="always", **ovs):
+    ov = dict(ovs)
+    if field:
+        ov[field] = value
+
+    def corrupt(name, pol, argv, stage, trial):
+        key = (pol, int(argv[2]), argv[3])
+        if mode == "later" and stage == "warmup":
+            return scaling_row(*key)
+        return scaling_row(*key, **(ov if key == case else {}))
+    try:
+        report["run_scaling"]("bench_native_traffic", 1, 1 if mode == "later" else 0, corrupt)
+    except report["ReportError"]:
+        return True
+    return False
+
+
+check(not scaling_fails("transaction_ns", 7), "a valid override is accepted")
+for field, value in (("policy", "fixed"), ("dataset_bytes", 524288), ("workload", "tail_4k"),
+                     ("dataset_offset", 0), ("dataset_offset", 2050), ("logical_calls", 2),
+                     ("logical_bytes", 8192), ("file_address", 16777216), ("start_element", 1),
+                     ("first_page", 1), ("last_page", 1), ("pages", 2), ("post_logical_bytes", 1),
+                     ("parent_height", 0), ("parent_tree_nodes", 0), ("parent_tree_nodes", 1),
+                     ("parent_native_extents", 0), ("commit_height", 0), ("leaf_nodes", 0),
+                     ("native_extents", 3), ("commit_height", 9), ("parent_height", 9), ("ref_bytes", 81),
+                     ("update_get_calls", 0), ("update_get_bytes", 0), ("update_stat_bytes", 1),
+                     ("post_stat_bytes", 1), ("update_put_calls", 99), ("update_put_bytes", 1),
+                     ("pack_calls", 0), ("pack_bytes", 0), ("node_calls", 0), ("node_bytes", 1),
+                     ("commit_calls", 2), ("commit_bytes", 0), ("ref_calls", 0), ("ref_bytes", 0),
+                     ("created_immutable_bytes", 0), ("post_get_calls", 0), ("post_get_bytes", 1),
+                     ("transaction_ns", 0), ("dataset_bytes", "x"), ("update_get_bytes", "-1")):
+    check(scaling_fails(field, value), "accepted invalid scaling " + field + "=" + str(value))
+check(scaling_fails("native_extents", 1, case=("fixed", 4194304, "full_rewrite")), "fixed map with native extents")
+check(scaling_fails("parent_native_extents", 1, case=("fixed", 4194304, "demote_4k")), "fixed parent with native extents")
+check(scaling_fails("parent_height", 1, case=("hybrid", 4194304, "tail_4k")), "parent tree on tail_4k")
+check(scaling_fails("parent_tree_nodes", 1, case=("hybrid", 4194304, "full_rewrite")), "parent tree on full_rewrite")
+check(scaling_fails("commit_height", 1, case=("hybrid", 1048576, "full_rewrite")), "height 1 beyond page 255")
+check(scaling_fails("parent_tree_nodes", 3), "demote_4k parent differs from full_rewrite result")
+check(scaling_fails("parent_height", 3), "demote_4k parent height differs from full_rewrite")
+check(scaling_fails("native_extents", 5), "demotion must remove exactly one native extent")
+check(scaling_fails("leaf_nodes", 5), "demotion must add exactly one leaf")
+check(scaling_fails("node_bytes", 12320 * 3 + 1, case=("fixed", 262144, "tail_4k")), "node bytes not a multiple of node size")
+check(scaling_fails("native_extents", 0, case=("hybrid", 16777216, "full_rewrite")), "hybrid full_rewrite without native extents")
+check(scaling_fails("native_extents", 16, case=("hybrid", 16777216, "full_rewrite")), "native_extents above whole_extents")
+check(not scaling_fails("native_extents", 15, case=("hybrid", 16777216, "full_rewrite")), "native_extents equal to whole_extents")
+check(scaling_fails("update_get_bytes", 33, mode="later"), "accepted a scaling repeat with changed non-timing fields")
+check(scaling_fails("update_get_bytes", 33, mode="later", case=("fixed", 262144, "tail_4k")), "repeat instability in the first case")
+def disagree(name, pol, argv, stage, trial):
+    return scaling_row(pol, int(argv[2]), argv[3], offset=4096 if pol == "hybrid" else 2048)
+
+
+try:
+    report["run_scaling"]("bench_native_traffic", 1, 0, disagree)
+    check(False, "accepted policies placing the dataset differently")
+except report["ReportError"]:
+    pass
+for bad_text in ("", "nonsense\n", scaling_row("fixed", 262144, "tail_4k").rstrip("\n"),
+                 scaling_row("fixed", 262144, "tail_4k") * 2,
+                 scaling_row("fixed", 262144, "tail_4k").replace("policy", "Policy", 1)):
+    try:
+        report["validate_scaling"](bad_text, "fixed", 262144, "tail_4k")
+        check(False, "validate_scaling accepted malformed text")
+    except report["ReportError"]:
+        pass
+check(report["validate_scaling"](scaling_row("fixed", 262144, "tail_4k"), "fixed", 262144, "tail_4k")["pages"] == 2,
+      "validate_scaling accepts a valid row")
+
+# 10. Real scaling run (smallest trial counts), then the native CLI refusals.
+t0 = time.monotonic()
+out = os.path.join(scratch, "scaling")
+r = run(build, out, "--scaling", "--measured", "1", "--warmup", "0", env=env)
+print("real scaling run: %.1f s" % (time.monotonic() - t0))
+check(r.returncode == 0, "real scaling run exits 0: " + r.stderr)
+if r.returncode == 0:
+    m = json.load(open(os.path.join(out, "manifest.json")))
+    check(m["milestone"] == "M7.9b.3" and m["parameters"]["scaling"] is True
+          and m["parameters"]["scaling_sizes"] == list(SIZES)
+          and m["parameters"]["scaling_workloads"] == list(WORKLOADS), "scaling manifest")
+    check("native_scaling.csv" in m["files"] and "native_scaling_samples.csv" in m["files"]
+          and "native_sweep.csv" not in m["files"] and "native_locality.csv" not in m["files"],
+          "scaling files digested, others absent")
+    check(sum(c["output"] == "native_scaling_samples.csv" for c in m["commands"]) == 36, "36 scaling commands")
+    rows = list(csv.DictReader(open(os.path.join(out, "native_scaling.csv"))))
+    check(len(rows) == 36 and all(int(x["update_put_bytes"]) > 0 for x in rows), "real scaling rows")
+    check("AWS_" not in json.dumps(m) and secret not in json.dumps(m), "no credentials in the scaling manifest")
+for bad in ([], ["262144"], ["262144", "nonsense"], ["262144", "TAIL_4K"], ["262143", "tail_4k"],
+            ["0", "tail_4k"], ["x", "tail_4k"], ["65536", "full_rewrite"], ["262144", "tail_4k", "x"],
+            ["", ""]):
+    p = subprocess.run([traffic, "scaling", *bad], capture_output=True, text=True, timeout=60, cwd=scratch)
+    check(p.returncode == 2 and p.stdout == "", "native scaling refuses " + repr(bad))
+for policy_value in ("other", ""):
+    p = subprocess.run([traffic, "scaling", "262144", "tail_4k"], capture_output=True, text=True, timeout=60,
+                       cwd=scratch, env=dict(os.environ, OBJSTORE_TEST_MAP=policy_value))
+    check(p.returncode == 2, "native scaling refuses map policy " + repr(policy_value))
 
 if failures:
     sys.exit(1)

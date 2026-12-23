@@ -876,6 +876,300 @@ locality_csv(const std::string &name)
     return out.str();
 }
 
+// ---- M7.9b.3: dataset size and mapping policy ------------------------------------------------
+constexpr unsigned scaling_sizes[] = {262144, 524288, 1048576, 4194304, 16777216, 33554432};
+const char *const  scaling_workloads[] = {"tail_4k", "full_rewrite", "demote_4k"};
+constexpr unsigned scaling_edit_bytes = 4096;
+
+int32_t
+updated_1(hsize_t i)
+{
+    return -int32_t(i) - 1;
+}
+
+int32_t
+updated_2(hsize_t i)
+{
+    return -int32_t(i) - 1000000;
+}
+
+struct scaling_t {
+    unsigned    bytes{};
+    std::string workload;
+    hsize_t     n() const { return bytes / word; }
+};
+
+scaling_t
+parse_scaling(const std::vector<std::string> &args)
+{
+    if (args.size() != 2)
+        throw std::invalid_argument("scaling needs BYTES tail_4k|full_rewrite|demote_4k");
+    const auto bytes = parse_count(args[0], 1, 33554432, "BYTES");
+    if (!std::binary_search(std::begin(scaling_sizes), std::end(scaling_sizes), bytes))
+        throw std::invalid_argument("unsupported scaling size");
+    if (std::find(std::begin(scaling_workloads), std::end(scaling_workloads), args[1]) == std::end(scaling_workloads))
+        throw std::invalid_argument("unknown scaling workload " + args[1]);
+    return {bytes, args[1]};
+}
+
+std::string
+map_policy()
+{
+    const char       *map    = std::getenv("OBJSTORE_TEST_MAP");
+    const std::string policy = map ? map : "fixed";
+    if (policy != "fixed" && policy != "hybrid")
+        throw std::invalid_argument("OBJSTORE_TEST_MAP must be fixed or hybrid");
+    return policy;
+}
+
+struct tree_t {
+    unsigned height{};
+    uint64_t tree_nodes{}, leaf_nodes{}, native_extents{};
+};
+
+void
+walk_tree(object_store_t &store, const std::string &node_id, unsigned level, unsigned page_log2, tree_t &t)
+{
+    auto node = read_node_with_extents(store, node_id, uint8_t(page_log2)).value();
+    CHECK(node.level == level);
+    ++t.tree_nodes;
+    if (level == 0) {
+        ++t.leaf_nodes;
+        for (const auto &slot : node.slots)
+            CHECK(slot.kind == slot_kind_t::empty || slot.kind == slot_kind_t::page ||
+                  slot.kind == slot_kind_t::external_page);
+        return;
+    }
+    for (const auto &slot : node.slots) {
+        if (slot.kind == slot_kind_t::native_extent) {
+            CHECK(level == 1);
+            ++t.native_extents;
+        }
+        else if (slot.kind == slot_kind_t::child)
+            walk_tree(store, format_hex64(slot.object_id), level - 1, page_log2, t);
+        else
+            CHECK(slot.kind == slot_kind_t::empty || (slot.kind == slot_kind_t::external_extent && level == 1));
+    }
+}
+
+tree_t
+inspect_tree(object_store_t &store, const std::string &commit_id)
+{
+    const auto commit = read_commit(store, commit_id).value();
+    CHECK(commit.page_log2 == k_extent_page_log2 && commit.height <= k_max_tree_height);
+    tree_t t;
+    t.height = commit.height;
+    if (commit.height)
+        walk_tree(store, format_hex64(commit.root_node_id), commit.height - 1u, commit.page_log2, t);
+    return t;
+}
+
+struct scaling_run_t {
+    scaling_t s;
+    haddr_t   offset{}, address{};
+    hsize_t   start{}, edit_elements{};
+    uint64_t  transaction_ns{};
+    tree_t    parent, child;
+    run_t     run;
+};
+
+// Reads every element of the dataset in a pinned commit; `expect` gives the value of element i.
+template <class F>
+void
+verify_scaling(run_t &run, os_store_t *store, const std::string &pin, const char *phase, haddr_t offset,
+               hsize_t n, F expect)
+{
+    run.enter(phase);
+    os_info_t info;
+    auto      txn = begin(store, OS_COMMIT, pin, info);
+    hid_t     file{};
+    auto      d = open(txn, file);
+    CHECK(pin == info.pin && H5Dget_offset(d) == offset);
+    auto space = valid(H5Dget_space(d));
+    CHECK(H5Sget_simple_extent_npoints(space) == static_cast<hssize_t>(n));
+    CHECK(H5Sclose(space) >= 0);
+    std::vector<int32_t> data(n);
+    slab_io(run, d, 0, n, data, false);
+    for (hsize_t i = 0; i < n; ++i)
+        CHECK(data[i] == expect(i));
+    CHECK(H5Dclose(d) >= 0 && os_close(txn) == OS_OK);
+    CHECK(os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
+}
+
+scaling_run_t
+run_scaling(const scaling_t &s)
+{
+    const auto n = s.n();
+    char       tmpl[] = "native-traffic-XXXXXX";
+    CHECK(mkdtemp(tmpl));
+    const auto dir = fs::absolute(tmpl);
+    struct guard_t {
+        fs::path d;
+        ~guard_t()
+        {
+            std::error_code ec;
+            fs::remove_all(d, ec);
+        }
+    } guard{dir};
+
+    scaling_run_t r;
+    r.s            = s;
+    const bool demote = s.workload == "demote_4k", tail = s.workload == "tail_4k";
+    r.offset       = setup(dir, n);
+    CHECK(r.offset % word == 0);
+    if (demote) {
+        // Untraced: publish a full rewrite so that the traced parent holds only whole-dataset data.
+        nt::trace()         = nt::trace_t{};
+        nt::trace().enabled = false;
+        os_store_t *store{};
+        CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+        CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+        os_info_t info;
+        auto      txn = begin(store, OS_UPDATE, "main", info);
+        hid_t     file{};
+        auto      d = open(txn, file);
+        CHECK(H5Dget_offset(d) == r.offset);
+        std::vector<int32_t> v(n);
+        for (hsize_t i = 0; i < n; ++i)
+            v[i] = updated_1(i);
+        run_t scratch;
+        nt::trace().phase = "setup";
+        slab_io(scratch, d, 0, n, v, true);
+        CHECK(H5Dclose(d) >= 0 && os_close(txn) == OS_OK);
+        CHECK(os_decide(txn, 1) == OS_OK && os_publish(txn) == OS_OK);
+        CHECK(os_info(txn, &info) == OS_OK && info.state == OS_PUBLISHED);
+        CHECK(os_free(&txn) == OS_OK && os_store_free(&store) == OS_OK);
+    }
+
+    r.edit_elements = tail ? scaling_edit_bytes / word : demote ? scaling_edit_bytes / word : n;
+    if (tail) {
+        r.start   = n - r.edit_elements;
+        r.address = r.offset + s.bytes - scaling_edit_bytes;
+    }
+    else if (demote) {
+        r.address = s.bytes >= 4 * k_extent_bytes ? ((r.offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes
+                                                  : ((r.offset + 4096 - 1) / 4096) * 4096;
+        r.start   = (r.address - r.offset) / word;
+    }
+    else {
+        r.start   = 0;
+        r.address = r.offset;
+    }
+    CHECK(r.start + r.edit_elements <= n && r.address == r.offset + r.start * word);
+    std::vector<int32_t> payload(r.edit_elements); // built before the timed transaction
+    for (hsize_t j = 0; j < r.edit_elements; ++j)
+        payload[j] = demote ? updated_2(r.start + j) : updated_1(r.start + j);
+
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = true;
+    os_store_t *store{};
+    CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+
+    os_info_t info;
+    r.run.enter("pin");
+    {
+        auto t = begin(store, OS_BRANCH, "main", info);
+        CHECK(os_abort(t) == OS_OK && os_free(&t) == OS_OK);
+    }
+    const std::string root = info.pin;
+
+    r.run.enter("update_begin");
+    const auto started = steady::now();
+    auto       txn     = begin(store, OS_UPDATE, "main", info);
+    CHECK(root == info.pin);
+    r.run.enter("update_open");
+    hid_t file{};
+    auto  d = open(txn, file);
+    r.run.enter("update_write");
+    CHECK(H5Dget_offset(d) == r.offset);
+    slab_io(r.run, d, r.start, r.edit_elements, payload, true);
+    r.run.enter("update_close");
+    CHECK(H5Dclose(d) >= 0 && os_close(txn) == OS_OK);
+    r.run.enter("update_decide");
+    CHECK(os_decide(txn, 1) == OS_OK);
+    r.run.enter("update_publish");
+    CHECK(os_publish(txn) == OS_OK);
+    r.run.enter("update_release");
+    CHECK(os_info(txn, &info) == OS_OK && info.state == OS_PUBLISHED);
+    const std::string child = info.attempted;
+    CHECK(child.size() == 64 && child != root && os_free(&txn) == OS_OK);
+    r.transaction_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
+
+    const hsize_t lo = r.start, hi = r.start + r.edit_elements;
+    verify_scaling(r.run, store, child, "post", r.offset, n, [&](hsize_t i) {
+        if (i >= lo && i < hi)
+            return demote ? updated_2(i) : updated_1(i);
+        return demote ? updated_1(i) : original(i);
+    });
+    verify_scaling(r.run, store, root, "parent", r.offset, n,
+                   [&](hsize_t i) { return demote ? updated_1(i) : original(i); });
+    r.run.enter("end");
+    {
+        auto t = begin(store, OS_BRANCH, "main", info);
+        CHECK(child == info.pin && os_abort(t) == OS_OK && os_free(&t) == OS_OK);
+    }
+    r.run.stop();
+    CHECK(os_store_free(&store) == OS_OK);
+    aggregate(r.run);
+
+    auto local = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+    r.parent   = inspect_tree(*local, root);
+    r.child    = inspect_tree(*local, child);
+    return r;
+}
+
+std::string
+scaling_csv(const scaling_t &s)
+{
+    const std::string policy = map_policy();
+    const auto        r      = run_scaling(s);
+    const auto       &run    = r.run;
+    const uint64_t    wbytes = r.edit_elements * word;
+    const auto        first  = r.address >> k_extent_page_log2;
+    const auto        last   = (r.address + wbytes - 1) >> k_extent_page_log2;
+    CHECK(run.sum(logical, "update_write", "H5Dwrite") == wbytes);
+    CHECK(run.sum(logical, "update_write", "H5Dwrite", false) == 1);
+    CHECK(run.sum(logical, "post", "H5Dread") == s.bytes);
+    if (policy == "fixed")
+        CHECK(r.parent.native_extents == 0 && r.child.native_extents == 0);
+    if (s.workload != "demote_4k")
+        CHECK(r.parent.height == 0 && r.parent.tree_nodes == 0 && r.parent.native_extents == 0);
+    CHECK(r.child.height >= 1 && r.child.leaf_nodes <= r.child.tree_nodes);
+    const uint64_t created = created_bytes(run);
+    CHECK(run.total(store, "put_immutable_pack") && run.total(store, "put_immutable_node"));
+    CHECK(run.total(store, "put_immutable_commit") == 1 && run.total(store, "put_ref") == 1);
+    std::ostringstream out;
+    out << "policy,dataset_bytes,workload,dataset_offset,start_element,file_address,logical_calls,logical_bytes,"
+           "first_page,last_page,pages,parent_height,parent_tree_nodes,parent_native_extents,commit_height,"
+           "tree_nodes,leaf_nodes,native_extents,update_get_calls,update_get_bytes,update_put_calls,"
+           "update_put_bytes,update_stat_calls,update_stat_bytes,created_immutable_bytes,pack_calls,pack_bytes,"
+           "node_calls,node_bytes,commit_calls,commit_bytes,ref_calls,ref_bytes,post_logical_bytes,"
+           "post_get_calls,post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
+    out << policy << ',' << s.bytes << ',' << s.workload << ',' << r.offset << ',' << r.start << ',' << r.address
+        << ',' << run.sum(logical, "update_write", "H5Dwrite", false) << ',' << wbytes << ',' << first << ','
+        << last << ',' << last - first + 1 << ',' << r.parent.height << ',' << r.parent.tree_nodes << ','
+        << r.parent.native_extents << ',' << r.child.height << ',' << r.child.tree_nodes << ','
+        << r.child.leaf_nodes << ',' << r.child.native_extents;
+    for (const auto *op : {"get_", "put_", "stat_"})
+        append_traffic(out, run, "update_", op);
+    out << ',' << created;
+    uint64_t pack_calls = 0, node_calls = 0, commit_calls = 0, ref_calls = 0;
+    for (const auto *op : {"put_immutable_pack", "put_immutable_node", "put_immutable_commit", "put_ref"}) {
+        append_traffic(out, run, "update_", op);
+    }
+    pack_calls   = run.total(store, "put_immutable_pack");
+    node_calls   = run.total(store, "put_immutable_node");
+    commit_calls = run.total(store, "put_immutable_commit");
+    ref_calls    = run.total(store, "put_ref");
+    CHECK(pack_calls > 0 && node_calls > 0 && commit_calls == 1 && ref_calls == 1);
+    out << ',' << run.sum(logical, "post", "H5Dread");
+    append_traffic(out, run, "post", "get_");
+    append_traffic(out, run, "post", "stat_");
+    out << ',' << r.transaction_ns << '\n';
+    return out.str();
+}
+
 // Everything but the last column, which is the only timing.
 std::string
 without_time(const std::string &csv_text)
@@ -1083,6 +1377,77 @@ check_locality()
     CHECK(throws([] { locality_csv("nonsense"); }));
 }
 
+std::vector<std::string>
+split_csv(const std::string &line)
+{
+    std::istringstream       in(line);
+    std::vector<std::string> v;
+    for (std::string f; std::getline(in, f, ',');)
+        v.push_back(f);
+    return v;
+}
+
+void
+check_scaling()
+{
+    for (auto n : scaling_sizes)
+        for (const auto *w : scaling_workloads) {
+            const auto s = parse_scaling({std::to_string(n), w});
+            CHECK(s.bytes == n && s.workload == w && n % 4096 == 0 && s.n() * word == n);
+        }
+    for (const auto *b : {"0", "4096", "1000000", "67108864", "", "-262144", "262144x"})
+        CHECK(throws([&] { parse_scaling({b, "tail_4k"}); }));
+    for (const auto *w : {"", "aligned", "TAIL_4K"})
+        CHECK(throws([&] { parse_scaling({"262144", w}); }));
+    CHECK(throws([] { parse_scaling({}); }));
+    CHECK(throws([] { parse_scaling({"262144"}); }));
+    CHECK(throws([] { parse_scaling({"262144", "tail_4k", "extra"}); }));
+    // The three values of one element must differ for every element of the largest dataset.
+    for (hsize_t i = 0; i < 33554432 / word; i += 4099)
+        CHECK(original(i) != updated_1(i) && original(i) != updated_2(i) && updated_1(i) != updated_2(i));
+
+    struct case_t {
+        unsigned    bytes;
+        const char *workload;
+    };
+    const std::string policy = map_policy();
+    for (const auto &c : {case_t{262144, "tail_4k"}, case_t{262144, "full_rewrite"}, case_t{4194304, "full_rewrite"}, case_t{4194304, "demote_4k"}}) {
+        const auto s = parse_scaling({std::to_string(c.bytes), c.workload});
+        const std::string a = scaling_csv(s), b = scaling_csv(s);
+        CHECK(without_time(a) == without_time(b));
+        std::istringstream rows(a);
+        std::string        header, row, extra;
+        CHECK(std::getline(rows, header) && std::getline(rows, row) && !std::getline(rows, extra));
+        const auto names = split_csv(header), v = split_csv(row);
+        CHECK(names.size() == 39 && v.size() == 39 && names[0] == "policy" && names[38] == "transaction_ns");
+        CHECK(v[0] == policy && v[1] == std::to_string(c.bytes) && v[2] == c.workload);
+        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
+        const bool full = !std::strcmp(c.workload, "full_rewrite");
+        if (!std::strcmp(c.workload, "tail_4k")) {
+            const uint64_t addr = n(3) + c.bytes - 4096, p0 = addr / 4096, p1 = (addr + 4095) / 4096;
+            CHECK(n(5) == addr && n(4) == (addr - n(3)) / word && n(8) == p0 && n(9) == p1 && n(10) == p1 - p0 + 1);
+        }
+        CHECK(n(3) + n(4) * word == n(5) && n(6) == 1 && n(7) == (full ? c.bytes : 4096u));
+        CHECK(n(10) == n(9) - n(8) + 1 && n(33) == c.bytes && n(34) && n(24) > 0);
+        CHECK(n(14) >= 1 && n(15) >= n(16) && n(25) > 0 && n(27) > 0 && n(29) == 1 && n(31) == 1);
+        CHECK(n(20) == n(25) + n(27) + n(29) + n(31) && n(21) == n(26) + n(28) + n(30) + n(32));
+        if (policy == "fixed")
+            CHECK(n(13) == 0 && n(17) == 0);
+        if (c.bytes == 262144 && full)
+            CHECK(n(14) == 1 && n(15) == 1 && n(16) == 1 && n(17) == 0);
+        if (c.bytes == 4194304 && full) {
+            CHECK(n(14) == 2);
+            if (policy == "hybrid")
+                CHECK(n(17) >= 3);
+        }
+        if (c.bytes == 4194304 && !full) {
+            CHECK(n(11) == 2);
+            if (policy == "hybrid")
+                CHECK(n(13) > 0 && n(17) == n(13) - 1);
+        }
+    }
+}
+
 void
 check_trials()
 {
@@ -1198,6 +1563,10 @@ try {
         std::cout << locality_csv(rest[0]);
         return 0;
     }
+    if (mode == "scaling") {
+        std::cout << scaling_csv(parse_scaling(rest));
+        return 0;
+    }
     if (mode == "trials") {
         std::cout << run_trials(parse_trials(rest));
         return 0;
@@ -1213,11 +1582,12 @@ try {
         return 0;
     }
     if (mode != "check")
-        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, sweep, locality, check)");
+        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, sweep, locality, scaling, check)");
     check_amplification();
     check_trials();
     check_sweep();
     check_locality();
+    check_scaling();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -1232,6 +1602,7 @@ catch (const std::invalid_argument &e) {
                  "bench_native_traffic: %s\nusage: bench_native_traffic [csv|amplification|check]\n"
                  "       bench_native_traffic sweep BYTES aligned|shifted\n"
                  "       bench_native_traffic locality CASE\n"
+                 "       bench_native_traffic scaling BYTES tail_4k|full_rewrite|demote_4k\n"
                  "       bench_native_traffic trials --measured N --warmup W\n",
                  e.what());
     return 2;

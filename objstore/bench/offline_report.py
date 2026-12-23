@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md and docs/m79b-locality.md.
+docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md and docs/m79b-scaling.md.
 """
 import argparse
 import csv
@@ -368,6 +368,130 @@ def run_sweep(traffic, measured, warmup, execute):
     return {"native_sweep_samples.csv": raw.getvalue(), "native_sweep.csv": summary.getvalue()}
 
 
+# M7.9b.3: dataset size and mapping policy. Geometry is recomputed here from the row's own offset.
+SCALING_SIZES = (262144, 524288, 1048576, 4194304, 16777216, 33554432)
+SCALING_WORKLOADS = ("tail_4k", "full_rewrite", "demote_4k")
+NODE_BYTES = 12320
+MAX_TREE_HEIGHT = 8
+SCALING_HEADER = (
+    "policy dataset_bytes workload dataset_offset start_element file_address logical_calls logical_bytes "
+    "first_page last_page pages parent_height parent_tree_nodes parent_native_extents commit_height tree_nodes "
+    "leaf_nodes native_extents update_get_calls update_get_bytes update_put_calls update_put_bytes "
+    "update_stat_calls update_stat_bytes created_immutable_bytes pack_calls pack_bytes node_calls node_bytes "
+    "commit_calls commit_bytes ref_calls ref_bytes post_logical_bytes post_get_calls post_get_bytes "
+    "post_stat_calls post_stat_bytes transaction_ns").split()
+SCALING_LOGICAL = ("dataset_offset", "start_element", "file_address", "logical_calls", "logical_bytes",
+                   "first_page", "last_page", "pages", "post_logical_bytes")
+
+
+def validate_scaling(text, policy, size, workload):
+    case = f"scaling {policy} {size} {workload}"
+    rows = rows_of(text, SCALING_HEADER, case)
+    need(len(rows) == 1, case + ": expected one row")
+    row = rows[0]
+    need(row[0] == policy and row[2] == workload and integer(row[1], case) == size,
+         case + ": wrong policy, size or workload")
+    r = dict(zip(SCALING_HEADER[3:], (integer(c, case) for c in row[3:])))
+    offset = r["dataset_offset"]
+    need(offset > 0 and offset % WORD == 0, case + ": dataset offset")
+    need(r["logical_calls"] == 1 and r["post_logical_bytes"] == size, case + ": logical calls or post read size")
+    if workload == "tail_4k":
+        nbytes, address = PAGE, offset + size - PAGE
+    elif workload == "full_rewrite":
+        nbytes, address = size, offset
+    else:
+        unit = EXTENT if size >= 4 * EXTENT else PAGE
+        nbytes, address = PAGE, ((offset + unit - 1) // unit) * unit
+    first, last = address // PAGE, (address + nbytes - 1) // PAGE
+    need(r["logical_bytes"] == nbytes and r["file_address"] == address
+         and r["start_element"] == (address - offset) // WORD, case + ": address or logical bytes")
+    need((r["first_page"], r["last_page"], r["pages"]) == (first, last, last - first + 1), case + ": pages")
+    if policy == "fixed":
+        need(r["parent_native_extents"] == 0 and r["native_extents"] == 0, case + ": fixed map with native extents")
+    whole_extents = max(0, (offset + size) // EXTENT - (offset + EXTENT - 1) // EXTENT)
+    need(r["native_extents"] <= (whole_extents if policy == "hybrid" else 0), case + ": native extents")
+    if workload != "demote_4k":
+        need(r["parent_height"] == r["parent_tree_nodes"] == r["parent_native_extents"] == 0,
+             case + ": parent tree on a workload without a parent")
+    else:
+        need(1 <= r["parent_height"] <= MAX_TREE_HEIGHT and r["parent_tree_nodes"] >= 1, case + ": missing parent tree")
+    need(1 <= r["commit_height"] <= MAX_TREE_HEIGHT and 1 <= r["leaf_nodes"] <= r["tree_nodes"], case + ": tree shape")
+    if r["commit_height"] == 1:
+        need(r["tree_nodes"] == 1 and r["leaf_nodes"] == 1 and r["native_extents"] == 0 and last < 256,
+             case + ": height-1 tree")
+    else:
+        need(r["tree_nodes"] >= 1 + r["leaf_nodes"], case + ": tree above height 1")
+    need(r["update_put_calls"] == sum(r[p + "_calls"] for p in ("pack", "node", "commit", "ref"))
+         and r["update_put_bytes"] == sum(r[p + "_bytes"] for p in ("pack", "node", "commit", "ref")),
+         case + ": PUT breakdown")
+    need(r["pack_calls"] >= 1 and r["pack_bytes"] > 0 and r["node_calls"] >= 1
+         and r["node_bytes"] == r["node_calls"] * NODE_BYTES, case + ": pack or node PUTs")
+    need(r["commit_calls"] == 1 and r["commit_bytes"] > 0 and r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE,
+         case + ": publication")
+    need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], case + ": storage")
+    need(r["post_get_calls"] > 0 and r["post_get_bytes"] >= r["post_logical_bytes"], case + ": post read traffic")
+    for scope in ("update", "post"):
+        need(r[scope + "_get_calls"] > 0 and r[scope + "_get_bytes"] > 0 and r[scope + "_stat_bytes"] == 0,
+             case + ": " + scope + " traffic")
+    need(r["transaction_ns"] > 0, case + ": transaction time")
+    return {"policy": policy, "dataset_bytes": size, "workload": workload, **r}
+
+
+def run_scaling(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + SCALING_HEADER)
+    results.writerow(SCALING_HEADER[:-1] + [
+        "write_fraction", "transfer_amplification", "immutable_storage_amplification", "update_get_amplification",
+        "total_amplification", "node_put_share", "post_read_amplification", "put_bytes_vs_fixed",
+        "node_bytes_vs_fixed", "post_get_bytes_vs_fixed", "samples", "median_transaction_ns",
+        "p95_transaction_ns"])
+    done = {}
+    for policy in POLICIES:
+        for size in SCALING_SIZES:
+            for workload in SCALING_WORKLOADS:
+                what = f"scaling {policy} {size} {workload}"
+                argv = [traffic, "scaling", str(size), workload]
+                baseline, times = None, []
+                for i in range(-warmup, measured):
+                    stage = "warmup" if i < 0 else "measured"
+                    trial = i + 1 + (warmup if i < 0 else 0)
+                    text = execute("native_scaling_samples.csv", policy, argv, stage=stage, trial=trial)
+                    r = validate_scaling(text, policy, size, workload)
+                    elapsed = r.pop("transaction_ns")
+                    if baseline is None:
+                        baseline = r
+                    need(r == baseline, what + ": non-timing fields changed")
+                    samples.writerow([stage, trial, *r.values(), elapsed])
+                    if i >= 0:
+                        times.append(elapsed)
+                times.sort()
+                median = (times[(measured - 1) // 2] + times[measured // 2]) // 2
+                p95 = times[(95 * measured + 99) // 100 - 1]
+                done[(policy, size, workload)] = r
+                if workload == "demote_4k":
+                    parent = done[(policy, size, "full_rewrite")]
+                    need((r["parent_height"], r["parent_tree_nodes"], r["parent_native_extents"])
+                         == (parent["commit_height"], parent["tree_nodes"], parent["native_extents"]),
+                         what + ": parent tree differs from the full_rewrite result")
+                    if policy == "hybrid" and size >= 4 * EXTENT:
+                        need(parent["native_extents"] > 0 and r["native_extents"] == r["parent_native_extents"] - 1
+                             and r["leaf_nodes"] == parent["leaf_nodes"] + 1, what + ": extent demotion")
+                fixed = done[("fixed", size, workload)]
+                put, get, nbytes = r["update_put_bytes"], r["update_get_bytes"], r["logical_bytes"]
+                results.writerow([*r.values(), nbytes / size, put / nbytes, r["created_immutable_bytes"] / nbytes,
+                                  get / nbytes, (put + get) / nbytes, r["node_bytes"] / put,
+                                  r["post_get_bytes"] / r["post_logical_bytes"], put / fixed["update_put_bytes"],
+                                  r["node_bytes"] / fixed["node_bytes"], r["post_get_bytes"] / fixed["post_get_bytes"],
+                                  measured, median, p95])
+    for size in SCALING_SIZES:
+        for workload in SCALING_WORKLOADS:
+            f, h = done[("fixed", size, workload)], done[("hybrid", size, workload)]
+            need(all(f[k] == h[k] for k in SCALING_LOGICAL), f"scaling {size} {workload}: logical fields differ by policy")
+    return {"native_scaling_samples.csv": raw.getvalue(), "native_scaling.csv": summary.getvalue()}
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -446,6 +570,7 @@ def main(argv=None):
     ap.add_argument("--warmup", type=int, default=1, help="excluded warmup trials, 0..%d" % MAX_WARMUP)
     ap.add_argument("--sweep", action="store_true", help="also run all 48 M7.9b.1 modification cases")
     ap.add_argument("--locality", action="store_true", help="also run the 14 M7.9b.2 locality cases")
+    ap.add_argument("--scaling", action="store_true", help="also run the 36 M7.9b.3 dataset size cases")
     args = ap.parse_args(argv)
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
@@ -500,6 +625,8 @@ def main(argv=None):
             outputs.update(run_sweep(traffic, args.measured, args.warmup, execute))
         if args.locality:
             outputs.update(run_locality(traffic, args.measured, args.warmup, execute))
+        if args.scaling:
+            outputs.update(run_scaling(traffic, args.measured, args.warmup, execute))
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
@@ -535,6 +662,13 @@ def main(argv=None):
                                           locality_cases={k: v for k, v in LOCALITY_CASES.items()})
             manifest["validation"] += (", locality write plan, span and unique pages, extents, PUT breakdown, "
                                        "non-timing repeat stability and policy agreement")
+        if args.scaling:
+            manifest["milestone"] = "M7.9b.3"
+            manifest["parameters"].update(scaling=True, scaling_sizes=list(SCALING_SIZES),
+                                          scaling_workloads=list(SCALING_WORKLOADS))
+            manifest["validation"] += (", scaling geometry recomputed from the dataset offset, tree height and "
+                                       "extent demotion lineage, PUT accounting, non-timing repeat stability "
+                                       "and policy agreement")
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete
