@@ -217,13 +217,14 @@ struct sweep_read_t {
 // hold the rest of the dataset (4096..34815). Each geometry read before full32k targets disjoint
 // pages in 1..8 so phases stay independent even if a lower layer ever caches pages.
 constexpr sweep_read_t sweep_reads[] = {
-    {"within64", 2 * sweep_page + 256, 16, 1},   {"straddle64", 5 * sweep_page - 32, 16, 1},
-    {"aligned4k", 6 * sweep_page, 1024, 1},      {"shifted4k", 7 * sweep_page + 4, 1024, 1},
-    {"small16x64", sweep_page + 512, 16, 16},    {"contig1024", 3 * sweep_page + 512, 256, 1},
+    {"within64", 2 * sweep_page + 256, 16, 1}, {"straddle64", 5 * sweep_page - 32, 16, 1},
+    {"aligned4k", 6 * sweep_page, 1024, 1},    {"shifted4k", 7 * sweep_page + 4, 1024, 1},
+    {"small16x64", sweep_page + 512, 16, 16},  {"contig1024", 3 * sweep_page + 512, 256, 1},
 };
 
 void
-measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, const char *tip, std::ostream &csv)
+measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, const char *tip,
+              std::ostream &csv)
 {
     CHECK(validate_object_id(tip) && !native_test::trace().enabled);
     const auto lineage = std::string(prefix) + "/lineage", external = std::string(prefix) + "/external";
@@ -245,8 +246,8 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
             csv << '\n';
             return row.response_2xx_bytes;
         };
-        os_txn_t *txn = nullptr;
-        hid_t     d = -1, space = -1;
+        os_txn_t  *txn = nullptr;
+        hid_t      d = -1, space = -1;
         const auto opened = phase("open", 0, 0, [&] {
             CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
             hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
@@ -257,7 +258,7 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
             space = H5Dget_space(d);
             CHECK(space >= 0);
         });
-        os_info_t info{};
+        os_info_t  info{};
         CHECK(opened > 0 && os_info(txn, &info) == OS_OK && std::string_view(info.pin) == tip);
         hsize_t n = 0;
         CHECK(H5Sget_simple_extent_ndims(space) == 1 && H5Sget_simple_extent_dims(space, &n, nullptr) == 1 &&
@@ -294,8 +295,8 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
                 for (size_t k = 0; k < r.reads; ++k) {
                     const hsize_t at = first + k * r.ints;
                     CHECK(H5Sselect_hyperslab(space, H5S_SELECT_SET, &at, nullptr, &len, nullptr) >= 0);
-                    CHECK(H5Dread(d, H5T_NATIVE_INT, mem, space, H5P_DEFAULT,
-                                  values.data() + k * r.ints) >= 0);
+                    CHECK(H5Dread(d, H5T_NATIVE_INT, mem, space, H5P_DEFAULT, values.data() + k * r.ints) >=
+                          0);
                 }
             });
             for (size_t i = 0; i < values.size(); ++i)
@@ -305,9 +306,8 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
         CHECK(touched_pages == (1u << 9) - 1);
         std::array<int, count> full;
         full.fill(0);
-        phase("full32k", full.size() * sizeof(int), off, [&] {
-            CHECK(H5Dread(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, full.data()) >= 0);
-        });
+        phase("full32k", full.size() * sizeof(int), off,
+              [&] { CHECK(H5Dread(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, full.data()) >= 0); });
         for (size_t i = 0; i < full.size(); ++i)
             CHECK(full[i] == 3 * int(i) - 100);
         phase("close", 0, 0, [&] {
