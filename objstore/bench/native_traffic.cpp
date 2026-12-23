@@ -887,9 +887,9 @@ locality_csv(const std::string &name)
 }
 
 // ---- M7.9b.3: dataset size and mapping policy ------------------------------------------------
-constexpr unsigned scaling_sizes[] = {262144, 524288, 1048576, 4194304, 16777216, 33554432};
+constexpr unsigned scaling_sizes[]     = {262144, 524288, 1048576, 4194304, 16777216, 33554432};
 const char *const  scaling_workloads[] = {"tail_4k", "full_rewrite", "demote_4k"};
-constexpr unsigned scaling_edit_bytes = 4096;
+constexpr unsigned scaling_edit_bytes  = 4096;
 
 int32_t
 updated_1(hsize_t i)
@@ -906,7 +906,11 @@ updated_2(hsize_t i)
 struct scaling_t {
     unsigned    bytes{};
     std::string workload;
-    hsize_t     n() const { return bytes / word; }
+    hsize_t
+    n() const
+    {
+        return bytes / word;
+    }
 };
 
 scaling_t
@@ -917,7 +921,8 @@ parse_scaling(const std::vector<std::string> &args)
     const auto bytes = parse_count(args[0], 1, 33554432, "BYTES");
     if (!std::binary_search(std::begin(scaling_sizes), std::end(scaling_sizes), bytes))
         throw std::invalid_argument("unsupported scaling size");
-    if (std::find(std::begin(scaling_workloads), std::end(scaling_workloads), args[1]) == std::end(scaling_workloads))
+    if (std::find(std::begin(scaling_workloads), std::end(scaling_workloads), args[1]) ==
+        std::end(scaling_workloads))
         throw std::invalid_argument("unknown scaling workload " + args[1]);
     return {bytes, args[1]};
 }
@@ -958,7 +963,8 @@ walk_tree(object_store_t &store, const std::string &node_id, unsigned level, uns
         else if (slot.kind == slot_kind_t::child)
             walk_tree(store, format_hex64(slot.object_id), level - 1, page_log2, t);
         else
-            CHECK(slot.kind == slot_kind_t::empty || (slot.kind == slot_kind_t::external_extent && level == 1));
+            CHECK(slot.kind == slot_kind_t::empty ||
+                  (slot.kind == slot_kind_t::external_extent && level == 1));
     }
 }
 
@@ -1009,7 +1015,7 @@ verify_scaling(run_t &run, os_store_t *store, const std::string &pin, const char
 scaling_run_t
 run_scaling(const scaling_t &s)
 {
-    const auto n = s.n();
+    const auto n      = s.n();
     char       tmpl[] = "native-traffic-XXXXXX";
     CHECK(mkdtemp(tmpl));
     const auto dir = fs::absolute(tmpl);
@@ -1023,9 +1029,9 @@ run_scaling(const scaling_t &s)
     } guard{dir};
 
     scaling_run_t r;
-    r.s            = s;
+    r.s               = s;
     const bool demote = s.workload == "demote_4k", tail = s.workload == "tail_4k";
-    r.offset       = setup(dir, n);
+    r.offset = setup(dir, n);
     CHECK(r.offset % word == 0);
     if (demote) {
         // Untraced: publish a full rewrite so that the traced parent holds only whole-dataset data.
@@ -1057,8 +1063,9 @@ run_scaling(const scaling_t &s)
         r.address = r.offset + s.bytes - scaling_edit_bytes;
     }
     else if (demote) {
-        r.address = s.bytes >= 4 * k_extent_bytes ? ((r.offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes
-                                                  : ((r.offset + 4096 - 1) / 4096) * 4096;
+        r.address = s.bytes >= 4 * k_extent_bytes
+                        ? ((r.offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes
+                        : ((r.offset + 4096 - 1) / 4096) * 4096;
         r.start   = (r.address - r.offset) / word;
     }
     else {
@@ -1150,17 +1157,19 @@ scaling_csv(const scaling_t &s)
     CHECK(run.total(store, "put_immutable_pack") && run.total(store, "put_immutable_node"));
     CHECK(run.total(store, "put_immutable_commit") == 1 && run.total(store, "put_ref") == 1);
     std::ostringstream out;
-    out << "policy,dataset_bytes,workload,dataset_offset,start_element,file_address,logical_calls,logical_bytes,"
+    out << "policy,dataset_bytes,workload,dataset_offset,start_element,file_address,logical_calls,logical_"
+           "bytes,"
            "first_page,last_page,pages,parent_height,parent_tree_nodes,parent_native_extents,commit_height,"
            "tree_nodes,leaf_nodes,native_extents,update_get_calls,update_get_bytes,update_put_calls,"
-           "update_put_bytes,update_stat_calls,update_stat_bytes,created_immutable_bytes,pack_calls,pack_bytes,"
+           "update_put_bytes,update_stat_calls,update_stat_bytes,created_immutable_bytes,pack_calls,pack_"
+           "bytes,"
            "node_calls,node_bytes,commit_calls,commit_bytes,ref_calls,ref_bytes,post_logical_bytes,"
            "post_get_calls,post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
-    out << policy << ',' << s.bytes << ',' << s.workload << ',' << r.offset << ',' << r.start << ',' << r.address
-        << ',' << run.sum(logical, "update_write", "H5Dwrite", false) << ',' << wbytes << ',' << first << ','
-        << last << ',' << last - first + 1 << ',' << r.parent.height << ',' << r.parent.tree_nodes << ','
-        << r.parent.native_extents << ',' << r.child.height << ',' << r.child.tree_nodes << ','
-        << r.child.leaf_nodes << ',' << r.child.native_extents;
+    out << policy << ',' << s.bytes << ',' << s.workload << ',' << r.offset << ',' << r.start << ','
+        << r.address << ',' << run.sum(logical, "update_write", "H5Dwrite", false) << ',' << wbytes << ','
+        << first << ',' << last << ',' << last - first + 1 << ',' << r.parent.height << ','
+        << r.parent.tree_nodes << ',' << r.parent.native_extents << ',' << r.child.height << ','
+        << r.child.tree_nodes << ',' << r.child.leaf_nodes << ',' << r.child.native_extents;
     for (const auto *op : {"get_", "put_", "stat_"})
         append_traffic(out, run, "update_", op);
     out << ',' << created;
@@ -1423,8 +1432,9 @@ check_scaling()
         const char *workload;
     };
     const std::string policy = map_policy();
-    for (const auto &c : {case_t{262144, "tail_4k"}, case_t{262144, "full_rewrite"}, case_t{4194304, "full_rewrite"}, case_t{4194304, "demote_4k"}}) {
-        const auto s = parse_scaling({std::to_string(c.bytes), c.workload});
+    for (const auto &c : {case_t{262144, "tail_4k"}, case_t{262144, "full_rewrite"},
+                          case_t{4194304, "full_rewrite"}, case_t{4194304, "demote_4k"}}) {
+        const auto        s = parse_scaling({std::to_string(c.bytes), c.workload});
         const std::string a = scaling_csv(s), b = scaling_csv(s);
         CHECK(without_time(a) == without_time(b));
         std::istringstream rows(a);
@@ -1433,11 +1443,12 @@ check_scaling()
         const auto names = split_csv(header), v = split_csv(row);
         CHECK(names.size() == 39 && v.size() == 39 && names[0] == "policy" && names[38] == "transaction_ns");
         CHECK(v[0] == policy && v[1] == std::to_string(c.bytes) && v[2] == c.workload);
-        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
+        auto       n    = [&](size_t i) { return std::stoull(v.at(i)); };
         const bool full = !std::strcmp(c.workload, "full_rewrite");
         if (!std::strcmp(c.workload, "tail_4k")) {
             const uint64_t addr = n(3) + c.bytes - 4096, p0 = addr / 4096, p1 = (addr + 4095) / 4096;
-            CHECK(n(5) == addr && n(4) == (addr - n(3)) / word && n(8) == p0 && n(9) == p1 && n(10) == p1 - p0 + 1);
+            CHECK(n(5) == addr && n(4) == (addr - n(3)) / word && n(8) == p0 && n(9) == p1 &&
+                  n(10) == p1 - p0 + 1);
         }
         CHECK(n(3) + n(4) * word == n(5) && n(6) == 1 && n(7) == (full ? c.bytes : 4096u));
         CHECK(n(10) == n(9) - n(8) + 1 && n(33) == c.bytes && n(34) && n(24) > 0);
