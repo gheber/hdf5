@@ -267,6 +267,37 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
     return {};
 }
 
+result_t<void>
+read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                std::size_t page_size, std::size_t count, std::span<std::byte> out,
+                pack_header_cache_t *hdr_cache, std::size_t required_pages)
+{
+    if (!count || !page_size || !required_pages ||
+        count > std::numeric_limits<std::size_t>::max() / page_size || out.size() != count * page_size)
+        return fail(errc_t::invalid_argument, "invalid output size or page count");
+    auto header = check_pack_range(store, pack_id_hex, byte_offset, page_size,
+                                   std::max(required_pages, count), hdr_cache);
+    if (!header)
+        return std::unexpected(std::move(header.error()));
+
+    std::optional<std::uint64_t> checked_size;
+    if (hdr_cache && hdr_cache->reuse_page_stat)
+        checked_size = pack_size(*header); // Equal to the fresh stat checked above.
+    const auto index = (byte_offset - k_pack_header_bytes) / page_size;
+
+    std::vector<std::byte> crcs(4 * count);
+    const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
+    if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, out); !read)
+        return read;
+    if (auto read = pack_range(store, pack_id_hex, checked_size, crc_offset, crcs); !read)
+        return read;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (crc32c(out.subspan(i * page_size, page_size)) != read_le<std::uint32_t>(crcs, 4 * i))
+            return fail(errc_t::corrupt, "pack page checksum mismatch");
+    }
+    return {};
+}
+
 result_t<write_object_result_t>
 write_node(object_store_t &store, const node_t &node)
 {

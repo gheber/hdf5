@@ -627,6 +627,90 @@ page_cache()
         check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64));
     }
 
+    // Coalescing edges: discontinuous physical pages, a pack change at a consecutive offset, a hole,
+    // a partial EOF page and an all-zero tail. Every page differs, so a wrongly skipped page shows.
+    {
+        constexpr std::size_t  psz = 4096;
+        auto                   make_pack = [](unsigned seed) {
+            std::vector<std::byte> pack(8 * psz);
+            for (std::size_t i = 0; i < pack.size(); ++i)
+                pack[i] = static_cast<std::byte>(((i / psz) * 31 + (i % 239) + seed) & 255);
+            return pack;
+        };
+        const auto a = make_pack(1), b = make_pack(77);
+        const auto pa = write_pack(*f.store, 12, a).value(), pb = write_pack(*f.store, 12, b).value();
+        // logical page -> {pack, physical page}; page 6 is a hole.
+        struct src_t {
+            const sha256_t *id;
+            const std::vector<std::byte> *data;
+            std::size_t     page;
+        };
+        const std::vector<std::pair<std::size_t, src_t>> map = {
+            {0, {&pa.id, &a, 0}}, {1, {&pa.id, &a, 1}}, {2, {&pa.id, &a, 3}}, {3, {&pa.id, &a, 2}},
+            {4, {&pa.id, &a, 4}}, {5, {&pb.id, &b, 5}}, {7, {&pa.id, &a, 7}}, {8, {&pb.id, &b, 6}},
+            {9, {&pb.id, &b, 7}}};
+        node_t leaf;
+        leaf.level = 0;
+        std::vector<std::byte> want(12 * psz);
+        for (const auto &[pg, s] : map) {
+            leaf.slots[pg] = {slot_kind_t::page, *s.id, 64 + s.page * psz};
+            std::ranges::copy(std::span(*s.data).subspan(s.page * psz, psz), want.begin() + pg * psz);
+        }
+        node_t root;
+        root.level          = 1;
+        root.slots[0]       = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
+        auto commit         = read_commit(*f.store, format_hex64(f.c1)).value();
+        commit.op_id        = mint_id128().value();
+        commit.eof          = 10 * psz - 1000;
+        commit.base_limit   = 0;
+        commit.height       = 2;
+        commit.root_node_id = write_node(*f.store, root).value().id;
+        const auto id       = write_commit(*f.store, commit).value().id;
+        std::fill(want.begin() + commit.eof, want.end(), std::byte{0}); // Partial EOF page, then zeros.
+        CHECK(std::ranges::all_of(std::span(want).subspan(6 * psz, psz), [](auto v) { return v == std::byte{0}; }));
+        CHECK(want[9 * psz - 1] != std::byte{0} && want[commit.eof - 1] != std::byte{0});
+
+        for (std::size_t slots : {1, 2, 4, 16}) {
+            auto reader = session_t::open_commit(calls, id, with_cache(slots)).value();
+            CHECK(reader->set_eoa(12 * psz));
+            for (int pass = 0; pass < 3; ++pass) { // cold, then warm with collisions evicting runs
+                check_bytes(*reader, 0, want);
+                check_bytes(*reader, 100, std::span(want).subspan(100, 9 * psz + 300));
+                check_bytes(*reader, 5 * psz - 1, std::span(want).subspan(5 * psz - 1, 2));
+                check_bytes(*reader, 8 * psz + 7, std::span(want).subspan(8 * psz + 7, 2 * psz));
+                check_bytes(*reader, 9 * psz, std::span(want).subspan(9 * psz, 3 * psz));
+            }
+            for (std::size_t pg = 0; pg < 12; ++pg) // Single pages after the runs warmed neighbours.
+                check_bytes(*reader, pg * psz, std::span(want).subspan(pg * psz, psz));
+        }
+
+        // A run of exactly the 1 MiB cap with a cache smaller than the run: only the last pages stay warm,
+        // so the next read splits into one long cold run and one short warm run.
+        std::vector<std::byte> big(256 * psz);
+        for (std::size_t i = 0; i < big.size(); ++i)
+            big[i] = static_cast<std::byte>(((i / psz) * 5 + (i % 247) + 9) & 255);
+        const auto big_pack = write_pack(*f.store, 12, big).value();
+        node_t     eroot;
+        eroot.level          = 1;
+        eroot.slots[0]       = {slot_kind_t::native_extent, big_pack.id, 64};
+        auto ecommit         = read_commit(*f.store, format_hex64(f.c1)).value();
+        ecommit.op_id        = mint_id128().value();
+        ecommit.eof          = big.size() - 123;
+        ecommit.base_limit   = 0;
+        ecommit.height       = 2;
+        ecommit.root_node_id = write_node(*f.store, eroot).value().id;
+        const auto eid       = write_commit(*f.store, ecommit).value().id;
+        auto       exp       = big;
+        std::fill(exp.begin() + ecommit.eof, exp.end(), std::byte{0});
+        auto reader = session_t::open_commit(calls, eid, with_cache(3)).value();
+        CHECK(reader->set_eoa(big.size() + psz));
+        for (int pass = 0; pass < 2; ++pass) {
+            check_bytes(*reader, 100, std::span(exp).subspan(100, exp.size() - 100));
+            check_bytes(*reader, 253 * psz, std::span(exp).subspan(253 * psz, 3 * psz));
+            check_bytes(*reader, 0, std::span(exp).first(1));
+        }
+    }
+
     // Writers bypass the reader page cache for both inherited and staged packs.
     {
         objstore_test::test_journal_t owner;

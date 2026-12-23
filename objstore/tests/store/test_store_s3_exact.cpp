@@ -292,10 +292,17 @@ constexpr std::uint64_t page = 4096, span_pages = 256;
 std::array<std::byte, page>
 contents(std::uint64_t number)
 {
+    // Per-page seeded splitmix64, so every page differs at every byte position.
     std::array<std::byte, page> b;
-    b.fill(std::byte{0x35});
-    for (unsigned i = 0; i < 8; ++i)
-        b[i] = static_cast<std::byte>((number >> (8 * i)) & 255);
+    std::uint64_t               state = number * 0x9e3779b97f4a7c15ULL + 1;
+    for (std::size_t i = 0; i < page; i += 8) {
+        std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z               = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z               = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= z >> 31;
+        for (unsigned k = 0; k < 8; ++k)
+            b[i + k] = static_cast<std::byte>((z >> (8 * k)) & 255);
+    }
     return b;
 }
 
@@ -332,6 +339,114 @@ dense(map_policy_t policy)
     return stage(dir, *store, r.commit_id, std::move(expected));
 }
 
+// One cold read of nine adjacent pages must cost one HEAD, one payload range and one CRC range.
+void
+coalesce(const scenario_t &s)
+{
+    enum phase_t : std::size_t { prime, cold, warm, bad, refill, retry, rewarm, phases };
+    std::atomic<std::size_t>                  phase{prime};
+    std::array<std::vector<std::string>, phases> trace;
+    constexpr std::uint64_t pages = 9, crc_page = 5; // Corrupt the CRC of the sixth page of the run.
+    s3_loopback_t           server;
+    server.start([&](const auto &method, const auto &path, const auto &range) -> std::string {
+        CHECK(s.objects.contains(path));
+        const auto &bytes = s.objects.at(path);
+        const bool  pack  = path.contains("/packs/");
+        const auto  i     = phase.load();
+        std::string_view body(bytes);
+        std::string      status = "200 OK", headers;
+        std::string      copy;
+        if (pack && method == "HEAD")
+            trace.at(i).push_back("HEAD");
+        if (method == "GET" && pack) {
+            std::size_t first, last;
+            char        end;
+            CHECK(std::sscanf(range.c_str(), "bytes=%zu-%zu%c", &first, &last, &end) == 3 && end == '\r');
+            CHECK(first <= last && last < bytes.size());
+            trace.at(i).push_back("GET " + std::to_string(first) + "-" + std::to_string(last));
+            body = body.substr(first, last - first + 1);
+            if (i == bad && first >= k_pack_header_bytes + span_pages * page) {
+                copy = std::string(body);
+                copy.at(4 * crc_page) ^= 1;
+                body = copy;
+            }
+            status  = "206 Partial Content";
+            headers = "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
+                      std::to_string(bytes.size()) + "\r\n";
+        }
+        else if (method == "GET")
+            CHECK(range.empty() || !pack);
+        return "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers +
+               "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" +
+               (method == "HEAD" ? "" : std::string(body));
+    });
+    s3_store_config_t config;
+    config.bucket        = "bucket";
+    config.region        = "us-east-1";
+    config.loopback_port = server.port;
+    config.immutable_external_keys = {"base", canonical, onion};
+    auto store   = s3_store_t::open(config).value();
+    auto options = verified;
+    options.page_cache_max = 16;
+    auto reader = session_t::open_commit(*store, s.commit, options).value();
+    CHECK(reader->set_eoa(s.expected.size()));
+
+    std::size_t packs = 0, pack_size = 0;
+    for (const auto &[path, data] : s.objects)
+        if (path.contains("/packs/"))
+            ++packs, pack_size = data.size();
+    CHECK(packs == 1);
+    CHECK(pack_size == k_pack_header_bytes + span_pages * (page + 4));
+    const auto crcs = k_pack_header_bytes + span_pages * page;
+    auto       get  = [](std::uint64_t first, std::uint64_t len) {
+        return "GET " + std::to_string(first) + "-" + std::to_string(first + len - 1);
+    };
+    auto pages_at = [&](std::uint64_t p) { return get(k_pack_header_bytes + p * page, pages * page); };
+    auto crc_at   = [&](std::uint64_t p) { return get(crcs + 4 * p, 4 * pages); };
+    auto read_run = [&](phase_t ph, std::uint64_t first, bool expect_ok) {
+        phase = ph;
+        const auto      addr = first * page + 7; // Partial endpoints on both ends.
+        const auto      len  = pages * page - 50;
+        const bytes_t   sentinel(len, std::byte{0xa5});
+        auto            out = sentinel;
+        auto            r   = reader->read(addr, out);
+        if (expect_ok)
+            CHECK(r && std::ranges::equal(out, std::span(s.expected).subspan(addr, len)));
+        else {
+            check_error(r, errc_t::corrupt);
+            CHECK(out == sentinel); // Caller buffer is untouched on failure.
+        }
+    };
+
+    // Prime the pack header with page zero.
+    phase = prime;
+    bytes_t zero(page);
+    CHECK(reader->read(0, zero));
+    CHECK(std::ranges::equal(zero, std::span(s.expected).first(page)));
+    read_run(cold, 10, true);
+    read_run(warm, 10, true);
+    read_run(bad, 30, false);
+    read_run(refill, 10, true);  // The failure evicted the pack, so this is cold again with a header read.
+    read_run(retry, 30, true);
+    read_run(rewarm, 30, true);
+    reader.reset();
+    store.reset();
+    server.stop();
+    if (server.failure)
+        std::rethrow_exception(server.failure);
+
+    CHECK(trace[prime].size() == 4 && trace[prime][0] == "HEAD" && trace[prime][1].starts_with("GET 0-"));
+    CHECK(trace[prime][2] == get(k_pack_header_bytes, page));
+    CHECK(trace[prime][3] == get(crcs, 4));
+    CHECK((trace[cold] == std::vector<std::string>{"HEAD", pages_at(10), crc_at(10)}));
+    CHECK((trace[warm] == std::vector<std::string>{"HEAD"}));
+    CHECK((trace[bad] == std::vector<std::string>{"HEAD", pages_at(30), crc_at(30)}));
+    CHECK(trace[refill].size() == 4 && trace[refill][0] == "HEAD" && trace[refill][1].starts_with("GET 0-"));
+    CHECK(trace[refill][2] == pages_at(10) && trace[refill][3] == crc_at(10));
+    CHECK((trace[retry] == std::vector<std::string>{"HEAD", pages_at(30), crc_at(30)}));
+    CHECK((trace[rewarm] == std::vector<std::string>{"HEAD"}));
+}
+
 void
 exercise(std::string_view test)
 {
@@ -341,6 +456,8 @@ exercise(std::string_view test)
         CHECK(fixed.expected == hybrid.expected);
         for (const auto *s : {&fixed, &hybrid})
             run(*s, {}, mutation_t::none, true);
+        coalesce(fixed);
+        coalesce(hybrid);
         matrix(fixed);
         matrix(hybrid);
     }

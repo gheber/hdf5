@@ -59,15 +59,16 @@ def check_cached(test, raw, *flags):
     cached = list(csv.DictReader(io.StringIO(run.stdout.decode())))
     test.assertEqual(len(control), len(cached))
     # HEADs, total requests, response bytes. All nine pages fit in the cache.
-    # One pack HEAD per page access, including hits. Cold pages also fetch data and CRC.
+    # One pack HEAD per homogeneous run within a read. Cold runs also fetch data and CRCs.
     one_page = (1, 3, 4100)
-    two_pages = (2, 6, 8200)
-    expected = {"open": (6, 11, 16679), "full": (9, 23, 28700),
-                "slab_cold": one_page, "slab_repeat": (1, 1, 0),
+    two_pages = (1, 3, 8200)
+    warm_run = (1, 1, 0)
+    expected = {"open": (6, 11, 16679), "full": (4, 8, 28700),
+                "slab_cold": one_page, "slab_repeat": warm_run,
                 "within64": one_page, "straddle64": two_pages,
                 "aligned4k": one_page, "shifted4k": two_pages,
                 "small16x64": (16, 18, 4100), "contig1024": one_page,
-                "full32k": (9, 9, 0), "close": (0, 0, 0)}
+                "full32k": warm_run, "close": (0, 0, 0)}
     counts = ("s3_head_200_calls", "s3_read_total_calls", "response_2xx_bytes")
     for before, after in zip(control, cached):
         for key in ("trial", "phase", "logical_bytes", "file_offset"):

@@ -79,8 +79,13 @@ struct session_impl_t {
     eresult_t<checked_range_t> range(std::uint64_t addr, std::size_t size) const;
     eresult_t<void>            fail(engine_error_t error);
 
-    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out);
-    eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out);
+    // A non-null located supplies the already looked-up radix result (empty means unmapped).
+    using located_t = std::optional<node_slot_t>;
+    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out,
+                                const located_t *located = nullptr);
+    eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr);
+    // Cached readers only. Fills out from addr, coalescing adjacent native pages inside this one read.
+    eresult_t<void> read_cached(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> prepare_boundary(std::uint64_t end, pages_t &pending);
     eresult_t<void> stage_packs();
     void            install(pages_t &pending);

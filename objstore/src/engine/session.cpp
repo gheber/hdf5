@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "session_impl.hpp"
@@ -162,6 +163,9 @@ session_impl_t::fail(engine_error_t error)
 }
 
 namespace {
+// Upper bound of pages coalesced by one cached read run.
+constexpr std::size_t k_run_cap_bytes = std::size_t{1} << 20;
+
 struct busy_t {
     bool &flag;
     explicit busy_t(bool &f) : flag(f)
@@ -267,7 +271,7 @@ session_t::set_eoa(std::uint64_t eoa)
 
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
-session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
+session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
 {
     const auto page   = geometry.page_of(addr);
     const auto offset = geometry.offset_of(addr);
@@ -278,6 +282,11 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
     node_slot_t slot;
     if (auto current = staged.find(page); current != staged.end())
         slot = current->second;
+    else if (located) {
+        if (!*located)
+            return false;
+        slot = **located;
+    }
     else {
         if (page >= mask_from)
             return false;
@@ -349,12 +358,12 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
 // The destination starts zeroed. Clip by logical EOF, never by the caller's current EOA:
 // a partial overwrite must preserve any temporarily inaccessible suffix of its page.
 eresult_t<void>
-session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out)
+session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
 {
     if (addr >= eof)
         return {};
     out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
-    auto mapped = copy_mapped(addr, out);
+    auto mapped = copy_mapped(addr, out, located);
     if (!mapped)
         return std::unexpected(std::move(mapped.error()));
     if (!*mapped && addr < base_limit) {
@@ -363,6 +372,160 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out)
             read_base_range(store, *snapshot.base, addr, prefix, config.base_verify, &base_verification);
         if (!read)
             return std::unexpected(store_error(std::move(read.error())));
+    }
+    return {};
+}
+
+// Pages are coalesced only inside this one read and only among the pages it touches. A run is
+// consecutive logical pages that are also consecutive in one pack, share one mapping (one extent, or
+// plain page slots) and are either all warm or all cold. A warm run costs one fresh size and extent
+// check. A cold run costs one fresh size, a header read if needed, and two exact range reads. Every
+// CRC is validated before any page is admitted. A run of one page takes the established path.
+// Cached readers never have dirty or staged pages, so the radix result is the whole mapping.
+eresult_t<void>
+session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
+{
+    const std::size_t psize       = geometry.size();
+    const std::size_t cache_slots = config.page_cache_max;
+    const std::size_t max_run     = std::max<std::size_t>(1, k_run_cap_bytes / psize);
+    constexpr auto    u64_max     = std::numeric_limits<std::uint64_t>::max();
+    headers.reuse_page_stat       = true;
+
+    // Holds the lookup that ended a run, so no page is looked up twice (the node cache may be off).
+    std::optional<std::pair<std::uint64_t, eresult_t<located_t>>> stash;
+    auto locate = [&](std::uint64_t pg) -> eresult_t<located_t> {
+        if (stash && stash->first == pg) {
+            auto held = std::move(stash->second);
+            stash.reset();
+            return held;
+        }
+        if (pg >= mask_from)
+            return located_t{};
+        return radix.lookup(root(), pg);
+    };
+    auto native = [](const located_t &l) {
+        return l && (l->kind == slot_kind_t::page || l->kind == slot_kind_t::native_extent);
+    };
+    // Offset of the page itself. Empty on overflow, which leaves the page to the established path.
+    auto physical = [&](std::uint64_t pg, const node_slot_t &slot) -> std::optional<std::uint64_t> {
+        if (slot.kind == slot_kind_t::page)
+            return slot.byte_offset;
+        const auto skip = (pg % k_node_fanout_m1) * std::uint64_t{psize};
+        if (skip > u64_max - slot.byte_offset)
+            return std::nullopt;
+        return slot.byte_offset + skip;
+    };
+    // The cached bytes when this exact physical page is cached, else null. Map nodes stay put until erased.
+    auto warm_at = [&](std::uint64_t pg, std::uint64_t offset, const sha256_t &pack) -> const bytes_t * {
+        const auto it = clean.find(pg % cache_slots);
+        if (it == clean.end() || it->second.pack != pack || it->second.byte_offset != offset)
+            return nullptr;
+        return &it->second.bytes;
+    };
+    auto fail_pack = [&](const sha256_t &pack, error_t error) -> eresult_t<void> {
+        std::erase_if(clean, [&](const auto &entry) { return entry.second.pack == pack; });
+        headers.by_pack_id.erase(format_hex64(pack));
+        return std::unexpected(store_error(std::move(error)));
+    };
+
+    while (!out.empty() && addr < eof) {
+        const auto total = std::min<std::uint64_t>(out.size(), eof - addr);
+        const auto first = geometry.page_of(addr);
+        const auto last  = geometry.page_of(addr + total - 1);
+        const auto off0  = geometry.offset_of(addr);
+
+        auto head = locate(first);
+        if (!head)
+            return std::unexpected(std::move(head.error()));
+        std::size_t                  count = 1;
+        bool                         warm  = false;
+        std::optional<std::uint64_t> head_off;
+        std::vector<const bytes_t *> hits; // Cached bytes of each page of a warm run. Unused for a cold run.
+        if (native(*head))
+            head_off = physical(first, **head);
+        if (head_off) {
+            const auto &hs     = **head;
+            const bool  extent = hs.kind == slot_kind_t::native_extent;
+            const auto *hit    = warm_at(first, *head_off, hs.object_id);
+            warm               = hit != nullptr;
+            if (hit)
+                hits.push_back(hit);
+            // All pages of one extent slot map through that slot, so scan only to its end and
+            // reuse the resolved slot instead of looking each page up again.
+            auto scan_last = last;
+            if (extent)
+                scan_last = std::min<std::uint64_t>(last, (first / k_node_fanout_m1 + 1) * k_node_fanout_m1 - 1);
+            auto previous = *head_off;
+            while (first + count <= scan_last && count < max_run) {
+                const auto pg   = first + count;
+                auto       next = extent ? eresult_t<located_t>(located_t(hs)) : locate(pg);
+                std::optional<std::uint64_t> next_off;
+                if (extent)
+                    next_off = physical(pg, hs);
+                else if (next && native(*next) && (**next).kind == slot_kind_t::page &&
+                         (**next).object_id == hs.object_id && previous <= u64_max - psize &&
+                         (**next).byte_offset == previous + psize)
+                    next_off = (**next).byte_offset;
+                hit = next_off ? warm_at(pg, *next_off, hs.object_id) : nullptr;
+                if (!next_off || (hit != nullptr) != warm) {
+                    stash.emplace(pg, std::move(next));
+                    break;
+                }
+                if (hit)
+                    hits.push_back(hit);
+                previous = *next_off;
+                ++count;
+            }
+        }
+
+        if (count == 1) {
+            const auto n = geometry.piece_len(off0, out.size());
+            if (auto read = resolve(addr, out.first(n), &*head); !read)
+                return read;
+            addr += n;
+            out = out.subspan(n);
+            continue;
+        }
+
+        const auto &hs = **head;
+        const auto  id = format_hex64(hs.object_id);
+        // An extent must be checked through its last page even when the read stops short of it.
+        const std::size_t required =
+            hs.kind == slot_kind_t::native_extent ? k_node_fanout_m1 - first % k_node_fanout_m1 : 1;
+        const auto        delivered = std::min<std::uint64_t>(total, std::uint64_t{count} * psize - off0);
+        auto              emit      = [&](std::size_t k, std::span<const std::byte> page) {
+            const std::uint64_t src = k ? 0 : off0;
+            const std::uint64_t dst = k ? k * std::uint64_t{psize} - off0 : 0;
+            if (dst < delivered)
+                std::ranges::copy(page.subspan(src, std::min<std::uint64_t>(psize - src, delivered - dst)),
+                                  out.begin() + dst);
+        };
+
+        if (warm) {
+            auto checked = check_pack_range(store, id, *head_off, psize, std::max(required, count), &headers);
+            if (!checked)
+                return fail_pack(hs.object_id, std::move(checked.error()));
+            for (std::size_t k = 0; k < count; ++k)
+                emit(k, *hits[k]);
+        }
+        else {
+            bytes_t buffer(count * psize);
+            auto    read = read_pack_pages(store, id, *head_off, psize, count, buffer, &headers, required);
+            if (!read)
+                return fail_pack(hs.object_id, std::move(read.error()));
+            const std::span<const std::byte> all(buffer);
+            for (std::size_t k = 0; k < count; ++k)
+                emit(k, all.subspan(k * psize, psize));
+            // Entries beyond the capacity would be overwritten by later pages of this run anyway.
+            for (std::size_t k = count > cache_slots ? count - cache_slots : 0; k < count; ++k) {
+                const auto page = all.subspan(k * psize, psize);
+                clean.insert_or_assign((first + k) % cache_slots,
+                                       cached_page_t{hs.object_id, *head_off + k * std::uint64_t{psize},
+                                                     bytes_t(page.begin(), page.end())});
+            }
+        }
+        addr += delivered;
+        out = out.subspan(delivered);
     }
     return {};
 }
@@ -380,12 +543,18 @@ session_t::read(std::uint64_t addr, std::span<std::byte> out)
         return {};
     session_impl_t::bytes_t scratch(out.size());
     auto                    remaining = std::span(scratch);
-    while (!remaining.empty() && addr < s.eof) {
-        const auto n = s.geometry.piece_len(s.geometry.offset_of(addr), remaining.size());
-        if (auto read = s.resolve(addr, remaining.first(n)); !read)
+    if (!s.prior && s.config.page_cache_max != 0) {
+        if (auto read = s.read_cached(addr, remaining); !read)
             return read;
-        addr += n;
-        remaining = remaining.subspan(n);
+    }
+    else {
+        while (!remaining.empty() && addr < s.eof) {
+            const auto n = s.geometry.piece_len(s.geometry.offset_of(addr), remaining.size());
+            if (auto read = s.resolve(addr, remaining.first(n)); !read)
+                return read;
+            addr += n;
+            remaining = remaining.subspan(n);
+        }
     }
     std::ranges::copy(scratch, out.begin());
     return {};
