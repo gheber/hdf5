@@ -344,15 +344,15 @@ void
 coalesce(const scenario_t &s)
 {
     enum phase_t : std::size_t { prime, cold, warm, bad, refill, retry, rewarm, phases };
-    std::atomic<std::size_t>                  phase{prime};
+    std::atomic<std::size_t>                     phase{prime};
     std::array<std::vector<std::string>, phases> trace;
     constexpr std::uint64_t pages = 9, crc_page = 5; // Corrupt the CRC of the sixth page of the run.
     s3_loopback_t           server;
     server.start([&](const auto &method, const auto &path, const auto &range) -> std::string {
         CHECK(s.objects.contains(path));
-        const auto &bytes = s.objects.at(path);
-        const bool  pack  = path.contains("/packs/");
-        const auto  i     = phase.load();
+        const auto      &bytes = s.objects.at(path);
+        const bool       pack  = path.contains("/packs/");
+        const auto       i     = phase.load();
         std::string_view body(bytes);
         std::string      status = "200 OK", headers;
         std::string      copy;
@@ -381,14 +381,14 @@ coalesce(const scenario_t &s)
                (method == "HEAD" ? "" : std::string(body));
     });
     s3_store_config_t config;
-    config.bucket        = "bucket";
-    config.region        = "us-east-1";
-    config.loopback_port = server.port;
+    config.bucket                  = "bucket";
+    config.region                  = "us-east-1";
+    config.loopback_port           = server.port;
     config.immutable_external_keys = {"base", canonical, onion};
-    auto store   = s3_store_t::open(config).value();
-    auto options = verified;
-    options.page_cache_max = 16;
-    auto reader = session_t::open_commit(*store, s.commit, options).value();
+    auto store                     = s3_store_t::open(config).value();
+    auto options                   = verified;
+    options.page_cache_max         = 16;
+    auto reader                    = session_t::open_commit(*store, s.commit, options).value();
     CHECK(reader->set_eoa(s.expected.size()));
 
     std::size_t packs = 0, pack_size = 0;
@@ -404,12 +404,12 @@ coalesce(const scenario_t &s)
     auto pages_at = [&](std::uint64_t p) { return get(k_pack_header_bytes + p * page, pages * page); };
     auto crc_at   = [&](std::uint64_t p) { return get(crcs + 4 * p, 4 * pages); };
     auto read_run = [&](phase_t ph, std::uint64_t first, bool expect_ok) {
-        phase = ph;
-        const auto      addr = first * page + 7; // Partial endpoints on both ends.
-        const auto      len  = pages * page - 50;
-        const bytes_t   sentinel(len, std::byte{0xa5});
-        auto            out = sentinel;
-        auto            r   = reader->read(addr, out);
+        phase              = ph;
+        const auto    addr = first * page + 7; // Partial endpoints on both ends.
+        const auto    len  = pages * page - 50;
+        const bytes_t sentinel(len, std::byte{0xa5});
+        auto          out = sentinel;
+        auto          r   = reader->read(addr, out);
         if (expect_ok)
             CHECK(r && std::ranges::equal(out, std::span(s.expected).subspan(addr, len)));
         else {
@@ -426,7 +426,7 @@ coalesce(const scenario_t &s)
     read_run(cold, 10, true);
     read_run(warm, 10, true);
     read_run(bad, 30, false);
-    read_run(refill, 10, true);  // The failure evicted the pack, so this is cold again with a header read.
+    read_run(refill, 10, true); // The failure evicted the pack, so this is cold again with a header read.
     read_run(retry, 30, true);
     read_run(rewarm, 30, true);
     reader.reset();

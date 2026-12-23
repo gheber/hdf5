@@ -81,10 +81,9 @@ result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_he
 // CRCs. Every CRC is validated before success. out must hold exactly count pages and is unspecified on
 // failure, so pass a private buffer. The checked range covers max(required_pages, count) pages.
 // count and required_pages must be nonzero.
-result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_hex,
-                               std::uint64_t byte_offset, std::size_t page_size, std::size_t count,
-                               std::span<std::byte> out, pack_header_cache_t *hdr_cache = nullptr,
-                               std::size_t required_pages = 1);
+result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                               std::size_t page_size, std::size_t count, std::span<std::byte> out,
+                               pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1);
 
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);
