@@ -22,16 +22,17 @@ constexpr auto        pack_prefix = "/bucket/lineage/packs/";
 
 struct image_t {
     std::map<std::string, std::string> objects;
-    std::vector<std::byte>            expected;
-    sha256_t                          commit;
-    std::string                       last_pack;
+    std::vector<std::byte>             expected;
+    sha256_t                           commit;
+    std::string                        last_pack;
 
     image_t() : expected(packs * payload)
     {
         auto put = [&](const std::string &prefix, const std::vector<std::byte> &bytes) {
             auto id = sha256(bytes).value();
-            CHECK(objects.emplace(prefix + format_hex64(id),
-                                  std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()))
+            CHECK(objects
+                      .emplace(prefix + format_hex64(id),
+                               std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()))
                       .second);
             return id;
         };
@@ -57,13 +58,13 @@ struct image_t {
 
 struct traffic_t {
     std::size_t heads = 0, gets = 0, bytes = 0;
-    bool operator==(const traffic_t &) const = default;
+    bool        operator==(const traffic_t &) const = default;
 };
 
 struct sample_t {
     traffic_t             total, pack;
     std::set<std::string> seen;
-    std::size_t           peak = 0;
+    std::size_t           peak     = 0;
     bool                  injected = false;
 };
 
@@ -76,7 +77,7 @@ struct responder_t {
     sample_t                  sample;
     std::chrono::milliseconds delay{};
     std::size_t               rendezvous = 0;
-    bool                      corrupt = false;
+    bool                      corrupt    = false;
 
     void
     reset(std::chrono::milliseconds latency, std::size_t goal = 0, bool fault = false)
@@ -113,7 +114,7 @@ struct responder_t {
                      std::to_string(last) + "/" + std::to_string(object.size());
         }
         const auto length = last - first + 1;
-        auto count = [&](traffic_t &t) {
+        auto       count  = [&](traffic_t &t) {
             if (head)
                 ++t.heads;
             else {
@@ -139,8 +140,8 @@ struct responder_t {
         lock.unlock();
         if (latency.count())
             std::this_thread::sleep_for(latency);
-        auto reply = "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
-                     std::to_string(length) + "\r\n\r\n";
+        auto reply = "HTTP/1.1 " + status +
+                     "\r\nConnection: close\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n";
         if (!head)
             reply.append(object, first, length);
         if (pack) {
@@ -165,27 +166,27 @@ exercise(bool measure)
     config.bucket        = "bucket";
     config.region        = "us-east-1";
     config.loopback_port = server.port;
-    auto        store = s3_store_t::open(config).value();
-    const auto &image = respond.image;
-    auto open = [&](std::size_t width) {
+    auto        store    = s3_store_t::open(config).value();
+    const auto &image    = respond.image;
+    auto        open     = [&](std::size_t width) {
         engine_config_t options{.page_cache_max = packs * pages, .pack_read_concurrency = width};
-        auto reader = session_t::open_commit(*store, image.commit, options).value();
+        auto            reader = session_t::open_commit(*store, image.commit, options).value();
         CHECK(reader->pinned_commit() == image.commit && reader->set_eoa(image.expected.size()));
         return reader;
     };
 
     // Keep synchronization and fault injection out of all reported samples.
     for (std::size_t width : {1, 2, 4}) {
-        auto reader = open(width);
+        auto                   reader = open(width);
         std::vector<std::byte> out(image.expected.size());
         respond.reset(0ms, width);
         CHECK(reader->read(0, out) && out == image.expected);
         CHECK(respond.result().peak == width);
     }
     {
-        auto reader = open(4);
+        auto                   reader = open(4);
         std::vector<std::byte> out(image.expected.size(), std::byte{0xa5});
-        const auto before = out;
+        const auto             before = out;
         respond.reset(0ms, 4, true);
         auto read = reader->read(0, out);
         CHECK(respond.result().injected && !read && read.error().code == errc_t::corrupt);
@@ -200,9 +201,9 @@ exercise(bool measure)
     constexpr std::array<std::size_t, 3> widths{1, 2, 4};
     for (auto count : {packs, std::size_t{1}}) {
         std::optional<traffic_t> baseline;
-        auto run = [&](std::chrono::milliseconds delay, int trial, std::size_t width) {
+        auto                     run = [&](std::chrono::milliseconds delay, int trial, std::size_t width) {
             using namespace std::chrono;
-            auto reader = open(width);
+            auto                   reader = open(width);
             std::vector<std::byte> out(count * payload);
             respond.reset(delay);
             const auto start   = steady_clock::now();
@@ -219,10 +220,9 @@ exercise(bool measure)
             CHECK(s.total == *baseline);
             if (trial) // Trial zero warms the transport, never the next reader's caches.
                 std::printf("%zu,%lld,%d,%zu,%lld,%zu,%zu,%zu,%zu,%zu,%zu,%zu\n", count,
-                            static_cast<long long>(delay.count()), trial, width,
-                            static_cast<long long>(elapsed.count()),
-                            s.peak, s.total.heads, s.total.gets, s.total.bytes, s.pack.heads,
-                            s.pack.gets, s.pack.bytes);
+                                                static_cast<long long>(delay.count()), trial, width,
+                                                static_cast<long long>(elapsed.count()), s.peak, s.total.heads, s.total.gets,
+                                                s.total.bytes, s.pack.heads, s.pack.gets, s.pack.bytes);
         };
         for (auto delay : {0ms, 5ms})
             for (int trial = measure ? 0 : 1; trial <= (measure ? 9 : 1); ++trial)
