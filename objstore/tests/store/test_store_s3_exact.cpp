@@ -97,10 +97,10 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
             damaged.at(k_pack_header_bytes) ^= 1; // Hit the first pack page, not an unused slice.
     }
     using enum pack_step_t;
-    constexpr std::array steps{bad_page, bad_crc, cold, warm, missing, retry};
-    std::atomic<std::size_t> access{0};
+    constexpr std::array                  steps{bad_page, bad_crc, cold, warm, missing, retry};
+    std::atomic<std::size_t>              access{0};
     std::array<std::string, steps.size()> trace;
-    s3_loopback_t server;
+    s3_loopback_t                         server;
     server.start([&](const auto &method, const auto &path, const auto &range) -> std::string {
         CHECK(s.objects.contains(path)); // Includes exact version queries; no refs, listings or fallback.
         const bool pack = cached && path.contains("/packs/");
@@ -151,14 +151,14 @@ run(const scenario_t &s, const std::string &target = {}, mutation_t fault = muta
         config.immutable_external_keys = {"base", canonical, onion};
     auto store = s3_store_t::open(config).value();
     if (cached) {
-        auto options = verified;
+        auto options           = verified;
         options.page_cache_max = 1;
-        auto reader = session_t::open_commit(*store, s.commit, options).value();
+        auto reader            = session_t::open_commit(*store, s.commit, options).value();
         CHECK(reader->set_eoa(s.expected.size()));
         const bytes_t sentinel(32, std::byte{0xa5});
         for (std::size_t i = 0; i < steps.size(); ++i) {
-            access = i;
-            auto out = sentinel;
+            access      = i;
+            auto out    = sentinel;
             auto result = reader->read(0, out);
             if (steps[i] == bad_page || steps[i] == bad_crc || steps[i] == missing) {
                 check_error(result, steps[i] == missing ? errc_t::not_found : errc_t::corrupt);

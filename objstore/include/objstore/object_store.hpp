@@ -97,8 +97,9 @@ class object_store_t {
                                                std::uint64_t offset, std::span<std::byte> out) = 0;
 
     // Only reuse the fresh pack stat if the response confirms the total.
-    virtual result_t<void> get_checked_pack_range(std::string_view id, std::uint64_t /*checked_size*/,
-                                                 std::uint64_t offset, std::span<std::byte> out)
+    virtual result_t<void>
+    get_checked_pack_range(std::string_view id, std::uint64_t /*checked_size*/, std::uint64_t offset,
+                           std::span<std::byte> out)
     {
         return get_immutable_range(immutable_kind_t::pack, id, offset, out);
     }

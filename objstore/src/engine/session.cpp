@@ -306,10 +306,10 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
     }
     const auto id = format_hex64(slot.object_id);
     // Writers must see backend failures even for staged or previously verified slices.
-    const bool cacheable = !prior && config.page_cache_max != 0;
+    const bool cacheable    = !prior && config.page_cache_max != 0;
     headers.reuse_page_stat = cacheable;
-    const auto index = cacheable ? page % config.page_cache_max : 0;
-    auto pack_error = [&](error_t error) -> eresult_t<bool> {
+    const auto index        = cacheable ? page % config.page_cache_max : 0;
+    auto       pack_error   = [&](error_t error) -> eresult_t<bool> {
         if (prior)
             suspect_packs.insert(slot.object_id);
         else if (cacheable) {
