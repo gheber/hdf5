@@ -1651,6 +1651,576 @@ for tag, flags in (("reads_only", ["--reads"]),
           and "m79b" not in json.load(open(os.path.join(o, "manifest.json")))["parameters"]
           and not os.path.exists(os.path.join(o, "m79b_summary.csv")), "no summary without --m79b: " + tag)
 
+# 16a. M7.9c slot publication: synthetic trials, then single-output and matrix refusals.
+RE = report["ReportError"]
+SH = report["SLOT_HISTORY_HEADER"]
+check(SH == "kind depth operation outcome selected_slot get head put request_body_bytes response_body_bytes "
+            "elapsed_ns".split() and len(SH) == 11, "slot history header")
+# Rows written out here independently of the runner's plan:
+# key -> (outcome, selected_slot, get, head, put, request_body_bytes, response_body_bytes)
+SLOT_LITERAL = {
+    ("step", 0, "get_ref"): ("not_found", 0, 1, 0, 0, 0, 37),
+    ("step", 0, "stale_put_ref"): ("lost", 0, 2, 0, 1, 80, 135),
+    ("step", 16, "get_ref"): ("ok", 16, 17, 0, 0, 0, 1317),
+    ("step", 16, "put_ref"): ("ok", 17, 17, 0, 1, 80, 1317),
+    ("step", 100, "stale_put_ref"): ("lost", 0, 102, 0, 1, 80, 8135),
+    ("chain", 1, "publish_chain"): ("ok", 1, 1, 0, 1, 80, 37),
+    ("chain", 4, "publish_chain"): ("ok", 4, 10, 0, 4, 320, 628),
+    ("chain", 8, "publish_chain"): ("ok", 8, 36, 0, 8, 640, 2536),
+    ("chain", 16, "publish_chain"): ("ok", 16, 136, 0, 16, 1280, 10192),
+}
+SLOT_ORDER = ([("step", n, op) for n in (0, 1, 4, 16, 64, 100) for op in ("get_ref", "put_ref", "stale_put_ref")]
+              + [("chain", m_, "publish_chain") for m_ in (1, 4, 8, 16)])
+
+
+def slot_values(key):
+    kind_, n, op = key
+    if kind_ == "chain":
+        return ("ok", n, n * (n + 1) // 2, 0, n, 80 * n, 40 * n * (n - 1) + 37 * n)
+    return {"get_ref": ("not_found" if n == 0 else "ok", n, n + 1, 0, 0, 0, 80 * n + 37),
+            "put_ref": ("ok", n + 1, n + 1, 0, 1, 80, 80 * n + 37),
+            "stale_put_ref": ("lost", 0, n + 2, 0, 1, 80, 80 * (n + 1) + 37 + 18)}[op]
+
+
+check(all(slot_values(k) == v for k, v in SLOT_LITERAL.items()), "slot test model matches the literal rows")
+
+
+def slot_text(elapsed=lambda i: 5, edit=None):
+    lines = [",".join(SH)]
+    for i, key in enumerate(SLOT_ORDER):
+        v = slot_values(key)
+        row = dict(zip(SH, [key[0], key[1], key[2], v[0]] + [str(x) for x in v[1:]] + [elapsed(i)]))
+        if edit:
+            edit(i, row)
+        lines.append(",".join(str(row[c]) for c in SH))
+    return "\n".join(lines) + "\n"
+
+
+def slot_refused(msg, text):
+    try:
+        report["validate_slot_history"](text)
+        check(False, "slot history accepted: " + msg)
+    except RE as e:
+        check(msg in str(e), f"slot history wrong message: expected {msg!r}, got {str(e)!r}")
+
+
+MULT = (1, 3, 7, 9, 11, 13, 17, 19)  # all coprime to 20, so trials 1..20 map onto a permutation of 1..20
+
+
+def slot_synth(name, policy, argv, stage, trial):
+    check(name == "slot_history_samples.csv" and policy is None and argv == ["bench_s3_discovery", "slots"],
+          "slot history command shape")
+    return slot_text(lambda i: 10 ** 9 if stage == "warmup" else (i + 1) * 1000 + (trial * MULT[i % 8]) % 20 + 1)
+
+
+sfiles_h = report["run_slot_history"]("bench_s3_discovery", 20, 1, slot_synth)
+shs = list(csv.DictReader(io.StringIO(sfiles_h["slot_history.csv"])))
+shr = list(csv.DictReader(io.StringIO(sfiles_h["slot_history_samples.csv"])))
+check(list(sfiles_h) == ["slot_history_samples.csv", "slot_history.csv"], "slot history output names")
+check(len(shs) == 22 and len(shr) == 22 * 21, "slot history row counts")
+check(list(shs[0]) == SH[:-1] + ["total_http_requests", "gets_per_publication", "samples", "median_elapsed_ns",
+                                  "p95_elapsed_ns"], "slot history summary header")
+check(list(shr[0]) == ["stage", "trial"] + SH, "slot history samples header")
+check({(r["stage"], r["trial"]) for r in shr[:22]} == {("warmup", "1")}
+      and {(r["stage"], r["trial"]) for r in shr[22:44]} == {("measured", "1")} and shr[-1]["trial"] == "20",
+      "slot history stages and trial numbers")
+check([(r["kind"], int(r["depth"]), r["operation"]) for r in shs] == SLOT_ORDER, "slot history row order")
+for i, r in enumerate(shs):
+    key = SLOT_ORDER[i]
+    v = slot_values(key)
+    check((r["outcome"], *(int(r[c]) for c in ("selected_slot", "get", "head", "put", "request_body_bytes",
+                                                "response_body_bytes"))) == v, f"slot history values {key}")
+    check(int(r["total_http_requests"]) == v[2] + v[3] + v[4], f"slot history total requests {key}")
+    check(abs(float(r["gets_per_publication"]) - (v[2] / v[4] if v[4] else 0.0)) < 1e-12,
+          f"slot history GETs per publication {key}")
+    check(r["samples"] == "20" and int(r["median_elapsed_ns"]) == (i + 1) * 1000 + 10
+          and int(r["p95_elapsed_ns"]) == (i + 1) * 1000 + 19, f"slot history median and p95 {key}")
+byk = {(r["kind"], int(r["depth"]), r["operation"]): r for r in shs}
+check(float(byk[("step", 16, "put_ref")]["gets_per_publication"]) == 17.0
+      and float(byk[("step", 16, "stale_put_ref")]["gets_per_publication"]) == 18.0
+      and float(byk[("step", 16, "get_ref")]["gets_per_publication"]) == 0.0
+      and float(byk[("chain", 16, "publish_chain")]["gets_per_publication"]) == 8.5
+      and float(byk[("chain", 4, "publish_chain")]["gets_per_publication"]) == 2.5, "slot history GET ratios")
+check(all(int(r["elapsed_ns"]) == 10 ** 9 for r in shr[:22]), "warmup elapsed kept in samples only")
+two = list(csv.DictReader(io.StringIO(report["run_slot_history"](
+    "d", 2, 0, lambda n, p, a, stage, trial: slot_text(lambda i: trial))["slot_history.csv"])))
+check(two[0]["median_elapsed_ns"] == "1" and two[0]["p95_elapsed_ns"] == "2", "slot floor median and nearest-rank p95")
+
+check(len(report["validate_slot_history"](slot_text())) == 22, "valid slot history passes")
+slot_refused("wrong column count", slot_text().replace("step,0,get_ref,not_found,0,1,0,0,0,37,5", "step,0,get_ref", 1))
+slot_refused("unexpected header", slot_text().replace("kind,", "type,", 1))
+slot_refused("does not end with a newline", slot_text()[:-1])
+slot_refused("expected 22 rows, found 21", slot_text().rsplit("\n", 2)[0] + "\n")
+slot_refused("expected 22 rows, found 23", slot_text() + slot_text().splitlines()[-1] + "\n")
+slot_refused("not a plain integer", slot_text(edit=lambda i, r: r.update(get="-1") if i == 4 else None))
+slot_refused("not a plain integer", slot_text(edit=lambda i, r: r.update(elapsed_ns="1.5") if i == 4 else None))
+slot_refused("elapsed must be positive", slot_text(elapsed=lambda i: 0 if i == 21 else 5))
+slot_refused("elapsed must be positive", slot_text(elapsed=lambda i: 0 if i == 0 else 5))
+slot_refused("row order or identity differs", slot_text(edit=lambda i, r: r.update(depth=2) if i == 3 else None))
+swapped = slot_text().splitlines()
+swapped[1], swapped[2] = swapped[2], swapped[1]
+slot_refused("row order or identity differs", "\n".join(swapped) + "\n")
+for col_ in ("get", "head", "put", "request_body_bytes", "response_body_bytes", "selected_slot"):
+    slot_refused("differ from the slot formula",
+                 slot_text(edit=lambda i, r, c=col_: r.update({c: int(r[c]) + 1}) if i == 7 else None))
+# Wrong formulas: a stale PUT without the 18 byte PreconditionFailed body, a wrong outcome, a short chain.
+slot_refused("differ from the slot formula",
+             slot_text(edit=lambda i, r: r.update(response_body_bytes=int(r["response_body_bytes"]) - 18) if i == 2 else None))
+slot_refused("differ from the slot formula", slot_text(edit=lambda i, r: r.update(outcome="ok") if i == 2 else None))
+slot_refused("differ from the slot formula", slot_text(edit=lambda i, r: r.update(outcome="ok") if i == 0 else None))
+slot_refused("differ from the slot formula",
+             slot_text(edit=lambda i, r: r.update(get=int(r["get"]) - 1) if i == 21 else None))
+
+# Repeat drift: each text is valid alone and the formulas pin every non-timing field, so drift can only be
+# shown by letting one trial's parsed rows differ after validation.
+real_validate = report["run_slot_history"].__globals__["validate_slot_history"]
+calls_ = {"n": 0}
+
+
+def drifting_validate(text):
+    rows_ = real_validate(text)
+    calls_["n"] += 1
+    if calls_["n"] == 2:
+        rows_[5]["get"] += 1
+    return rows_
+
+
+report["run_slot_history"].__globals__["validate_slot_history"] = drifting_validate
+try:
+    report["run_slot_history"]("d", 1, 1, lambda n, p, a, stage, trial: slot_text())
+    check(False, "slot history accepted repeat drift")
+except RE as e:
+    check("non-timing fields changed between trials" in str(e), "slot history drift message: " + str(e))
+finally:
+    report["run_slot_history"].__globals__["validate_slot_history"] = real_validate
+for bad_ in (lambda n, p, a, stage, trial: slot_text(elapsed=lambda i: 0), lambda n, p, a, stage, trial: "nonsense\n"):
+    try:
+        report["run_slot_history"]("d", 1, 0, bad_)
+        check(False, "run_slot_history accepted bad output")
+    except RE:
+        pass
+check(real_validate is report["run_slot_history"].__globals__["validate_slot_history"], "slot validator restored")
+
+# 16b. M7.9c native history: a model of one valid row, then single-row and matrix refusals.
+HH = report["HISTORY_HEADER"]
+HT = ("first_ns", "last_ns", "chain_ns", "branch_ns", "tip_ns", "mid_ns", "origin_ns", "reconcile_ns")
+check(len(HH) == 57 and HH[-8:] == list(HT) and HH[46] == "reconcile_commit_get_calls"
+      and "reconcile_walk_commits" not in HH, "history header: 57 columns with the renamed reconcile column")
+HPOL, HDEPTHS, HWORK = ("fixed", "hybrid"), (1, 4, 16, 64), ("hot_4k", "rolling_4k", "cross_extent_4k")
+HCASES = [(p, d, w) for p in HPOL for d in HDEPTHS for w in HWORK]
+NODE = 12320
+DS = 4194304
+
+
+def hist_model(policy, d, w, offset=2048):
+    # offset 2048: 1025 pages, 5 regions, 3 whole extents.
+    hyb = policy == "hybrid"
+    native = (3 - min(d, 3) if w == "cross_extent_4k" else 2) if hyb else 0
+    leaf = 5 - native
+    onodes, onative, ocalls, obytes, onodecalls = (3, 3, 2064, 4256187, 3) if hyb else (6, 0, 2064, 4293147, 6)
+    tip_bytes = obytes + 12000
+    nodes = onodes + 2 * d
+    packs_b = DS + 4096 * d
+    commits_b = 199 * (d + 2)
+    v = dict(policy=policy, depth=d, workload=w, dataset_bytes=DS, dataset_offset=offset, step_logical_bytes=4096,
+             total_logical_bytes=4096 * d, unique_pages={"hot_4k": 1}.get(w, d),
+             touched_extents={"hot_4k": 1, "rolling_4k": 1}.get(w, min(d, 3)),
+             origin_height=2, origin_tree_nodes=onodes, origin_native_extents=onative,
+             tip_height=2, tip_tree_nodes=1 + leaf, tip_leaf_nodes=leaf, tip_native_extents=native,
+             first_get_bytes=111311, first_put_bytes=33247, last_get_calls=22, last_get_bytes=111311,
+             last_put_calls=6, last_put_bytes=33247, last_node_bytes=2 * NODE, last_created_immutable_bytes=29003,
+             total_get_calls=22 * d, total_get_bytes=111311 * d, total_put_calls=6 * d, total_put_bytes=33247 * d,
+             total_created_immutable_bytes=29003 * d, stored_packs=d + 2, stored_pack_bytes=packs_b,
+             stored_nodes=nodes, stored_node_bytes=nodes * NODE, stored_commits=d + 2, stored_commit_bytes=commits_b,
+             stored_immutable_bytes=packs_b + nodes * NODE + commits_b,
+             branch_get_calls=2068, branch_get_bytes=tip_bytes + 80, tip_get_calls=2067, tip_get_bytes=tip_bytes,
+             tip_node_get_calls=2, mid_get_calls=ocalls + (0 if d == 1 else 2),
+             mid_get_bytes=obytes + (0 if d == 1 else 100), origin_get_calls=ocalls, origin_get_bytes=obytes,
+             origin_node_get_calls=onodecalls, reconcile_commit_get_calls=d + 2, reconcile_get_calls=d + 3,
+             reconcile_get_bytes=80 + 199 * (d + 2))
+    v.update(zip(HT, (1000, 2000, 3000, 4000, 4000, 4000, 4000, 4000)))
+    return v
+
+
+def hist_text(policy, d, w, v=None, **ov):
+    v = v or hist_model(policy, d, w)
+    for k, x in ov.items():
+        check(k in v, "history override names a real column: " + k)
+        v[k] = x
+    return ",".join(HH) + "\n" + ",".join(str(v[c]) for c in HH) + "\n"
+
+
+check(hist_model("hybrid", 4, "cross_extent_4k")["tip_native_extents"] == 0
+      and hist_model("hybrid", 1, "hot_4k")["tip_native_extents"] == 2, "history model follows the observed shape")
+
+
+def hist_ok(policy, d, w):
+    try:
+        report["validate_history"](hist_text(policy, d, w), policy, d, w)
+    except RE as e:
+        check(False, f"history model row {policy} {d} {w} is valid: {e}")
+
+
+for case_ in HCASES:
+    hist_ok(*case_)
+check(report["validate_history"](hist_text("hybrid", 4, "cross_extent_4k"), "hybrid", 4, "cross_extent_4k")["depth"] == 4,
+      "validate_history returns the parsed row")
+
+
+def hist_refused(msg, policy="hybrid", d=4, w="cross_extent_4k", call=None, text=None, **ov):
+    try:
+        report["validate_history"](text if text is not None else hist_text(policy, d, w, **ov), *(call or (policy, d, w)))
+        check(False, "history accepted: " + msg)
+    except RE as e:
+        check(msg in str(e), f"history wrong message: expected {msg!r}, got {str(e)!r}")
+
+
+hist_refused("wrong policy, depth or workload", call=("fixed", 4, "cross_extent_4k"))
+hist_refused("wrong policy, depth or workload", call=("hybrid", 16, "cross_extent_4k"))
+hist_refused("wrong policy, depth or workload", call=("hybrid", 4, "hot_4k"))
+hist_refused("not a plain integer", dataset_offset="-1")
+hist_refused("not a plain integer", dataset_offset="2048.0")
+hist_refused("dataset_bytes is not 4 MiB", dataset_bytes=DS - 1)
+hist_refused("dataset offset is zero or not word aligned", dataset_offset=0)
+hist_refused("dataset offset is zero or not word aligned", dataset_offset=2050)
+# "leaves no room for 3 extents" cannot fire: base - offset < EXTENT and the dataset is 4 extents.
+hist_refused(": step_logical_bytes", step_logical_bytes=4095)
+hist_refused(": total_logical_bytes", total_logical_bytes=16383)
+hist_refused("unique_pages or touched_extents", unique_pages=3)
+hist_refused("unique_pages or touched_extents", touched_extents=1)
+hist_refused("unique_pages or touched_extents", d=4, w="hot_4k", unique_pages=4)
+hist_refused("unique_pages or touched_extents", d=4, w="rolling_4k", touched_extents=2)
+hist_refused("tree height is not 2", origin_height=3)
+hist_refused("tree height is not 2", tip_height=1)
+hist_refused("tip tree nodes differ from 1 + leaves", tip_tree_nodes=7)
+hist_refused("fixed map with native extents", policy="fixed", origin_native_extents=1)
+hist_refused("fixed map with native extents", policy="fixed", tip_native_extents=1)
+hist_refused("fixed tip leaf bounds", policy="fixed", tip_leaf_nodes=6, tip_tree_nodes=7)
+hist_refused("fixed tip leaf bounds", policy="fixed", tip_leaf_nodes=0, tip_tree_nodes=1)
+hist_refused("origin native extents", origin_native_extents=2)
+hist_refused("tip native extents", tip_native_extents=1)
+hist_refused("tip native extents", d=1, w="hot_4k", tip_native_extents=3)
+hist_refused("hybrid tip leaf bounds", tip_leaf_nodes=6, tip_tree_nodes=7)
+hist_refused("origin tree node bounds", origin_tree_nodes=4)
+hist_refused("origin tree node bounds", origin_tree_nodes=1)
+hist_refused("origin tree node bounds", policy="fixed", origin_tree_nodes=7)
+hist_refused("first update GET bytes", first_get_bytes=0)
+hist_refused("first update PUT bytes", first_put_bytes=80)
+hist_refused("last update GET traffic", last_get_calls=0)
+hist_refused("last update GET traffic", last_get_bytes=0)
+hist_refused("last update PUT calls", last_put_calls=3)
+hist_refused("last update PUT bytes", last_put_bytes=24640 + 80)
+hist_refused("last node bytes", last_node_bytes=NODE - 1)
+hist_refused("last node bytes", last_node_bytes=NODE + 1)
+hist_refused("last node bytes", last_node_bytes=0)
+hist_refused("last created bytes", last_created_immutable_bytes=0)
+hist_refused("last created bytes", last_created_immutable_bytes=33247 - 79)
+hist_refused("single step first and last update differ", d=1, w="hot_4k", first_get_bytes=111312)
+hist_refused("single step first and last update differ", d=1, w="hot_4k", first_put_bytes=33248)
+for field_ in ("total_get_calls", "total_get_bytes", "total_put_calls", "total_put_bytes", "total_created_immutable_bytes"):
+    hist_refused("single step totals differ from the last update", d=1, w="hot_4k",
+                 **{field_: hist_model("hybrid", 1, "hot_4k")[field_] + 1})
+hist_refused("cumulative GET totals", total_get_calls=3)
+# depth 4: 24 = last + 2 exceeds depth but is below last + (depth - 1) = 25.
+hist_refused("cumulative GET totals", total_get_calls=22 + 2)
+hist_refused("cumulative GET totals", total_get_bytes=111311 * 2 - 1)
+hist_refused("cumulative PUT totals", total_put_calls=15)
+# depth 4: 17 = last + 11 exceeds 4 * depth = 16 yet is below last + 4 * 3 = 18.
+hist_refused("cumulative PUT totals", total_put_calls=6 + 11)
+hist_refused("cumulative PUT totals", total_put_bytes=33247 * 2 - 1)
+hist_refused("cumulative created bytes", total_created_immutable_bytes=0)
+hist_refused("cumulative created bytes", total_created_immutable_bytes=33247 * 4 - 320 + 1)
+hist_refused("stored commits", stored_commits=5)
+hist_refused("stored commit bytes", stored_commit_bytes=0)
+hist_refused("stored packs", stored_packs=1)
+hist_refused("stored packs", stored_pack_bytes=DS - 1)
+hist_refused("stored nodes below tip tree nodes", stored_nodes=5, stored_node_bytes=5 * NODE)
+hist_refused("stored node bytes", stored_node_bytes=hist_model("hybrid", 4, "cross_extent_4k")["stored_node_bytes"] + 1)
+hist_refused("stored immutable bytes differ", stored_immutable_bytes=hist_model("hybrid", 4, "cross_extent_4k")["stored_immutable_bytes"] + 1)
+hist_refused("tip read traffic", tip_get_calls=0)
+hist_refused("tip read traffic", tip_get_bytes=DS - 1)
+hist_refused("tip node GETs", tip_node_get_calls=0)
+hist_refused("tip node GETs", tip_node_get_calls=7)
+hist_refused("branch read is not the tip read plus one ref", branch_get_calls=2067)
+hist_refused("branch read is not the tip read plus one ref", branch_get_bytes=hist_model("hybrid", 4, "cross_extent_4k")["tip_get_bytes"] + 81)
+hist_refused("mid read traffic", mid_get_calls=0)
+hist_refused("mid read traffic", mid_get_bytes=DS - 1)
+hist_refused("origin read traffic", origin_get_calls=0)
+hist_refused("origin read traffic", origin_get_bytes=DS - 1)
+hist_refused("origin node GETs", origin_node_get_calls=0)
+hist_refused("origin node GETs", origin_node_get_calls=4)
+hist_refused("single step mid read differs from the origin read", d=1, w="hot_4k", mid_get_calls=2065)
+hist_refused("single step mid read differs from the origin read", d=1, w="hot_4k", mid_get_bytes=4256188)
+hist_refused("reconcile commit GET calls", reconcile_commit_get_calls=5)
+hist_refused("reconcile GET calls", reconcile_get_calls=6)
+hist_refused("reconcile GET bytes", reconcile_get_bytes=80 + 600)
+for t_ in HT:
+    hist_refused("timer %s must be positive" % t_, **{t_: 0})
+hist_refused("chain time below an update time", chain_ns=1500)
+hist_refused("chain time below an update time", chain_ns=999, first_ns=1000)
+good_ = hist_text("hybrid", 4, "cross_extent_4k")
+hist_refused("does not end with a newline", text=good_[:-1])
+hist_refused("unexpected header", text=good_.replace("policy,", "pol,", 1))
+hist_refused("wrong column count", text=good_.replace(",1000,2000", "", 1))
+hist_refused("expected one row", text=good_ + good_.splitlines()[1] + "\n")
+hist_refused("expected one row", text=good_.splitlines()[0] + "\n")
+hist_refused("not a plain integer", text=good_.replace(",4000\n", ",4e3\n"))
+
+
+def hperm(k, trial):
+    return (trial * MULT[k]) % 20 + 1
+
+
+def hist_synth(mut=None, seen=None):
+    def execute(name, policy, argv, stage, trial):
+        check(name == "native_history_samples.csv" and argv[:2] == ["bench_native_traffic", "history"]
+              and len(argv) == 4, "history command shape")
+        if seen is not None:
+            seen.append((policy, argv[2], argv[3], stage, trial))
+        d, w = int(argv[2]), argv[3]
+        v = hist_model(policy, d, w)
+        ci = HCASES.index((policy, d, w))
+        for k, t in enumerate(HT):
+            v[t] = 10 ** 9 if stage == "warmup" else (k + 1) * 1000 + ci * 100000 + hperm(k, trial)
+        if mut:
+            mut(policy, d, w, stage, trial, v)
+        return hist_text(policy, d, w, v)
+    return execute
+
+
+seen_ = []
+hfiles = report["run_history"]("bench_native_traffic", 20, 1, hist_synth(seen=seen_))
+hsum = list(csv.DictReader(io.StringIO(hfiles["native_history.csv"])))
+hraw = list(csv.DictReader(io.StringIO(hfiles["native_history_samples.csv"])))
+check(list(hfiles) == ["native_history_samples.csv", "native_history.csv"], "history output names")
+check(len(seen_) == 24 * 21 and [s[:3] for s in seen_[:21]] == [("fixed", "1", "hot_4k")] * 21
+      and seen_[0][3:] == ("warmup", 1) and seen_[1][3:] == ("measured", 1) and seen_[-1][3:] == ("measured", 20),
+      "history runs 24 cases of 21 trials in matrix order")
+check([(r["policy"], int(r["depth"]), r["workload"]) for r in hsum] == HCASES, "history summary row order")
+check(len(hsum) == 24 and len(hraw) == 24 * 21, "history row counts")
+STAT_COLS = [p + t for t in HT for p in ("median_", "p95_")]
+DERIVED = ["last_transfer_amplification", "cumulative_transfer_amplification", "lineage_storage_per_dataset",
+           "branch_vs_tip_get_overhead_bytes", "tip_read_amplification", "mid_read_amplification",
+           "origin_read_amplification", "tip_vs_origin_get_ratio", "stored_bytes_vs_fixed", "origin_get_bytes_vs_fixed",
+           "tip_get_bytes_vs_fixed", "samples"]
+check(list(hsum[0]) == HH[:49] + DERIVED + STAT_COLS and len(STAT_COLS) == 16, "history summary header")
+check(list(hraw[0]) == ["stage", "trial"] + HH and not {"first_ns", "median_first_ns"} - set(list(hraw[0]) + list(hsum[0])),
+      "history samples header")
+check(all(r["stage"] == "warmup" for r in hraw[:1]) and hraw[1]["stage"] == "measured"
+      and {int(r["first_ns"]) for r in hraw if r["stage"] == "warmup"} == {10 ** 9}, "history warmups only in samples")
+for ci, r in enumerate(hsum):
+    p_, d_, w_ = HCASES[ci]
+    m_, f_ = hist_model(p_, d_, w_), hist_model("fixed", d_, w_)
+    near = lambda name, want: check(abs(float(r[name]) - want) <= 1e-12 * max(1.0, abs(want)), f"history {HCASES[ci]} {name}")
+    near("last_transfer_amplification", m_["last_put_bytes"] / 4096)
+    near("cumulative_transfer_amplification", m_["total_put_bytes"] / (4096 * d_))
+    near("lineage_storage_per_dataset", m_["stored_immutable_bytes"] / DS)
+    near("branch_vs_tip_get_overhead_bytes", 80)
+    near("tip_read_amplification", m_["tip_get_bytes"] / DS)
+    near("mid_read_amplification", m_["mid_get_bytes"] / DS)
+    near("origin_read_amplification", m_["origin_get_bytes"] / DS)
+    near("tip_vs_origin_get_ratio", m_["tip_get_bytes"] / m_["origin_get_bytes"])
+    near("stored_bytes_vs_fixed", m_["stored_immutable_bytes"] / f_["stored_immutable_bytes"])
+    near("origin_get_bytes_vs_fixed", m_["origin_get_bytes"] / f_["origin_get_bytes"])
+    near("tip_get_bytes_vs_fixed", m_["tip_get_bytes"] / f_["tip_get_bytes"])
+    check(r["samples"] == "20", f"history samples {HCASES[ci]}")
+    for k, t in enumerate(HT):
+        base = (k + 1) * 1000 + ci * 100000
+        check(int(r["median_" + t]) == base + 10 and int(r["p95_" + t]) == base + 19, f"history {HCASES[ci]} {t} median and p95")
+    check(all(r[c] == str(m_[c]) for c in HH[3:49]), f"history {HCASES[ci]} non-timing fields")
+check(float(hsum[0]["stored_bytes_vs_fixed"]) == 1.0 and float(hsum[12]["origin_get_bytes_vs_fixed"]) < 1.0,
+      "history fixed baseline ratios")
+# Timers are summarised independently: the eight sequences are issued in different orders.
+check(len({tuple(hperm(k, t) for t in range(1, 21)) for k in range(8)}) == 8, "history timer sequences differ")
+
+
+def hist_matrix_refused(msg, mut, measured=2, warmup=1):
+    try:
+        report["run_history"]("bench_native_traffic", measured, warmup, hist_synth(mut))
+        check(False, "history matrix accepted: " + msg)
+    except RE as e:
+        check(msg in str(e), f"history matrix wrong message: expected {msg!r}, got {str(e)!r}")
+
+
+def drift(p_, d_, w_, when):
+    def mut(p, d, w, stage, trial, v):
+        if (p, d, w, stage, trial) == (p_, d_, w_) + when:
+            v["tip_get_bytes"] += 1
+            v["branch_get_bytes"] += 1
+    return mut
+
+
+hist_matrix_refused("history fixed 4 hot_4k: non-timing fields changed", drift("fixed", 4, "hot_4k", ("measured", 2)))
+hist_matrix_refused("history hybrid 64 cross_extent_4k: non-timing fields changed",
+                    drift("hybrid", 64, "cross_extent_4k", ("warmup", 1)))
+check(report["run_history"]("bench_native_traffic", 1, 0, hist_synth()) is not None, "history single trial passes")
+
+
+def always(p_, d_, w_, **ov):
+    def mut(p, d, w, stage, trial, v):
+        if (p, d, w) == (p_, d_, w_):
+            v.update(ov)
+    return mut
+
+
+hist_matrix_refused("history fixed depth 1 rolling_4k: differs from hot_4k on the same single edit",
+                    always("fixed", 1, "rolling_4k", stored_packs=4, stored_pack_bytes=DS + 4096 * 3,
+                           stored_immutable_bytes=hist_model("fixed", 1, "rolling_4k")["stored_immutable_bytes"] + 4096 * 2))
+hist_matrix_refused("history hybrid depth 1 cross_extent_4k: differs from hot_4k on the same single edit",
+                    always("hybrid", 1, "cross_extent_4k", last_get_calls=23, total_get_calls=23))
+hist_matrix_refused("history hybrid 16 hot_4k: origin tree or read differs",
+                    always("hybrid", 16, "hot_4k", origin_get_bytes=4256188, mid_get_bytes=4256188 + 100,
+                           tip_get_bytes=4268187 + 1, branch_get_bytes=4268187 + 81))
+hist_matrix_refused("history fixed 64 cross_extent_4k: origin tree or read differs",
+                    always("fixed", 64, "cross_extent_4k", origin_get_calls=2065, mid_get_calls=2067))
+hist_matrix_refused("history hybrid 4 rolling_4k: origin tree or read differs", always("hybrid", 4, "rolling_4k", dataset_offset=4096))
+
+
+def shrink_storage(p_, d_, w_):
+    m = hist_model(p_, d_, w_)
+    return always(p_, d_, w_, stored_nodes=m["tip_tree_nodes"], stored_node_bytes=m["tip_tree_nodes"] * NODE,
+                  stored_pack_bytes=DS, stored_immutable_bytes=DS + m["tip_tree_nodes"] * NODE + m["stored_commit_bytes"])
+
+
+hist_matrix_refused("history fixed hot_4k: stored_immutable_bytes does not increase with depth",
+                    shrink_storage("fixed", 16, "hot_4k"))
+hist_matrix_refused("history hybrid cross_extent_4k: stored_immutable_bytes does not increase with depth",
+                    shrink_storage("hybrid", 64, "cross_extent_4k"))
+hist_matrix_refused("history fixed rolling_4k: reconcile_get_bytes does not increase with depth",
+                    always("fixed", 16, "rolling_4k", reconcile_get_bytes=20000))
+hist_matrix_refused("history hybrid hot_4k: total_put_bytes does not increase with depth",
+                    always("hybrid", 4, "hot_4k", total_put_bytes=600000))
+hist_matrix_refused("history hybrid 4 rolling_4k: stored commits",
+                    always("hybrid", 4, "rolling_4k", stored_commits=7))
+hist_matrix_refused("history hybrid 4 hot_4k: origin tree or read differs from the other cases", always("hybrid", 4, "hot_4k", dataset_offset=4096))
+hist_matrix_refused("history fixed 16 rolling_4k: stored commits", always("fixed", 16, "rolling_4k", stored_commits=19))
+# A uniform offset change for one policy keeps its origin constant but breaks the cross-policy agreement.
+hist_matrix_refused("logical fields differ by policy",
+                    lambda p, d, w, stage, trial, v: v.update(dataset_offset=4096) if p == "hybrid" else None)
+
+# 16c. --history through main() with stubbed children.
+H_STATE = {"slots": 0, "history": 0, "fail": None}
+H_SUMMARY_FILES = ("slot_history_samples.csv", "slot_history.csv", "native_history_samples.csv", "native_history.csv")
+
+
+def h_fake_slots(discovery, measured, warmup, execute):
+    H_STATE["slots"] += 1
+    if H_STATE["fail"] == "slots":
+        raise p6g["ReportError"]("slot_history: injected failure")
+    for k in range(-warmup, measured):
+        execute("slot_history_samples.csv", None, [discovery, "slots"], stage="warmup" if k < 0 else "measured",
+                trial=k + 1 + (warmup if k < 0 else 0))
+    return {"slot_history_samples.csv": "stage,trial\n", "slot_history.csv": "kind\n"}
+
+
+def h_fake_history(traffic, measured, warmup, execute):
+    H_STATE["history"] += 1
+    if H_STATE["fail"] == "history":
+        raise p6g["ReportError"]("history: injected failure")
+    for pol_ in POLICIES6:
+        for d_ in HDEPTHS:
+            for w_ in HWORK:
+                for k in range(-warmup, measured):
+                    execute("native_history_samples.csv", pol_, [traffic, "history", str(d_), w_],
+                            stage="warmup" if k < 0 else "measured", trial=k + 1 + (warmup if k < 0 else 0))
+    return {"native_history_samples.csv": "stage,trial\n", "native_history.csv": "policy\n"}
+
+
+p6g["run_slot_history"], p6g["run_history"] = h_fake_slots, h_fake_history
+M6_STATE["suites"] = m6_matrix(1)
+for measured_, warmup_, flags_ in ((1, 0, []), (2, 1, []), (1, 0, ["--m79b"]), (2, 1, ["--m79b"]), (1, 1, ["--sweep", "--history"])):
+    flags_ = list(flags_)
+    tag = f"{measured_}_{warmup_}_{'_'.join(f.strip('-') for f in flags_) or 'alone'}"
+    if "--history" not in flags_:
+        flags_.append("--history")
+    M6_STATE["suites"] = m6_matrix(measured_)
+    H_STATE.update(slots=0, history=0, fail=None)
+    d = fake_build("history_stub_" + tag)
+    o = os.path.join(scratch, "history_out_" + tag)
+    code = p6["main"](["--build-dir", d, "--output", o, *flags_, "--measured", str(measured_), "--warmup", str(warmup_)])
+    check(code == 0 and H_STATE["slots"] == 1 and H_STATE["history"] == 1, "stub history run exits 0 for " + tag)
+    if code:
+        continue
+    m = json.load(open(os.path.join(o, "manifest.json")))
+    pr, v = m["parameters"], m["validation"]
+    check(m["milestone"] == "M7.9c" and pr["history"] is True and pr["history_depths"] == list(HDEPTHS)
+          and pr["history_workloads"] == list(HWORK) and pr["slot_step_depths"] == [0, 1, 4, 16, 64, 100]
+          and pr["slot_chain_depths"] == [1, 4, 8, 16], "history manifest milestone and parameters " + tag)
+    combined = "--m79b" in flags_
+    csvs = sorted(n for n in os.listdir(o) if n.endswith(".csv"))
+    check(len(csvs) == (22 if combined else 11 + (2 if "--sweep" in flags_ else 0)) and set(H_SUMMARY_FILES) <= set(csvs)
+          and set(m["files"]) == set(csvs) and all(len(x["sha256"]) == 64 for x in m["files"].values()),
+          f"history csv files digested ({len(csvs)}) " + tag)
+    if combined:
+        check(pr.get("m79b") is True and all(pr[s] is True for s in M6_SUITES) and "m79b_summary.csv" in m["files"],
+              "m79b parameters survive --history " + tag)
+        check(len(m["commands"]) == 7 + 194 * (measured_ + warmup_) + 25 * (measured_ + warmup_), "combined command count " + tag)
+    elif flags_ == ["--history"]:
+        check(len(m["commands"]) == 7 + (1 + 24) * (measured_ + warmup_), "history command count " + tag)
+        check(sum(c["output"] == "slot_history_samples.csv" for c in m["commands"]) == measured_ + warmup_
+              and all(c["env"] == {} and c["argv"] == ["bench_s3_discovery", "slots"]
+                      for c in m["commands"] if c["output"] == "slot_history_samples.csv"), "slot commands " + tag)
+        check(all(c["env"] == {"OBJSTORE_TEST_MAP": c["env"]["OBJSTORE_TEST_MAP"]} and c["argv"][:2] == ["bench_native_traffic", "history"]
+                  for c in m["commands"] if c["output"] == "native_history_samples.csv"), "history commands " + tag)
+    if measured_ + warmup_ >= 2:
+        check("non-timing repeat stability" in v and "single-trial schema checks" not in v, "history multi-trial wording " + tag)
+    elif combined:
+        check("repeat stability" not in v and "single-trial" in v, "history single-trial wording with --m79b: " + v)
+    else:
+        check("repeat stability" not in v and "single-trial schema checks" in v, "history single-trial wording: " + v)
+    check("slot publication" in v and "history tree bounds" in v and secret not in json.dumps(m), "history validation wording " + tag)
+# Without --history, neither runner is called and the milestone stays as before.
+H_STATE.update(slots=0, history=0, fail=None)
+d = fake_build("history_stub_off")
+o = os.path.join(scratch, "history_out_off")
+M6_STATE["suites"] = m6_matrix(1)
+check(p6["main"](["--build-dir", d, "--output", o, "--m79b", "--measured", "1", "--warmup", "0"]) == 0
+      and H_STATE["slots"] == H_STATE["history"] == 0
+      and json.load(open(os.path.join(o, "manifest.json")))["milestone"] == "M7.9b.6"
+      and "history" not in json.load(open(os.path.join(o, "manifest.json")))["parameters"]
+      and not any("history" in n for n in os.listdir(o)), "no history output without --history")
+# A failed history validation leaves no manifest and no csv.
+for which_ in ("slots", "history"):
+    H_STATE.update(slots=0, history=0, fail=which_)
+    d = fake_build("history_stub_fail_" + which_)
+    o = os.path.join(scratch, "history_out_fail_" + which_)
+    check(p6["main"](["--build-dir", d, "--output", o, "--history", "--measured", "1", "--warmup", "0"]) == 1
+          and not os.path.exists(os.path.join(o, "manifest.json"))
+          and not [n for n in os.listdir(o) if n.endswith(".csv")], "failed history validation leaves no manifest or csv: " + which_)
+H_STATE["fail"] = None
+
+# 16d. Real binaries, one run each, then the native CLI refusals.
+t0 = time.monotonic()
+discovery = os.path.join(build, "bench_s3_discovery")
+p = subprocess.run([discovery, "slots"], capture_output=True, text=True, timeout=120, cwd=scratch,
+                   env={"PATH": os.environ.get("PATH", ""), "LC_ALL": "C"})
+check(p.returncode == 0 and p.stderr == "", "real discovery slots exits 0 quietly: " + p.stderr)
+try:
+    check(len(report["validate_slot_history"](p.stdout)) == 22, "real slot history output validates")
+except RE as e:
+    check(False, "real slot history output validates: " + str(e))
+p = subprocess.run([traffic, "history", "4", "cross_extent_4k"], capture_output=True, text=True, timeout=120, cwd=scratch,
+                   env={"PATH": os.environ.get("PATH", ""), "LC_ALL": "C", "OBJSTORE_TEST_MAP": "hybrid"})
+check(p.returncode == 0 and p.stderr == "", "real native history exits 0 quietly: " + p.stderr)
+try:
+    hr_ = report["validate_history"](p.stdout, "hybrid", 4, "cross_extent_4k")
+    check(hr_["stored_commits"] == 6 and hr_["touched_extents"] == 3 and hr_["tip_native_extents"] == 0
+          and hr_["reconcile_get_calls"] == 7, "real native history values")
+except RE as e:
+    check(False, "real native history output validates: " + str(e))
+for bad_args in (["bad"], ["slots", "extra"], [""], ["SLOTS"]):
+    p = subprocess.run([discovery, *bad_args], capture_output=True, text=True, timeout=60, cwd=scratch)
+    check(p.returncode == 2 and p.stdout == "", "discovery refuses " + repr(bad_args))
+for bad_args in ([], ["4"], ["2", "hot_4k"], ["65", "hot_4k"], ["4", "bad"], ["4", "HOT_4K"], ["4", "hot_4k", "extra"],
+                 ["0", "hot_4k"], ["", ""]):
+    p = subprocess.run([traffic, "history", *bad_args], capture_output=True, text=True, timeout=60, cwd=scratch)
+    check(p.returncode == 2 and p.stdout == "", "native history refuses " + repr(bad_args))
+for policy_value in ("other", ""):
+    p = subprocess.run([traffic, "history", "4", "hot_4k"], capture_output=True, text=True, timeout=60, cwd=scratch,
+                       env=dict(os.environ, OBJSTORE_TEST_MAP=policy_value))
+    check(p.returncode == 2 and p.stdout == "", "native history refuses map policy " + repr(policy_value))
+print("real history binary checks: %.1f s" % (time.monotonic() - t0))
+
 
 if failures:
     sys.exit(1)

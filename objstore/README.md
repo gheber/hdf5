@@ -48,6 +48,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M7.6: Writable qualification | [Offline conditional publication qualification](docs/m7-writable-qualification.md): loopback emulator evidence only, test-only write path, no live S3 |
 | M7.9a: Offline report | [Offline benchmark report](docs/m79a-report.md): one validated report from the loopback discovery benchmark and the local native traffic benchmark |
 | M7.9b: Workloads | [Workload characterization](docs/m79b-workloads.md): five local suites (194 cases) and `--m79b` consolidated summary; local store and VFD accounting plus timing, no live S3 |
+| M7.9c: History scaling | [History scaling](docs/m79c-history.md): loopback append-only slot publication cost and native commit-chain update, storage, cold read and reconciliation cost by history depth; `--history` report flag; local store and loopback emulator, no live S3 |
 
 ## Building and testing M2 without HDF5
 

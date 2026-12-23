@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md, docs/m79b-reads.md and docs/m79b-workloads.md.
+docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md, docs/m79b-reads.md, docs/m79b-workloads.md and docs/m79c-history.md.
 """
 import argparse
 import csv
@@ -393,7 +393,7 @@ def validate_scaling(text, policy, size, workload):
          case + ": wrong policy, size or workload")
     r = dict(zip(SCALING_HEADER[3:], (integer(c, case) for c in row[3:])))
     offset = r["dataset_offset"]
-    need(offset > 0 and offset % WORD == 0, case + ": dataset offset")
+    need(offset > 0 and offset % WORD == 0, case + ": dataset offset is zero or not word aligned")
     need(r["logical_calls"] == 1 and r["post_logical_bytes"] == size, case + ": logical calls or post read size")
     if workload == "tail_4k":
         nbytes, address = PAGE, offset + size - PAGE
@@ -958,6 +958,259 @@ def summarize_m79b(outputs, measured):
     return out.getvalue()
 
 
+# M7.9c: slot publication scaling (loopback emulator) and native commit-chain history (local store).
+PRECOND_BYTES = 18  # len("PreconditionFailed")
+SLOT_STEP_DEPTHS = (0, 1, 4, 16, 64, 100)
+SLOT_CHAIN_DEPTHS = (1, 4, 8, 16)
+SLOT_HISTORY_HEADER = ("kind depth operation outcome selected_slot get head put request_body_bytes "
+                       "response_body_bytes elapsed_ns").split()
+SLOT_TEXT_COLUMNS = ("kind", "operation", "outcome")
+
+
+def slot_history_plan():
+    plan = []
+    for n in SLOT_STEP_DEPTHS:
+        plan += [("step", n, "get_ref", "not_found" if n == 0 else "ok", n, n + 1, 0, 0, 0, 80 * n + 37),
+                 ("step", n, "put_ref", "ok", n + 1, n + 1, 0, 1, 80, 80 * n + 37),
+                 ("step", n, "stale_put_ref", "lost", 0, n + 2, 0, 1, 80, 80 * (n + 1) + 37 + PRECOND_BYTES)]
+    for m in SLOT_CHAIN_DEPTHS:
+        plan.append(("chain", m, "publish_chain", "ok", m, m * (m + 1) // 2, 0, m, 80 * m,
+                     40 * m * (m - 1) + 37 * m))
+    return plan
+
+
+def validate_slot_history(text):
+    rows = rows_of(text, SLOT_HISTORY_HEADER, "slot_history")
+    plan = slot_history_plan()
+    need(len(rows) == len(plan), "slot_history: expected %d rows, found %d" % (len(plan), len(rows)))
+    out = []
+    for raw, want in zip(rows, plan):
+        r = {k: (c if k in SLOT_TEXT_COLUMNS else integer(c, "slot_history"))
+             for k, c in zip(SLOT_HISTORY_HEADER, raw)}
+        what = "slot_history %s %s depth %d" % (want[0], want[2], want[1])
+        need((r["kind"], r["depth"], r["operation"]) == want[:3], what + ": row order or identity differs")
+        got = (r["outcome"], r["selected_slot"], r["get"], r["head"], r["put"], r["request_body_bytes"],
+               r["response_body_bytes"])
+        need(got == want[3:], what + ": counts %r differ from the slot formula %r" % (got, want[3:]))
+        need(r["elapsed_ns"] > 0, what + ": elapsed must be positive")
+        out.append(r)
+    return out
+
+
+def percentile_stats(times, measured):
+    times = sorted(times)
+    return (times[(measured - 1) // 2] + times[measured // 2]) // 2, times[(95 * measured + 99) // 100 - 1]
+
+
+def run_slot_history(discovery, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + SLOT_HISTORY_HEADER)
+    results.writerow(SLOT_HISTORY_HEADER[:-1] + ["total_http_requests", "gets_per_publication", "samples",
+                                                 "median_elapsed_ns", "p95_elapsed_ns"])
+    baseline, times = None, None
+    for i in range(-warmup, measured):
+        stage = "warmup" if i < 0 else "measured"
+        trial = i + 1 + (warmup if i < 0 else 0)
+        text = execute("slot_history_samples.csv", None, [discovery, "slots"], stage=stage, trial=trial)
+        rows = validate_slot_history(text)
+        fixed = [[r[k] for k in SLOT_HISTORY_HEADER[:-1]] for r in rows]
+        if baseline is None:
+            baseline, times = fixed, [[] for _ in rows]
+        need(fixed == baseline, "slot_history: non-timing fields changed between trials")
+        for r in rows:
+            samples.writerow([stage, trial, *(r[k] for k in SLOT_HISTORY_HEADER)])
+        if i >= 0:
+            for t, r in zip(times, rows):
+                t.append(r["elapsed_ns"])
+    for fields, t in zip(baseline, times):
+        r = dict(zip(SLOT_HISTORY_HEADER, fields))
+        median, p95 = percentile_stats(t, measured)
+        results.writerow(fields + [r["get"] + r["head"] + r["put"], r["get"] / r["put"] if r["put"] > 0 else 0.0,
+                                   measured, median, p95])
+    return {"slot_history_samples.csv": raw.getvalue(), "slot_history.csv": summary.getvalue()}
+
+
+HISTORY_DEPTHS = (1, 4, 16, 64)
+HISTORY_WORKLOADS = ("hot_4k", "rolling_4k", "cross_extent_4k")
+HISTORY_DATASET_BYTES, HISTORY_STEP_BYTES = 4194304, 4096
+HISTORY_TIMERS = ("first_ns", "last_ns", "chain_ns", "branch_ns", "tip_ns", "mid_ns", "origin_ns", "reconcile_ns")
+HISTORY_HEADER = (
+    "policy depth workload dataset_bytes dataset_offset step_logical_bytes total_logical_bytes unique_pages "
+    "touched_extents origin_height origin_tree_nodes origin_native_extents tip_height tip_tree_nodes "
+    "tip_leaf_nodes tip_native_extents first_get_bytes first_put_bytes last_get_calls last_get_bytes "
+    "last_put_calls last_put_bytes last_node_bytes last_created_immutable_bytes total_get_calls "
+    "total_get_bytes total_put_calls total_put_bytes total_created_immutable_bytes stored_packs "
+    "stored_pack_bytes stored_nodes stored_node_bytes stored_commits stored_commit_bytes "
+    "stored_immutable_bytes branch_get_calls branch_get_bytes tip_get_calls tip_get_bytes tip_node_get_calls "
+    "mid_get_calls mid_get_bytes origin_get_calls origin_get_bytes origin_node_get_calls "
+    "reconcile_commit_get_calls reconcile_get_calls reconcile_get_bytes").split() + list(HISTORY_TIMERS)
+HISTORY_ORIGIN = ("dataset_offset", "origin_height", "origin_tree_nodes", "origin_native_extents",
+                  "origin_get_calls", "origin_get_bytes", "origin_node_get_calls")
+HISTORY_GROWTH = ("stored_commits", "stored_immutable_bytes", "total_put_bytes", "reconcile_get_calls",
+                  "reconcile_get_bytes")
+HISTORY_LOGICAL = ("dataset_bytes", "dataset_offset", "step_logical_bytes", "total_logical_bytes", "unique_pages",
+                   "touched_extents", "stored_commits")
+
+
+def validate_history(text, policy, depth, workload):
+    case = f"history {policy} {depth} {workload}"
+    rows = rows_of(text, HISTORY_HEADER, case)
+    need(len(rows) == 1, case + ": expected one row")
+    row = rows[0]
+    need(row[0] == policy and row[2] == workload and integer(row[1], case) == depth,
+         case + ": wrong policy, depth or workload")
+    r = dict(zip(HISTORY_HEADER[3:], (integer(c, case) for c in row[3:])))
+    need(r["dataset_bytes"] == HISTORY_DATASET_BYTES, case + ": dataset_bytes is not 4 MiB")
+    offset = r["dataset_offset"]
+    need(offset > 0 and offset % WORD == 0, case + ": dataset offset is zero or not word aligned")
+    base = ((offset + EXTENT - 1) // EXTENT) * EXTENT
+    need(base + 3 * EXTENT <= offset + HISTORY_DATASET_BYTES,
+         case + ": dataset offset leaves no room for 3 extents")
+    need(r["step_logical_bytes"] == HISTORY_STEP_BYTES, case + ": step_logical_bytes")
+    need(r["total_logical_bytes"] == HISTORY_STEP_BYTES * depth, case + ": total_logical_bytes")
+    pages, extents = {"hot_4k": (1, 1), "rolling_4k": (depth, 1),
+                      "cross_extent_4k": (depth, min(depth, 3))}[workload]
+    need((r["unique_pages"], r["touched_extents"]) == (pages, extents), case + ": unique_pages or touched_extents")
+    # Height-2 radix bounds from the offset alone.
+    end = offset + HISTORY_DATASET_BYTES
+    regions = ((end + PAGE - 1) // PAGE + 255) // 256
+    whole = max(0, end // EXTENT - (offset + EXTENT - 1) // EXTENT)
+    need(r["origin_height"] == 2 and r["tip_height"] == 2, case + ": tree height is not 2")
+    need(r["tip_tree_nodes"] == 1 + r["tip_leaf_nodes"], case + ": tip tree nodes differ from 1 + leaves")
+    if policy == "fixed":
+        need(r["origin_native_extents"] == 0 and r["tip_native_extents"] == 0, case + ": fixed map with native extents")
+        need(1 <= r["tip_leaf_nodes"] <= regions, case + ": fixed tip leaf bounds")
+    else:
+        need(r["origin_native_extents"] == whole, case + ": origin native extents")
+        want = whole - min(depth, 3) if workload == "cross_extent_4k" else whole - 1
+        need(r["tip_native_extents"] == want, case + ": tip native extents")
+        need(r["tip_leaf_nodes"] >= 1 and r["tip_leaf_nodes"] + r["tip_native_extents"] <= regions,
+             case + ": hybrid tip leaf bounds")
+    need(2 <= r["origin_tree_nodes"] <= 1 + regions - r["origin_native_extents"],
+         case + ": origin tree node bounds")
+    # Update accounting.
+    need(r["first_get_bytes"] > 0, case + ": first update GET bytes")
+    need(r["first_put_bytes"] > REF_SIZE, case + ": first update PUT bytes")
+    need(r["last_get_calls"] > 0 and r["last_get_bytes"] > 0, case + ": last update GET traffic")
+    need(r["last_put_calls"] >= 4, case + ": last update PUT calls")
+    need(r["last_put_bytes"] > r["last_node_bytes"] + REF_SIZE, case + ": last update PUT bytes")
+    need(r["last_node_bytes"] >= NODE_BYTES and r["last_node_bytes"] % NODE_BYTES == 0, case + ": last node bytes")
+    need(0 < r["last_created_immutable_bytes"] <= r["last_put_bytes"] - REF_SIZE, case + ": last created bytes")
+    if depth == 1:
+        need(r["first_get_bytes"] == r["last_get_bytes"] and r["first_put_bytes"] == r["last_put_bytes"],
+             case + ": single step first and last update differ")
+        need(r["total_get_calls"] == r["last_get_calls"] and r["total_get_bytes"] == r["last_get_bytes"]
+             and r["total_put_calls"] == r["last_put_calls"] and r["total_put_bytes"] == r["last_put_bytes"]
+             and r["total_created_immutable_bytes"] == r["last_created_immutable_bytes"],
+             case + ": single step totals differ from the last update")
+    else:
+        need(r["total_get_calls"] >= r["last_get_calls"] + (depth - 1)
+             and r["total_get_bytes"] >= r["first_get_bytes"] + r["last_get_bytes"],
+             case + ": cumulative GET totals")
+        need(r["total_put_calls"] >= r["last_put_calls"] + 4 * (depth - 1)
+             and r["total_put_bytes"] >= r["first_put_bytes"] + r["last_put_bytes"],
+             case + ": cumulative PUT totals")
+        need(0 < r["total_created_immutable_bytes"] <= r["total_put_bytes"] - depth * REF_SIZE,
+             case + ": cumulative created bytes")
+    # Stored lineage.
+    need(r["stored_commits"] == depth + 2, case + ": stored commits")
+    need(r["stored_commit_bytes"] > 0, case + ": stored commit bytes")
+    need(r["stored_packs"] >= 2 and r["stored_pack_bytes"] >= HISTORY_DATASET_BYTES, case + ": stored packs")
+    need(r["stored_nodes"] >= r["tip_tree_nodes"], case + ": stored nodes below tip tree nodes")
+    need(r["stored_node_bytes"] == r["stored_nodes"] * NODE_BYTES, case + ": stored node bytes")
+    need(r["stored_immutable_bytes"] == r["stored_pack_bytes"] + r["stored_node_bytes"] + r["stored_commit_bytes"],
+         case + ": stored immutable bytes differ from the parts")
+    # Cold reads.
+    need(r["tip_get_calls"] > 0 and r["tip_get_bytes"] >= HISTORY_DATASET_BYTES, case + ": tip read traffic")
+    need(1 <= r["tip_node_get_calls"] <= r["tip_tree_nodes"], case + ": tip node GETs")
+    need(r["branch_get_calls"] == r["tip_get_calls"] + 1 and r["branch_get_bytes"] == r["tip_get_bytes"] + REF_SIZE,
+         case + ": branch read is not the tip read plus one ref")
+    need(r["mid_get_calls"] > 0 and r["mid_get_bytes"] >= HISTORY_DATASET_BYTES, case + ": mid read traffic")
+    need(r["origin_get_calls"] > 0 and r["origin_get_bytes"] >= HISTORY_DATASET_BYTES, case + ": origin read traffic")
+    need(1 <= r["origin_node_get_calls"] <= r["origin_tree_nodes"], case + ": origin node GETs")
+    if depth == 1:
+        need((r["mid_get_calls"], r["mid_get_bytes"]) == (r["origin_get_calls"], r["origin_get_bytes"]),
+             case + ": single step mid read differs from the origin read")
+    # Reconciliation ancestry walk.
+    need(r["reconcile_commit_get_calls"] == depth + 2, case + ": reconcile commit GET calls")
+    need(r["reconcile_get_calls"] == depth + 3, case + ": reconcile GET calls")
+    need(r["reconcile_get_bytes"] > REF_SIZE + (depth + 2) * 100, case + ": reconcile GET bytes")
+    for t in HISTORY_TIMERS:
+        need(r[t] > 0, case + ": timer %s must be positive" % t)
+    need(r["chain_ns"] >= r["last_ns"] and r["chain_ns"] >= r["first_ns"], case + ": chain time below an update time")
+    return {"policy": policy, "depth": depth, "workload": workload, **r}
+
+
+def run_history(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + HISTORY_HEADER)
+    stats_header = [p + t for t in HISTORY_TIMERS for p in ("median_", "p95_")]
+    results.writerow(HISTORY_HEADER[:-len(HISTORY_TIMERS)] + [
+        "last_transfer_amplification", "cumulative_transfer_amplification", "lineage_storage_per_dataset",
+        "branch_vs_tip_get_overhead_bytes", "tip_read_amplification", "mid_read_amplification",
+        "origin_read_amplification", "tip_vs_origin_get_ratio", "stored_bytes_vs_fixed",
+        "origin_get_bytes_vs_fixed", "tip_get_bytes_vs_fixed", "samples"] + stats_header)
+    done = {}
+    for policy in POLICIES:
+        for depth in HISTORY_DEPTHS:
+            for workload in HISTORY_WORKLOADS:
+                what = f"history {policy} {depth} {workload}"
+                argv = [traffic, "history", str(depth), workload]
+                baseline, times = None, {k: [] for k in HISTORY_TIMERS}
+                for i in range(-warmup, measured):
+                    stage = "warmup" if i < 0 else "measured"
+                    trial = i + 1 + (warmup if i < 0 else 0)
+                    text = execute("native_history_samples.csv", policy, argv, stage=stage, trial=trial)
+                    r = validate_history(text, policy, depth, workload)
+                    elapsed = [r.pop(k) for k in HISTORY_TIMERS]
+                    if baseline is None:
+                        baseline = r
+                    need(r == baseline, what + ": non-timing fields changed")
+                    samples.writerow([stage, trial, *r.values(), *elapsed])
+                    if i >= 0:
+                        for k, v in zip(HISTORY_TIMERS, elapsed):
+                            times[k].append(v)
+                stats = []
+                for k in HISTORY_TIMERS:
+                    stats += percentile_stats(times[k], measured)
+                done[(policy, depth, workload)] = r
+                fixed = done[("fixed", depth, workload)]
+                ds = r["dataset_bytes"]
+                results.writerow([
+                    *r.values(), r["last_put_bytes"] / r["step_logical_bytes"],
+                    r["total_put_bytes"] / r["total_logical_bytes"], r["stored_immutable_bytes"] / ds,
+                    r["branch_get_bytes"] - r["tip_get_bytes"], r["tip_get_bytes"] / ds, r["mid_get_bytes"] / ds,
+                    r["origin_get_bytes"] / ds, r["tip_get_bytes"] / r["origin_get_bytes"],
+                    r["stored_immutable_bytes"] / fixed["stored_immutable_bytes"],
+                    r["origin_get_bytes"] / fixed["origin_get_bytes"], r["tip_get_bytes"] / fixed["tip_get_bytes"],
+                    measured, *stats])
+    for policy in POLICIES:
+        cases = [(d, w) for d in HISTORY_DEPTHS for w in HISTORY_WORKLOADS]
+        ref = tuple(done[(policy, *cases[0])][f] for f in HISTORY_ORIGIN)
+        for d, w in cases:
+            need(tuple(done[(policy, d, w)][f] for f in HISTORY_ORIGIN) == ref,
+                 f"history {policy} {d} {w}: origin tree or read differs from the other cases")
+        for w in HISTORY_WORKLOADS:
+            for field in HISTORY_GROWTH:
+                seq = [done[(policy, d, w)][field] for d in HISTORY_DEPTHS]
+                need(all(a < b for a, b in zip(seq, seq[1:])),
+                     f"history {policy} {w}: {field} does not increase with depth")
+        base = done[(policy, 1, HISTORY_WORKLOADS[0])]
+        for w in HISTORY_WORKLOADS[1:]:
+            other = done[(policy, 1, w)]
+            need({k: v for k, v in other.items() if k != "workload"} == {k: v for k, v in base.items() if k != "workload"},
+                 f"history {policy} depth 1 {w}: differs from {HISTORY_WORKLOADS[0]} on the same single edit")
+    for d in HISTORY_DEPTHS:
+        for w in HISTORY_WORKLOADS:
+            f, h = done[("fixed", d, w)], done[("hybrid", d, w)]
+            need(all(f[k] == h[k] for k in HISTORY_LOGICAL), f"history {d} {w}: logical fields differ by policy")
+    return {"native_history_samples.csv": raw.getvalue(), "native_history.csv": summary.getvalue()}
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -1042,6 +1295,8 @@ def main(argv=None):
     ap.add_argument("--reads", action="store_true", help="also run the 48 M7.9b.5 read pattern and cache cases")
     ap.add_argument("--m79b", action="store_true",
                     help="run all five M7.9b workload suites (194 cases) and write m79b_summary.csv")
+    ap.add_argument("--history", action="store_true",
+                    help="also run the M7.9c slot publication and native history scaling cases")
     args = ap.parse_args(argv)
     if args.m79b:
         args.sweep = args.locality = args.scaling = args.layout = args.reads = True
@@ -1104,6 +1359,9 @@ def main(argv=None):
             outputs.update(run_layout(traffic, args.measured, args.warmup, execute))
         if args.reads:
             outputs.update(run_reads(traffic, args.measured, args.warmup, execute))
+        if args.history:
+            outputs.update(run_slot_history(binaries["bench_s3_discovery"], args.measured, args.warmup, execute))
+            outputs.update(run_history(traffic, args.measured, args.warmup, execute))
         if args.m79b:
             outputs["m79b_summary.csv"] = summarize_m79b(outputs, args.measured)
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
@@ -1183,6 +1441,18 @@ def main(argv=None):
             manifest["parameters"]["m79b"] = True
             manifest["validation"] += (", cross-suite case counts and samples, fresh-parent extent node savings, "
                                        "inherited-extent demotion, read node savings bound and overlapping-point agreement")
+        if args.history:
+            manifest["milestone"] = "M7.9c"
+            manifest["parameters"].update(history=True, history_depths=list(HISTORY_DEPTHS),
+                                          history_workloads=list(HISTORY_WORKLOADS),
+                                          slot_step_depths=list(SLOT_STEP_DEPTHS),
+                                          slot_chain_depths=list(SLOT_CHAIN_DEPTHS))
+            manifest["validation"] += (
+                ", slot publication formulas for step and chain cases, history tree bounds, update, storage, "
+                "cold read and reconciliation accounting, origin read invariance across depth, growth with depth, "
+                "same-edit agreement at depth 1, " +
+                ("non-timing repeat stability" if args.measured + args.warmup >= 2
+                 else "single-trial schema checks") + " and policy agreement")
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete

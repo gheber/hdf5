@@ -2539,6 +2539,435 @@ check_reads()
     CHECK(std::stoull(rows.at("scaleoffset_64k/raw_off/random_4k").at("warm_get_bytes")) > 0);
 }
 
+// ---- M7.9c: publication and history scaling ---------------------------------------------------
+constexpr unsigned history_depths[]      = {1, 4, 16, 64};
+const char *const  history_workloads[]   = {"hot_4k", "rolling_4k", "cross_extent_4k"};
+constexpr uint64_t history_dataset_bytes = 4 * k_extent_bytes;
+constexpr hsize_t  history_elements      = history_dataset_bytes / word;
+constexpr hsize_t  history_step_elements = 1024;
+
+struct history_args_t {
+    unsigned    depth{};
+    std::string workload;
+};
+
+history_args_t
+parse_history(const std::vector<std::string> &args)
+{
+    if (args.size() != 2)
+        throw std::invalid_argument("history needs DEPTH hot_4k|rolling_4k|cross_extent_4k");
+    const auto depth = parse_count(args[0], 1, 64, "DEPTH");
+    if (!std::binary_search(std::begin(history_depths), std::end(history_depths), depth))
+        throw std::invalid_argument("unsupported history depth");
+    if (!one_of(args[1], history_workloads))
+        throw std::invalid_argument("unknown history workload " + args[1]);
+    map_policy();
+    return {depth, args[1]};
+}
+
+// Injective in (t, element) and disjoint from original() and updated_1(), whose magnitudes stay below 2^21.
+int32_t
+history_step_value(unsigned t, hsize_t i)
+{
+    return -int32_t((uint32_t(t) << 21) | uint32_t(i));
+}
+
+// File address of step t (1-based) of the workload.
+uint64_t
+history_address(const std::string &workload, uint64_t base, unsigned t)
+{
+    if (workload == "hot_4k")
+        return base;
+    if (workload == "rolling_4k")
+        return base + uint64_t((t - 1) % 256) * 4096;
+    return base + uint64_t((t - 1) % 3) * k_extent_bytes + uint64_t(((t - 1) / 3) % 256) * 4096;
+}
+
+struct history_run_t {
+    history_args_t        a;
+    haddr_t               offset{};
+    uint64_t              base{};
+    std::vector<uint64_t> addresses;
+    run_t                 run;
+    tree_t                origin_tree, tip_tree;
+    uint64_t              first_ns{}, last_ns{}, chain_ns{}, branch_ns{}, tip_ns{}, mid_ns{}, origin_ns{},
+        reconcile_ns{};
+    uint64_t packs{}, pack_bytes{}, nodes{}, node_bytes{}, commits{}, commit_bytes{};
+};
+
+void
+count_files(const fs::path &dir, uint64_t &files, uint64_t &bytes)
+{
+    for (const auto &e : fs::recursive_directory_iterator(dir))
+        if (e.is_regular_file()) {
+            ++files;
+            bytes += e.file_size();
+        }
+}
+
+// Cold read of the whole dataset. The timer covers begin, open and the read, not the verification.
+void
+history_read(run_t &run, os_store_t *store, os_mode_t mode, const std::string &selector, const char *phase,
+             const std::string &expected_pin, const std::vector<int32_t> &expect,
+             std::vector<int32_t> &buffer, uint64_t &ns, bool *keep)
+{
+    std::fill(buffer.begin(), buffer.end(), 0);
+    os_info_t        info;
+    run.enter(phase);
+    const auto  t0 = steady::now();
+    auto        txn = begin(store, mode, selector, info);
+    txn_guard_t tg{txn, -1, keep};
+    CHECK(info.pin == expected_pin);
+    hid_t file{};
+    h5_guard_t d(open(txn, file), H5Dclose);
+    slab_io(run, d, 0, history_elements, buffer, false);
+    ns = ns_since(t0);
+    run.enter("verify");
+    CHECK(buffer == expect);
+    run.enter(std::string(phase) + "_close");
+    d.close();
+    CHECK(os_close(txn) == OS_OK);
+    CHECK(os_abort(txn) == OS_OK && os_free(&txn) == OS_OK);
+}
+
+history_run_t
+run_history(const history_args_t &a)
+{
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = false;
+    struct trace_off_t {
+        ~trace_off_t()
+        {
+            nt::trace().enabled = false;
+        }
+    } trace_off;
+
+    char tmpl[] = "native-traffic-XXXXXX";
+    CHECK(mkdtemp(tmpl));
+    struct guard_t {
+        fs::path d;
+        bool     keep{false}; // an unreleased transaction may own a live journal in d
+        ~guard_t()
+        {
+            if (keep)
+                return;
+            std::error_code ec;
+            fs::remove_all(d, ec);
+        }
+    } guard{[&] {
+        std::error_code ec;
+        auto            abs = fs::absolute(tmpl, ec);
+        return ec ? fs::path(tmpl) : abs;
+    }()};
+    const auto &dir = guard.d;
+
+    history_run_t out;
+    out.a            = a;
+    const auto offset = setup(dir, history_elements);
+    const uint64_t base = ((offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes;
+    CHECK(offset % word == 0 && base + 3 * k_extent_bytes <= offset + history_dataset_bytes);
+    out.offset = offset;
+    out.base   = base;
+
+    // Everything below that is not timed is prepared here, before the trace starts.
+    const unsigned                    depth    = a.depth;
+    const unsigned                    mid_step = depth / 2;
+    std::vector<std::vector<int32_t>> payloads;
+    std::vector<hsize_t>              starts;
+    std::vector<int32_t>              mid_expect(history_elements), tip_expect(history_elements),
+        origin_expect(history_elements), buffer(history_elements);
+    for (hsize_t i = 0; i < history_elements; ++i)
+        origin_expect[i] = updated_1(i);
+    tip_expect = origin_expect;
+    if (mid_step == 0)
+        mid_expect = origin_expect;
+    for (unsigned t = 1; t <= depth; ++t) {
+        const auto addr = history_address(a.workload, base, t);
+        CHECK(addr % word == 0 && addr >= offset && addr + 4096 <= offset + history_dataset_bytes);
+        out.addresses.push_back(addr);
+        const hsize_t start = (addr - offset) / word;
+        starts.push_back(start);
+        auto &p = payloads.emplace_back(history_step_elements);
+        for (hsize_t j = 0; j < history_step_elements; ++j) {
+            p[j]                = history_step_value(t, start + j);
+            tip_expect[start + j] = p[j];
+        }
+        if (t == mid_step)
+            mid_expect = tip_expect;
+    }
+
+    // Untraced origin commit C_0. Its ref update is applied but unacknowledged, so the transaction
+    // stays OS_UNRESOLVED on this store until the traced reconciliation.
+    os_store_t   *store{};
+    store_guard_t store_guard{store, &guard.keep};
+    CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+    os_info_t info;
+    auto      t_origin = begin(store, OS_UPDATE, "main", info);
+    txn_guard_t origin_guard{t_origin, -1, &guard.keep};
+    {
+        hid_t      file{};
+        h5_guard_t d(open(t_origin, file), H5Dclose);
+        nt::trace().phase = "setup";
+        run_t scratch;
+        slab_io(scratch, d, 0, history_elements, origin_expect, true);
+        d.close();
+    }
+    CHECK(os_close(t_origin) == OS_OK);
+    CHECK(os_decide(t_origin, 1) == OS_OK);
+    nt::trace().fault = nt::fault_t::ref_unknown;
+    CHECK(os_publish(t_origin) == OS_UNKNOWN && nt::trace().fault == nt::fault_t::none);
+    CHECK(os_info(t_origin, &info) == OS_OK && info.state == OS_UNRESOLVED);
+    const std::string origin_pin = info.attempted;
+    CHECK(origin_pin.size() == 64);
+
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = true;
+    auto             &run = out.run;
+    std::string       mid_pin = origin_pin, tip_pin;
+    for (unsigned t = 1; t <= depth; ++t) {
+        const std::string phase = "step_" + std::to_string(t);
+        run.enter(phase);
+        const auto t0 = steady::now();
+        {
+            auto        txn = begin(store, OS_UPDATE, "main", info);
+            txn_guard_t tg{txn, -1, &guard.keep};
+            hid_t       file{};
+            h5_guard_t  d(open(txn, file), H5Dclose);
+            slab_io(run, d, starts[t - 1], history_step_elements, payloads[t - 1], true);
+            d.close();
+            CHECK(os_close(txn) == OS_OK);
+            CHECK(os_decide(txn, 1) == OS_OK);
+            CHECK(os_publish(txn) == OS_OK);
+            CHECK(os_info(txn, &info) == OS_OK && info.state == OS_PUBLISHED);
+            const std::string step_pin = info.attempted;
+            CHECK(step_pin.size() == 64 && os_free(&txn) == OS_OK);
+            const auto dt = ns_since(t0);
+            if (t == 1)
+                out.first_ns = dt;
+            if (t == depth)
+                out.last_ns = dt;
+            out.chain_ns += dt;
+            if (t == mid_step)
+                mid_pin = step_pin;
+            if (t == depth)
+                tip_pin = step_pin;
+        }
+    }
+
+    history_read(run, store, OS_BRANCH, "main", "branch", tip_pin, tip_expect, buffer, out.branch_ns,
+                 &guard.keep);
+    history_read(run, store, OS_COMMIT, tip_pin, "tip", tip_pin, tip_expect, buffer, out.tip_ns,
+                 &guard.keep);
+    history_read(run, store, OS_COMMIT, mid_pin, "mid", mid_pin, mid_expect, buffer, out.mid_ns,
+                 &guard.keep);
+    history_read(run, store, OS_COMMIT, origin_pin, "origin", origin_pin, origin_expect, buffer,
+                 out.origin_ns, &guard.keep);
+
+    run.enter("reconcile");
+    const auto r0 = steady::now();
+    os_recovery_t proof{};
+    CHECK(os_reconcile(t_origin, depth + 1, &proof) == OS_OK);
+    out.reconcile_ns = ns_since(r0);
+    run.enter("end");
+    CHECK(proof.outcome == OS_PROOF_OK && !proof.attempted && !proof.retryable && !proof.backend_violation);
+    CHECK(os_info(t_origin, &info) == OS_OK && info.state == OS_PUBLISHED);
+    CHECK(os_free(&t_origin) == OS_OK);
+    run.stop();
+    CHECK(os_store_free(&store) == OS_OK);
+    aggregate(run);
+
+    count_files(dir / "lineage" / "packs", out.packs, out.pack_bytes);
+    count_files(dir / "lineage" / "nodes", out.nodes, out.node_bytes);
+    count_files(dir / "lineage" / "commits", out.commits, out.commit_bytes);
+    auto local      = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+    out.origin_tree = inspect_tree(*local, origin_pin);
+    out.tip_tree    = inspect_tree(*local, tip_pin);
+    return out;
+}
+
+const char *const history_header =
+    "policy,depth,workload,dataset_bytes,dataset_offset,step_logical_bytes,total_logical_bytes,unique_pages,"
+    "touched_extents,origin_height,origin_tree_nodes,origin_native_extents,tip_height,tip_tree_nodes,"
+    "tip_leaf_nodes,tip_native_extents,first_get_bytes,first_put_bytes,last_get_calls,last_get_bytes,"
+    "last_put_calls,last_put_bytes,last_node_bytes,last_created_immutable_bytes,total_get_calls,"
+    "total_get_bytes,total_put_calls,total_put_bytes,total_created_immutable_bytes,stored_packs,"
+    "stored_pack_bytes,stored_nodes,stored_node_bytes,stored_commits,stored_commit_bytes,"
+    "stored_immutable_bytes,branch_get_calls,branch_get_bytes,tip_get_calls,tip_get_bytes,"
+    "tip_node_get_calls,mid_get_calls,mid_get_bytes,origin_get_calls,origin_get_bytes,"
+    "origin_node_get_calls,reconcile_commit_get_calls,reconcile_get_calls,reconcile_get_bytes,first_ns,"
+    "last_ns,chain_ns,branch_ns,tip_ns,mid_ns,origin_ns,reconcile_ns";
+
+uint64_t
+created_in(const run_t &run, const std::string &phase)
+{
+    uint64_t created = 0;
+    for (const auto &[key, c] : run.cells) {
+        const auto &[index, kind, name] = key;
+        if (kind == store && run.phases[index] == phase && name.starts_with("put_immutable"))
+            created += c.stored;
+    }
+    return created;
+}
+
+std::string
+history_csv(const history_args_t &a)
+{
+    const std::string policy = map_policy();
+    const auto        r      = run_history(a);
+    const auto       &run    = r.run;
+    const unsigned    depth  = a.depth;
+
+    std::vector<std::string> steps;
+    for (unsigned t = 1; t <= depth; ++t)
+        steps.push_back("step_" + std::to_string(t));
+    for (const auto &p : run.phases) {
+        const bool read = p == "branch" || p == "tip" || p == "mid" || p == "origin";
+        const bool shut = p == "verify" || p.ends_with("_close");
+        if (p.starts_with("step_")) {
+            CHECK(run.sum(logical, p, "H5Dwrite", false) == 1 && run.sum(logical, p, "H5Dwrite") == 4096);
+            CHECK(run.sum(store, p, "put_immutable_commit", false) == 1);
+            CHECK(run.sum(store, p, "put_ref", false) == 1);
+            CHECK(run.sum(store, p, "put_immutable_pack", false) >= 1);
+            CHECK(run.sum(store, p, "put_immutable_node", false) >= 1);
+        }
+        if (read || shut || p == "reconcile") {
+            CHECK(run.sum_any(store, p, "put_") == 0 && run.sum_any(vfd, p, "write_") == 0);
+        }
+        if (shut)
+            CHECK(run.sum_any(store, p, "") == 0 && run.sum_any(vfd, p, "read_") == 0 &&
+                  run.sum_any(vfd, p, "write_") == 0);
+    }
+    CHECK(run.phases.size() >= depth);
+    CHECK(r.commits == depth + 2 && r.node_bytes == r.nodes * 12320);
+    const uint64_t immutable = r.pack_bytes + r.node_bytes + r.commit_bytes;
+
+    auto scope = [&](const std::vector<std::string> &phases) { return scope_stats(run, phases); };
+    const auto branch = scope({"branch"}), tip = scope({"tip"}), mid = scope({"mid"}),
+               origin = scope({"origin"}), reconcile = scope({"reconcile"});
+    CHECK(branch.get_calls == tip.get_calls + 1 && branch.get_bytes == tip.get_bytes + k_ref_encoded_size);
+    CHECK(run.sum_any(store, "reconcile", "put_") == 0 && run.sum_any(store, "reconcile", "stat_") == 0);
+    CHECK(run.sum_any(store, "reconcile", "get_ref") == 1 &&
+          run.sum(store, "reconcile", "get_ref") == k_ref_encoded_size);
+    const uint64_t walk = run.sum_any(store, "reconcile", "get_immutable_commit");
+    CHECK(walk == depth + 2 && reconcile.get_calls == depth + 3);
+
+    if (policy == "fixed")
+        CHECK(r.origin_tree.native_extents == 0 && r.tip_tree.native_extents == 0);
+    else {
+        CHECK(r.origin_tree.native_extents == 3);
+        CHECK(r.tip_tree.native_extents ==
+              (a.workload == "cross_extent_4k" ? 3 - std::min<unsigned>(depth, 3) : 2u));
+    }
+
+    std::set<uint64_t> pages, extents;
+    for (const auto addr : r.addresses) {
+        pages.insert(addr >> k_extent_page_log2);
+        extents.insert(addr / k_extent_bytes);
+    }
+
+    uint64_t total_get_calls{}, total_get_bytes{}, total_put_calls{}, total_put_bytes{}, total_created{};
+    for (const auto &p : steps) {
+        total_get_calls += run.sum_any(store, p, "get_");
+        total_get_bytes += run.sum_prefix(store, p, "get_");
+        total_put_calls += run.sum_any(store, p, "put_");
+        total_put_bytes += run.sum_prefix(store, p, "put_");
+        total_created += created_in(run, p);
+    }
+    CHECK(run.total(store, "put_") == total_put_calls);
+    const auto &first = steps.front(), &last = steps.back();
+
+    std::ostringstream out;
+    out << history_header << '\n';
+    out << policy << ',' << depth << ',' << a.workload << ',' << history_dataset_bytes << ',' << r.offset
+        << ',' << 4096 << ',' << 4096 * depth << ',' << pages.size() << ',' << extents.size() << ','
+        << r.origin_tree.height << ',' << r.origin_tree.tree_nodes << ','
+        << r.origin_tree.native_extents << ','
+        << r.tip_tree.height << ',' << r.tip_tree.tree_nodes << ',' << r.tip_tree.leaf_nodes << ','
+        << r.tip_tree.native_extents << ',' << run.sum_prefix(store, first, "get_") << ','
+        << run.sum_prefix(store, first, "put_") << ',' << run.sum_any(store, last, "get_") << ','
+        << run.sum_prefix(store, last, "get_") << ',' << run.sum_any(store, last, "put_") << ','
+        << run.sum_prefix(store, last, "put_") << ',' << run.sum(store, last, "put_immutable_node") << ','
+        << created_in(run, last) << ',' << total_get_calls << ',' << total_get_bytes << ',' << total_put_calls
+        << ',' << total_put_bytes << ',' << total_created << ',' << r.packs << ',' << r.pack_bytes << ','
+        << r.nodes << ',' << r.node_bytes << ',' << r.commits << ',' << r.commit_bytes << ',' << immutable
+        << ',' << branch.get_calls << ',' << branch.get_bytes << ',' << tip.get_calls << ',' << tip.get_bytes
+        << ',' << tip.node_calls << ',' << mid.get_calls << ',' << mid.get_bytes << ',' << origin.get_calls
+        << ',' << origin.get_bytes << ',' << origin.node_calls << ',' << walk << ',' << reconcile.get_calls
+        << ',' << reconcile.get_bytes << ',' << r.first_ns << ',' << r.last_ns << ',' << r.chain_ns << ','
+        << r.branch_ns << ',' << r.tip_ns << ',' << r.mid_ns << ',' << r.origin_ns << ',' << r.reconcile_ns
+        << '\n';
+    return out.str();
+}
+
+// Drops the last `count` columns of every line.
+std::string
+without_trailing_times(const std::string &csv_text, int count)
+{
+    std::string        out;
+    std::istringstream in(csv_text);
+    for (std::string line; std::getline(in, line);) {
+        for (int i = 0; i < count; ++i)
+            line.resize(line.rfind(','));
+        out += line + '\n';
+    }
+    return out;
+}
+
+void
+check_history()
+{
+    for (const auto d : history_depths)
+        for (const auto *w : history_workloads) {
+            const auto p = parse_history({std::to_string(d), w});
+            CHECK(p.depth == d && p.workload == w);
+        }
+    CHECK(throws([] { parse_history({}); }));
+    CHECK(throws([] { parse_history({"4"}); }));
+    CHECK(throws([] { parse_history({"4", "hot_4k", "extra"}); }));
+    for (const auto *d : {"0", "2", "3", "65", "-4", "4x", ""})
+        CHECK(throws([&] { parse_history({d, "hot_4k"}); }));
+    for (const auto *w : {"", "HOT_4K", "tail_4k"})
+        CHECK(throws([&] { parse_history({"4", w}); }));
+
+    // Values are distinct across the original, the origin commit and every step, in every element.
+    for (hsize_t i = 0; i < history_elements; i += 1021) {
+        std::set<int32_t> seen{original(i), updated_1(i)};
+        CHECK(seen.size() == 2);
+        for (unsigned t = 1; t <= 64; ++t)
+            CHECK(seen.insert(history_step_value(t, i)).second);
+    }
+    CHECK(history_step_value(1, history_elements - 1) != updated_1(history_elements - 1));
+
+    struct case_t {
+        unsigned    depth;
+        const char *workload;
+    };
+    uint64_t origin_bytes = 0;
+    for (const auto &c : {case_t{1, "hot_4k"}, case_t{4, "rolling_4k"}, case_t{4, "cross_extent_4k"}}) {
+        const auto        args = parse_history({std::to_string(c.depth), c.workload});
+        const std::string x = history_csv(args), y = history_csv(args);
+        CHECK(without_trailing_times(x, 8) == without_trailing_times(y, 8));
+        std::istringstream in(x);
+        std::string        header, row, extra;
+        CHECK(std::getline(in, header) && std::getline(in, row) && !std::getline(in, extra));
+        const auto names = split_csv(header), v = split_csv(row);
+        CHECK(names.size() == 57 && v.size() == 57);
+        CHECK(names == split_csv(history_header));
+        std::map<std::string, std::string> m;
+        for (size_t i = 0; i < names.size(); ++i)
+            m[names[i]] = v[i];
+        auto n = [&](const char *k) { return std::stoull(m.at(k)); };
+        CHECK(m.at("policy") == map_policy() && n("depth") == c.depth && m.at("workload") == c.workload);
+        CHECK(n("reconcile_get_calls") == c.depth + 3);
+        CHECK(n("branch_get_bytes") == n("tip_get_bytes") + k_ref_encoded_size);
+        CHECK(n("stored_commits") == c.depth + 2);
+        if (!origin_bytes)
+            origin_bytes = n("origin_get_bytes");
+        CHECK(n("origin_get_bytes") == origin_bytes);
+    }
+}
+
 void
 check_trials()
 {
@@ -2666,6 +3095,10 @@ try {
         std::cout << reads_csv(parse_reads(rest));
         return 0;
     }
+    if (mode == "history") {
+        std::cout << history_csv(parse_history(rest));
+        return 0;
+    }
     if (mode == "trials") {
         std::cout << run_trials(parse_trials(rest));
         return 0;
@@ -2683,7 +3116,7 @@ try {
     if (mode != "check")
         throw std::invalid_argument("unknown mode " + mode +
                                     " (csv, amplification, trials, sweep, locality, scaling, layout, reads, "
-                                    "check)");
+                                    "history, check)");
     check_amplification();
     check_trials();
     check_sweep();
@@ -2691,6 +3124,7 @@ try {
     check_scaling();
     check_layout();
     check_reads();
+    check_history();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -2708,7 +3142,8 @@ catch (const std::invalid_argument &e) {
                  "       bench_native_traffic scaling BYTES tail_4k|full_rewrite|demote_4k\n"
                  "       bench_native_traffic trials --measured N --warmup W\n"
                  "       bench_native_traffic layout LAYOUT WORKLOAD\n"
-                 "       bench_native_traffic reads LAYOUT default|raw_off PATTERN\n",
+                 "       bench_native_traffic reads LAYOUT default|raw_off PATTERN\n"
+                 "       bench_native_traffic history DEPTH hot_4k|rolling_4k|cross_extent_4k\n",
                  e.what());
     return 2;
 }
