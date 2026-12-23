@@ -1,4 +1,4 @@
-// M7.9a.2: offline accounting of one native HDF5 read-then-update workload on a local store.
+// M7.9a.3: offline accounting of one native HDF5 read-then-update workload on a local store.
 // Joins three layers per phase: logical dataset calls (counted here, around H5Dread and H5Dwrite),
 // VFD callbacks and engine-to-store requests (both from the existing native test hooks). Counts only.
 // No network, no credentials. See docs/m79a-native-traffic.md for the columns and the limits.
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -360,6 +361,97 @@ csv(const run_t &run, bool timing)
     return out.str();
 }
 
+std::string
+amplification_csv(const run_t &run)
+{
+    const char *policy = std::getenv("OBJSTORE_TEST_MAP");
+    std::ostringstream out;
+    out << "policy,scope,direction,logical_calls,logical_bytes,get_calls,get_bytes,put_calls,put_bytes,"
+           "stat_calls,created_immutable_bytes,byte_amplification\n";
+    out << std::setprecision(17);
+    for (const std::string scope : {"base_full", "base_slab", "update", "new_full", "new_slab", "old_full",
+                                    "old_slab"}) {
+        const bool write = scope == "update";
+        cell_t     app, gets, puts;
+        uint64_t   stats = 0;
+        for (const auto &[key, c] : run.cells) {
+            const auto &[index, kind, name] = key;
+            const auto &phase = run.phases[index];
+            // All update_* phases belong to the edits, including close and publication.
+            if (write ? !phase.starts_with("update_") : phase != scope)
+                continue;
+            if (kind == logical && name == (write ? "H5Dwrite" : "H5Dread")) {
+                app.calls += c.calls;
+                app.bytes += c.bytes;
+            }
+            else if (kind == store && name.starts_with("get_")) {
+                gets.calls += c.calls;
+                gets.bytes += c.bytes;
+            }
+            else if (kind == store && name.starts_with("put_")) {
+                puts.calls += c.calls;
+                puts.bytes += c.bytes;
+                if (name.starts_with("put_immutable"))
+                    puts.stored += c.stored;
+            }
+            else if (kind == store && name.starts_with("stat_"))
+                stats += c.calls;
+        }
+        out << (policy ? policy : "fixed") << ',' << scope << ',' << (write ? "write" : "read") << ','
+            << app.calls << ',' << app.bytes << ',' << gets.calls << ',' << gets.bytes << ',' << puts.calls
+            << ',' << puts.bytes << ',' << stats << ',' << puts.stored << ',';
+        if (app.bytes)
+            out << static_cast<double>(write ? puts.bytes : gets.bytes) / app.bytes;
+        out << '\n';
+    }
+    return out.str();
+}
+
+// Hand-counted cells distinguish submitted from created bytes and exercise both directions
+// even when the real workload has no puts during reads or no traffic at release.
+void
+check_amplification()
+{
+    run_t sample;
+    sample.add("base_open", store, "get_external_range", 100);
+    sample.add("base_full", logical, "H5Dread", 8);
+    sample.add("base_full", logical, "H5Dwrite", 32);
+    sample.add("base_full", vfd, "read_DRAW", 80);
+    sample.add("base_full", store, "get_external_range", 5);
+    sample.add("base_full", store, "get_external_range", 7);
+    sample.add("base_full", store, "put_ref", 3);
+    sample.add("base_slab", logical, "H5Dread", 0);
+    sample.add("base_slab", store, "get_immutable_pack", 9);
+    sample.add("update_begin", store, "get_ref", 2);
+    sample.add("update_open", store, "stat_external", 0);
+    sample.add("update_write", logical, "H5Dwrite", 3);
+    sample.add("update_write", logical, "H5Dwrite", 5);
+    sample.add("update_write", logical, "H5Dread", 64);
+    sample.add("update_write", store, "get_external_range", 11);
+    sample.add("update_close", store, "put_immutable_pack", 10, 10);
+    sample.add("update_decide", store, "stat_immutable_pack", 0);
+    sample.add("update_publish", store, "put_immutable_node", 4, 4);
+    sample.add("update_publish", store, "put_immutable_node", 4);
+    sample.add("update_publish", store, "put_ref", 2);
+    sample.add("update_release", store, "get_ref", 3);
+    sample.add("new_full", logical, "H5Dread", 4);
+    sample.add("new_slab", logical, "H5Dread", 2);
+    sample.add("old_full", logical, "H5Dread", 16);
+    sample.add("old_slab", logical, "H5Dread", 1);
+
+    const auto *map = std::getenv("OBJSTORE_TEST_MAP");
+    const std::string policy = map && !std::strcmp(map, "hybrid") ? "hybrid" : "fixed";
+    std::istringstream rows(amplification_csv(sample));
+    std::string line;
+    CHECK(std::getline(rows, line));
+    for (const char *expected : {",base_full,read,1,8,2,12,1,3,0,0,1.5", ",base_slab,read,1,0,1,9,0,0,0,0,",
+                                 ",update,write,2,8,3,16,4,20,2,14,2.5", ",new_full,read,1,4,0,0,0,0,0,0,0",
+                                 ",new_slab,read,1,2,0,0,0,0,0,0,0", ",old_full,read,1,16,0,0,0,0,0,0,0",
+                                 ",old_slab,read,1,1,0,0,0,0,0,0,0"})
+        CHECK(std::getline(rows, line) && line == policy + expected);
+    CHECK(!std::getline(rows, line));
+}
+
 run_t
 run_once()
 {
@@ -441,10 +533,17 @@ try {
         std::cout << csv(run_once(), true);
         return 0;
     }
+    if (mode == "amplification") {
+        std::cout << amplification_csv(run_once());
+        return 0;
+    }
     CHECK(mode == "check");
+    check_amplification();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
-    const auto first = csv(run_once(), false), second = csv(run_once(), false);
-    CHECK(first == second);
+    const auto a = run_once(), b = run_once();
+    const auto first = csv(a, false);
+    CHECK(first == csv(b, false));
+    CHECK(amplification_csv(a) == amplification_csv(b));
     std::cout << "bench_native_traffic: two runs, " << std::count(first.begin(), first.end(), '\n') - 1
               << " accounting rows each, identical\n";
     return 0;

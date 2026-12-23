@@ -1,4 +1,4 @@
-# M7.9a.2: offline native read and update traffic
+# M7.9a.3: offline native read and update traffic and amplification
 
 `bench_native_traffic` runs one bounded HDF5 workload through the native driver on a local
 store and reports, per phase, three separate layers. It reuses the existing test hooks
@@ -9,14 +9,22 @@ input, and it changes no production code.
 ## Reproduce
 
 Use the build directory of [M7.9a](m79a-discovery.md) (hooks and HDF5 on, live read and
-smoke off). From the repository root:
+smoke off). From the workspace root:
 
 ```sh
-B=build/hdf5/debug/m79a   # any external build directory
+B=build/hdf5/debug/m79a
+grep -E '^OBJSTORE_LIVE_S3_(READ|SMOKE):BOOL=' "$B/CMakeCache.txt"  # both must be OFF
 cmake --build "$B" -j3 &&
-ctest --test-dir "$B" -R '^bench_native_traffic_' --output-on-failure &&
-ctest --test-dir "$B" -j3 --output-on-failure &&
-"$B/bench_native_traffic" csv > "$B/native_traffic.csv"
+ctest --test-dir "$B" -j3 -R '^bench_native_traffic_' --output-on-failure &&
+ctest --test-dir "$B" -j3 --output-on-failure && (
+    set -e
+    cd "$B"
+    for policy in fixed hybrid; do
+        export OBJSTORE_TEST_MAP="$policy"
+        ./bench_native_traffic csv > "native_traffic_$policy.csv"
+        ./bench_native_traffic amplification > "native_amplification_$policy.csv"
+    done
+)
 ```
 
 `bench_native_traffic check` (the CTest mode) runs the whole workload twice in fresh scratch
@@ -59,6 +67,29 @@ appear only in `update_publish`. Packs appear in `update_close` or `update_publi
 accept either). The driver may also defer raw writes, for example in the sieve buffer, to the
 closing flush, so VFD raw write bytes are compared with the logical write bytes over
 `update_write` and `update_close` together. Store puts never appear in `update_write`.
+
+## Amplification CSV (`amplification`)
+
+The default and `csv` modes retain the M7.9a.2 format above. The separate report uses the same
+measured cells, without timing. `policy` is `OBJSTORE_TEST_MAP` (default `fixed`). Each `scope`
+is one read phase (`base_full`, `base_slab`, `new_full`, `new_slab`, `old_full`, `old_slab`)
+or the entire `update` transaction. Reads exclude begin, open, close and release. The slab follows
+the full read in the same session, not with a cold cache. The update includes begin, open, write,
+close, decide, publish and release, so deferred puts count. Neither `pin` nor `end` contributes.
+
+* `direction` selects `H5Dread` or `H5Dwrite` for `logical_calls` and `logical_bytes`.
+* `get_calls`, `get_bytes`, `put_calls`, `put_bytes` and `stat_calls` count all store operations
+  of each type in scope, including ref bodies and reads needed to update partial pages.
+  `created_immutable_bytes` counts only newly created immutable objects, not duplicate submissions
+  or the mutable ref. It is not total disk usage.
+* `byte_amplification` is returned get bytes divided by logical read bytes for reads, or submitted
+  put bytes divided by logical write bytes for the update. Opposite direction traffic is visible
+  but excluded from the ratio. Zero logical bytes leave the field empty; zero transfer with a
+  nonzero denominator gives zero.
+
+`check` compares both amplification reports byte for byte. It also checks seven hand-counted
+synthetic rows, including excluded open traffic, both directions, deferred work, duplicate puts,
+ref bodies and zero denominators. No observed amplification value is a performance threshold.
 
 ## Checks (CTest, no speed assertions)
 
