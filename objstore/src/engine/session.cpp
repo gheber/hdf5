@@ -439,9 +439,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         // Earlier entries would be overwritten by later pages of this run anyway.
         for (std::size_t k = count > cache_slots ? count - cache_slots : 0; k < count; ++k) {
             const auto page = all.subspan(k * psize, psize);
-            clean.insert_or_assign((first + k) % cache_slots,
-                                   cached_page_t{pack, offset + k * std::uint64_t{psize},
-                                                 bytes_t(page.begin(), page.end())});
+            clean.insert_or_assign(
+                (first + k) % cache_slots,
+                cached_page_t{pack, offset + k * std::uint64_t{psize}, bytes_t(page.begin(), page.end())});
         }
     };
 
@@ -462,12 +462,12 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         std::optional<result_t<void>> outcome = std::nullopt;
     };
     std::vector<run_t> wave;
-    auto fetch_wave = [&]() -> eresult_t<void> {
+    auto               fetch_wave = [&]() -> eresult_t<void> {
         // Planning is complete. No vector relocation until all futures have joined, even on unwind.
         std::array<std::future<result_t<void>>, max_width> jobs;
-        auto fetch = [&backend = store, psize](run_t &run) {
-            return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize,
-                                   run.pages, &run.cache);
+        auto                                               fetch = [&backend = store, psize](run_t &run) {
+            return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize, run.pages,
+                                                                                               &run.cache);
         };
         for (std::size_t i = 0; i + 1 < wave.size(); ++i) {
             try {
@@ -506,7 +506,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             headers.by_pack_id.merge(run.cache.by_pack_id);
             admit(run.first, run.pack, run.offset, run.pages);
             const auto bytes = std::span(run.pages).subspan(geometry.offset_of(addr));
-            const auto n = std::min<std::uint64_t>({bytes.size(), out.size(), eof - addr});
+            const auto n     = std::min<std::uint64_t>({bytes.size(), out.size(), eof - addr});
             std::ranges::copy(bytes.first(n), out.begin());
             addr += n;
             out = out.subspan(n);
@@ -524,8 +524,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 #else
         const auto first = geometry.page_of(addr);
 #endif
-        const auto last  = geometry.page_of(addr + total - 1);
-        const auto off0  = geometry.offset_of(addr);
+        const auto last = geometry.page_of(addr + total - 1);
+        const auto off0 = geometry.offset_of(addr);
 
         auto head = locate(first);
         if (!head)
@@ -589,8 +589,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             };
             const bool more = can_extend();
             if (more || !wave.empty()) {
-                auto &run = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
-                                              bytes_t(count * psize), pack_header_cache_t{});
+                auto &run                 = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
+                                                              bytes_t(count * psize), pack_header_cache_t{});
                 run.cache.reuse_page_stat = true;
                 if (auto it = headers.by_pack_id.find(run.id); it != headers.by_pack_id.end())
                     run.cache.by_pack_id.insert(*it);

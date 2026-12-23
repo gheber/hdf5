@@ -31,11 +31,11 @@ struct s3_loopback_t {
         }
     };
 
-    socket_t                 listener{::socket(AF_INET, SOCK_STREAM, 0)};
-    unsigned                 port;
-    std::vector<std::string> requests;
-    unsigned                 early_closes = 0;
-    std::exception_ptr       failure;
+    socket_t                  listener{::socket(AF_INET, SOCK_STREAM, 0)};
+    unsigned                  port;
+    std::vector<std::string>  requests;
+    unsigned                  early_closes = 0;
+    std::exception_ptr        failure;
     std::mutex                mutex;
     std::vector<std::jthread> workers;
 
@@ -66,7 +66,8 @@ struct s3_loopback_t {
                     if (concurrency > 1) {
                         timeval timeout{5, 0};
                         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
-                            CHECK(::setsockopt(client.fd, SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0);
+                            CHECK(::setsockopt(client.fd, SOL_SOCKET, option, &timeout, sizeof(timeout)) ==
+                                  0);
                     }
                     std::string request;
                     while (!request.contains("\r\n\r\n")) {
