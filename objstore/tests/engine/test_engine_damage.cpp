@@ -630,8 +630,8 @@ page_cache()
     // Coalescing edges: discontinuous physical pages, a pack change at a consecutive offset, a hole,
     // a partial EOF page and an all-zero tail. Every page differs, so a wrongly skipped page shows.
     {
-        constexpr std::size_t  psz = 4096;
-        auto                   make_pack = [](unsigned seed) {
+        constexpr std::size_t psz       = 4096;
+        auto                  make_pack = [](unsigned seed) {
             std::vector<std::byte> pack(8 * psz);
             for (std::size_t i = 0; i < pack.size(); ++i)
                 pack[i] = static_cast<std::byte>(((i / psz) * 31 + (i % 239) + seed) & 255);
@@ -641,14 +641,14 @@ page_cache()
         const auto pa = write_pack(*f.store, 12, a).value(), pb = write_pack(*f.store, 12, b).value();
         // logical page -> {pack, physical page}; page 6 is a hole.
         struct src_t {
-            const sha256_t *id;
+            const sha256_t               *id;
             const std::vector<std::byte> *data;
-            std::size_t     page;
+            std::size_t                   page;
         };
         const std::vector<std::pair<std::size_t, src_t>> map = {
-            {0, {&pa.id, &a, 0}}, {1, {&pa.id, &a, 1}}, {2, {&pa.id, &a, 3}}, {3, {&pa.id, &a, 2}},
-            {4, {&pa.id, &a, 4}}, {5, {&pb.id, &b, 5}}, {7, {&pa.id, &a, 7}}, {8, {&pb.id, &b, 6}},
-            {9, {&pb.id, &b, 7}}};
+            {0, {&pa.id, &a, 0}}, {1, {&pa.id, &a, 1}}, {2, {&pa.id, &a, 3}},
+            {3, {&pa.id, &a, 2}}, {4, {&pa.id, &a, 4}}, {5, {&pb.id, &b, 5}},
+            {7, {&pa.id, &a, 7}}, {8, {&pb.id, &b, 6}}, {9, {&pb.id, &b, 7}}};
         node_t leaf;
         leaf.level = 0;
         std::vector<std::byte> want(12 * psz);
@@ -667,7 +667,8 @@ page_cache()
         commit.root_node_id = write_node(*f.store, root).value().id;
         const auto id       = write_commit(*f.store, commit).value().id;
         std::fill(want.begin() + commit.eof, want.end(), std::byte{0}); // Partial EOF page, then zeros.
-        CHECK(std::ranges::all_of(std::span(want).subspan(6 * psz, psz), [](auto v) { return v == std::byte{0}; }));
+        CHECK(std::ranges::all_of(std::span(want).subspan(6 * psz, psz),
+                                  [](auto v) { return v == std::byte{0}; }));
         CHECK(want[9 * psz - 1] != std::byte{0} && want[commit.eof - 1] != std::byte{0});
 
         for (std::size_t slots : {1, 2, 4, 16}) {

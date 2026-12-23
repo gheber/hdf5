@@ -547,11 +547,12 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             // reuse the resolved slot instead of looking each page up again.
             auto scan_last = last;
             if (extent)
-                scan_last = std::min<std::uint64_t>(last, (first / k_node_fanout_m1 + 1) * k_node_fanout_m1 - 1);
+                scan_last =
+                    std::min<std::uint64_t>(last, (first / k_node_fanout_m1 + 1) * k_node_fanout_m1 - 1);
             auto previous = *head_off;
             while (first + count <= scan_last && count < max_run) {
-                const auto pg   = first + count;
-                auto       next = extent ? eresult_t<located_t>(located_t(hs)) : locate(pg);
+                const auto                   pg   = first + count;
+                auto                         next = extent ? eresult_t<located_t>(located_t(hs)) : locate(pg);
                 std::optional<std::uint64_t> next_off;
                 if (extent)
                     next_off = physical(pg, hs);
@@ -616,13 +617,13 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         // An extent must be checked through its last page even when the read stops short of it.
         const std::size_t required =
             hs.kind == slot_kind_t::native_extent ? k_node_fanout_m1 - first % k_node_fanout_m1 : 1;
-        const auto        delivered = std::min<std::uint64_t>(total, std::uint64_t{count} * psize - off0);
-        auto              emit      = [&](std::size_t k, std::span<const std::byte> page) {
+        const auto delivered = std::min<std::uint64_t>(total, std::uint64_t{count} * psize - off0);
+        auto       emit      = [&](std::size_t k, std::span<const std::byte> page) {
             const std::uint64_t src = k ? 0 : off0;
             const std::uint64_t dst = k ? k * std::uint64_t{psize} - off0 : 0;
             if (dst < delivered)
                 std::ranges::copy(page.subspan(src, std::min<std::uint64_t>(psize - src, delivered - dst)),
-                                  out.begin() + dst);
+                                             out.begin() + dst);
         };
 
         if (warm) {
