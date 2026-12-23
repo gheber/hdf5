@@ -7,13 +7,14 @@ network input, and it changes no production code.
 
 ## Run
 
-Use an existing build with test hooks, HDF5 and slots on, and live read and smoke off (the
-runner reads `CMakeCache.txt` and refuses otherwise, and refuses when a live executable exists
-in the build directory). Choose a report directory that does not exist. From the workspace root:
+Use an existing build with test hooks, HDF5 and slots on. The runner requires live read,
+smoke and benchmark switches off in `CMakeCache.txt`. It also refuses `test_store_s3_live_read`,
+`test_store_s3_live_smoke` or `bench_s3_live` in the build directory. Keep the
+[M7.9d live build](m79d-s3.md) separate. Choose a new report directory. From the workspace root:
 
 ```sh
 B=build/hdf5/debug/m79a
-grep -E '^OBJSTORE_LIVE_S3_(READ|SMOKE):BOOL=' "$B/CMakeCache.txt"   # both must be OFF
+grep -E '^OBJSTORE_LIVE_S3_(READ|SMOKE|BENCH):BOOL=' "$B/CMakeCache.txt"   # all three must be OFF
 python3 worktrees/hdf5/feature-object-store-vfd/objstore/bench/offline_report.py \
   --build-dir "$B" --output "$B/reports/m79a5-$(date -u +%Y%m%dT%H%M%SZ)" --measured 5 --warmup 1
 ```

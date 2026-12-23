@@ -49,6 +49,7 @@ holds code, fixture generators, tests and benchmark commands.
 | M7.9a: Offline report | [Offline benchmark report](docs/m79a-report.md): one validated report from the loopback discovery benchmark and the local native traffic benchmark |
 | M7.9b: Workloads | [Workload characterization](docs/m79b-workloads.md): five local suites (194 cases) and `--m79b` consolidated summary; local store and VFD accounting plus timing, no live S3 |
 | M7.9c: History scaling | [History scaling](docs/m79c-history.md): loopback append-only slot publication cost and native commit-chain update, storage, cold read and reconciliation cost by history depth; `--history` report flag; local store and loopback emulator, no live S3 |
+| M7.9d: Pinned S3 reads | [S3 read latency and request cost](docs/m79d-s3.md): one known commit on live S3 and a matched loopback fixture; no discovery or writes |
 
 ## Building and testing M2 without HDF5
 
