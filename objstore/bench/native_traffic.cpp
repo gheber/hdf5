@@ -251,8 +251,8 @@ setup(const fs::path &dir, hsize_t n = elements)
     CHECK(H5Pset_fapl_sec2(p) >= 0);
     auto f = valid(H5Fcreate(base.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, p));
     CHECK(H5Pclose(p) >= 0);
-    auto    space = valid(H5Screate_simple(1, &n, nullptr));
-    auto    d     = valid(H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    auto space = valid(H5Screate_simple(1, &n, nullptr));
+    auto d     = valid(H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
     std::vector<int32_t> v(n);
     for (hsize_t i = 0; i < n; ++i)
         v[i] = original(i);
@@ -378,19 +378,19 @@ csv(const run_t &run, bool timing)
 std::string
 amplification_csv(const run_t &run)
 {
-    const char *policy = std::getenv("OBJSTORE_TEST_MAP");
+    const char        *policy = std::getenv("OBJSTORE_TEST_MAP");
     std::ostringstream out;
     out << "policy,scope,direction,logical_calls,logical_bytes,get_calls,get_bytes,put_calls,put_bytes,"
            "stat_calls,created_immutable_bytes,byte_amplification\n";
     out << std::setprecision(17);
-    for (const std::string scope : {"base_full", "base_slab", "update", "new_full", "new_slab", "old_full",
-                                    "old_slab"}) {
+    for (const std::string scope :
+         {"base_full", "base_slab", "update", "new_full", "new_slab", "old_full", "old_slab"}) {
         const bool write = scope == "update";
         cell_t     app, gets, puts;
         uint64_t   stats = 0;
         for (const auto &[key, c] : run.cells) {
             const auto &[index, kind, name] = key;
-            const auto &phase = run.phases[index];
+            const auto &phase               = run.phases[index];
             // All update_* phases belong to the edits, including close and publication.
             if (write ? !phase.starts_with("update_") : phase != scope)
                 continue;
@@ -453,10 +453,10 @@ check_amplification()
     sample.add("old_full", logical, "H5Dread", 16);
     sample.add("old_slab", logical, "H5Dread", 1);
 
-    const auto *map = std::getenv("OBJSTORE_TEST_MAP");
-    const std::string policy = map && !std::strcmp(map, "hybrid") ? "hybrid" : "fixed";
+    const auto        *map    = std::getenv("OBJSTORE_TEST_MAP");
+    const std::string  policy = map && !std::strcmp(map, "hybrid") ? "hybrid" : "fixed";
     std::istringstream rows(amplification_csv(sample));
-    std::string line;
+    std::string        line;
     CHECK(std::getline(rows, line));
     for (const char *expected : {",base_full,read,1,8,2,12,1,3,0,0,1.5", ",base_slab,read,1,0,1,9,0,0,0,0,",
                                  ",update,write,2,8,3,16,4,20,2,14,2.5", ",new_full,read,1,4,0,0,0,0,0,0,0",
@@ -467,8 +467,9 @@ check_amplification()
 }
 
 // M7.9b.1 uses a single logical write in a fresh six MiB contiguous dataset.
-constexpr hsize_t sweep_elements = 6 * k_extent_bytes / word;
-constexpr unsigned sweep_sizes[] = {4, 64, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576, 4194304};
+constexpr hsize_t  sweep_elements = 6 * k_extent_bytes / word;
+constexpr unsigned sweep_sizes[]  = {4,    64,    512,   1024,   2048,    4096,
+                                     8192, 16384, 65536, 262144, 1048576, 4194304};
 
 using write_list_t = std::vector<std::pair<uint64_t, unsigned>>;
 
@@ -477,10 +478,14 @@ struct sweep_t {
     // Byte offset from the first file address and length of each H5Dwrite, in call order. Empty
     // means the single write of `bytes` used by M7.9b.1.
     write_list_t writes{};
-    haddr_t  offset{}, address{};
-    uint64_t extents{}, transaction_ns{};
+    haddr_t      offset{}, address{};
+    uint64_t     extents{}, transaction_ns{};
 
-    hsize_t start() const { return (address - offset) / word; }
+    hsize_t
+    start() const
+    {
+        return (address - offset) / word;
+    }
     write_list_t
     plan() const
     {
@@ -510,9 +515,9 @@ verify_sweep(run_t &run, os_store_t *store, const std::string &pin, const sweep_
 {
     run.enter(child ? "post" : "parent");
     os_info_t info;
-    auto txn = begin(store, OS_COMMIT, pin, info);
-    hid_t file{};
-    auto d = open(txn, file);
+    auto      txn = begin(store, OS_COMMIT, pin, info);
+    hid_t     file{};
+    auto      d = open(txn, file);
     CHECK(pin == info.pin && H5Dget_offset(d) == s.offset);
     auto space = valid(H5Dget_space(d));
     CHECK(H5Sget_simple_extent_npoints(space) == static_cast<hssize_t>(sweep_elements));
@@ -547,10 +552,10 @@ run_once(sweep_t *s = nullptr)
         }
     } guard{dir};
 
-    const auto offset = setup(dir, s ? sweep_elements : elements);
+    const auto                        offset = setup(dir, s ? sweep_elements : elements);
     std::vector<std::vector<int32_t>> payloads; // built before the timed transaction
     if (s) {
-        s->offset = offset;
+        s->offset  = offset;
         s->address = ((offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes + s->shift;
         CHECK(offset % word == 0);
         for (const auto &w : s->plan()) {
@@ -580,7 +585,7 @@ run_once(sweep_t *s = nullptr)
 
     run.enter("update_begin");
     const auto started = s ? steady::now() : steady::time_point{};
-    auto txn = begin(store, OS_UPDATE, "main", info);
+    auto       txn     = begin(store, OS_UPDATE, "main", info);
     CHECK(root == info.pin);
     run.enter("update_open");
     hid_t file{};
@@ -613,7 +618,8 @@ run_once(sweep_t *s = nullptr)
     CHECK(child.size() == 64 && child != root && os_free(&txn) == OS_OK);
 
     if (s) {
-        s->transaction_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
+        s->transaction_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
         verify_sweep(run, store, child, *s, true);
         verify_sweep(run, store, root, *s, false);
     }
@@ -633,10 +639,11 @@ run_once(sweep_t *s = nullptr)
     if (s) {
         // The entire fixture fits under one level-one node. Inspect the published root
         // outside the trace rather than inferring promotion from the requested alignment.
-        auto local = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+        auto local  = local_store_t::open({dir / "lineage", dir / "external", false}).value();
         auto commit = read_commit(*local, child).value();
         CHECK(commit.height == 2 && commit.page_log2 == k_extent_page_log2);
-        auto node = read_node_with_extents(*local, format_hex64(commit.root_node_id), commit.page_log2).value();
+        auto node =
+            read_node_with_extents(*local, format_hex64(commit.root_node_id), commit.page_log2).value();
         for (const auto &slot : node.slots)
             s->extents += slot.kind == slot_kind_t::native_extent;
     }
@@ -731,13 +738,13 @@ created_bytes(const run_t &run)
 std::string
 sweep_csv(sweep_t s)
 {
-    const char *map = std::getenv("OBJSTORE_TEST_MAP");
+    const char       *map    = std::getenv("OBJSTORE_TEST_MAP");
     const std::string policy = map ? map : "fixed";
     if (policy != "fixed" && policy != "hybrid")
         throw std::invalid_argument("OBJSTORE_TEST_MAP must be fixed or hybrid");
-    const auto run = run_once(&s);
+    const auto run   = run_once(&s);
     const auto first = s.address >> k_extent_page_log2;
-    const auto last = (s.address + s.bytes - 1) >> k_extent_page_log2;
+    const auto last  = (s.address + s.bytes - 1) >> k_extent_page_log2;
     CHECK(run.sum(logical, "update_write", "H5Dwrite") == s.bytes);
     CHECK(run.sum(logical, "update_write", "H5Dwrite", false) == 1);
     CHECK(policy == "hybrid" || !s.extents);
@@ -745,10 +752,13 @@ sweep_csv(sweep_t s)
     CHECK(run.total(store, "put_immutable_pack") && run.total(store, "put_immutable_node"));
     CHECK(run.total(store, "put_immutable_commit") == 1 && run.total(store, "put_ref") == 1);
     std::ostringstream out;
-    out << "policy,alignment,dataset_offset,start_element,file_address,first_page,last_page,pages,logical_bytes,"
-           "update_get_calls,update_get_bytes,update_put_calls,update_put_bytes,update_stat_calls,update_stat_bytes,"
+    out << "policy,alignment,dataset_offset,start_element,file_address,first_page,last_page,pages,logical_"
+           "bytes,"
+           "update_get_calls,update_get_bytes,update_put_calls,update_put_bytes,update_stat_calls,update_"
+           "stat_bytes,"
            "created_immutable_bytes,pack_calls,pack_bytes,node_calls,node_bytes,commit_calls,commit_bytes,"
-           "ref_calls,ref_bytes,native_extents,post_logical_bytes,post_get_calls,post_get_bytes,post_stat_calls,"
+           "ref_calls,ref_bytes,native_extents,post_logical_bytes,post_get_calls,post_get_bytes,post_stat_"
+           "calls,"
            "post_stat_bytes,transaction_ns\n";
     out << policy << ',' << (s.shift ? "shifted" : "aligned") << ',' << s.offset << ',' << s.start() << ','
         << s.address << ',' << first << ',' << last << ',' << last - first + 1 << ',' << s.bytes;
@@ -792,8 +802,8 @@ locality_cases()
         // 16 KiB stride: 61 pages from first to last, all inside one 256 KiB-aligned run of one extent.
         v.push_back(make("strided_4k_x16", 16, 4096, [](uint64_t i) { return i * 16384; }));
         // Four regions 256 KiB apart, four adjacent 4 KiB writes in each.
-        v.push_back(make("regions_4k_x16", 16, 4096,
-                         [](uint64_t i) { return (i / 4) * 262144 + (i % 4) * 4096; }));
+        v.push_back(
+            make("regions_4k_x16", 16, 4096, [](uint64_t i) { return (i / 4) * 262144 + (i % 4) * 4096; }));
         v.push_back(make("adjacent_256b_x256", 256, 256, [](uint64_t i) { return i * 256; }));
         v.push_back(make("page_strided_256b_x256", 256, 256, [](uint64_t i) { return i * 4096; }));
         // 256 KiB stride across four 1 MiB regions (four 4 KiB writes per extent).
@@ -826,7 +836,7 @@ parse_locality(const std::vector<std::string> &args)
 std::string
 locality_csv(const std::string &name)
 {
-    const char *map = std::getenv("OBJSTORE_TEST_MAP");
+    const char       *map    = std::getenv("OBJSTORE_TEST_MAP");
     const std::string policy = map ? map : "fixed";
     if (policy != "fixed" && policy != "hybrid")
         throw std::invalid_argument("OBJSTORE_TEST_MAP must be fixed or hybrid");
@@ -861,9 +871,9 @@ locality_csv(const std::string &name)
            "commit_calls,commit_bytes,ref_calls,ref_bytes,post_logical_bytes,post_get_calls,"
            "post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
     out << policy << ',' << name << ',' << s.offset << ',' << s.start() << ',' << s.address << ','
-        << run.sum(logical, "update_write", "H5Dwrite", false) << ',' << run.sum(logical, "update_write", "H5Dwrite")
-        << ',' << hi - lo + 1 << ',' << first << ',' << last << ',' << last - first + 1 << ',' << pages.size()
-        << ',' << extent_ids.size() << ',' << s.extents;
+        << run.sum(logical, "update_write", "H5Dwrite", false) << ','
+        << run.sum(logical, "update_write", "H5Dwrite") << ',' << hi - lo + 1 << ',' << first << ',' << last
+        << ',' << last - first + 1 << ',' << pages.size() << ',' << extent_ids.size() << ',' << s.extents;
     for (const auto *op : {"get_", "put_", "stat_"})
         append_traffic(out, run, "update_", op);
     out << ',' << created;
@@ -1174,7 +1184,7 @@ scaling_csv(const scaling_t &s)
 std::string
 without_time(const std::string &csv_text)
 {
-    std::string out;
+    std::string        out;
     std::istringstream in(csv_text);
     for (std::string line; std::getline(in, line);)
         out += line.substr(0, line.rfind(',')) + '\n';
@@ -1183,7 +1193,7 @@ without_time(const std::string &csv_text)
 
 struct stats_t {
     uint64_t count{}, min{}, median{}, p95{}, max{};
-    bool operator==(const stats_t &) const = default;
+    bool     operator==(const stats_t &) const = default;
 };
 
 // median: middle sample, or for an even count the floor of the mean of the two middle samples.
@@ -1268,12 +1278,12 @@ check_sweep()
     CHECK(throws([] { parse_sweep({"4", "other"}); }));
     CHECK(throws([] { parse_sweep({"4", "aligned", "extra"}); }));
     for (const auto *alignment : {"aligned", "shifted"}) {
-        const bool aligned = !std::strcmp(alignment, "aligned");
+        const bool         aligned = !std::strcmp(alignment, "aligned");
         std::istringstream csv(sweep_csv(parse_sweep({"1048576", alignment})));
-        std::string header, row;
+        std::string        header, row;
         CHECK(std::getline(csv, header) && std::getline(csv, row));
         CHECK(std::count(header.begin(), header.end(), ',') == 30);
-        std::istringstream fields(row);
+        std::istringstream       fields(row);
         std::vector<std::string> v;
         for (std::string field; std::getline(fields, field, ',');)
             v.push_back(field);
@@ -1297,13 +1307,11 @@ check_locality()
         size_t      calls;
         uint64_t    span_bytes, span_pages, unique_pages, touched_extents;
     };
-    const want_t table[] = {{"single_64k", 1, 65536, 16, 16, 1},
-                            {"adjacent_4k_x16", 16, 65536, 16, 16, 1},
-                            {"strided_4k_x16", 16, 249856, 61, 16, 1},
-                            {"regions_4k_x16", 16, 802816, 196, 16, 1},
-                            {"adjacent_256b_x256", 256, 65536, 16, 16, 1},
-                            {"page_strided_256b_x256", 256, 1044736, 256, 256, 1},
-                            {"spread_4k_x16", 16, 3936256, 961, 16, 4}};
+    const want_t table[] = {
+        {"single_64k", 1, 65536, 16, 16, 1},           {"adjacent_4k_x16", 16, 65536, 16, 16, 1},
+        {"strided_4k_x16", 16, 249856, 61, 16, 1},     {"regions_4k_x16", 16, 802816, 196, 16, 1},
+        {"adjacent_256b_x256", 256, 65536, 16, 16, 1}, {"page_strided_256b_x256", 256, 1044736, 256, 256, 1},
+        {"spread_4k_x16", 16, 3936256, 961, 16, 4}};
     CHECK(locality_cases().size() == std::size(table));
     for (size_t i = 0; i < std::size(table); ++i) {
         const auto &c = locality_cases()[i];
@@ -1311,18 +1319,20 @@ check_locality()
         const auto s = parse_locality({c.name});
         CHECK(s.bytes == locality_bytes && s.writes == c.writes);
         check_plan(s);
-        uint64_t total = 0;
+        uint64_t           total = 0;
         std::set<uint64_t> pages, extents;
         for (const auto &w : c.writes) {
             total += w.second;
-            for (auto p = w.first >> k_extent_page_log2; p <= (w.first + w.second - 1) >> k_extent_page_log2; ++p)
+            for (auto p = w.first >> k_extent_page_log2; p <= (w.first + w.second - 1) >> k_extent_page_log2;
+                 ++p)
                 pages.insert(p);
             for (auto e = w.first / k_extent_bytes; e <= (w.first + w.second - 1) / k_extent_bytes; ++e)
                 extents.insert(e);
         }
         const auto span = c.writes.back().first + c.writes.back().second - c.writes.front().first;
         CHECK(total == locality_bytes && span == table[i].span_bytes);
-        CHECK(((span - 1) >> k_extent_page_log2) + 1 == table[i].span_pages && pages.size() == table[i].unique_pages);
+        CHECK(((span - 1) >> k_extent_page_log2) + 1 == table[i].span_pages &&
+              pages.size() == table[i].unique_pages);
         CHECK(extents.size() == table[i].touched_extents);
         CHECK(c.writes.back().first + c.writes.back().second <= table[i].touched_extents * k_extent_bytes);
     }
@@ -1339,22 +1349,22 @@ check_locality()
         return throws([&] { check_plan(s); });
     };
     CHECK(!bad(8, {{0, 4}, {4, 4}}));
-    CHECK(bad(8, {{0, 4}, {2, 4}}));      // overlap and unaligned
-    CHECK(bad(8, {{4, 4}, {0, 4}}));      // descending
-    CHECK(bad(8, {{0, 4}, {4, 8}}));      // wrong total
+    CHECK(bad(8, {{0, 4}, {2, 4}}));         // overlap and unaligned
+    CHECK(bad(8, {{4, 4}, {0, 4}}));         // descending
+    CHECK(bad(8, {{0, 4}, {4, 8}}));         // wrong total
     CHECK(bad(8, {{0, 4}, {4, 2}, {6, 2}})); // partial element
-    CHECK(bad(4, {{0, 0}, {0, 4}}));      // empty write
+    CHECK(bad(4, {{0, 0}, {0, 4}}));         // empty write
 
     // Positive: single-extent spread, dense, and multi-extent spread cases, with exact write
     // geometry. A second run of each must match in everything but time.
     for (const size_t idx : {size_t{3}, size_t{5}, size_t{6}}) {
-        const auto &want = table[idx];
+        const auto       &want = table[idx];
         const std::string a = locality_csv(want.name), b = locality_csv(want.name);
         CHECK(without_time(a) == without_time(b));
         std::istringstream in(a);
-        std::string header, row;
+        std::string        header, row;
         CHECK(std::getline(in, header) && std::getline(in, row) && !std::getline(in, header));
-        std::istringstream hs(a.substr(0, a.find('\n')));
+        std::istringstream       hs(a.substr(0, a.find('\n')));
         std::vector<std::string> names, v;
         for (std::string f; std::getline(hs, f, ',');)
             names.push_back(f);
@@ -1362,8 +1372,9 @@ check_locality()
         for (std::string f; std::getline(fields, f, ',');)
             v.push_back(f);
         CHECK(names.size() == 35 && v.size() == 35 && names[1] == "case" && v[1] == want.name);
-        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
-        const std::string policy = std::getenv("OBJSTORE_TEST_MAP") ? std::getenv("OBJSTORE_TEST_MAP") : "fixed";
+        auto              n = [&](size_t i) { return std::stoull(v.at(i)); };
+        const std::string policy =
+            std::getenv("OBJSTORE_TEST_MAP") ? std::getenv("OBJSTORE_TEST_MAP") : "fixed";
         CHECK(v[0] == policy);
         CHECK(n(2) + n(3) * word == n(4) && n(4) == k_extent_bytes);
         CHECK(n(5) == want.calls && n(6) == locality_bytes && n(7) == want.span_bytes);
@@ -1372,7 +1383,8 @@ check_locality()
         CHECK(n(13) <= (policy == "hybrid" ? n(12) : 0u));
         CHECK(n(16) == n(21) + n(23) + n(25) + n(27) && n(17) == n(22) + n(24) + n(26) + n(28));
         CHECK(n(25) == 1 && n(27) == 1 && n(28) == 80 && n(21) && n(23) && n(22) && n(24));
-        CHECK(n(20) > 0 && n(20) <= n(17) - n(28) && n(29) == sweep_elements * word && n(30) && n(31) && n(34));
+        CHECK(n(20) > 0 && n(20) <= n(17) - n(28) && n(29) == sweep_elements * word && n(30) && n(31) &&
+              n(34));
     }
     CHECK(throws([] { locality_csv("nonsense"); }));
 }
@@ -1454,16 +1466,16 @@ check_trials()
     auto st = [](std::vector<uint64_t> v) { return summarize(std::move(v)); };
     // Known answers, unsorted input on purpose.
     CHECK((st({5, 1, 3, 2, 4}) == stats_t{5, 1, 3, 5, 5}));
-    CHECK((st({4, 1, 3, 2}) == stats_t{4, 1, 2, 4, 4}));          // even: floor((2+3)/2)
+    CHECK((st({4, 1, 3, 2}) == stats_t{4, 1, 2, 4, 4})); // even: floor((2+3)/2)
     CHECK((st({7}) == stats_t{1, 7, 7, 7, 7}));
     CHECK((st({9, 9, 9}) == stats_t{3, 9, 9, 9, 9}));
     CHECK((st({10, 20}) == stats_t{2, 10, 15, 20, 20}));
     std::vector<uint64_t> seq;
     for (uint64_t i = 20; i >= 1; --i)
         seq.push_back(i);
-    CHECK((st(seq) == stats_t{20, 1, 10, 19, 20}));               // rank ceil(19.0) = 19
+    CHECK((st(seq) == stats_t{20, 1, 10, 19, 20})); // rank ceil(19.0) = 19
     seq.push_back(21);
-    CHECK((st(seq) == stats_t{21, 1, 11, 20, 21}));               // rank ceil(19.95) = 20
+    CHECK((st(seq) == stats_t{21, 1, 11, 20, 21})); // rank ceil(19.95) = 20
     constexpr uint64_t big = std::numeric_limits<uint64_t>::max();
     CHECK((st({big, big - 1}) == stats_t{2, big - 1, big - 1, big, big}));
     CHECK((st({big, big}).median == big));
@@ -1552,7 +1564,7 @@ run_trials(const trials_args_t &args)
 int
 main(int argc, char **argv)
 try {
-    const std::string mode = argc > 1 ? argv[1] : "csv";
+    const std::string              mode = argc > 1 ? argv[1] : "csv";
     const std::vector<std::string> rest(argv + std::min(argc, 2), argv + argc);
     if (mode == "sweep") {
         std::cout << sweep_csv(parse_sweep(rest));
@@ -1582,7 +1594,8 @@ try {
         return 0;
     }
     if (mode != "check")
-        throw std::invalid_argument("unknown mode " + mode + " (csv, amplification, trials, sweep, locality, scaling, check)");
+        throw std::invalid_argument("unknown mode " + mode +
+                                    " (csv, amplification, trials, sweep, locality, scaling, check)");
     check_amplification();
     check_trials();
     check_sweep();
