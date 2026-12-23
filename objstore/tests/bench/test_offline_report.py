@@ -4,7 +4,10 @@
 Runs the real runner once on the real build (smallest trial counts), then checks the refusals on
 fake build directories whose executables are stubs. Nothing here touches a network.
 """
+import csv
+import io
 import json
+import runpy
 import os
 import shutil
 import subprocess
@@ -94,6 +97,55 @@ d = fake_build("garbage", stub="#!/bin/sh\necho nonsense\n")
 o = os.path.join(scratch, "o4")
 r = run(d, o)
 check(r.returncode != 0 and not os.path.exists(os.path.join(o, "manifest.json")), "invalid output: no manifest")
+
+# 6. Synthetic sweep: keep the full matrix and rank boundary cheap under Debug.
+report = runpy.run_path(runner)
+header = report["SWEEP_HEADER"]
+
+
+def synthetic(name, policy, argv, stage, trial):
+    _, mode, size, alignment = argv
+    size = int(size)
+    address = 1048576 + (4 if alignment == "shifted" else 0)
+    last = (address + size - 1) // 4096
+    elapsed = 999 if stage == "warmup" else 21 - trial
+    extents = int(policy == "hybrid" and size == 1048576 and alignment == "aligned")
+    row = [policy, alignment, 2048, (address - 2048) // 4, address, 256, last, last - 255, size,
+           2, 32, 4, 512, 1, 0, 400, 1, 256, 1, 112, 1, 64, 1, 80, extents,
+           6291456, 2, 9437184, 1, 0, elapsed]
+    return ",".join(header) + "\n" + ",".join(map(str, row)) + "\n"
+
+
+files = report["run_sweep"]("bench_native_traffic", 20, 1, synthetic)
+summary = list(csv.DictReader(io.StringIO(files["native_sweep.csv"])))
+raw = list(csv.DictReader(io.StringIO(files["native_sweep_samples.csv"])))
+expected = {(p, a, n) for p in ("fixed", "hybrid") for a in ("aligned", "shifted")
+            for n in (4, 64, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576, 4194304)}
+check(len(summary) == 48 and {(r["policy"], r["alignment"], int(r["logical_bytes"])) for r in summary} == expected,
+      "sweep matrix")
+check(len(raw) == 48 * 21 and sum(r["stage"] == "warmup" for r in raw) == 48, "sweep raw samples")
+check(all((r["samples"], r["median_transaction_ns"], r["p95_transaction_ns"]) == ("20", "10", "19")
+          for r in summary), "warmup exclusion, floor median and nearest rank")
+check([float(summary[0][k + "_amplification"]) for k in ("transfer", "immutable_storage", "update_get",
+       "total", "post_read")] == [128, 100, 8, 136, 1.5], "sweep amplification denominators")
+
+for field in ("policy", "alignment", "logical_bytes", "file_address", "pages", "post_logical_bytes",
+              "update_put_calls", "update_put_bytes", "created_immutable_bytes", "transaction_ns", "post_get_calls"):
+    def corrupt(*args, **kwargs):
+        text = synthetic(*args, **kwargs)
+        if kwargs["stage"] == "warmup":
+            return text
+        columns, row = text.splitlines()
+        values = row.split(",")
+        # A different positive GET count is valid by itself, but must match the warmup.
+        values[header.index(field)] = "3" if field == "post_get_calls" else "0"
+        return columns + "\n" + ",".join(values) + "\n"
+
+    try:
+        report["run_sweep"]("bench_native_traffic", 1, 1 if field == "post_get_calls" else 0, corrupt)
+        check(False, "accepted invalid sweep " + field)
+    except report["ReportError"]:
+        pass
 
 if failures:
     sys.exit(1)

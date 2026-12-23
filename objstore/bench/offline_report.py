@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md.
+docs/m79a-report.md and docs/m79b-modification.md for the optional modification sweep.
 """
 import argparse
 import csv
@@ -181,6 +181,83 @@ def validate_trials(text, measured):
         need(measured >= 20 or p95 == hi, "trials: p95 must equal max below 20 samples")
 
 
+SWEEP_SIZES = (4, 64, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576, 4194304)
+ALIGNMENTS = ("aligned", "shifted")
+EXTENT, PAGE, WORD = 1 << 20, 4096, 4
+SWEEP_HEADER = (
+    "policy alignment dataset_offset start_element file_address first_page last_page pages logical_bytes "
+    "update_get_calls update_get_bytes update_put_calls update_put_bytes update_stat_calls update_stat_bytes "
+    "created_immutable_bytes pack_calls pack_bytes node_calls node_bytes commit_calls commit_bytes "
+    "ref_calls ref_bytes native_extents post_logical_bytes post_get_calls post_get_bytes post_stat_calls "
+    "post_stat_bytes transaction_ns").split()
+
+
+def validate_sweep(text, policy, alignment, size):
+    case = f"sweep {policy} {alignment} {size}"
+    rows = rows_of(text, SWEEP_HEADER, case)
+    need(len(rows) == 1, case + ": expected one row")
+    row = rows[0]
+    need(row[:2] == [policy, alignment], case + ": wrong policy or alignment")
+    r = dict(zip(SWEEP_HEADER[2:], (integer(c, case) for c in row[2:])))
+    offset = r["dataset_offset"]
+    address = ((offset + EXTENT - 1) // EXTENT) * EXTENT + (WORD if alignment == "shifted" else 0)
+    first, last = address // PAGE, (address + size - 1) // PAGE
+    need(r["logical_bytes"] == size and r["post_logical_bytes"] == 6 * EXTENT, case + ": logical bytes")
+    need(offset > 0 and offset % WORD == 0 and offset + WORD * r["start_element"] == address
+         and r["file_address"] == address and address + size <= offset + 6 * EXTENT, case + ": address")
+    need((r["first_page"], r["last_page"], r["pages"]) == (first, last, last - first + 1), case + ": pages")
+    need(r["native_extents"] <= (last // 256 - first // 256 + 1 if policy == "hybrid" else 0),
+         case + ": native extents")
+    if policy == "hybrid" and alignment == "aligned" and size == EXTENT:
+        need(r["native_extents"] == 1, case + ": missing native extent")
+    parts = ("pack", "node", "commit", "ref")
+    for unit in ("calls", "bytes"):
+        values = [r[p + "_" + unit] for p in parts]
+        need(all(values) and sum(values) == r["update_put_" + unit], case + ": PUT " + unit)
+    need(r["commit_calls"] == r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE, case + ": publication")
+    need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], case + ": storage")
+    for scope in ("update", "post"):
+        need(r[scope + "_get_calls"] and r[scope + "_get_bytes"] and not r[scope + "_stat_bytes"],
+             case + ": " + scope + " traffic")
+    need(r["transaction_ns"] > 0, case + ": transaction time")
+    return {"policy": policy, "alignment": alignment, **r}
+
+
+def run_sweep(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + SWEEP_HEADER)
+    results.writerow(SWEEP_HEADER[:-1] + ["transfer_amplification", "immutable_storage_amplification",
+                     "update_get_amplification", "total_amplification", "post_read_amplification",
+                     "samples", "median_transaction_ns", "p95_transaction_ns"])
+    for policy in POLICIES:
+        for size in SWEEP_SIZES:
+            for alignment in ALIGNMENTS:
+                argv = [traffic, "sweep", str(size), alignment]
+                baseline, times = None, []
+                for i in range(-warmup, measured):
+                    stage = "warmup" if i < 0 else "measured"
+                    trial = i + 1 + (warmup if i < 0 else 0)
+                    text = execute("native_sweep_samples.csv", policy, argv, stage=stage, trial=trial)
+                    r = validate_sweep(text, policy, alignment, size)
+                    elapsed = r.pop("transaction_ns")
+                    if baseline is None:
+                        baseline = r
+                    need(r == baseline, f"sweep {policy} {alignment} {size}: non-timing fields changed")
+                    samples.writerow([stage, trial, *r.values(), elapsed])
+                    if i >= 0:
+                        times.append(elapsed)
+                times.sort()
+                median = (times[(measured - 1) // 2] + times[measured // 2]) // 2
+                p95 = times[(95 * measured + 99) // 100 - 1]
+                put, get = r["update_put_bytes"], r["update_get_bytes"]
+                results.writerow([*r.values(), put / size, r["created_immutable_bytes"] / size, get / size,
+                                  (put + get) / size, r["post_get_bytes"] / r["post_logical_bytes"],
+                                  measured, median, p95])
+    return {"native_sweep_samples.csv": raw.getvalue(), "native_sweep.csv": summary.getvalue()}
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -257,6 +334,7 @@ def main(argv=None):
     ap.add_argument("--output", required=True, help="new report directory (must not exist)")
     ap.add_argument("--measured", type=int, default=5, help="measured trials, 1..%d" % MAX_MEASURED)
     ap.add_argument("--warmup", type=int, default=1, help="excluded warmup trials, 0..%d" % MAX_WARMUP)
+    ap.add_argument("--sweep", action="store_true", help="also run all 48 M7.9b.1 modification cases")
     args = ap.parse_args(argv)
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
@@ -284,16 +362,19 @@ def main(argv=None):
                      ("native_amplification_%s.csv" % policy, policy, [traffic, "amplification"], None, "amp"),
                      ("native_trials_%s.csv" % policy, policy, [traffic, "trials"] + trial_args, None, "trials")]
         outputs, commands = {}, []
-        for name, policy, argv_, _, tag in plan:
+
+        def execute(name, policy, argv_, **metadata):
             p, seconds = run_command(argv_, policy, work)
             need(p.returncode == 0, "%s exited with status %d: %s" % (os.path.basename(argv_[0]), p.returncode,
                                                                    p.stderr.strip()[-500:]))
             need(p.stderr == "", "%s wrote to stderr: %s" % (os.path.basename(argv_[0]), p.stderr.strip()[-500:]))
-            outputs[name] = p.stdout
             commands.append({"output": name, "argv": [os.path.basename(argv_[0])] + argv_[1:],
                              "env": {"OBJSTORE_TEST_MAP": policy} if policy else {}, "exit_status": p.returncode,
-                             "seconds": round(seconds, 3)})
-        need(not os.listdir(work), "benchmarks left files in the scratch directory")
+                             "seconds": round(seconds, 3), **metadata})
+            return p.stdout
+
+        for name, policy, argv_, _, tag in plan:
+            outputs[name] = execute(name, policy, argv_)
 
         validate_discovery(outputs["discovery.csv"])
         logical = {}
@@ -304,6 +385,9 @@ def main(argv=None):
             logical[policy] = [c for c in cells if c[0] == "logical"]
         need(logical["fixed"] == logical["hybrid"], "logical calls differ between map policies")
 
+        if args.sweep:
+            outputs.update(run_sweep(traffic, args.measured, args.warmup, execute))
+        need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
         for name, text in outputs.items():
@@ -328,6 +412,10 @@ def main(argv=None):
             "validation": "discovery counts, csv coverage and workload, amplification recomputed from csv, "
                           "trials coverage and ordering",
         }
+        if args.sweep:
+            manifest["milestone"] = "M7.9b.1"
+            manifest["parameters"].update(sweep=True, sizes=SWEEP_SIZES, alignments=ALIGNMENTS)
+            manifest["validation"] += ", sweep geometry, accounting and repeat stability"
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete
