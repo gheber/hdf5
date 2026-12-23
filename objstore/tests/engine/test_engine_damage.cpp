@@ -454,6 +454,230 @@ failed_resolution(bool shrink)
     CHECK(result.error.code == errc_t::not_found && writer->state() == session_state_t::refused);
 }
 
+void
+page_cache()
+{
+    CHECK(engine_config_t{}.page_cache_max == 0);
+    auto with_cache = [](std::size_t max) {
+        engine_config_t cfg;
+        cfg.page_cache_max = max;
+        return cfg;
+    };
+
+    c1_fixture_t    f;
+    const auto      expected = reference_snapshots().front();
+    const auto      b_path   = pack_b(f);
+    counted_store_t calls(*f.store);
+    auto            step = [&](unsigned expected_reads, unsigned expected_stats, auto &&fn) {
+        const auto before_reads = calls.reads;
+        const auto before_stats = calls.pack_stats;
+        fn();
+        CHECK(calls.reads - before_reads == expected_reads);
+        CHECK(calls.pack_stats - before_stats == expected_stats);
+    };
+
+    // Default 0 disables page caching while retaining the per-session header cache.
+    {
+        auto reader = session_t::open_commit(calls, f.c1, {}).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 4096)); });
+        step(3, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+    }
+
+    // Cold/warm subranges, cross-page reads, and direct-mapped modulo collisions.
+    {
+        auto reader = session_t::open_branch_read(calls, "main", with_cache(2)).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 17, std::span(expected).subspan(17, 99)); });
+        step(1, 1, [&] { check_bytes(*reader, 3000, std::span(expected).subspan(3000, 500)); });
+        step(1, 1, [&] { check_bytes(*reader, 0, std::span(expected).first(4096)); });
+
+        // Warm page 0 tail (1) + cold page 1 fill in slot 1 (4).
+        step(5, 2, [&] { check_bytes(*reader, 4080, std::span(expected).subspan(4080, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 4990, std::span(expected).subspan(4990, 100)); });
+
+        // Page 2 maps to 2 % 2 == 0, evicting page 0; pack B's header is already warm (3).
+        step(3, 1, [&] { check_bytes(*reader, 9000, std::span(expected).subspan(9000, 17)); });
+        step(1, 1, [&] { check_bytes(*reader, 8192, std::span(expected).subspan(8192, 128)); });
+        step(1, 1, [&] { check_bytes(*reader, 4120, std::span(expected).subspan(4120, 80)); });
+        step(3, 1, [&] { check_bytes(*reader, 64, std::span(expected).subspan(64, 64)); });
+    }
+
+    // New sessions start cold; single-slot collisions distinguish pack digest and byte offset.
+    {
+        auto reader = session_t::open_commit(calls, f.c1, with_cache(1)).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 0, std::span(expected).first(4096)); });
+        step(1, 1, [&] { check_bytes(*reader, 128, std::span(expected).subspan(128, 64)); });
+        // Same byte_offset (64) as page 0, different pack digest (pack B).
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        // Same pack digest (pack B) as page 1, different byte_offset (4160).
+        step(3, 1, [&] { check_bytes(*reader, 8192, std::span(expected).subspan(8192, 64)); });
+    }
+
+    // Native extent slots share raw slot offset 64 and differ only by adjusted byte offset.
+    {
+        std::vector<std::byte> span(256 * 4096);
+        for (std::size_t i = 0; i < span.size(); ++i)
+            span[i] = static_cast<std::byte>(((i / 4096) * 13 + (i % 251) + 1) & 255);
+        const auto ext_pack = write_pack(*f.store, 12, span).value();
+        node_t     ext_root;
+        ext_root.level          = 1;
+        ext_root.slots[0]       = {slot_kind_t::native_extent, ext_pack.id, 64};
+        auto ext_commit         = read_commit(*f.store, format_hex64(f.c1)).value();
+        ext_commit.op_id        = mint_id128().value();
+        ext_commit.eof          = span.size();
+        ext_commit.height       = 2;
+        ext_commit.root_node_id = write_node(*f.store, ext_root).value().id;
+        const auto ext_id       = write_commit(*f.store, ext_commit).value().id;
+
+        auto reader = session_t::open_commit(calls, ext_id, with_cache(2)).value();
+        CHECK(reader->set_eoa(span.size()));
+        step(5, 1, [&] { check_bytes(*reader, 0, std::span(span).first(64)); });
+        step(1, 1, [&] { check_bytes(*reader, 200, std::span(span).subspan(200, 64)); });
+        step(3, 1, [&] { check_bytes(*reader, 2 * 4096, std::span(span).subspan(2 * 4096, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 2 * 4096 + 96, std::span(span).subspan(2 * 4096 + 96, 64)); });
+    }
+
+    // Corrupt fill evicts pack B (including warm sibling page 1) and its header, then retries cleanly.
+    {
+        auto reader = session_t::open_commit(calls, f.c1, with_cache(4)).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 0, std::span(expected).first(64)); });
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 4200, std::span(expected).subspan(4200, 64)); });
+
+        damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+        step(3, 1, [&] { failed_read(*reader, 8192, errc_t::corrupt); });
+        step(4, 1, [&] { failed_read(*reader, 8192, errc_t::corrupt); });
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        step(3, 1, [&] { failed_read(*reader, 8192, errc_t::corrupt); });
+        damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+        step(4, 1, [&] { check_bytes(*reader, 8192, std::span(expected).subspan(8192, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 9000, std::span(expected).subspan(9000, 32)); });
+    }
+
+    // Deletion or truncation after warming fails on stat (1), preserves caller output, and evicts pack + header.
+    const auto saved = f.dir.external_root() / "saved_pack_b";
+    CHECK(fs::copy_file(b_path, saved));
+    for (auto code : {errc_t::not_found, errc_t::short_object}) {
+        auto reader = session_t::open_commit(calls, f.c1, with_cache(4)).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 0, std::span(expected).first(64)); });
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        step(3, 1, [&] { check_bytes(*reader, 8192, std::span(expected).subspan(8192, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 32)); });
+        step(1, 1, [&] { check_bytes(*reader, 9000, std::span(expected).subspan(9000, 17)); });
+
+        damage(b_path, code, 0, 4);
+        step(1, 1, [&] { failed_read(*reader, 4096, code); });
+        failed_read(*reader, 4080, code);
+
+        (void)fs::remove(b_path);
+        CHECK(fs::copy_file(saved, b_path));
+        step(4, 1, [&] { check_bytes(*reader, 8192, std::span(expected).subspan(8192, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 8300, std::span(expected).subspan(8300, 64)); });
+    }
+
+    // Trailing bytes appended after warming fail the size check on a hit and evict the pack.
+    {
+        auto reader = session_t::open_commit(calls, f.c1, with_cache(4)).value();
+        CHECK(reader->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*reader, 0, std::span(expected).first(64)); });
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 4200, std::span(expected).subspan(4200, 64)); });
+
+        const auto size = fs::file_size(b_path);
+        fs::resize_file(b_path, size + 1);
+        step(1, 1, [&] { failed_read(*reader, 4096, errc_t::corrupt); });
+        failed_read(*reader, 4200, errc_t::corrupt);
+        fs::resize_file(b_path, size);
+        step(4, 1, [&] { check_bytes(*reader, 4096, std::span(expected).subspan(4096, 64)); });
+        step(1, 1, [&] { check_bytes(*reader, 4200, std::span(expected).subspan(4200, 64)); });
+    }
+
+    // A page warmed through a valid single-page slot must not satisfy an extent whose suffix leaves the pack.
+    {
+        std::vector<std::byte> span(200 * 4096);
+        for (std::size_t i = 0; i < span.size(); ++i)
+            span[i] = static_cast<std::byte>(((i / 4096) * 7 + (i % 241) + 3) & 255);
+        const auto short_pack = write_pack(*f.store, 12, span).value();
+        node_t     leaf;
+        leaf.level    = 0;
+        leaf.slots[5] = {slot_kind_t::page, short_pack.id, 64 + 5 * 4096};
+        node_t root;
+        root.level    = 1;
+        root.slots[0] = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
+        // Logical page 256 + 5 resolves to the same physical slice, with 251 required pages (pack has 200).
+        root.slots[1]     = {slot_kind_t::native_extent, short_pack.id, 64};
+        auto commit       = read_commit(*f.store, format_hex64(f.c1)).value();
+        commit.op_id      = mint_id128().value();
+        commit.eof        = 512 * 4096;
+        commit.height     = 2;
+        commit.root_node_id = write_node(*f.store, root).value().id;
+        const auto id     = write_commit(*f.store, commit).value().id;
+
+        auto reader = session_t::open_commit(calls, id, with_cache(1)).value();
+        CHECK(reader->set_eoa(commit.eof));
+        check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64));
+        step(1, 1, [&] { check_bytes(*reader, 5 * 4096 + 10, std::span(span).subspan(5 * 4096 + 10, 20)); });
+        step(1, 1, [&] { failed_read(*reader, 261 * 4096, errc_t::corrupt); });
+        // The failure evicted the warm page; the valid slot reads cold again and still succeeds.
+        check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64));
+    }
+
+    // Writers bypass the reader page cache for both inherited and staged packs.
+    {
+        objstore_test::test_journal_t owner;
+        auto writer = session_t::open_branch_write(calls, *owner.journal, "main", with_cache(4)).value();
+        CHECK(writer->set_eoa(16384));
+        step(5, 1, [&] { check_bytes(*writer, 4096, std::span(expected).subspan(4096, 64)); });
+        step(3, 1, [&] { check_bytes(*writer, 4200, std::span(expected).subspan(4200, 64)); });
+
+        const auto staged = t1_write_payload(3, 4096);
+        CHECK(writer->write(0, staged) && writer->flush());
+        step(4, 1, [&] { check_bytes(*writer, 0, std::span(staged).first(64)); });
+        step(3, 1, [&] { check_bytes(*writer, 128, std::span(staged).subspan(128, 64)); });
+        const auto staged_id = sha256_hex(encode_pack(12, staged).value()).value();
+        damage(f.dir.lineage_root() / "packs" / staged_id, errc_t::corrupt, k_pack_header_bytes);
+        step(3, 1, [&] { failed_read(*writer, 0, errc_t::corrupt); });
+        CHECK(writer->abort());
+    }
+    CHECK(calls.external_reads == 0);
+
+    // A branch reader stays pinned to its commit: warm pages survive a branch advance, a fresh reader sees the tip.
+    {
+        c1_fixture_t    g;
+        counted_store_t gcalls(*g.store);
+        const auto      snaps = reference_snapshots();
+        const auto     &old_bytes = snaps[0], &new_bytes = snaps[1];
+        std::size_t     diff = 0;
+        while (diff < std::min(old_bytes.size(), new_bytes.size()) && old_bytes[diff] == new_bytes[diff])
+            ++diff;
+        CHECK(diff < std::min(old_bytes.size(), new_bytes.size()) && new_bytes.size() == 16384);
+
+        auto warm = session_t::open_branch_read(gcalls, "main", with_cache(4)).value();
+        CHECK(warm->set_eoa(16384));
+        check_bytes(*warm, 4096, std::span(old_bytes).subspan(4096, 64));
+        check_bytes(*warm, diff, std::span(old_bytes).subspan(diff, 1));
+
+        objstore_test::test_journal_t owner;
+        auto writer = session_t::open_branch_write(*g.store, *owner.journal, "main", {}).value();
+        const auto advanced = write_c2(*writer);
+
+        const auto before = gcalls.reads;
+        check_bytes(*warm, 4096, std::span(old_bytes).subspan(4096, 64));
+        CHECK(gcalls.reads - before == 1);
+        check_bytes(*warm, diff, std::span(old_bytes).subspan(diff, 1));
+        check_bytes(*warm, 0, old_bytes);
+
+        auto fresh = session_t::open_branch_read(gcalls, "main", with_cache(4)).value();
+        CHECK(fresh->pinned_commit() == advanced && warm->pinned_commit() == g.c1);
+        CHECK(fresh->set_eoa(16384));
+        check_bytes(*fresh, 0, new_bytes);
+    }
+}
+
 } // namespace
 
 int
@@ -488,5 +712,6 @@ main()
         export_failures();
         failed_resolution(false);
         failed_resolution(true);
+        page_cache();
     });
 }

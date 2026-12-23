@@ -57,6 +57,15 @@ struct session_impl_t {
     slots_t         staged;
     staged_ledger_t ledger; // Independent of slot replacement and suffix trims.
 
+    // Direct-mapped by logical page, tagged by physical slice after extent resolution.
+    // Store, pin and page size are constant for this session. Allocate slots on demand.
+    struct cached_page_t {
+        sha256_t      pack;
+        std::uint64_t byte_offset;
+        bytes_t       bytes;
+    };
+    std::map<std::uint64_t, cached_page_t> clean;
+
     // A failed read can implicate aliases and siblings even after the logical page is gone.
     std::set<sha256_t> suspect_packs;
 

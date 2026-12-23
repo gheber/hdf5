@@ -31,6 +31,7 @@ class LiveRefusals(unittest.TestCase):
         for args in ([], ["bucket", "us-east-2"], ["--wrong", "bucket", "us-east-2"],
                      [LIVE[0], "bad/bucket", "us-east-2"], [LIVE[0], "bucket", "us-west-2"],
                      [LIVE[0], "bucket", "us-east-2", "--sweeps"],
+                     [LIVE[0], "bucket", "us-east-2", "--cache"],
                      ["--wrong", "bucket", "us-east-2", "--sweep"]):
             with self.subTest(args=args):
                 refusal(self, "bench_s3_live", args, b"usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2 [--sweep]\n")
@@ -50,7 +51,40 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_cached(test, raw, *flags):
+    run = subprocess.run([BUILD / "bench_s3_loopback", *flags, "--cache"], env=ENV,
+                         capture_output=True, check=True, timeout=180)
+    test.assertFalse(run.stderr)
+    control = list(csv.DictReader(io.StringIO(raw.decode())))
+    cached = list(csv.DictReader(io.StringIO(run.stdout.decode())))
+    test.assertEqual(len(control), len(cached))
+    # HEADs, total requests, response bytes. All nine pages fit in the cache.
+    expected = {"open": (9, 14, 16679), "full": (23, 37, 28700),
+                "slab_cold": (3, 5, 4100), "slab_repeat": (1, 1, 0),
+                "small16x64": (18, 20, 4100), "full32k": (9, 9, 0)}
+    counts = ("s3_head_200_calls", "s3_read_total_calls", "response_2xx_bytes")
+    for before, after in zip(control, cached):
+        for key in ("trial", "phase", "logical_bytes", "file_offset"):
+            test.assertEqual(before.get(key), after.get(key))
+        phase = before["phase"]
+        with test.subTest(trial=after["trial"], phase=phase):
+            for key in ("s3_put_total_calls", "s3_get_404_calls", "s3_read_other_calls",
+                        "request_body_bytes", "response_4xx_bytes"):
+                test.assertEqual(after[key], "0", key)
+            test.assertEqual(after["s3_http_total_calls"], after["s3_read_total_calls"])
+            test.assertEqual(after["s3_get_200_calls"], before["s3_get_200_calls"])
+            test.assertEqual(sum(int(after[k]) for k in ("s3_head_200_calls", "s3_get_200_calls", "s3_get_206_calls")),
+                             int(after["s3_read_total_calls"]))
+            if phase in expected:
+                test.assertEqual(tuple(int(after[k]) for k in counts), expected[phase])
+            else:
+                test.assertEqual([before[k] for k in counts], [after[k] for k in counts])
+
+
 class Report(unittest.TestCase):
+    def test_cached(self):
+        check_cached(self, self.raw)
+
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(dir=BUILD, prefix="private-path-")
@@ -147,7 +181,7 @@ class Report(unittest.TestCase):
                     report.check_build(self.cache.replace(line, bad), BUILD, False)
 
     def test_usage(self):
-        refusal(self, "bench_s3_loopback", [LIVE[0], LIVE[2], LIVE[4]], b"usage: bench_s3_loopback [--sweep]\n")
+        refusal(self, "bench_s3_loopback", [LIVE[0], LIVE[2], LIVE[4]], b"usage: bench_s3_loopback [--sweep] [--cache]\n")
         out = self.root / "unused"
         for args in (LIVE[1:], LIVE[:1], LIVE[:1] + LIVE[3:], LIVE[:3] + LIVE[5:], LIVE[:-2],
                      ["--allow-live", *LIVE[1:]], [*LIVE[:-1], ""], [*LIVE[:4], "private-region", *LIVE[5:]],
@@ -272,6 +306,9 @@ class Sweep(unittest.TestCase):
                 self.assertEqual(list(map(int, values)), [sums[0], sums[3], sums[-1]])  # min, median of 7, max
         self.assertEqual(summary[-1]["request_usd"], "0.0000744000")
 
+    def test_cached(self):
+        check_cached(self, self.raw, "--sweep")
+
     def test_geometry(self):
         phases = report.SWEEP_PHASES
         page = 4096
@@ -315,9 +352,10 @@ class Sweep(unittest.TestCase):
         reject(len(lines) - 1, 3, b"1")
 
     def test_guards(self):
-        for binary, args in (("bench_s3_loopback", ["--sweep", "--sweep"]), ("bench_s3_loopback", ["--sweeps"]),
+        for binary, args in (("bench_s3_loopback", ["--cache", "--cache"]),
+                             ("bench_s3_loopback", ["--sweep", "--sweep"]), ("bench_s3_loopback", ["--sweeps"]),
                              ("bench_s3_loopback", ["--sweep", "x"]), ("bench_s3_loopback", [LIVE[0], "--sweep"])):
-            refusal(self, binary, args, b"usage: bench_s3_loopback [--sweep]\n")
+            refusal(self, binary, args, b"usage: bench_s3_loopback [--sweep] [--cache]\n")
         out = self.root / "unused"
         for args in (["--sweep", "--sweep"], ["--sweep", *LIVE[1:]], ["--sweep=1"], ["--swee"]):
             result = invoke(BUILD, out, *args)

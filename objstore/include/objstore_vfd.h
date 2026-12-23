@@ -76,6 +76,11 @@ os_result_t os_begin_with_map(os_store_t *store, int mode, const char *selector,
                               const char *name, int verify, int policy, os_txn_t **out);
 os_result_t os_begin(os_store_t *store, int mode, const char *selector, const char *new_branch,
                      const char *name, int verify, os_txn_t **out);
+/* Opt in for one OS_COMMIT or OS_BRANCH reader. Zero pages selects the uncached path.
+ * Nonzero capacity maps logical page p to slot p % max_pages. Collisions replace the old page.
+ * Hits recheck pack size, not same-size mutations. Packs must remain immutable. */
+os_result_t os_begin_read_cached(os_store_t *store, int mode, const char *selector, const char *name,
+                                 int verify, size_t max_pages, os_txn_t **out);
 herr_t      H5Pset_fapl_objstore(hid_t fapl, os_txn_t *t);
 /* The file id is borrowed. Close children and extra references before os_close. */
 os_result_t os_open(os_txn_t *t, hid_t fapl, hid_t *file);

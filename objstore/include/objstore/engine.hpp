@@ -58,6 +58,9 @@ struct engine_config_t {
     base_verify_t base_verify       = base_verify_t::off;
     std::size_t   node_cache_max    = 1024;                // Decoded nodes; zero disables caching.
     map_policy_t  map_policy        = map_policy_t::fixed; // Promotion only. Readers follow stored slots.
+    // Verified native pages per reader, direct-mapped by logical page modulo capacity.
+    // Zero disables caching. Writers ignore this setting.
+    std::size_t page_cache_max = 0;
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };

@@ -248,6 +248,7 @@ session_t::abort()
     s.staged.clear();
     s.ledger = {};
     s.suspect_packs.clear();
+    s.clean.clear();
     s.eof        = s.snapshot.eof;
     s.base_limit = s.snapshot.base_limit;
     s.mask_from  = s.geometry.ceil_page(s.eof);
@@ -303,19 +304,43 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
             return std::unexpected(store_error(std::move(read.error())));
         return true;
     }
-    bytes_t partial;
-    if (out.size() != geometry.size())
-        partial.resize(geometry.size());
-    auto target = partial.empty() ? out : std::span(partial);
-    auto read = read_pack_page(store, format_hex64(slot.object_id), slot.byte_offset, geometry.size(), target,
-                               &headers, required_pages);
-    if (!read) {
+    const auto id = format_hex64(slot.object_id);
+    // Writers must see backend failures even for staged or previously verified slices.
+    const bool cacheable = !prior && config.page_cache_max != 0;
+    const auto index     = cacheable ? page % config.page_cache_max : 0;
+    auto pack_error = [&](error_t error) -> eresult_t<bool> {
         if (prior)
             suspect_packs.insert(slot.object_id);
-        return std::unexpected(store_error(std::move(read.error())));
+        else if (cacheable) {
+            std::erase_if(clean, [&](const auto &entry) { return entry.second.pack == slot.object_id; });
+            headers.by_pack_id.erase(id);
+        }
+        return std::unexpected(store_error(std::move(error)));
+    };
+    if (cacheable) {
+        auto hit = clean.find(index);
+        if (hit != clean.end() && hit->second.pack == slot.object_id &&
+            hit->second.byte_offset == slot.byte_offset) {
+            // Still check existence, size and the whole remaining extent, not just this page.
+            auto checked = check_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages,
+                                            &headers);
+            if (!checked)
+                return pack_error(std::move(checked.error()));
+            std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
+            return true;
+        }
     }
+    bytes_t partial;
+    if (cacheable || out.size() != geometry.size())
+        partial.resize(geometry.size());
+    auto target = partial.empty() ? out : std::span(partial);
+    auto read = read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers, required_pages);
+    if (!read)
+        return pack_error(std::move(read.error()));
     if (!partial.empty())
         std::ranges::copy(target.subspan(offset, out.size()), out.begin());
+    if (cacheable)
+        clean.insert_or_assign(index, cached_page_t{slot.object_id, slot.byte_offset, std::move(partial)});
     return true;
 }
 

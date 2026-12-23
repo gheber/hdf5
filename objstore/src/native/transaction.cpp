@@ -256,9 +256,9 @@ os_begin(os_store_t *store, int mode, const char *selector, const char *new_bran
     return os_begin_with_map(store, mode, selector, new_branch, name, verify, OS_MAP_FIXED, out);
 }
 
-os_result_t
-os_begin_with_map(os_store_t *store, int mode, const char *selector, const char *new_branch, const char *name,
-                  int verify, int policy, os_txn_t **out)
+static os_result_t
+begin_transaction(os_store_t *store, int mode, const char *selector, const char *new_branch, const char *name,
+                  int verify, int policy, size_t max_pages, os_txn_t **out)
 try {
     using namespace objstore;
     if (!out)
@@ -306,8 +306,9 @@ try {
     else {
         t->name = name;
         engine_config_t cfg;
-        cfg.map_policy  = policy == OS_MAP_FIXED ? map_policy_t::fixed : map_policy_t::hybrid;
-        cfg.base_verify = verify ? base_verify_t::on : base_verify_t::off;
+        cfg.page_cache_max = max_pages;
+        cfg.map_policy     = policy == OS_MAP_FIXED ? map_policy_t::fixed : map_policy_t::hybrid;
+        cfg.base_verify    = verify ? base_verify_t::on : base_verify_t::off;
         auto opened     = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
                           : mode == OS_BRANCH
                               ? session_t::open_branch_read(backend, selector, cfg)
@@ -326,6 +327,25 @@ try {
 }
 catch (...) {
     return OS_ERROR;
+}
+
+os_result_t
+os_begin_with_map(os_store_t *store, int mode, const char *selector, const char *new_branch, const char *name,
+                  int verify, int policy, os_txn_t **out)
+{
+    return begin_transaction(store, mode, selector, new_branch, name, verify, policy, 0, out);
+}
+
+os_result_t
+os_begin_read_cached(os_store_t *store, int mode, const char *selector, const char *name, int verify,
+                     size_t max_pages, os_txn_t **out)
+{
+    if (mode != OS_COMMIT && mode != OS_BRANCH) {
+        if (out)
+            *out = nullptr;
+        return OS_INVALID;
+    }
+    return begin_transaction(store, mode, selector, nullptr, name, verify, OS_MAP_FIXED, max_pages, out);
 }
 
 os_result_t

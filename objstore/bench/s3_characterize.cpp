@@ -24,7 +24,8 @@ constexpr char    region[] = "us-east-2";
 constexpr char    prefix[] = "experiments/publish/1797980045726985879";
 constexpr char    name[]   = "m78.h5";
 constexpr hsize_t count = 8192, start = 4096, slab = 16;
-static_assert(start + slab <= count && sizeof(int) == 4);
+constexpr size_t  pages = 9;
+static_assert(start + slab <= count && sizeof(int) == 4 && (2048 + count * sizeof(int) + 4095) / 4096 == pages);
 
 #ifdef OBJSTORE_LIVE_S3_BENCH
 // The retained synthetic fixture in docs/m7-writable-qualification.md. No ref or marker lookup.
@@ -139,7 +140,8 @@ check_server(const s3_ref_emulator_t &server, const std::vector<m7_s3::http_exch
 #endif
 
 void
-measure(http_collector_t &collector, const char *bucket, unsigned port, const char *tip, std::ostream &csv)
+measure(http_collector_t &collector, const char *bucket, unsigned port, const char *tip, std::ostream &csv,
+        bool cache)
 {
     CHECK(validate_object_id(tip) && !native_test::trace().enabled);
     const auto lineage = std::string(prefix) + "/lineage", external = std::string(prefix) + "/external";
@@ -162,7 +164,8 @@ measure(http_collector_t &collector, const char *bucket, unsigned port, const ch
         os_txn_t  *txn = nullptr;
         hid_t      d = -1, space = -1;
         const auto opened = phase("open", 0, [&] {
-            CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
+            CHECK((cache ? os_begin_read_cached(store, OS_COMMIT, tip, name, 1, pages, &txn)
+                         : os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn)) == OS_OK);
             hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
             CHECK(p >= 0 && H5Pset_fapl_objstore(p, txn) >= 0);
             CHECK(os_open(txn, p, &file) == OS_OK && H5Pclose(p) >= 0);
@@ -224,7 +227,7 @@ constexpr sweep_read_t sweep_reads[] = {
 
 void
 measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, const char *tip,
-              std::ostream &csv)
+              std::ostream &csv, bool cache)
 {
     CHECK(validate_object_id(tip) && !native_test::trace().enabled);
     const auto lineage = std::string(prefix) + "/lineage", external = std::string(prefix) + "/external";
@@ -249,7 +252,8 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
         os_txn_t  *txn = nullptr;
         hid_t      d = -1, space = -1;
         const auto opened = phase("open", 0, 0, [&] {
-            CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
+            CHECK((cache ? os_begin_read_cached(store, OS_COMMIT, tip, name, 1, pages, &txn)
+                         : os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn)) == OS_OK);
             hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
             CHECK(p >= 0 && H5Pset_fapl_objstore(p, txn) >= 0);
             CHECK(os_open(txn, p, &file) == OS_OK && H5Pclose(p) >= 0);
@@ -275,7 +279,7 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
             CHECK(r.byte >= off && last < off + count * sizeof(int) && r.reads <= 16 &&
                   (r.byte - off) % sizeof(int) == 0);
             for (size_t page = r.byte / sweep_page; page <= last / sweep_page; ++page) {
-                CHECK(page < 9 && !(touched_pages & (1u << page)));
+                CHECK(page < pages && !(touched_pages & (1u << page)));
                 touched_pages |= 1u << page;
             }
             if (std::string_view(r.label) == "within64")
@@ -303,7 +307,7 @@ measure_sweep(http_collector_t &collector, const char *bucket, unsigned port, co
                 CHECK(values[i] == 3 * int(first + i) - 100);
             CHECK(H5Sclose(mem) >= 0);
         }
-        CHECK(touched_pages == (1u << 9) - 1);
+        CHECK(touched_pages == (1u << pages) - 1);
         std::array<int, count> full;
         full.fill(0);
         phase("full32k", full.size() * sizeof(int), off,
@@ -330,13 +334,20 @@ main(int argc, char **argv)
         std::fputs("usage: bench_s3_live --allow-live-s3-read BUCKET us-east-2 [--sweep]\n", stderr);
         return 2;
     }
-    const bool sweep = argc == 5;
+    const bool sweep = argc == 5, cache = false; // No cache in live mode.
 #else
-    if (argc != 1 && !(argc == 2 && std::string_view(argv[1]) == "--sweep")) {
-        std::fputs("usage: bench_s3_loopback [--sweep]\n", stderr);
-        return 2;
+    bool sweep = false, cache = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--sweep" && !sweep)
+            sweep = true;
+        else if (arg == "--cache" && !cache)
+            cache = true;
+        else {
+            std::fputs("usage: bench_s3_loopback [--sweep] [--cache]\n", stderr);
+            return 2;
+        }
     }
-    const bool sweep = argc == 2;
 #endif
     try {
         CHECK(H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0);
@@ -346,14 +357,14 @@ main(int argc, char **argv)
         http_collector_t       collector(false, max_calls);
         http_telemetry_scope_t scope(collector);
 #ifdef OBJSTORE_LIVE_S3_BENCH
-        (sweep ? measure_sweep : measure)(collector, argv[2], 0, pin, csv);
+        (sweep ? measure_sweep : measure)(collector, argv[2], 0, pin, csv, cache);
 #else
         s3_ref_emulator_t server;
         const auto        pin = seed(server);
         const auto        key = server.objects.begin()->first;
         server.start();
         check_admission(server.port, key, max_calls);
-        (sweep ? measure_sweep : measure)(collector, "bucket", server.port, pin.c_str(), csv);
+        (sweep ? measure_sweep : measure)(collector, "bucket", server.port, pin.c_str(), csv, cache);
         server.stop();
         check_server(server, collector.all_exchanges());
 #endif

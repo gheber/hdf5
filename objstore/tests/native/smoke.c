@@ -17,25 +17,69 @@ int                  smoke_genesis(const char *, const char *, const char *);
     } while (0)
 
 static int
-read_view(os_store_t *store, os_mode_t mode, const char *selector, int edited)
+check_view(os_txn_t *t, int edited, int passes)
 {
-    os_txn_t *t = NULL;
-    hid_t     file, p = H5Pcreate(H5P_FILE_ACCESS);
-    CHECK(test_begin(store, mode, selector, NULL, "logical.h5", 1, &t) == OS_OK);
+    hid_t file, p = H5Pcreate(H5P_FILE_ACCESS);
     CHECK(H5Pset_fapl_objstore(p, t) >= 0 && os_open(t, p, &file) == OS_OK);
     CHECK(H5Pclose(p) >= 0);
     CHECK(H5Lexists(file, "edited", H5P_DEFAULT) == edited);
     if (edited) {
         hid_t d = H5Dopen2(file, "aligned", H5P_DEFAULT);
         CHECK(d >= 0);
-        memset(payload, 0, sizeof(payload));
-        CHECK(H5Dread(d, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, payload) >= 0);
-        for (size_t i = 0; i < sizeof(payload); ++i)
-            CHECK(payload[i] == (unsigned char)(1 + i % 251));
+        for (int pass = 0; pass < passes; ++pass) {
+            memset(payload, 0, sizeof(payload));
+            CHECK(H5Dread(d, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, payload) >= 0);
+            for (size_t i = 0; i < sizeof(payload); ++i)
+                CHECK(payload[i] == (unsigned char)(1 + i % 251));
+        }
         CHECK(H5Dclose(d) >= 0);
     }
     CHECK(os_close(t) == OS_OK && os_publish(t) == OS_REFUSED);
     CHECK(os_abort(t) == OS_OK && os_free(&t) == OS_OK && !t);
+    return 0;
+}
+
+static int
+read_view(os_store_t *store, os_mode_t mode, const char *selector, int edited)
+{
+    os_txn_t *t = NULL;
+    CHECK(test_begin(store, mode, selector, NULL, "logical.h5", 1, &t) == OS_OK);
+    return check_view(t, edited, 1);
+}
+
+static int
+cached_args(os_store_t *s, const char *tip)
+{
+    os_txn_t    *t = NULL;
+    const size_t sizes[] = {0, 1, span_bytes / 4096};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
+        CHECK(os_begin_read_cached(s, OS_BRANCH, "main", "logical.h5", 1, sizes[i], &t) == OS_OK && t);
+        CHECK(check_view(t, 1, 2) == 0);
+        CHECK(os_begin_read_cached(s, OS_COMMIT, tip, "logical.h5", 1, sizes[i], &t) == OS_OK && t);
+        CHECK(check_view(t, 1, 2) == 0);
+    }
+    // Writers and unknown modes are not readers.
+    const int bad_modes[] = {OS_UPDATE, OS_FORK, -1, 4};
+    for (size_t i = 0; i < sizeof(bad_modes) / sizeof(*bad_modes); ++i) {
+        t = (os_txn_t *)&t;
+        CHECK(os_begin_read_cached(s, bad_modes[i], "main", "logical.h5", 1, 4, &t) == OS_INVALID && !t);
+    }
+    CHECK(os_begin_read_cached(s, OS_BRANCH, "main", "logical.h5", 1, 4, NULL) == OS_INVALID);
+    CHECK(os_begin_read_cached(s, OS_UPDATE, "main", "logical.h5", 1, 4, NULL) == OS_INVALID);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(NULL, OS_BRANCH, "main", "logical.h5", 1, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_BRANCH, NULL, "logical.h5", 1, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_COMMIT, tip, NULL, 1, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_COMMIT, tip, "", 1, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_COMMIT, tip, "logical.h5", 2, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_COMMIT, "main", "logical.h5", 1, 4, &t) == OS_INVALID && !t);
+    t = (os_txn_t *)&t;
+    CHECK(os_begin_read_cached(s, OS_BRANCH, "bad branch!", "logical.h5", 1, 4, &t) == OS_INVALID && !t);
     return 0;
 }
 
@@ -103,6 +147,7 @@ smoke_run(const char *root, const char *external, const char *path, const char *
     CHECK(read_view(s, OS_BRANCH, "main", 1) == 0);
     CHECK(read_view(s, OS_COMMIT, before.pin, 0) == 0);
     CHECK(read_view(s, OS_COMMIT, after.attempted, 1) == 0);
+    CHECK(cached_args(s, after.attempted) == 0);
 
     for (int i = 0; i < 2; ++i) {
         CHECK(test_begin(s, OS_FORK, before.pin, "left", NULL, 0, &t) == OS_OK);
