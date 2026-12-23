@@ -26,7 +26,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
         auto reader = objstore::s3_store_t::open(run_reader(run));
         if (!reader)
             return {};
-        return std::unique_ptr<s3_slot_store_t>(new s3_slot_store_t(run, std::move(client), std::move(*reader)));
+        return std::unique_ptr<s3_slot_store_t>(
+            new s3_slot_store_t(run, std::move(client), std::move(*reader)));
     }
 
     objstore::store_capabilities_t
@@ -63,7 +64,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
         return reader_->stat_external(e);
     }
     objstore::result_t<void>
-    get_external_range(const objstore::external_ref_t &e, std::uint64_t off, std::span<std::byte> out) override
+    get_external_range(const objstore::external_ref_t &e, std::uint64_t off,
+                       std::span<std::byte> out) override
     {
         return reader_->get_external_range(e, off, out);
     }
@@ -94,7 +96,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
             return {cas_outcome_t::failed_pre_cas, errc_t::unsupported, {}, "read-only slot client"};
         if (!validate_branch_name(branch) || !decode_ref(body))
             return {cas_outcome_t::failed_pre_cas, errc_t::invalid_argument, {}, "bad slot or ref"};
-        const auto dir = directory(branch);
+        const auto  dir   = directory(branch);
         const auto *match = std::get_if<if_match_t>(&condition);
         if (match && !match->expected_token.starts_with(namespace_ + "/" + dir))
             return {cas_outcome_t::failed_pre_cas, errc_t::invalid_argument, {}, "wrong slot scope"};
@@ -103,10 +105,10 @@ class s3_slot_store_t final : public objstore::object_store_t {
             return {cas_outcome_t::failed_pre_cas, chain.error().code, {}, chain.error().message};
         // The condition, NOT the latest observation, chooses the only permissible destination.
         // A delayed sender still contends for the occupied successor and receives 412.
-        const auto n = chain->successor;
-        const auto key = dir + std::to_string(n);
+        const auto        n   = chain->successor;
+        const auto        key = dir + std::to_string(n);
         const std::string payload(reinterpret_cast<const char *>(body.data()), body.size());
-        auto reply = client_->ref_request("PUT", key, "*", {}, payload, 4096);
+        auto              reply = client_->ref_request("PUT", key, "*", {}, payload, 4096);
         if (reply.ok && reply.status == 412) {
             remember(dir, n);
             return {cas_outcome_t::lost, errc_t::precondition_failed, {}, "slot occupied"};
@@ -138,8 +140,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
     remember(const std::string &dir, uint64_t n)
     {
         std::lock_guard lock(mu_);
-        auto &last = seen_[dir];
-        last = std::max(last, n);
+        auto           &last = seen_[dir];
+        last                 = std::max(last, n);
     }
     // Accept only the expected S3 error envelope, not a generic HTTP 404 or a
     // NoSuchKey string embedded in a different error. Unknown shapes stop the scan.
@@ -148,8 +150,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
     {
         if (!r.version.empty() || !r.etag.empty())
             return false;
-        const std::string body(r.body.begin(), r.body.end());
-        std::string_view xml(body);
+        const std::string          body(r.body.begin(), r.body.end());
+        std::string_view           xml(body);
         constexpr std::string_view declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
         if (xml.starts_with(declaration))
             xml.remove_prefix(declaration.size());
@@ -163,7 +165,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
     }
     struct chain_t {
         objstore::ref_object_t head;
-        uint64_t last = 0, successor = 1;
+        uint64_t               last = 0, successor = 1;
     };
     objstore::result_t<chain_t>
     scan(const std::string &dir, const objstore::if_match_t *match = nullptr)
@@ -180,7 +182,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
             chain.successor = 0;
         for (uint64_t i = 1; i; ++i) {
             const auto key = dir + std::to_string(i);
-            const auto r = client_->ref_request("GET", key, {}, {}, {}, 4096);
+            const auto r   = client_->ref_request("GET", key, {}, {}, {}, 4096);
             if (!r.ok || !r.range.empty())
                 return std::unexpected(objstore::error_t{errc_t::io_error, "incomplete slot GET"});
             if (r.status == 404) {
@@ -204,11 +206,11 @@ class s3_slot_store_t final : public objstore::object_store_t {
         }
         return std::unexpected(objstore::error_t{errc_t::corrupt, "slot counter exhausted"});
     }
-    std::unique_ptr<m7_s3::transport_t> client_;
+    std::unique_ptr<m7_s3::transport_t>   client_;
     std::unique_ptr<objstore::s3_store_t> reader_;
-    std::string namespace_;
-    bool writer_;
-    std::mutex mu_;
-    std::map<std::string, uint64_t> seen_;
+    std::string                           namespace_;
+    bool                                  writer_;
+    std::mutex                            mu_;
+    std::map<std::string, uint64_t>       seen_;
 };
 } // namespace objstore_test

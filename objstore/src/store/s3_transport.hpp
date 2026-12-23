@@ -34,7 +34,7 @@ class transport_t {
 struct live_write_config_t {
     // Caller supplies experiments/publish/<unique Unix nanoseconds>, at most five minutes old.
     std::string bucket, region, prefix;
-    bool        allow_write = false;
+    bool        allow_write   = false;
     unsigned    loopback_port = 0; // Anonymous IPv4 loopback only for the offline control.
 };
 bool valid_run(const live_write_config_t &config);

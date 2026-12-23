@@ -52,10 +52,10 @@ exercise()
     }
 
     s3_store_config_t config;
-    config.bucket        = "bucket";
-    config.region        = "us-east-1";
-    config.loopback_port = server.port;
-    auto    reader       = s3_store_t::open(config).value();
+    config.bucket                     = "bucket";
+    config.region                     = "us-east-1";
+    config.loopback_port              = server.port;
+    auto                       reader = s3_store_t::open(config).value();
     m7_s3::live_write_config_t disabled{"bucket", "us-east-1", "experiments/publish/1", true};
     CHECK(!s3_ref_store_t::reserve(disabled));
     s3_ref_store_t refused(0, *reader, true);
@@ -97,7 +97,7 @@ failures()
     server.start();
     auto client = m7_s3::connect("bucket", "us-east-1", server.port);
     CHECK(client);
-    const auto pack    = encode_pack(12, bytes_t(4096)).value();
+    const auto pack = encode_pack(12, bytes_t(4096)).value();
     CHECK(!upload_checked(*client, immutable_kind_t::pack, std::string(64, '0'), pack));
     const auto key     = "lineage/packs/" + sha256_hex(pack).value();
     auto       attempt = [&] { return upload(*client, immutable_kind_t::pack, pack); };

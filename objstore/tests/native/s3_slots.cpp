@@ -37,9 +37,9 @@ write_fixture(const live_write_config_t &run, const char *journal)
 {
     CHECK(run.allow_write);
     os_store_t store;
-    auto backend = s3_slot_store_t::open(run);
+    auto       backend = s3_slot_store_t::open(run);
     CHECK(backend && "slot reservation failed; do not reuse this prefix");
-    auto &slots = *backend;
+    auto &slots   = *backend;
     store.backend = std::move(backend);
     bind(store, run, journal);
     genesis_spec_t spec;
@@ -52,7 +52,7 @@ write_fixture(const live_write_config_t &run, const char *journal)
     CHECK(publish(fork) == original && tip(slots.get_ref("fork").value().body) == original);
 
     // Serialize HDF5 calls, not the lifetime of the transactions. Both pin the same fork slot.
-    auto *first = closed_file(store, "fork", true, true);
+    auto *first  = closed_file(store, "fork", true, true);
     auto *second = closed_file(store, "fork", true, true, -99);
     CHECK(first->pin == second->pin && format_hex64(first->pin) == original);
     CHECK(os_decide(first, 1) == OS_OK && os_decide(second, 1) == OS_OK);
@@ -78,16 +78,16 @@ recover(const live_write_config_t &run, const char *journal)
     store.backend = s3_slot_store_t::open(run);
     CHECK(store.backend && !store.backend->capabilities().writable_refs);
     bind(store, run, journal);
-    auto &log = *store.journal;
+    auto      &log  = *store.journal;
     const auto scan = log.scan();
     CHECK(scan.complete() && scan.intents.size() == 5);
     const auto original = access_file(store, "main", false, false);
-    const auto edited = access_file(store, "fork", false, true);
+    const auto edited   = access_file(store, "fork", false, true);
     CHECK(original != edited && !store.users);
     size_t won = 0, lost = 0;
     for (const auto &record : scan.intents) {
-        const auto &req = record.request;
-        const auto proof = reconcile(*store.backend, log.binding(), log, record.op, 2);
+        const auto &req   = record.request;
+        const auto  proof = reconcile(*store.backend, log.binding(), log, record.op, 2);
         CHECK(!proof.attempted && !proof.retryable && !proof.backend_violation);
         if (record.kind == publication_kind_t::advance && req.branch() == "fork") {
             CHECK(req.prior() && format_hex64(req.prior()->head.tip_commit_id) == original);
@@ -124,9 +124,9 @@ exercise(live_write_config_t run)
                 run.region.c_str(), run.prefix.c_str(), journal.c_str());
     write_fixture(run, journal.c_str()); // Release all writer state, including the journal lock.
     std::string exe = "/proc/self/exe", role = "--recover-slots", port = std::to_string(run.loopback_port);
-    char *args[] = {exe.data(), role.data(), run.bucket.data(), run.region.data(), run.prefix.data(),
-                    port.data(), journal.data(), nullptr};
-    pid_t pid;
+    char       *args[] = {exe.data(),        role.data(), run.bucket.data(), run.region.data(),
+                          run.prefix.data(), port.data(), journal.data(),    nullptr};
+    pid_t       pid;
     CHECK(posix_spawn(&pid, exe.c_str(), nullptr, nullptr, args, environ) == 0);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -142,7 +142,7 @@ guards(server_t &server, live_write_config_t run)
     run.allow_write = false;
     CHECK(!m7_s3::connect_slots(run)); // GET only, no marker yet
     run.allow_write = true;
-    auto bad = run;
+    auto bad        = run;
     bad.prefix += "/..";
     CHECK(!m7_s3::connect_slots(bad));
     auto client = m7_s3::connect_slots(run);
@@ -158,16 +158,16 @@ guards(server_t &server, live_write_config_t run)
     CHECK(!client->ref_request("PUT", key, {}, {}, "x", 4096).ok);
     CHECK(!client->ref_request("PUT", key, {}, "\"abc\"", "x", 4096).ok);
     run.allow_write = false;
-    auto reader = m7_s3::connect_slots(run);
+    auto reader     = m7_s3::connect_slots(run);
     CHECK(reader && !reader->ref_request("PUT", key, "*", {}, "x", 4096).ok);
     server.stop();
     CHECK(server.log.size() == 4 && server.objects.size() == 1 && server.log[2].status == 412);
     server_t lost;
-    lost.slots = true;
+    lost.slots      = true;
     lost.run_prefix = server.run_prefix;
     lost.fault_next(server_t::fault_t::drop_reply_after_apply);
     lost.start();
-    run.allow_write = true;
+    run.allow_write   = true;
     run.loopback_port = lost.port;
     CHECK(!s3_slot_store_t::open(run) && !s3_slot_store_t::open(run));
     lost.stop();
@@ -186,13 +186,13 @@ protocol(server_t &server, const live_write_config_t &run)
     ref.tip_commit_id.fill(1);
     ref.incarnation.fill(2);
     ref.generation.fill(3);
-    const auto a = encode_ref(ref).value();
+    const auto a       = encode_ref(ref).value();
     const auto initial = s->put_ref("b", a, if_none_match_star_t{});
     CHECK(initial.outcome == cas_outcome_t::ok);
     CHECK(s->put_ref("b", a, if_none_match_star_t{}).outcome == cas_outcome_t::lost);
     const if_match_t old{initial.version_token};
     CHECK(s->put_ref("other", a, old).outcome == cas_outcome_t::failed_pre_cas);
-    auto foreign = run;
+    auto foreign   = run;
     foreign.bucket = "other";
     const if_match_t elsewhere{slot_namespace(foreign) + "/lineage/slots/b/1"};
     CHECK(s->put_ref("b", a, elsewhere).outcome == cas_outcome_t::failed_pre_cas);
@@ -201,15 +201,15 @@ protocol(server_t &server, const live_write_config_t &run)
     ref.generation.fill(4);
     const auto b = encode_ref(ref).value();
     ref.generation.fill(5);
-    const auto c = encode_ref(ref).value();
+    const auto   c = encode_ref(ref).value();
     std::barrier start(2);
-    auto compete = [&](const auto &target) {
+    auto         compete = [&](const auto &target) {
         start.arrive_and_wait();
         return s->put_ref("b", target, old);
     };
-    auto left = std::async(std::launch::async, [&] { return compete(b); });
-    const auto right = compete(c), first = left.get();
-    const bool won = first.outcome == cas_outcome_t::ok;
+    auto        left  = std::async(std::launch::async, [&] { return compete(b); });
+    const auto  right = compete(c), first = left.get();
+    const bool  won    = first.outcome == cas_outcome_t::ok;
     const auto &winner = won ? first : right;
     CHECK(winner.outcome == cas_outcome_t::ok && (won ? right : first).outcome == cas_outcome_t::lost);
     const auto current = s->get_ref("b").value();
@@ -223,7 +223,8 @@ protocol(server_t &server, const live_write_config_t &run)
     for (auto fault : {server_t::fault_t::status_409, server_t::fault_t::status_503,
                        server_t::fault_t::drop_before_apply, server_t::fault_t::truncated_412}) {
         server.fault_next(fault);
-        const auto token = fault == server_t::fault_t::truncated_412 ? old : if_match_t{restored.version_token};
+        const auto token =
+            fault == server_t::fault_t::truncated_412 ? old : if_match_t{restored.version_token};
         CHECK(s->put_ref("b", c, token).outcome == cas_outcome_t::unknown && s->drop_next_ack);
     }
     auto missing = [&](server_t::missing_t mode) {
@@ -235,7 +236,8 @@ protocol(server_t &server, const live_write_config_t &run)
         missing(mode);
         const auto failed = s->get_ref("b");
         CHECK(!failed && failed.error().code == errc_t::io_error);
-        CHECK(s->put_ref("b", c, if_match_t{restored.version_token}).outcome == cas_outcome_t::failed_pre_cas);
+        CHECK(s->put_ref("b", c, if_match_t{restored.version_token}).outcome ==
+              cas_outcome_t::failed_pre_cas);
     }
     missing(missing_t::normal);
     const auto head = s->get_ref("b").value();
@@ -269,10 +271,10 @@ publication(server_t &server, const live_write_config_t &run)
 {
     exercise(run);
     server.stop();
-    const auto root = server.run_prefix + "lineage/slots/";
+    const auto               root = server.run_prefix + "lineage/slots/";
     std::vector<std::string> slots;
-    size_t ranges = 0, uploads = 0;
-    bool recovery = false;
+    size_t                   ranges = 0, uploads = 0;
+    bool                     recovery = false;
     for (const auto &r : server.log) {
         if (r.method == "GET" && r.key == server.run_prefix + "_reserved")
             recovery = true;
@@ -298,11 +300,11 @@ publication(server_t &server, const live_write_config_t &run)
 void
 offline(std::string_view which)
 {
-    server_t server;
+    server_t            server;
     live_write_config_t run{"bucket", "us-east-1", new_prefix(), true, server.port};
     server.run_prefix = run.prefix + "/";
     server.slots = server.mixed = true;
-    server.tokens = server_t::tokens_t::content;
+    server.tokens               = server_t::tokens_t::content;
     server.start();
     if (which == "guards")
         guards(server, run);

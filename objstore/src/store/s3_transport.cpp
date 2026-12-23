@@ -75,7 +75,7 @@ slot_path(std::string_view path)
         return false;
     path.remove_prefix(slash + 1);
     uint64_t n{};
-    auto end = path.data() + path.size();
+    auto     end   = path.data() + path.size();
     auto [ptr, ec] = std::from_chars(path.data(), end, n);
     return ec == std::errc{} && ptr == end && n && path.front() != '0';
 }
@@ -130,7 +130,7 @@ struct request_t {
     int          expected_status;
     bool         head;
     bool         live_exchange = false;
-    bool         ref_exchange = false; // Test-only ref exchange: report every status, bounded body.
+    bool         ref_exchange  = false; // Test-only ref exchange: report every status, bounded body.
 
     static int
     headers(aws_http_stream *, aws_http_header_block block, const aws_http_header *fields, size_t count,
@@ -151,7 +151,8 @@ struct request_t {
                 else if (aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-version-id"))
                     target = &out.version;
 #ifdef OBJSTORE_LIVE_S3_SLOTS
-                else if (state.ref_exchange && aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-delete-marker"))
+                else if (state.ref_exchange &&
+                         aws_byte_cursor_eq_c_str_ignore_case(&field.name, "x-amz-delete-marker"))
                     return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
 #endif
                 else if (state.ref_exchange && aws_byte_cursor_eq_c_str_ignore_case(&field.name, "ETag"))
@@ -246,7 +247,7 @@ class s3_transport_t final : public transport_t {
     async_owner_t<aws_credentials_provider, aws_credentials_provider_release>       provider;
     async_owner_t<aws_http_connection_manager, aws_http_connection_manager_release> pool;
 
-    bool              scoped = false, reserved = false;
+    bool scoped = false, reserved = false;
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     bool slots = false, read_only = false;
 #endif
@@ -407,8 +408,8 @@ class s3_transport_t final : public transport_t {
             return reserve(config.prefix);
         prefix += config.prefix + "/";
         read_only = scoped = true;
-        const auto marker = ref_request("GET", "_reserved", {}, {}, {}, 4096);
-        reserved = marker.ok && marker.status == 200 && marker.range.empty() &&
+        const auto marker  = ref_request("GET", "_reserved", {}, {}, {}, 4096);
+        reserved           = marker.ok && marker.status == 200 && marker.range.empty() &&
                    std::string(marker.body.begin(), marker.body.end()) == "M7.8d";
         return reserved;
     }
@@ -418,14 +419,14 @@ class s3_transport_t final : public transport_t {
     reserve(const std::string &run)
     {
         prefix += run + "/";
-        scoped = true;
+        scoped             = true;
         const char *marker = "M7.8";
 #ifdef OBJSTORE_LIVE_S3_SLOTS
         if (slots)
             marker = "M7.8d";
 #endif
         const auto reply = ref_request("PUT", "_reserved", "*", {}, marker, 4096);
-        reserved = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
+        reserved         = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
         return reserved;
     }
 #endif
@@ -493,7 +494,7 @@ class s3_transport_t final : public transport_t {
             }
             else
 #endif
-            if (!reserved) {
+                if (!reserved) {
                 if (!create || key != "_reserved")
                     return {};
             }
@@ -543,7 +544,7 @@ class s3_transport_t final : public transport_t {
         state.limit         = limit;
         state.ref_exchange  = true;
         state.live_exchange = scoped;
-        auto reply = exchange(message.get(), state);
+        auto reply          = exchange(message.get(), state);
         if (scoped && probe && if_none_match == "*" && reply.ok && reply.status == 200 &&
             !reply.etag.empty() && reply.body.empty())
             created_probe = true;
@@ -574,23 +575,23 @@ connect(const std::string &bucket, const std::string &region, unsigned port)
 bool
 valid_run(const live_write_config_t &config)
 {
-    constexpr std::string_view root = "experiments/publish/";
-    constexpr std::string_view chars = "abcdefghijklmnopqrstuvwxyz0123456789-";
-    const auto &bucket = config.bucket, &region = config.region;
+    constexpr std::string_view root   = "experiments/publish/";
+    constexpr std::string_view chars  = "abcdefghijklmnopqrstuvwxyz0123456789-";
+    const auto                &bucket = config.bucket, &region = config.region;
     if (!config.prefix.starts_with(root) || bucket.size() < 3 || bucket.size() > 63 ||
         bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
         bucket.contains("..") || bucket.contains(".-") || bucket.contains("-.") ||
-        bucket.find_first_of("-.") == 0 || bucket.find_last_of("-.") == bucket.size() - 1 ||
-        region.empty() || region.size() > 63 || region.find_first_not_of(chars) != std::string::npos ||
-        region.front() == '-' || region.back() == '-' || config.loopback_port > 65535)
+        bucket.find_first_of("-.") == 0 || bucket.find_last_of("-.") == bucket.size() - 1 || region.empty() ||
+        region.size() > 63 || region.find_first_not_of(chars) != std::string::npos || region.front() == '-' ||
+        region.back() == '-' || config.loopback_port > 65535)
         return false;
     using namespace std::chrono;
-    const auto run = std::string_view(config.prefix).substr(root.size());
-    const auto now = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+    const auto     run    = std::string_view(config.prefix).substr(root.size());
+    const auto     now    = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
     constexpr auto window = duration_cast<nanoseconds>(minutes(5));
-    long long stamp{};
-    const auto end = run.data() + run.size();
-    auto [ptr, ec] = std::from_chars(run.data(), end, stamp);
+    long long      stamp{};
+    const auto     end = run.data() + run.size();
+    auto [ptr, ec]     = std::from_chars(run.data(), end, stamp);
     return ec == std::errc{} && ptr == end && stamp >= (now - window).count() && stamp <= now.count() &&
            run.front() != '0';
 }
