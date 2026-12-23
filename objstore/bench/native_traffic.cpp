@@ -66,10 +66,10 @@ struct cell_t {
 };
 
 struct run_t {
-    std::vector<std::string>                                phases;
+    std::vector<std::string>                               phases;
     std::map<std::tuple<size_t, int, std::string>, cell_t> cells;
-    std::map<std::string, std::chrono::nanoseconds>         elapsed;
-    steady::time_point                                      since;
+    std::map<std::string, std::chrono::nanoseconds>        elapsed;
+    steady::time_point                                     since;
 
     size_t
     index(const std::string &phase)
@@ -141,14 +141,22 @@ const char *
 type_name(H5FD_mem_t t)
 {
     switch (t) {
-    case H5FD_MEM_DEFAULT: return "DEFAULT";
-    case H5FD_MEM_SUPER: return "SUPER";
-    case H5FD_MEM_BTREE: return "BTREE";
-    case H5FD_MEM_DRAW: return "DRAW";
-    case H5FD_MEM_GHEAP: return "GHEAP";
-    case H5FD_MEM_LHEAP: return "LHEAP";
-    case H5FD_MEM_OHDR: return "OHDR";
-    default: return "OTHER";
+        case H5FD_MEM_DEFAULT:
+            return "DEFAULT";
+        case H5FD_MEM_SUPER:
+            return "SUPER";
+        case H5FD_MEM_BTREE:
+            return "BTREE";
+        case H5FD_MEM_DRAW:
+            return "DRAW";
+        case H5FD_MEM_GHEAP:
+            return "GHEAP";
+        case H5FD_MEM_LHEAP:
+            return "LHEAP";
+        case H5FD_MEM_OHDR:
+            return "OHDR";
+        default:
+            return "OTHER";
     }
 }
 
@@ -327,7 +335,8 @@ validate(const run_t &run)
     CHECK(run.total(store, "put_ref") == 1 && run.sum(store, "update_publish", "put_ref", false) == 1);
     CHECK(run.sum(store, "update_publish", "put_immutable_node", false) >= 1);
     CHECK(run.sum(store, "update_publish", "put_immutable_commit", false) == 1);
-    CHECK(run.total(store, "put_immutable_node") == run.sum(store, "update_publish", "put_immutable_node", false));
+    CHECK(run.total(store, "put_immutable_node") ==
+          run.sum(store, "update_publish", "put_immutable_node", false));
     CHECK(run.total(store, "put_immutable_commit") == 1);
     CHECK(run.total(store, "put_immutable_pack") ==
           run.sum(store, "update_close", "put_immutable_pack", false) +

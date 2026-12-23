@@ -52,7 +52,8 @@ class s3_ref_store_t final : public objstore::object_store_t {
     objstore::store_capabilities_t
     capabilities() const noexcept override
     {
-        return {.writable_refs = usable(), .non_reusable_tokens = usable() && claim_,
+        return {.writable_refs              = usable(),
+                .non_reusable_tokens        = usable() && claim_,
                 .supports_external_versions = false};
     }
     objstore::result_t<objstore::put_receipt_t>

@@ -66,9 +66,13 @@ struct live_t {
 live_t
 read_env()
 {
-    live_t l{env("OBJSTORE_LIVE_S3_BUCKET"), env("OBJSTORE_LIVE_S3_REGION"), env("OBJSTORE_LIVE_S3_PREFIX"),
-             env("OBJSTORE_LIVE_S3_KEY"),    env("OBJSTORE_LIVE_S3_BASE_VERSION"),
-             env("OBJSTORE_LIVE_S3_SIDECAR_VERSION"), ""};
+    live_t l{env("OBJSTORE_LIVE_S3_BUCKET"),
+             env("OBJSTORE_LIVE_S3_REGION"),
+             env("OBJSTORE_LIVE_S3_PREFIX"),
+             env("OBJSTORE_LIVE_S3_KEY"),
+             env("OBJSTORE_LIVE_S3_BASE_VERSION"),
+             env("OBJSTORE_LIVE_S3_SIDECAR_VERSION"),
+             ""};
     if (l.prefix.empty())
         l.prefix = "experiments/read";
     l.expect_fail = env("OBJSTORE_LIVE_S3_EXPECT_FAIL");
@@ -188,9 +192,10 @@ do_import(const live_t &l, const fs::path &work)
     s3.reset();
     CHECK(fs::is_empty(work / "external")); // No local source copy.
     if (!id) {
-        const auto *c     = std::get_if<objstore::error_t>(&id.error().cause);
-        const bool  exact = c && to_string(c->code) == l.expect_fail &&
-                           (l.expect_fail != "corrupt" || c->message.find("digest mismatch") != std::string::npos);
+        const auto *c = std::get_if<objstore::error_t>(&id.error().cause);
+        const bool  exact =
+            c && to_string(c->code) == l.expect_fail &&
+            (l.expect_fail != "corrupt" || c->message.find("digest mismatch") != std::string::npos);
         std::printf("import: failed (%s exact match: %s): %s\n", l.expect_fail.c_str(), exact ? "yes" : "no",
                     describe(id.error()).c_str());
         return exact ? 0 : 1;
@@ -227,14 +232,15 @@ check_export(const live_t &l, const fs::path &work, const sha256_t &id, const by
     bytes_t        image;
     auto           r = export_commit(routed, id, engine_config_t{.base_verify = base_verify_t::on},
                                      [&](auto part) -> result_t<void> {
-                                         image.insert(image.end(), part.begin(), part.end());
-                                         return {};
-                                     });
+                               image.insert(image.end(), part.begin(), part.end());
+                               return {};
+                           });
     s3.reset();
     CHECK(r.has_value());
     CHECK(image == expected);
     CHECK(fs::is_empty(work / "external"));
-    std::printf("export: %zu B equal to fixture, sha256 %s\n", image.size(), sha256_hex(image).value().c_str());
+    std::printf("export: %zu B equal to fixture, sha256 %s\n", image.size(),
+                sha256_hex(image).value().c_str());
 }
 
 // Native H5Dread of /DS1 through the C adapter: lineage from the local directories, external files
@@ -243,12 +249,17 @@ void
 check_native(const live_t &l, const fs::path &work, const sha256_t &id, const bytes_t &expected,
              const bytes_t &base)
 {
-    const auto           ext      = l.external_prefix();
-    const auto           keys     = immutable_keys(l);
-    const auto           lineage  = (work / "lineage").string(), external = (work / "external").string();
-    const auto           hex      = format_hex64(id);
-    const os_s3_config_t cfg{l.bucket.c_str(), l.region.c_str(), nullptr, ext.c_str(),
-                             keys.empty() ? nullptr : keys.data(), keys.size(), 0};
+    const auto           ext     = l.external_prefix();
+    const auto           keys    = immutable_keys(l);
+    const auto           lineage = (work / "lineage").string(), external = (work / "external").string();
+    const auto           hex = format_hex64(id);
+    const os_s3_config_t cfg{l.bucket.c_str(),
+                             l.region.c_str(),
+                             nullptr,
+                             ext.c_str(),
+                             keys.empty() ? nullptr : keys.data(),
+                             keys.size(),
+                             0};
     os_store_t          *store = nullptr;
     CHECK(os_store_open_s3(&cfg, lineage.c_str(), external.c_str(), &store) == OS_OK && store);
     os_txn_t *t = nullptr;
@@ -325,7 +336,7 @@ do_all(const live_t &l)
 int
 main(int argc, char **argv)
 {
-    int rc = 1;
+    int       rc  = 1;
     const int run = run_test_main([&] {
         const std::string_view mode = argc > 1 ? argv[1] : "all";
         if (mode == "emit") {

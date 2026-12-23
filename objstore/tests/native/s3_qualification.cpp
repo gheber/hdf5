@@ -18,11 +18,11 @@ namespace {
 using namespace objstore;
 using namespace objstore_test;
 using m7_s3::live_write_config_t;
-using bytes_t = std::vector<std::byte>;
-constexpr hsize_t count = 8192;
-constexpr size_t page = 4096;
-constexpr char name[] = "m78.h5";
-constexpr char probe[] = "etag-probe";
+using bytes_t             = std::vector<std::byte>;
+constexpr hsize_t count   = 8192;
+constexpr size_t  page    = 4096;
+constexpr char    name[]  = "m78.h5";
+constexpr char    probe[] = "etag-probe";
 
 std::string
 new_prefix()
@@ -60,25 +60,25 @@ fixture(s3_ref_store_t &store)
 {
     auto put = [&](immutable_kind_t kind, const bytes_t &bytes) {
         const auto digest = sha256(bytes).value();
-        const auto id = format_hex64(digest);
+        const auto id     = format_hex64(digest);
         for (bool created : {true, false}) {
             const auto receipt = store.put_immutable(kind, id, bytes);
             CHECK(receipt && receipt->created == created && receipt->sha256 == digest &&
                   receipt->size == bytes.size());
         }
-        std::printf("%s/%s bytes=%zu create and duplicate verified\n", kind_prefix(kind).data(),
-                    id.c_str(), bytes.size());
+        std::printf("%s/%s bytes=%zu create and duplicate verified\n", kind_prefix(kind).data(), id.c_str(),
+                    bytes.size());
         return digest;
     };
-    auto bytes = image();
+    auto     bytes = image();
     commit_t commit;
-    commit.eof = bytes.size();
+    commit.eof    = bytes.size();
     commit.branch = "fixture";
     commit.op_id.fill(1);
     commit.height = 1;
     bytes.resize((bytes.size() + page - 1) / page * page);
     const auto pack = put(immutable_kind_t::pack, encode_pack(commit.page_log2, bytes).value());
-    node_t leaf;
+    node_t     leaf;
     for (size_t i = 0; i < bytes.size() / page; ++i)
         leaf.slots[i] = {slot_kind_t::page, pack, k_pack_header_bytes + i * page};
     commit.root_node_id = put(immutable_kind_t::node, encode_node(leaf).value());
@@ -89,11 +89,16 @@ void
 read_exact(const live_write_config_t &run, const char *tip)
 {
     CHECK(m7_s3::valid_run(run) && validate_object_id(tip));
-    const auto cfg = run_reader(run);
-    os_s3_config_t s3{cfg.bucket.c_str(), cfg.region.c_str(), cfg.lineage_prefix.c_str(),
-                      cfg.external_prefix.c_str(), nullptr, 0, cfg.loopback_port};
-    os_store_t *store = nullptr;
-    os_txn_t *txn = nullptr;
+    const auto     cfg = run_reader(run);
+    os_s3_config_t s3{cfg.bucket.c_str(),
+                      cfg.region.c_str(),
+                      cfg.lineage_prefix.c_str(),
+                      cfg.external_prefix.c_str(),
+                      nullptr,
+                      0,
+                      cfg.loopback_port};
+    os_store_t    *store = nullptr;
+    os_txn_t      *txn   = nullptr;
     CHECK(os_store_open_s3(&s3, nullptr, nullptr, &store) == OS_OK);
     CHECK(os_begin(store, OS_UPDATE, probe, nullptr, name, 1, &txn) == OS_REFUSED && !txn);
     CHECK(os_begin(store, OS_COMMIT, tip, nullptr, name, 1, &txn) == OS_OK);
@@ -104,8 +109,8 @@ read_exact(const live_write_config_t &run, const char *tip)
     CHECK(os_info(txn, &info) == OS_OK && std::string_view(info.pin) == tip);
     hid_t d = H5Dopen2(file, "values", H5P_DEFAULT);
     CHECK(d >= 0);
-    hid_t space = H5Dget_space(d);
-    hsize_t n = 0;
+    hid_t   space = H5Dget_space(d);
+    hsize_t n     = 0;
     CHECK(space >= 0 && H5Sget_simple_extent_ndims(space) == 1 &&
           H5Sget_simple_extent_dims(space, &n, nullptr) == 1 && n == count);
     std::array<int, count> values{};
@@ -121,9 +126,9 @@ void
 fresh_reader(live_write_config_t run, std::string tip)
 {
     std::string exe = "/proc/self/exe", role = "--read-exact", port = std::to_string(run.loopback_port);
-    char *args[] = {exe.data(), role.data(), run.bucket.data(), run.region.data(), run.prefix.data(),
-                    tip.data(), port.data(), nullptr};
-    pid_t pid;
+    char       *args[] = {exe.data(),        role.data(), run.bucket.data(), run.region.data(),
+                          run.prefix.data(), tip.data(),  port.data(),       nullptr};
+    pid_t       pid;
     CHECK(posix_spawn(&pid, exe.c_str(), nullptr, nullptr, args, environ) == 0);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -150,15 +155,15 @@ probe_etag(s3_ref_store_t &store, const sha256_t &tip)
     CHECK(store.put_ref(probe, b, if_none_match_star_t{}).outcome == cas_outcome_t::lost);
     verify(a, initial);
     const if_match_t original{initial.version_token};
-    std::barrier start(2);
-    auto compete = [&](const auto &target) {
+    std::barrier     start(2);
+    auto             compete = [&](const auto &target) {
         start.arrive_and_wait();
         return store.put_ref(probe, target, original);
     };
-    auto left = std::async(std::launch::async, [&] { return compete(b); });
-    auto right = compete(c);
-    auto first = left.get();
-    const bool won = first.outcome == cas_outcome_t::ok;
+    auto        left   = std::async(std::launch::async, [&] { return compete(b); });
+    auto        right  = compete(c);
+    auto        first  = left.get();
+    const bool  won    = first.outcome == cas_outcome_t::ok;
     const auto &winner = won ? first : right;
     const auto &next = won ? b : c, &delayed = won ? c : b;
     const auto &loser = won ? right : first;
@@ -173,8 +178,8 @@ probe_etag(s3_ref_store_t &store, const sha256_t &tip)
 
     const auto restored = store.put_ref(probe, a, if_match_t{winner.version_token});
     verify(a, restored);
-    const bool reused = restored.version_token == initial.version_token ||
-                        restored.version_token == winner.version_token;
+    const bool reused =
+        restored.version_token == initial.version_token || restored.version_token == winner.version_token;
     std::printf("A-B-A ETag reused=%s; writable admission=NEGATIVE (%s)\n", reused ? "yes" : "no",
                 reused ? "ETag reuse" : "a sample cannot establish non-reuse");
     const auto replay = store.put_ref(probe, delayed, original);
@@ -206,10 +211,10 @@ qualify(const live_write_config_t &run)
 void
 offline(s3_ref_emulator_t::tokens_t mode)
 {
-    s3_ref_emulator_t server;
+    s3_ref_emulator_t   server;
     live_write_config_t run{"bucket", "us-east-1", new_prefix(), true, server.port};
-    server.mixed = true;
-    server.tokens = mode;
+    server.mixed      = true;
+    server.tokens     = mode;
     server.run_prefix = run.prefix + "/";
     server.start();
     CHECK(qualify(run) == (mode == s3_ref_emulator_t::tokens_t::content));
@@ -218,7 +223,7 @@ offline(s3_ref_emulator_t::tokens_t mode)
     CHECK(!server.violations && !server.signed_requests && server.objects.size() == 5);
     CHECK(server.log.front().key == server.run_prefix + "_reserved" && server.log.front().applied);
     CHECK(server.log.back().key == server.log.front().key && server.log.back().status == 412);
-    size_t puts = 0, ranges = 0, matches = 0;
+    size_t      puts = 0, ranges = 0, matches = 0;
     std::string original;
     for (const auto &r : server.log) {
         CHECK(r.key.starts_with(server.run_prefix));
@@ -243,7 +248,7 @@ offline(s3_ref_emulator_t::tokens_t mode)
 void
 guards()
 {
-    s3_ref_emulator_t server;
+    s3_ref_emulator_t   server;
     live_write_config_t run{"bucket", "us-east-1", new_prefix(), false, server.port};
     server.run_prefix = run.prefix + "/";
     server.start();
@@ -273,7 +278,7 @@ guards()
     // A lost success reply leaves the run occupied; neither attempt yields a usable writer.
     s3_ref_emulator_t lost;
     run.loopback_port = lost.port;
-    lost.run_prefix = run.prefix + "/";
+    lost.run_prefix   = run.prefix + "/";
     lost.fault_next(s3_ref_emulator_t::fault_t::drop_reply_after_apply);
     lost.start();
     CHECK(!m7_s3::connect_live_write(run));

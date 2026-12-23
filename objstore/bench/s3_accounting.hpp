@@ -10,8 +10,8 @@ namespace objstore_bench {
 struct s3_sample_t {
     using server_t = objstore_test::s3_ref_emulator_t;
     std::vector<server_t::observed_t> requests;
-    std::size_t gets = 0, heads = 0, puts = 0, request_bytes = 0, response_bytes = 0;
-    std::chrono::nanoseconds elapsed{};
+    std::size_t                       gets = 0, heads = 0, puts = 0, request_bytes = 0, response_bytes = 0;
+    std::chrono::nanoseconds          elapsed{};
 };
 
 template <class Fn>
@@ -25,7 +25,7 @@ measure_s3(s3_sample_t::server_t &server, Fn operation)
         first = server.log.size();
     }
     s3_sample_t sample;
-    const auto start = clock::now();
+    const auto  start = clock::now();
     operation();
     sample.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start);
     {

@@ -51,7 +51,8 @@ main()
     const auto bucket = env("OBJSTORE_LIVE_S3_BUCKET");
     const auto region = env("OBJSTORE_LIVE_S3_REGION");
     if (bucket.empty() || region.empty()) {
-        std::fprintf(stderr, "OBJSTORE_LIVE_S3_BUCKET and OBJSTORE_LIVE_S3_REGION must be set with the key\n");
+        std::fprintf(stderr,
+                     "OBJSTORE_LIVE_S3_BUCKET and OBJSTORE_LIVE_S3_REGION must be set with the key\n");
         return 1;
     }
     s3_store_config_t cfg;
@@ -103,8 +104,8 @@ main()
     EXPECT(over[0] == std::byte{0x5a} && over[1] == std::byte{0x5a});
 
     // The store refuses writes before any network access.
-    std::byte  b{};
-    auto       put = (*store)->put_immutable(immutable_kind_t::pack, std::string(64, '0'), {&b, 1});
+    std::byte b{};
+    auto      put = (*store)->put_immutable(immutable_kind_t::pack, std::string(64, '0'), {&b, 1});
     EXPECT(!put.has_value() && put.error().code == errc_t::unsupported);
 
     std::printf("live S3 smoke: %s (%s), key %s/%s, size %llu, version %s\n", failures ? "FAILED" : "ok",

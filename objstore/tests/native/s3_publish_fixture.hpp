@@ -37,17 +37,17 @@ closed_file(os_store_t &store, const char *branch, bool writing, bool forked, in
         CHECK(native_fapl(p, txn) && !txn->info.eof);
         txn->info.state = OS_OPENING;
         txn->creating = txn->armed = true;
-        file = H5Fcreate("native.h5", H5F_ACC_TRUNC, H5P_DEFAULT, p);
-        txn->creating = false;
+        file                       = H5Fcreate("native.h5", H5F_ACC_TRUNC, H5P_DEFAULT, p);
+        txn->creating              = false;
         CHECK(file >= 0 && !txn->armed && txn->info.attachments == 1 && !txn->info.veto);
-        txn->primary = file;
+        txn->primary    = file;
         txn->info.state = OS_ACTIVE;
     }
     else
         CHECK(os_open(txn, p, &file) == OS_OK);
     CHECK(H5Pclose(p) >= 0);
     values_t values{};
-    hid_t space = H5Screate_simple(1, &count, nullptr);
+    hid_t    space = H5Screate_simple(1, &count, nullptr);
     CHECK(space >= 0);
     if (writing && !forked) {
         hid_t d = H5Dcreate2(file, "values", H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
