@@ -204,7 +204,9 @@ check_values(const std::vector<int32_t> &data, hsize_t start, value_t expect)
 struct h5_guard_t {
     hid_t id{-1};
     herr_t (*closer)(hid_t);
-    h5_guard_t(hid_t i, herr_t (*c)(hid_t)) : id(i), closer(c) {}
+    h5_guard_t(hid_t i, herr_t (*c)(hid_t)) : id(i), closer(c)
+    {
+    }
     h5_guard_t(const h5_guard_t &)            = delete;
     h5_guard_t &operator=(const h5_guard_t &) = delete;
     ~h5_guard_t()
@@ -212,8 +214,12 @@ struct h5_guard_t {
         if (id >= 0)
             closer(id);
     }
-    operator hid_t() const { return id; }
-    void close()
+    operator hid_t() const
+    {
+        return id;
+    }
+    void
+    close()
     {
         const hid_t i = id;
         id            = -1;
@@ -1587,9 +1593,9 @@ struct layout_workload_t {
     }
 };
 
-const layout_t layouts[] = {{"contiguous", 0, 0, false},      {"chunk_1k", 16, 16, false},
-                            {"chunk_4k", 32, 32, false},      {"chunk_64k", 128, 128, false},
-                            {"chunk_1m", 512, 512, false},    {"scaleoffset_64k", 128, 128, true}};
+const layout_t          layouts[]          = {{"contiguous", 0, 0, false},   {"chunk_1k", 16, 16, false},
+                                              {"chunk_4k", 32, 32, false},   {"chunk_64k", 128, 128, false},
+                                              {"chunk_1m", 512, 512, false}, {"scaleoffset_64k", 128, 128, true}};
 const layout_workload_t layout_workloads[] = {{"tile_64k", 256, 256, 128, 128, false},
                                               {"band_64k", 256, 0, 16, 1024, false},
                                               {"full_expand", 0, 0, 1024, 1024, false},
@@ -1665,8 +1671,8 @@ setup_layout(const fs::path &dir, const layout_t &l, int32_t (*fill)(uint32_t, u
         CHECK(H5Zfilter_avail(H5Z_FILTER_SCALEOFFSET) > 0);
         CHECK(H5Pset_scaleoffset(dcpl, H5Z_SO_INT, H5Z_SO_INT_MINBITS_DEFAULT) >= 0);
     }
-    h5_guard_t d(valid(H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT)),
-                 H5Dclose);
+    h5_guard_t           d(valid(H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT)),
+                           H5Dclose);
     std::vector<int32_t> v(size_t(layout_rows) * layout_cols);
     for (uint32_t r = 0; r < layout_rows; ++r)
         for (uint32_t c = 0; c < layout_cols; ++c)
@@ -1703,12 +1709,12 @@ layout_read(run_t &run, os_store_t *store, const std::string &pin, const char *p
             bool child, uint32_t row0, uint32_t col0, uint32_t rows, uint32_t cols, uint64_t *want_storage)
 {
     run.enter(phase);
-    os_info_t     info;
-    auto          txn = begin(store, OS_COMMIT, pin, info);
-    txn_guard_t   guard{txn};
-    hid_t         file{};
-    auto          d = open(txn, file);
-    guard.d         = d;
+    os_info_t   info;
+    auto        txn = begin(store, OS_COMMIT, pin, info);
+    txn_guard_t guard{txn};
+    hid_t       file{};
+    auto        d = open(txn, file);
+    guard.d       = d;
     CHECK(pin == info.pin);
     if (want_storage)
         CHECK(H5Dget_storage_size(d) == *want_storage);
@@ -1748,10 +1754,10 @@ layout_storage(run_t &run, os_store_t *store, const std::string &pin)
 }
 
 struct layout_run_t {
-    run_t                                  run;
-    uint64_t                               base_storage{}, child_storage{}, parent_eof{}, commit_eof{};
-    uint64_t                               transaction_ns{};
-    tree_t                                 child;
+    run_t    run;
+    uint64_t base_storage{}, child_storage{}, parent_eof{}, commit_eof{};
+    uint64_t transaction_ns{};
+    tree_t   child;
 };
 
 layout_run_t
@@ -1770,8 +1776,8 @@ run_layout(const layout_args_t &a)
     } guard{dir};
 
     layout_run_t out;
-    const auto  &l = a.l;
-    const auto  &w = a.w;
+    const auto  &l   = a.l;
+    const auto  &w   = a.w;
     out.base_storage = setup_layout(dir, l);
     std::vector<int32_t> payload(size_t(w.rows) * w.cols); // built before the timed transaction
     for (uint32_t r = 0; r < w.rows; ++r)
@@ -1781,8 +1787,8 @@ run_layout(const layout_args_t &a)
 
     nt::trace()         = nt::trace_t{};
     nt::trace().enabled = true;
-    auto       &run     = out.run;
-    os_store_t *store{};
+    auto         &run   = out.run;
+    os_store_t   *store{};
     store_guard_t store_guard{store};
     CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
     CHECK(objstore_test::bind_native(store, dir) == OS_OK);
@@ -1804,7 +1810,7 @@ run_layout(const layout_args_t &a)
     CHECK(root == info.pin);
     run.enter("update_open");
     hid_t file{};
-    auto  d = open(txn, file);
+    auto  d        = open(txn, file);
     update_guard.d = d;
     run.enter("update_write");
     CHECK((H5Dget_offset(d) != HADDR_UNDEF) == (l.chunk_rows == 0));
@@ -1822,7 +1828,8 @@ run_layout(const layout_args_t &a)
     const std::string child = info.attempted;
     CHECK(child.size() == 64 && child != root);
     CHECK(os_free(&txn) == OS_OK);
-    out.transaction_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
+    out.transaction_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
 
     layout_read(run, store, child, "tile", a, true, 256, 256, 128, 128, nullptr);
     layout_read(run, store, child, "post", a, true, 0, 0, layout_rows, layout_cols, nullptr);
@@ -1840,10 +1847,10 @@ run_layout(const layout_args_t &a)
     CHECK(os_store_free(&store) == OS_OK);
     aggregate(run);
 
-    auto local        = local_store_t::open({dir / "lineage", dir / "external", false}).value();
-    out.parent_eof    = read_commit(*local, root).value().eof;
-    out.commit_eof    = read_commit(*local, child).value().eof;
-    out.child         = inspect_tree(*local, child);
+    auto local     = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+    out.parent_eof = read_commit(*local, root).value().eof;
+    out.commit_eof = read_commit(*local, child).value().eof;
+    out.child      = inspect_tree(*local, child);
     CHECK(inspect_tree(*local, root).height == 0);
     return out;
 }
@@ -1867,10 +1874,10 @@ layout_csv(const layout_args_t &a)
         }
     const uint64_t logical_calls = run.sum(logical, "update_write", "H5Dwrite", false);
     const uint64_t logical_bytes = run.sum(logical, "update_write", "H5Dwrite");
-    const uint64_t tile_logical = run.sum(logical, "tile", "H5Dread");
-    const uint64_t post_logical = run.sum(logical, "post", "H5Dread");
-    const uint64_t created      = created_bytes(run);
-    auto           traffic_sum  = [&](const std::string &scope, const std::string &prefix) {
+    const uint64_t tile_logical  = run.sum(logical, "tile", "H5Dread");
+    const uint64_t post_logical  = run.sum(logical, "post", "H5Dread");
+    const uint64_t created       = created_bytes(run);
+    auto           traffic_sum   = [&](const std::string &scope, const std::string &prefix) {
         uint64_t calls = 0, bytes = 0;
         for (const auto &phase : run.phases)
             if (phase.starts_with(scope)) {
@@ -1912,12 +1919,13 @@ layout_csv(const layout_args_t &a)
            "update_put_calls,update_put_bytes,update_stat_calls,update_stat_bytes,created_immutable_bytes,"
            "pack_calls,pack_bytes,node_calls,node_bytes,commit_calls,commit_bytes,ref_calls,ref_bytes,"
            "tile_logical_bytes,tile_get_calls,tile_get_bytes,tile_stat_calls,tile_stat_bytes,"
-           "post_logical_bytes,post_get_calls,post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
+           "post_logical_bytes,post_get_calls,post_get_bytes,post_stat_calls,post_stat_bytes,transaction_"
+           "ns\n";
     out << policy << ',' << l.name << ',' << w.name << ',' << l.filter() << ',' << layout_dataset_bytes << ','
         << l.chunk_rows << ',' << l.chunk_cols << ',' << l.chunk_bytes() << ',' << logical_calls << ','
         << logical_bytes << ',' << r.base_storage << ',' << r.child_storage << ',' << r.parent_eof << ','
-        << r.commit_eof << ',' << r.child.height << ',' << r.child.tree_nodes << ',' << r.child.leaf_nodes << ','
-        << r.child.native_extents << ',' << draw_r << ',' << meta_r << ',' << draw_w << ',' << meta_w;
+        << r.commit_eof << ',' << r.child.height << ',' << r.child.tree_nodes << ',' << r.child.leaf_nodes
+        << ',' << r.child.native_extents << ',' << draw_r << ',' << meta_r << ',' << draw_w << ',' << meta_w;
     for (const auto *op : {"get_", "put_", "stat_"})
         append_traffic(out, run, "update_", op);
     out << ',' << created;
@@ -1973,7 +1981,7 @@ check_layout()
     struct case_t {
         const char *layout, *workload;
     };
-    const std::string policy = map_policy();
+    const std::string                               policy = map_policy();
     std::map<std::string, std::vector<std::string>> rows;
     for (const auto &c : {case_t{"contiguous", "tile_64k"}, case_t{"chunk_64k", "tile_64k"},
                           case_t{"scaleoffset_64k", "band_64k"}, case_t{"scaleoffset_64k", "full_compact"}}) {
@@ -1982,7 +1990,7 @@ check_layout()
         CHECK(without_time(x) == without_time(y));
         const auto v = layout_row(x, 48);
         CHECK(v[0] == policy && v[1] == c.layout && v[2] == c.workload);
-        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
+        auto       n  = [&](size_t i) { return std::stoull(v.at(i)); };
         const bool so = c.layout == std::string_view("scaleoffset_64k");
         CHECK(v[3] == (so ? "scaleoffset" : "none") && n(4) == layout_dataset_bytes);
         CHECK(n(8) == 1 && n(9) == args.w.bytes() && n(37) == 65536 && n(42) == layout_dataset_bytes);

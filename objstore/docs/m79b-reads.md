@@ -65,8 +65,8 @@ metadata cache and the engine alone.
 `objstore_vfd` reports `*flags = 0`: `H5FD_FEAT_DATA_SIEVE` is not advertised. HDF5 therefore does
 not activate contiguous raw-data sieving in either mode, and `H5Pset_sieve_buf_size(fapl, 0)` does
 not change `contiguous` traffic. `contiguous` with `default` against `raw_off` is a control. Only
-`chunk_64k` and `scaleoffset_64k` isolate the effect of HDF5's 1 MiB `rdcc` chunk cache, which
-`H5Pset_chunk_cache(dapl, 0, 0, 0.0)` disables.
+`chunk_64k` and `scaleoffset_64k` isolate the effect of HDF5's 8 MiB default `rdcc` chunk cache,
+which `H5Pset_chunk_cache(dapl, 0, 0, 0.0)` disables.
 
 | Pattern | `H5Dread` calls | Each call | Logical bytes | Meaning |
 | --- | --- | --- | --- | --- |
