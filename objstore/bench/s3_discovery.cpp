@@ -111,7 +111,7 @@ run_step(unsigned n)
     server.run_prefix        = config.prefix + "/";
     // Seed directly; _reserved stays absent so open() reserves it without n setup requests.
     for (unsigned i = 1; i <= n; ++i) {
-        const auto bytes = slot_body(i);
+        const auto bytes                                                              = slot_body(i);
         server.objects[server.run_prefix + "lineage/slots/main/" + std::to_string(i)] = {
             std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()),
             "\"seed" + std::to_string(i) + "\""};
@@ -138,12 +138,11 @@ run_step(unsigned n)
         slots_row("step", n, "get_ref", "ok", n, get);
     }
 
-    const ref_condition_t cond = n == 0 ? ref_condition_t{if_none_match_star_t{}}
-                                        : ref_condition_t{if_match_t{head->version_token}};
-    const auto            next_bytes = slot_body(n + 1);
-    put_ref_result_t      put_res;
-    const auto            put =
-        measure_s3(server, [&] { put_res = writer->put_ref("main", next_bytes, cond); });
+    const ref_condition_t cond =
+        n == 0 ? ref_condition_t{if_none_match_star_t{}} : ref_condition_t{if_match_t{head->version_token}};
+    const auto       next_bytes = slot_body(n + 1);
+    put_ref_result_t put_res;
+    const auto       put = measure_s3(server, [&] { put_res = writer->put_ref("main", next_bytes, cond); });
     CHECK(put_res.outcome == cas_outcome_t::ok);
     CHECK(put_res.version_token == slot_namespace(config) + "/lineage/slots/main/" + std::to_string(n + 1));
     CHECK(put.gets == n + 1 && !put.heads && put.puts == 1 && put.request_bytes == k_ref_encoded_size);
@@ -152,8 +151,7 @@ run_step(unsigned n)
 
     const auto       stale_bytes = slot_body(n + 2);
     put_ref_result_t stale_res;
-    const auto       stale =
-        measure_s3(server, [&] { stale_res = writer->put_ref("main", stale_bytes, cond); });
+    const auto stale = measure_s3(server, [&] { stale_res = writer->put_ref("main", stale_bytes, cond); });
     CHECK(stale_res.outcome == cas_outcome_t::lost && stale_res.err == errc_t::precondition_failed);
     CHECK(stale.gets == n + 2 && !stale.heads && stale.puts == 1);
     CHECK(stale.request_bytes == k_ref_encoded_size);

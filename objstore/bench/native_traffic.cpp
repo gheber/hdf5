@@ -2590,8 +2590,7 @@ struct history_run_t {
     std::vector<uint64_t> addresses;
     run_t                 run;
     tree_t                origin_tree, tip_tree;
-    uint64_t              first_ns{}, last_ns{}, chain_ns{}, branch_ns{}, tip_ns{}, mid_ns{}, origin_ns{},
-        reconcile_ns{};
+    uint64_t first_ns{}, last_ns{}, chain_ns{}, branch_ns{}, tip_ns{}, mid_ns{}, origin_ns{}, reconcile_ns{};
     uint64_t packs{}, pack_bytes{}, nodes{}, node_bytes{}, commits{}, commit_bytes{};
 };
 
@@ -2612,13 +2611,13 @@ history_read(run_t &run, os_store_t *store, os_mode_t mode, const std::string &s
              std::vector<int32_t> &buffer, uint64_t &ns, bool *keep)
 {
     std::fill(buffer.begin(), buffer.end(), 0);
-    os_info_t        info;
+    os_info_t info;
     run.enter(phase);
-    const auto  t0 = steady::now();
+    const auto  t0  = steady::now();
     auto        txn = begin(store, mode, selector, info);
     txn_guard_t tg{txn, -1, keep};
     CHECK(info.pin == expected_pin);
-    hid_t file{};
+    hid_t      file{};
     h5_guard_t d(open(txn, file), H5Dclose);
     slab_io(run, d, 0, history_elements, buffer, false);
     ns = ns_since(t0);
@@ -2662,9 +2661,9 @@ run_history(const history_args_t &a)
     const auto &dir = guard.d;
 
     history_run_t out;
-    out.a            = a;
-    const auto offset = setup(dir, history_elements);
-    const uint64_t base = ((offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes;
+    out.a                 = a;
+    const auto     offset = setup(dir, history_elements);
+    const uint64_t base   = ((offset + k_extent_bytes - 1) / k_extent_bytes) * k_extent_bytes;
     CHECK(offset % word == 0 && base + 3 * k_extent_bytes <= offset + history_dataset_bytes);
     out.offset = offset;
     out.base   = base;
@@ -2689,7 +2688,7 @@ run_history(const history_args_t &a)
         starts.push_back(start);
         auto &p = payloads.emplace_back(history_step_elements);
         for (hsize_t j = 0; j < history_step_elements; ++j) {
-            p[j]                = history_step_value(t, start + j);
+            p[j]                  = history_step_value(t, start + j);
             tip_expect[start + j] = p[j];
         }
         if (t == mid_step)
@@ -2702,8 +2701,8 @@ run_history(const history_args_t &a)
     store_guard_t store_guard{store, &guard.keep};
     CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
     CHECK(objstore_test::bind_native(store, dir) == OS_OK);
-    os_info_t info;
-    auto      t_origin = begin(store, OS_UPDATE, "main", info);
+    os_info_t   info;
+    auto        t_origin = begin(store, OS_UPDATE, "main", info);
     txn_guard_t origin_guard{t_origin, -1, &guard.keep};
     {
         hid_t      file{};
@@ -2723,8 +2722,8 @@ run_history(const history_args_t &a)
 
     nt::trace()         = nt::trace_t{};
     nt::trace().enabled = true;
-    auto             &run = out.run;
-    std::string       mid_pin = origin_pin, tip_pin;
+    auto       &run     = out.run;
+    std::string mid_pin = origin_pin, tip_pin;
     for (unsigned t = 1; t <= depth; ++t) {
         const std::string phase = "step_" + std::to_string(t);
         run.enter(phase);
@@ -2757,15 +2756,13 @@ run_history(const history_args_t &a)
 
     history_read(run, store, OS_BRANCH, "main", "branch", tip_pin, tip_expect, buffer, out.branch_ns,
                  &guard.keep);
-    history_read(run, store, OS_COMMIT, tip_pin, "tip", tip_pin, tip_expect, buffer, out.tip_ns,
-                 &guard.keep);
-    history_read(run, store, OS_COMMIT, mid_pin, "mid", mid_pin, mid_expect, buffer, out.mid_ns,
-                 &guard.keep);
+    history_read(run, store, OS_COMMIT, tip_pin, "tip", tip_pin, tip_expect, buffer, out.tip_ns, &guard.keep);
+    history_read(run, store, OS_COMMIT, mid_pin, "mid", mid_pin, mid_expect, buffer, out.mid_ns, &guard.keep);
     history_read(run, store, OS_COMMIT, origin_pin, "origin", origin_pin, origin_expect, buffer,
                  out.origin_ns, &guard.keep);
 
     run.enter("reconcile");
-    const auto r0 = steady::now();
+    const auto    r0 = steady::now();
     os_recovery_t proof{};
     CHECK(os_reconcile(t_origin, depth + 1, &proof) == OS_OK);
     out.reconcile_ns = ns_since(r0);
@@ -2842,7 +2839,7 @@ history_csv(const history_args_t &a)
     CHECK(r.commits == depth + 2 && r.node_bytes == r.nodes * 12320);
     const uint64_t immutable = r.pack_bytes + r.node_bytes + r.commit_bytes;
 
-    auto scope = [&](const std::vector<std::string> &phases) { return scope_stats(run, phases); };
+    auto       scope  = [&](const std::vector<std::string> &phases) { return scope_stats(run, phases); };
     const auto branch = scope({"branch"}), tip = scope({"tip"}), mid = scope({"mid"}),
                origin = scope({"origin"}), reconcile = scope({"reconcile"});
     CHECK(branch.get_calls == tip.get_calls + 1 && branch.get_bytes == tip.get_bytes + k_ref_encoded_size);
@@ -2881,9 +2878,8 @@ history_csv(const history_args_t &a)
     out << history_header << '\n';
     out << policy << ',' << depth << ',' << a.workload << ',' << history_dataset_bytes << ',' << r.offset
         << ',' << 4096 << ',' << 4096 * depth << ',' << pages.size() << ',' << extents.size() << ','
-        << r.origin_tree.height << ',' << r.origin_tree.tree_nodes << ','
-        << r.origin_tree.native_extents << ','
-        << r.tip_tree.height << ',' << r.tip_tree.tree_nodes << ',' << r.tip_tree.leaf_nodes << ','
+        << r.origin_tree.height << ',' << r.origin_tree.tree_nodes << ',' << r.origin_tree.native_extents
+        << ',' << r.tip_tree.height << ',' << r.tip_tree.tree_nodes << ',' << r.tip_tree.leaf_nodes << ','
         << r.tip_tree.native_extents << ',' << run.sum_prefix(store, first, "get_") << ','
         << run.sum_prefix(store, first, "put_") << ',' << run.sum_any(store, last, "get_") << ','
         << run.sum_prefix(store, last, "get_") << ',' << run.sum_any(store, last, "put_") << ','
