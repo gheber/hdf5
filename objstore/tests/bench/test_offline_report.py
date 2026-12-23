@@ -1253,6 +1253,405 @@ for policy_value in ("other", ""):
                        timeout=60, cwd=scratch, env=dict(os.environ, OBJSTORE_TEST_MAP=policy_value))
     check(p.returncode == 2 and p.stdout == "", "native reads refuses map policy " + repr(policy_value))
 
+# 15. M7.9b.6 consolidated summary. Synthetic 194-case matrices carry only the columns the summary reads, so
+# this section starts no benchmark process. The rows satisfy the cross-suite rules by construction, in code
+# that is independent of the runner.
+NB = 12320
+MI = 1 << 20
+m6header = "suite milestone policy direction cases samples promoted_cases total_native_extents primary_metric " \
+           "min_primary_amplification max_primary_amplification secondary_metric min_secondary_amplification " \
+           "max_secondary_amplification total_primary_bytes primary_bytes_vs_fixed min_median_ns max_median_ns".split()
+check(report["M79B_SUMMARY_HEADER"] == m6header and len(m6header) == 18, "m79b summary header")
+M6_SUITES = ("sweep", "locality", "scaling", "layout", "reads")
+M6_FILES = {"sweep": "native_sweep.csv", "locality": "native_locality.csv", "scaling": "native_scaling.csv",
+            "layout": "native_layout.csv", "reads": "native_reads.csv"}
+M6_MILESTONE = {"sweep": "M7.9b.1", "locality": "M7.9b.2", "scaling": "M7.9b.3", "layout": "M7.9b.4",
+                "reads": "M7.9b.5"}
+M6_READ_EXT = {"contiguous": 2, "chunk_64k": 2, "scaleoffset_64k": 1}
+
+
+def m6_traffic(policy, ext, put, node, post):
+    """Fresh-parent traffic: a hybrid native extent removes exactly one node from each of the three counters."""
+    cut = ext * NB if policy == "hybrid" else 0
+    return dict(native_extents=ext if policy == "hybrid" else 0, update_put_bytes=put - cut,
+                node_bytes=node - cut, post_get_bytes=post - cut)
+
+
+def m6_matrix(measured=20):
+    suites = {s: [] for s in M6_SUITES}
+    for policy in POLICIES6:
+        t = {s: 0 for s in M6_SUITES}
+
+        def add(suite, **v):
+            v.update(policy=policy, samples=measured)
+            v["median_transaction_ns" if suite != "reads" else "median_cold_ns"] = \
+                (1000 if policy == "fixed" else 900) + 10 * t[suite]
+            t[suite] += 1
+            suites[suite].append(v)
+        sweep_rows = {}
+        for size in report["SWEEP_SIZES"]:
+            for al in ("aligned", "shifted"):
+                ext = size // MI if al == "aligned" and size >= MI else 0
+                v = dict(alignment=al, logical_bytes=size, dataset_offset=2048, file_address=MI, pages=size // 4096 + 1,
+                         update_get_calls=2, update_get_bytes=4096 * (1 + (size % 4096 != 0)), update_put_calls=4,
+                         created_immutable_bytes=size + 900, post_get_calls=3,
+                         **m6_traffic(policy, ext, 5000 + 2 * size, 10 * NB, 3 * size + 100000))
+                sweep_rows[(al, size)] = v
+                add("sweep", **v)
+        for i, case in enumerate(report["LOCALITY_CASES"]):
+            if case == "single_64k":
+                v = dict(sweep_rows[("aligned", 65536)])
+                v.pop("alignment")
+                v["span_pages"] = v.pop("pages")
+                v["case"] = case
+            else:
+                v = dict(case=case, logical_bytes=65536, dataset_offset=2048, file_address=MI, span_pages=20 + i,
+                         update_get_calls=2, update_get_bytes=8192 + 4096 * i, update_put_calls=4,
+                         created_immutable_bytes=70000 + i, post_get_calls=3,
+                         **m6_traffic(policy, int(case == "page_strided_256b_x256"), 90000 + 100 * i, 10 * NB,
+                                      400000 + i))
+            add("locality", **v)
+        for size in report["SCALING_SIZES"]:
+            big = size >= 4 * MI
+            for w in report["SCALING_WORKLOADS"]:
+                nbytes = size if w == "full_rewrite" else 4096
+                if w == "demote_4k":
+                    ext = 2 if big and policy == "hybrid" else 0
+                    v = dict(update_put_bytes=7000 + size // 8, node_bytes=6 * NB,
+                             post_get_bytes=2 * size + 50000 - ext * NB, native_extents=ext)
+                else:
+                    ext = size // MI - 1 if big and w == "full_rewrite" else 0
+                    v = m6_traffic(policy, ext, 7000 + size // 8 + nbytes, 40 * NB, 2 * size + 50000)
+                add("scaling", dataset_bytes=size, workload=w, logical_bytes=nbytes, update_get_bytes=4096, **v)
+        for li, layout in enumerate(report["LAYOUTS"]):
+            for w, nbytes in report["LAYOUT_WORKLOADS"].items():
+                ext = 2 if w == "full_expand" else int(layout == "chunk_1m")
+                add("layout", layout=layout, workload=w, logical_bytes=nbytes, child_storage_bytes=4194304,
+                    commit_eof=4202496, commit_height=2, tree_nodes=2, leaf_nodes=1, update_get_bytes=8192 + li,
+                    **m6_traffic(policy, ext, 20000 + nbytes + 1000 * li, 3 * NB, 5000000 + li))
+        for li, layout in enumerate(report["READ_LAYOUTS"]):
+            for cache in report["READ_CACHES"]:
+                for pat, (_, lb) in report["READ_PATTERNS"].items():
+                    n = t["reads"]
+                    ext = M6_READ_EXT[layout] if policy == "hybrid" else 0
+                    avoided = int(ext > 0)
+                    common = dict(layout=layout, cache=cache, pattern=pat, logical_bytes=lb, warm_get_bytes=1000 * n,
+                                  commit_eof=4202496 if li < 2 else 1040000,
+                                  storage_bytes=4194304 if li < 2 else 900000, commit_height=2 if li < 2 else 1,
+                                  tree_nodes=2 if li < 2 else 1, leaf_nodes=1, native_extents=ext)
+                    add("reads", cold_node_get_calls=3 - avoided, cold_node_get_bytes=(3 - avoided) * NB,
+                        cold_get_bytes=150000 + 5000 * n - avoided * NB, **common)
+    return suites
+
+
+POLICIES6 = ("fixed", "hybrid")
+
+
+def m6_render(suites):
+    out = {}
+    for s, rows in suites.items():
+        cols = list(dict.fromkeys(k for r in rows for k in r))
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, cols, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+        out[M6_FILES[s]] = buf.getvalue()
+    return out
+
+
+def m6_find(suites, suite, policy, **kw):
+    hit = [r for r in suites[suite] if r["policy"] == policy and all(r.get(k) == v for k, v in kw.items())]
+    assert len(hit) == 1, (suite, policy, kw, len(hit))
+    return hit[0]
+
+
+t0 = time.monotonic()
+msuites = m6_matrix(20)
+check([len(msuites[s]) for s in M6_SUITES] == [48, 14, 36, 48, 48], "m79b synthetic row counts")
+m6 = list(csv.DictReader(io.StringIO(report["summarize_m79b"](m6_render(msuites), 20))))
+check([(r["policy"], r["suite"]) for r in m6] == [(p, s) for p in POLICIES6 for s in M6_SUITES], "m79b row order")
+check(sum(int(r["cases"]) for r in m6) == 194 and all(r["cases"] == str(c) for r, c in zip(m6, [24, 7, 18, 24, 24] * 2)),
+      "m79b case counts")
+check(all(r["samples"] == "20" and r["milestone"] == M6_MILESTONE[r["suite"]] for r in m6), "m79b samples, milestones")
+check(all(r["direction"] == ("read" if r["suite"] == "reads" else "write") for r in m6), "m79b directions")
+check(all((r["primary_metric"], r["secondary_metric"]) == (("cold_read_amplification", "warm_read_amplification")
+          if r["suite"] == "reads" else ("transfer_amplification", "total_amplification")) for r in m6), "m79b metrics")
+check(all(r["promoted_cases"] == "0" and r["total_native_extents"] == "0" and r["primary_bytes_vs_fixed"] == "1.0"
+          for r in m6[:5]), "m79b fixed rows have no promotion and ratio 1.0")
+check(all(int(r["promoted_cases"]) > 0 and int(r["total_native_extents"]) > 0 and float(r["primary_bytes_vs_fixed"]) < 1.0
+          for r in m6[5:]), "m79b hybrid rows promote and save bytes")
+# Hand-checked values. Hybrid sweep: aligned 1 MiB (1 extent) and 4 MiB (4 extents) are the only promotions.
+hs = m6[5]
+check((hs["promoted_cases"], hs["total_native_extents"]) == ("2", "5"), "m79b hybrid sweep promotions")
+check(hs["min_median_ns"] == "900" and hs["max_median_ns"] == "1130" and m6[0]["max_median_ns"] == "1230"
+      and m6[1]["max_median_ns"] == "1060" and m6[2]["max_median_ns"] == "1170" and m6[4]["min_median_ns"] == "1000",
+      "m79b median bounds")
+fs, fl = m6[0], m6[1]
+check(int(fs["total_primary_bytes"]) == sum(5000 + 2 * n for n in report["SWEEP_SIZES"]) * 2, "m79b fixed sweep bytes")
+check(float(hs["primary_bytes_vs_fixed"]) == int(hs["total_primary_bytes"]) / int(fs["total_primary_bytes"])
+      and int(fs["total_primary_bytes"]) - int(hs["total_primary_bytes"]) == 5 * NB, "m79b hybrid sweep ratio")
+check(float(fs["min_primary_amplification"]) == (5000 + 2 * 4194304) / 4194304
+      and float(fs["max_primary_amplification"]) == (5000 + 8) / 4
+      and float(fs["max_secondary_amplification"]) == (5000 + 8 + 8192) / 4, "m79b fixed sweep amplification")
+check(float(fl["max_primary_amplification"]) == (5000 + 2 * 65536) / 65536 and
+      float(m6[6]["primary_bytes_vs_fixed"]) == int(m6[6]["total_primary_bytes"]) / int(fl["total_primary_bytes"])
+      and int(fl["total_primary_bytes"]) - int(m6[6]["total_primary_bytes"]) == NB, "m79b locality values")
+rd_f = [r for r in msuites["reads"] if r["policy"] == "fixed"]
+check(float(m6[4]["min_primary_amplification"]) == min(r["cold_get_bytes"] / r["logical_bytes"] for r in rd_f)
+      and float(m6[4]["max_secondary_amplification"]) == max(r["warm_get_bytes"] / r["logical_bytes"] for r in rd_f)
+      and int(m6[4]["total_primary_bytes"]) == sum(r["cold_get_bytes"] for r in rd_f), "m79b reads fixed values")
+check(int(m6[4]["total_primary_bytes"]) - int(m6[9]["total_primary_bytes"]) == 24 * NB
+      and (m6[9]["promoted_cases"], m6[9]["total_native_extents"]) == ("24", "40"), "m79b reads hybrid values")
+check(int(m6[2]["total_primary_bytes"]) - int(m6[7]["total_primary_bytes"]) == 3 * 0 + (3 + 15 + 31) * NB
+      and m6[7]["promoted_cases"] == "6" and m6[7]["total_native_extents"] == str(3 + 15 + 31 + 3 * 2),
+      "m79b scaling hybrid values")
+
+
+def m6_refused(what, expected, mutate, drop=None):
+    suites = m6_matrix(20)
+    mutate(suites)
+    outputs = m6_render(suites)
+    if drop:
+        del outputs[drop]
+    try:
+        report["summarize_m79b"](outputs, 20)
+    except report["ReportError"] as e:
+        check(expected in str(e), f"m79b refusal for the wrong reason: {what}: expected {expected!r}, got {str(e)!r}")
+        return
+    check(False, "m79b accepted: " + what)
+
+
+def m6_set(suite, policy, field, delta, **kw):
+    def mutate(suites):
+        m6_find(suites, suite, policy, **kw)[field] += delta
+    return mutate
+
+
+m6_refused("missing suite", "missing suite output native_scaling.csv", lambda s: None, drop="native_scaling.csv")
+m6_refused("missing sweep", "missing suite output native_sweep.csv", lambda s: None, drop="native_sweep.csv")
+m6_refused("short suite", "has 23 hybrid rows, expected 24", lambda s: s["reads"].pop())
+m6_refused("short locality", "has 6 fixed rows, expected 7", lambda s: s["locality"].remove(s["locality"][6]))
+m6_refused("samples", "samples 19 differ from measured 20", m6_set("layout", "hybrid", "samples", -1,
+                                                                  layout="chunk_1m", workload="tile_64k"))
+FRESH = {"sweep": dict(alignment="aligned", logical_bytes=1048576), "locality": dict(case="page_strided_256b_x256"),
+         "scaling": dict(dataset_bytes=33554432, workload="full_rewrite"),
+         "layout": dict(layout="chunk_64k", workload="full_expand")}
+for suite_, kw_ in FRESH.items():
+    for field_, tag_ in (("update_put_bytes", "update_put_bytes saving"), ("node_bytes", "node_bytes saving"),
+                         ("post_get_bytes", "post_get_bytes saving")):
+        for d_ in (1, -1):
+            m6_refused(f"{suite_} {field_} {d_:+d}", f"m79b: {suite_} " + "/".join(map(str, kw_.values())) + " fresh-parent " + tag_,
+                       m6_set(suite_, "hybrid", field_, d_, **kw_))
+m6_refused("fixed side put", "fresh-parent update_put_bytes saving", m6_set("sweep", "fixed", "update_put_bytes", 5,
+                                                                         alignment="shifted", logical_bytes=4))
+m6_refused("demote put", "demotion update_put_bytes differs", m6_set("scaling", "hybrid", "update_put_bytes", 1,
+                                                                   dataset_bytes=16777216, workload="demote_4k"))
+m6_refused("demote put small", "demotion update_put_bytes differs", m6_set("scaling", "fixed", "update_put_bytes", 1,
+                                                                         dataset_bytes=262144, workload="demote_4k"))
+m6_refused("demote post", "demotion post_get_bytes saving", m6_set("scaling", "hybrid", "post_get_bytes", 1,
+                                                                 dataset_bytes=33554432, workload="demote_4k"))
+m6_refused("demote post small", "demotion post_get_bytes saving", m6_set("scaling", "hybrid", "post_get_bytes", -1,
+                                                                       dataset_bytes=262144, workload="demote_4k"))
+RK = dict(layout="chunk_64k", cache="default", pattern="seq_full")
+m6_refused("reads cold bytes", "cold GET saving differs from the node GET saving",
+           m6_set("reads", "hybrid", "cold_get_bytes", 1, **RK))
+m6_refused("reads cold bytes fixed", "cold GET saving differs from the node GET saving",
+           m6_set("reads", "fixed", "cold_get_bytes", -1, **RK))
+
+
+def m6_too_many(suites):
+    r = m6_find(suites, "reads", "hybrid", **RK)
+    r["cold_node_get_calls"] -= 2
+    r["cold_node_get_bytes"] -= 2 * NB
+    r["cold_get_bytes"] -= 2 * NB
+
+
+m6_refused("reads avoided calls above extents", "avoided node GET calls 3 are outside 0..native_extents", m6_too_many)
+
+
+def m6_negative(suites):
+    r = m6_find(suites, "reads", "hybrid", **RK)
+    r["cold_node_get_calls"] += 4
+    r["cold_node_get_bytes"] += 4 * NB
+    r["cold_get_bytes"] += 4 * NB
+
+
+m6_refused("reads avoided calls below zero", "avoided node GET calls -3 are outside", m6_negative)
+
+
+def m6_unaligned_node_bytes(suites):
+    for pol_ in POLICIES6:
+        r = m6_find(suites, "reads", pol_, **RK)
+        d = 7 if pol_ == "fixed" else 0
+        r["cold_node_get_bytes"] += d
+        r["cold_get_bytes"] += d
+
+
+m6_refused("reads unaligned node byte saving", "cold node GET byte saving", m6_unaligned_node_bytes)
+m6_refused("reads warm bytes", "warm_get_bytes differs between policies",
+           m6_set("reads", "hybrid", "warm_get_bytes", 1, layout="scaleoffset_64k", cache="raw_off", pattern="random_4k"))
+m6_refused("fixed row native extents", "fixed row has native extents",
+           m6_set("locality", "fixed", "native_extents", 1, case="strided_4k_x16"))
+
+
+def m6_unknown_case(suites):
+    for pol_ in POLICIES6:
+        m6_find(suites, "reads", pol_, layout="contiguous", cache="default", pattern="seq_full")["layout"] = "bogus"
+
+
+m6_refused("substituted unknown case across both policies", "has an unexpected case ('bogus'", m6_unknown_case)
+
+
+def m6_swapped_order(suites):
+    suites["locality"][0], suites["locality"][1] = suites["locality"][1], suites["locality"][0]
+
+
+m6_refused("out-of-order cases", "locality fixed case order differs", m6_swapped_order)
+for bad_csv, msg in (("policy,case,policy\n", "missing or duplicate header column"),
+                     ("policy,case\nfixed,single_64k,extra\n", "wrong column count")):
+    try:
+        outs = m6_render(m6_matrix(20))
+        outs["native_locality.csv"] = bad_csv
+        report["summarize_m79b"](outs, 20)
+        check(False, "m79b accepted malformed CSV: " + msg)
+    except report["ReportError"] as e:
+        check(msg in str(e), f"m79b malformed CSV wrong message: expected {msg!r}, got {str(e)!r}")
+m6_refused("zero logical_bytes denominator", "locality logical_bytes must be positive",
+           lambda s: [m6_find(s, "locality", p, case="strided_4k_x16").update(logical_bytes=0) for p in POLICIES6])
+m6_refused("zero median time", "locality median time must be positive",
+           m6_set("locality", "fixed", "median_transaction_ns", -1010, case="adjacent_4k_x16"))
+m6_refused("zero fixed primary bytes denominator", "scaling fixed total primary bytes must be positive",
+           lambda s: [r.update(update_put_bytes=0, native_extents=0, node_bytes=40 * NB, post_get_bytes=50000)
+                      for r in s["scaling"]])
+for field_ in ("update_get_calls", "update_get_bytes", "created_immutable_bytes", "post_get_calls", "dataset_offset",
+               "file_address", "update_put_calls"):
+    m6_refused("overlap " + field_, "sweep aligned 65536 and locality single_64k differ in " + field_,
+               m6_set("locality", "hybrid", field_, 1, case="single_64k"))
+for field_ in ("update_put_bytes", "post_get_bytes"):
+    m6_refused("overlap " + field_, "sweep aligned 65536 and locality single_64k differ in " + field_,
+               lambda s, f=field_: [m6_find(s, "locality", p, case="single_64k").__setitem__(f,
+                   m6_find(s, "locality", p, case="single_64k")[f] + 1) for p in POLICIES6])
+
+
+def m6_overlap_extents(suites):
+    r = m6_find(suites, "locality", "hybrid", case="single_64k")
+    r["native_extents"] += 1
+    for f in ("update_put_bytes", "node_bytes", "post_get_bytes"):
+        r[f] -= NB
+
+
+m6_refused("overlap native_extents", "hybrid sweep aligned 65536 and locality single_64k differ in native_extents",
+           m6_overlap_extents)
+m6_refused("overlap pages", "locality single_64k differ in pages", m6_set("locality", "fixed", "span_pages", 1, case="single_64k"))
+for lay_ in ("contiguous", "chunk_64k"):
+    for field_, rfield_ in (("commit_eof", "commit_eof"), ("tree_nodes", "tree_nodes"), ("leaf_nodes", "leaf_nodes"),
+                            ("commit_height", "commit_height"), ("storage_bytes", "storage_bytes"),
+                            ("native_extents", "native_extents")):
+        for pol_ in POLICIES6:
+            if rfield_ == "native_extents" and pol_ == "fixed":
+                continue
+            m6_refused(f"reads {lay_} {field_} {pol_}",
+                       f"{pol_} layout {lay_} full_expand and reads {lay_}/raw_off/hot_tile differ in {rfield_}",
+                       m6_set("reads", pol_, field_, 1, layout=lay_, cache="raw_off", pattern="hot_tile"))
+m6_refused("reads layout overlap points at the layout field", "differ in storage_bytes",
+           m6_set("layout", "fixed", "child_storage_bytes", 1, layout="contiguous", workload="full_expand"))
+# The scaleoffset reads fixture is not the layout full_expand child, so it is not tied to it.
+m6_set("reads", "fixed", "commit_eof", 1, layout="scaleoffset_64k", cache="raw_off", pattern="hot_tile")(msuites)
+try:
+    report["summarize_m79b"](m6_render(msuites), 20)
+except report["ReportError"] as e:
+    check(False, "scaleoffset reads commit fields are not tied to layout: " + str(e))
+
+# 15b. --m79b through main() with stubbed children: every suite function runs its commands through the stub.
+p6 = runpy.run_path(runner)
+p6g = p6["main"].__globals__
+M6_COUNTS = {"sweep": 48, "locality": 14, "scaling": 36, "layout": 48, "reads": 48}
+M6_STATE = {"seen_envs": []}
+
+
+def m6_fake_command(argv, policy, cwd):
+    M6_STATE["seen_envs"].append(p6["child_env"](policy))
+    return types.SimpleNamespace(returncode=0, stdout="stub\n", stderr=""), 0.001
+
+
+def m6_fake_suite(suite):
+    def run(traffic, measured, warmup, execute):
+        raw = M6_FILES[suite].replace(".csv", "_samples.csv")
+        for i in range(M6_COUNTS[suite]):
+            for k in range(-warmup, measured):
+                execute(raw, POLICIES6[i // (M6_COUNTS[suite] // 2)], [traffic, suite, str(i)],
+                        stage="warmup" if k < 0 else "measured", trial=k + 1 + (warmup if k < 0 else 0))
+        return {raw: "stage,trial\n", M6_FILES[suite]: m6_render(M6_STATE["suites"])[M6_FILES[suite]]}
+    return run
+
+
+p6g["run_command"] = m6_fake_command
+for name in ("validate_discovery", "validate_csv", "validate_amplification", "validate_trials"):
+    p6g[name] = lambda *a, **k: []
+for suite_ in M6_SUITES:
+    p6g["run_" + suite_] = m6_fake_suite(suite_)
+M6_NAMES = (["discovery.csv"] + [n % p for p in POLICIES6 for n in ("native_traffic_%s.csv", "native_amplification_%s.csv",
+            "native_trials_%s.csv")] + [f for s in M6_SUITES for f in (M6_FILES[s], M6_FILES[s].replace(".csv", "_samples.csv"))]
+            + ["m79b_summary.csv"])
+check(len(M6_NAMES) == 18, "eighteen m79b output files")
+old_aws = os.environ.get("AWS_SECRET_ACCESS_KEY")
+os.environ["AWS_SECRET_ACCESS_KEY"] = secret
+try:
+    for measured_, warmup_, extra_flags in ((1, 0, []), (1, 1, ["--sweep", "--reads"]), (2, 1, [])):
+        tag = f"{measured_}_{warmup_}_{len(extra_flags)}"
+        M6_STATE["suites"] = m6_matrix(measured_)
+        M6_STATE["seen_envs"].clear()
+        d = fake_build("m79b_stub_" + tag)
+        o = os.path.join(scratch, "m79b_out_" + tag)
+        code = p6["main"](["--build-dir", d, "--output", o, "--m79b", *extra_flags, "--measured", str(measured_),
+                           "--warmup", str(warmup_)])
+        check(code == 0, "stub m79b run exits 0 for " + tag)
+        if code:
+            continue
+        m = json.load(open(os.path.join(o, "manifest.json")))
+        check(m["milestone"] == "M7.9b.6" and m["parameters"]["m79b"] is True
+              and all(m["parameters"][s] is True for s in M6_SUITES), "m79b manifest milestone and flags " + tag)
+        check(sorted(os.listdir(o)) == sorted(M6_NAMES + ["manifest.json"]), "m79b report holds exactly 18 files and the manifest " + tag)
+        check(set(m["files"]) == set(M6_NAMES) and all(len(v["sha256"]) == 64 for v in m["files"].values()), "m79b digests " + tag)
+        check(open(os.path.join(o, "m79b_summary.csv")).read() == report["summarize_m79b"](m6_render(M6_STATE["suites"]), measured_)
+              and len(list(csv.DictReader(open(os.path.join(o, "m79b_summary.csv"))))) == 10, "m79b summary file " + tag)
+        check(len(m["commands"]) == 7 + 194 * (measured_ + warmup_), "m79b command count " + tag)
+        blob = json.dumps(m)
+        check(secret not in blob and "AWS_" not in blob, "no credentials in the m79b manifest " + tag)
+        check(M6_STATE["seen_envs"] and all("AWS_SECRET_ACCESS_KEY" not in e and secret not in str(e)
+                                            for e in M6_STATE["seen_envs"]), "child_env scrubs AWS credentials " + tag)
+        v = m["validation"]
+        check("cross-suite" in v and "fresh-parent extent node savings" in v, "m79b cross-suite wording " + tag)
+        if measured_ + warmup_ >= 2:
+            check("repeat stability" in v and "single-trial schema checks" not in v, "m79b multi-trial wording " + tag)
+        else:
+            check("repeat stability" not in v and "single-trial" in v, "m79b single-trial wording: " + v)
+finally:
+    if old_aws is None:
+        os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+    else:
+        os.environ["AWS_SECRET_ACCESS_KEY"] = old_aws
+# Cross-suite validation failure through main() writes no manifest and no CSV.
+bad_suites = m6_matrix(1)
+m6_find(bad_suites, "locality", "hybrid", case="single_64k")["update_get_calls"] += 1
+M6_STATE["suites"] = bad_suites
+d = fake_build("m79b_stub_fail")
+o = os.path.join(scratch, "m79b_out_fail")
+check(p6["main"](["--build-dir", d, "--output", o, "--m79b", "--measured", "1", "--warmup", "0"]) == 1
+      and not os.path.exists(os.path.join(o, "manifest.json"))
+      and not [n for n in os.listdir(o) if n.endswith(".csv")], "failed m79b summary leaves no manifest or csv")
+# Without --m79b, even all five individual flags keep the M7.9b.5 milestone and omit m79b_summary.csv.
+M6_STATE["suites"] = m6_matrix(1)
+for tag, flags in (("reads_only", ["--reads"]),
+                   ("all_five", ["--sweep", "--locality", "--scaling", "--layout", "--reads"])):
+    d = fake_build("m79b_stub_none_" + tag)
+    o = os.path.join(scratch, "m79b_out_none_" + tag)
+    check(p6["main"](["--build-dir", d, "--output", o, *flags, "--measured", "1", "--warmup", "0"]) == 0
+          and json.load(open(os.path.join(o, "manifest.json")))["milestone"] == "M7.9b.5"
+          and "m79b" not in json.load(open(os.path.join(o, "manifest.json")))["parameters"]
+          and not os.path.exists(os.path.join(o, "m79b_summary.csv")), "no summary without --m79b: " + tag)
+
+
 if failures:
     sys.exit(1)
 print("offline_report: all checks passed")

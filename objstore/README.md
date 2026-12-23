@@ -46,6 +46,8 @@ holds code, fixture generators, tests and benchmark commands.
 | M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. M6.3 adds a local map benchmark. |
 | M7: S3 | [Read an exact commit from S3](docs/m7-s3.md) (experimental C++ store) |
 | M7.6: Writable qualification | [Offline conditional publication qualification](docs/m7-writable-qualification.md): loopback emulator evidence only, test-only write path, no live S3 |
+| M7.9a: Offline report | [Offline benchmark report](docs/m79a-report.md): one validated report from the loopback discovery benchmark and the local native traffic benchmark |
+| M7.9b: Workloads | [Workload characterization](docs/m79b-workloads.md): five local suites (194 cases) and `--m79b` consolidated summary; local store and VFD accounting plus timing, no live S3 |
 
 ## Building and testing M2 without HDF5
 

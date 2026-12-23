@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md and docs/m79b-reads.md.
+docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md, docs/m79b-reads.md and docs/m79b-workloads.md.
 """
 import argparse
 import csv
@@ -797,6 +797,167 @@ def run_reads(traffic, measured, warmup, execute):
     return {"native_reads_samples.csv": raw.getvalue(), "native_reads.csv": summary.getvalue()}
 
 
+# M7.9b.6: one summary over the five workload suites, with rules that tie the suites together.
+M79B_SUMMARY_HEADER = (
+    "suite milestone policy direction cases samples promoted_cases total_native_extents primary_metric "
+    "min_primary_amplification max_primary_amplification secondary_metric min_secondary_amplification "
+    "max_secondary_amplification total_primary_bytes primary_bytes_vs_fixed min_median_ns max_median_ns").split()
+# suite: (milestone, summary file, key columns that name a case, cases per policy)
+M79B_SUITES = {
+    "sweep": ("M7.9b.1", "native_sweep.csv", ("alignment", "logical_bytes"), 24),
+    "locality": ("M7.9b.2", "native_locality.csv", ("case",), 7),
+    "scaling": ("M7.9b.3", "native_scaling.csv", ("dataset_bytes", "workload"), 18),
+    "layout": ("M7.9b.4", "native_layout.csv", ("layout", "workload"), 24),
+    "reads": ("M7.9b.5", "native_reads.csv", ("layout", "cache", "pattern"), 24),
+}
+M79B_EXPECTED_KEYS = {
+    "sweep": [(a, str(n)) for n in SWEEP_SIZES for a in ALIGNMENTS],
+    "locality": [(c,) for c in LOCALITY_CASES],
+    "scaling": [(str(n), w) for n in SCALING_SIZES for w in SCALING_WORKLOADS],
+    "layout": [(l, w) for l in LAYOUTS for w in LAYOUT_WORKLOADS],
+    "reads": [(l, c, p) for l in READ_LAYOUTS for c in READ_CACHES for p in READ_PATTERNS],
+}
+# The sweep and locality suites place the same 64 KiB aligned write; the field names differ in one column.
+M79B_SWEEP_LOCALITY = (("dataset_offset", "dataset_offset"), ("file_address", "file_address"), ("pages", "span_pages"),
+                       ("native_extents", "native_extents"), ("update_get_calls", "update_get_calls"),
+                       ("update_get_bytes", "update_get_bytes"), ("update_put_calls", "update_put_calls"),
+                       ("update_put_bytes", "update_put_bytes"),
+                       ("created_immutable_bytes", "created_immutable_bytes"), ("post_get_calls", "post_get_calls"),
+                       ("post_get_bytes", "post_get_bytes"))
+# The reads fixture is a full write of the dataset, the same tree as the layout full_expand child.
+M79B_LAYOUT_READS = (("child_storage_bytes", "storage_bytes"), ("commit_eof", "commit_eof"),
+                     ("commit_height", "commit_height"), ("tree_nodes", "tree_nodes"),
+                     ("leaf_nodes", "leaf_nodes"), ("native_extents", "native_extents"))
+
+
+def m79b_int(row, name, what):
+    return integer(row.get(name) or "", "m79b %s %s" % (what, name))
+
+
+def m79b_suite(outputs, suite, measured):
+    milestone, name, keys, count = M79B_SUITES[suite]
+    expected = M79B_EXPECTED_KEYS[suite]
+    expected_set = set(expected)
+    need(name in outputs, "m79b: missing suite output " + name)
+    text = outputs[name]
+    need(text.endswith("\n"), "m79b: %s does not end with a newline" % name)
+    raw_rows = list(csv.reader(io.StringIO(text)))
+    need(raw_rows and len(raw_rows[0]) == len(set(raw_rows[0])) and all(raw_rows[0]),
+         "m79b: %s has a missing or duplicate header column" % name)
+    header = raw_rows[0]
+    for raw in raw_rows[1:]:
+        need(len(raw) == len(header), "m79b: %s has wrong column count in row %r" % (name, raw))
+    rows = [dict(zip(header, raw)) for raw in raw_rows[1:]]
+    by = {p: {} for p in POLICIES}
+    for r in rows:
+        need(r.get("policy") in by, "m79b: %s has an unknown policy %r" % (suite, r.get("policy")))
+        key = tuple(r.get(k) for k in keys)
+        need(None not in key and "" not in key and key not in by[r["policy"]],
+             "m79b: %s has a missing or duplicate case %r" % (suite, key))
+        need(key in expected_set, "m79b: %s has an unexpected case %r" % (suite, key))
+        by[r["policy"]][key] = r
+    for p in POLICIES:
+        need(len(by[p]) == count, "m79b: %s has %d %s rows, expected %d" % (suite, len(by[p]), p, count))
+        need(list(by[p]) == expected, "m79b: %s %s case order differs from the workload matrix" % (suite, p))
+    for r in rows:
+        need(r.get("samples") == str(measured), "m79b: %s samples %s differ from measured %d" % (suite, r.get("samples"), measured))
+    return by
+
+
+def m79b_pairs(by, skip=lambda key: False):
+    return [(key, by["fixed"][key], by["hybrid"][key]) for key in by["fixed"] if not skip(key)]
+
+
+def summarize_m79b(outputs, measured):
+    suites = {s: m79b_suite(outputs, s, measured) for s in M79B_SUITES}
+    num = m79b_int
+    for s in M79B_SUITES:
+        for k, f in suites[s]["fixed"].items():
+            what = "%s %s" % (s, "/".join(k))
+            need(num(f, "native_extents", what) == 0, "m79b: %s fixed row has native extents" % what)
+    # Extent promotion on a fresh parent saves exactly one node per native extent.
+    fresh = []
+    for s in ("sweep", "locality", "scaling", "layout"):
+        fresh += [(s, k, f, h) for k, f, h in m79b_pairs(suites[s], (lambda k: k[1] == "demote_4k") if s == "scaling" else (lambda k: False))]
+    need(len(fresh) == 67, "m79b: expected 67 fresh-parent policy pairs, found %d" % len(fresh))
+    for field in ("update_put_bytes", "node_bytes", "post_get_bytes"):
+        for s, k, f, h in fresh:
+            what = "%s %s" % (s, "/".join(k))
+            saved = num(f, field, what) - num(h, field, what)
+            need(saved == num(h, "native_extents", what) * NODE_BYTES,
+                 "m79b: %s fresh-parent %s saving %d is not native_extents * %d" % (what, field, saved, NODE_BYTES))
+    # Demoting an inherited extent costs no PUT bytes and leaves its node GETs in the next read.
+    demote = [(k, f, h) for k, f, h in m79b_pairs(suites["scaling"]) if k[1] == "demote_4k"]
+    need(len(demote) == 6, "m79b: expected 6 demote_4k policy pairs, found %d" % len(demote))
+    for k, f, h in demote:
+        what = "scaling " + "/".join(k)
+        need(num(f, "update_put_bytes", what) == num(h, "update_put_bytes", what),
+             "m79b: %s demotion update_put_bytes differs between policies" % what)
+        saved = num(f, "post_get_bytes", what) - num(h, "post_get_bytes", what)
+        need(saved == num(h, "native_extents", what) * NODE_BYTES,
+             "m79b: %s demotion post_get_bytes saving %d is not native_extents * %d" % (what, saved, NODE_BYTES))
+    # Reads: a native extent can only remove node GETs, and only as many as it has extents.
+    for k, f, h in m79b_pairs(suites["reads"]):
+        what = "reads " + "/".join(k)
+        node_saved = num(f, "cold_node_get_bytes", what) - num(h, "cold_node_get_bytes", what)
+        need(num(f, "cold_get_bytes", what) - num(h, "cold_get_bytes", what) == node_saved,
+             "m79b: %s cold GET saving differs from the node GET saving" % what)
+        avoided = num(f, "cold_node_get_calls", what) - num(h, "cold_node_get_calls", what)
+        need(0 <= avoided <= num(h, "native_extents", what),
+             "m79b: %s avoided node GET calls %d are outside 0..native_extents" % (what, avoided))
+        need(node_saved == avoided * NODE_BYTES,
+             "m79b: %s cold node GET byte saving %d is not avoided_calls * %d" % (what, node_saved, NODE_BYTES))
+        need(num(f, "warm_get_bytes", what) == num(h, "warm_get_bytes", what),
+             "m79b: %s warm_get_bytes differs between policies" % what)
+    # The same point measured by two suites.
+    for p in POLICIES:
+        a, b = suites["sweep"][p][("aligned", "65536")], suites["locality"][p][("single_64k",)]
+        for fa, fb in M79B_SWEEP_LOCALITY:
+            need(num(a, fa, "sweep") == num(b, fb, "locality"),
+                 "m79b: %s sweep aligned 65536 and locality single_64k differ in %s" % (p, fa))
+        for layout in ("contiguous", "chunk_64k"):
+            a = suites["layout"][p][(layout, "full_expand")]
+            for k, b in suites["reads"][p].items():
+                if k[0] != layout:
+                    continue
+                for fa, fb in M79B_LAYOUT_READS:
+                    need(num(a, fa, "layout") == num(b, fb, "reads"),
+                         "m79b: %s layout %s full_expand and reads %s differ in %s" % (p, layout, "/".join(k), fb))
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(M79B_SUMMARY_HEADER)
+    for p in POLICIES:
+        for s, (milestone, _, _, _) in M79B_SUITES.items():
+            rows = list(suites[s][p].values())
+            read = s == "reads"
+            what = s
+            for r in rows:
+                need(num(r, "logical_bytes", what) > 0, "m79b: %s logical_bytes must be positive" % what)
+                need(num(r, "median_cold_ns" if read else "median_transaction_ns", what) > 0,
+                     "m79b: %s median time must be positive" % what)
+            if read:
+                primary = [num(r, "cold_get_bytes", what) / num(r, "logical_bytes", what) for r in rows]
+                secondary = [num(r, "warm_get_bytes", what) / num(r, "logical_bytes", what) for r in rows]
+                total = sum(num(r, "cold_get_bytes", what) for r in rows)
+                times = [num(r, "median_cold_ns", what) for r in rows]
+            else:
+                primary = [num(r, "update_put_bytes", what) / num(r, "logical_bytes", what) for r in rows]
+                secondary = [(num(r, "update_put_bytes", what) + num(r, "update_get_bytes", what))
+                             / num(r, "logical_bytes", what) for r in rows]
+                total = sum(num(r, "update_put_bytes", what) for r in rows)
+                times = [num(r, "median_transaction_ns", what) for r in rows]
+            fixed_total = sum(num(r, "cold_get_bytes" if read else "update_put_bytes", what)
+                              for r in suites[s]["fixed"].values())
+            need(fixed_total > 0, "m79b: %s fixed total primary bytes must be positive" % what)
+            extents = [num(r, "native_extents", what) for r in rows]
+            w.writerow([s, milestone, p, "read" if read else "write", len(rows), measured,
+                        sum(e > 0 for e in extents), sum(extents),
+                        "cold_read_amplification" if read else "transfer_amplification", min(primary), max(primary),
+                        "warm_read_amplification" if read else "total_amplification", min(secondary), max(secondary),
+                        total, total / fixed_total, min(times), max(times)])
+    return out.getvalue()
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -868,7 +1029,8 @@ def utc_now():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Run the offline M7.9a benchmarks and write a validated report.")
+    ap = argparse.ArgumentParser(description="Run the offline M7.9a benchmarks and write a validated report.",
+                                 allow_abbrev=False)
     ap.add_argument("--build-dir", required=True, help="existing M7.9a build directory")
     ap.add_argument("--output", required=True, help="new report directory (must not exist)")
     ap.add_argument("--measured", type=int, default=5, help="measured trials, 1..%d" % MAX_MEASURED)
@@ -878,7 +1040,11 @@ def main(argv=None):
     ap.add_argument("--scaling", action="store_true", help="also run the 36 M7.9b.3 dataset size cases")
     ap.add_argument("--layout", action="store_true", help="also run the 48 M7.9b.4 dataset layout cases")
     ap.add_argument("--reads", action="store_true", help="also run the 48 M7.9b.5 read pattern and cache cases")
+    ap.add_argument("--m79b", action="store_true",
+                    help="run all five M7.9b workload suites (194 cases) and write m79b_summary.csv")
     args = ap.parse_args(argv)
+    if args.m79b:
+        args.sweep = args.locality = args.scaling = args.layout = args.reads = True
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
         need(0 <= args.warmup <= MAX_WARMUP, "--warmup must be in [0, %d]" % MAX_WARMUP)
@@ -938,6 +1104,8 @@ def main(argv=None):
             outputs.update(run_layout(traffic, args.measured, args.warmup, execute))
         if args.reads:
             outputs.update(run_reads(traffic, args.measured, args.warmup, execute))
+        if args.m79b:
+            outputs["m79b_summary.csv"] = summarize_m79b(outputs, args.measured)
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
@@ -1003,6 +1171,18 @@ def main(argv=None):
                 "accounting, cache effects, " +
                 ("non-timing repeat stability" if args.measured + args.warmup >= 2
                  else "single-trial schema and cross-pass checks") + " and policy agreement")
+        if args.m79b:
+            if args.measured + args.warmup < 2:
+                # One run per case cannot show repeat stability; the suite wording above would overstate it.
+                manifest["validation"] = (manifest["validation"]
+                                          .replace("non-timing repeat stability and policy agreement",
+                                                   "single-trial schema checks and policy agreement")
+                                          .replace("accounting and repeat stability",
+                                                   "accounting and single-trial schema checks"))
+            manifest["milestone"] = "M7.9b.6"
+            manifest["parameters"]["m79b"] = True
+            manifest["validation"] += (", cross-suite case counts and samples, fresh-parent extent node savings, "
+                                       "inherited-extent demotion, read node savings bound and overlapping-point agreement")
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete
