@@ -459,6 +459,17 @@ if(OBJSTORE_BUILD_PROBE)
     target_compile_definitions(native_replay PUBLIC OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_options(native_replay PRIVATE -Wall -Wextra)
 
+    # M7.9a.2: offline native read and update accounting. The check mode compares two runs.
+    add_executable(bench_native_traffic bench/native_traffic.cpp)
+    target_link_libraries(bench_native_traffic PRIVATE native_replay)
+    target_include_directories(bench_native_traffic PRIVATE tests/native)
+    target_compile_options(bench_native_traffic PRIVATE -Wall -Wextra)
+    foreach(policy fixed hybrid)
+      add_test(NAME bench_native_traffic_${policy} COMMAND bench_native_traffic check)
+      set_tests_properties(bench_native_traffic_${policy} PROPERTIES TIMEOUT 120
+                           ENVIRONMENT "OBJSTORE_TEST_MAP=${policy}")
+    endforeach()
+
     add_executable(test_native_mixed_types tests/native/mixed_types.cpp)
     target_link_libraries(test_native_mixed_types PRIVATE native_replay)
     target_compile_options(test_native_mixed_types PRIVATE -Wall -Wextra)
