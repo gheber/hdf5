@@ -257,8 +257,8 @@ struct txn_guard_t {
             os_close(t);
         if (query() && i.state == OS_FAILED)
             os_release(t); // drops the retained primary file attachment
-        if (query() && (i.state == OS_READY || i.state == OS_CLOSED || i.state == OS_ELIGIBLE ||
-                        i.state == OS_FAILED))
+        if (query() &&
+            (i.state == OS_READY || i.state == OS_CLOSED || i.state == OS_ELIGIBLE || i.state == OS_FAILED))
             os_abort(t);
         if (query() && i.state == OS_UNRESOLVED)
             os_detach(t);
@@ -2170,7 +2170,10 @@ run_reads(const reads_args_t &a)
     nt::trace()         = nt::trace_t{};
     nt::trace().enabled = false;
     struct trace_off_t {
-        ~trace_off_t() { nt::trace().enabled = false; }
+        ~trace_off_t()
+        {
+            nt::trace().enabled = false;
+        }
     } trace_off;
 
     char tmpl[] = "native-traffic-XXXXXX";
@@ -2264,14 +2267,14 @@ run_reads(const reads_args_t &a)
     os_info_t info;
     {
         clear_reads(buffers);
-        const auto  cold_started = steady::now();
+        const auto cold_started = steady::now();
         run.enter("cold_open");
         auto        txn1 = begin(store, OS_COMMIT, child, info);
         txn_guard_t guard1{txn1, -1, &guard.keep};
         CHECK(child == info.pin);
         hid_t file1{};
-        auto  d1   = open_reads(txn1, a.raw_off(), file1);
-        guard1.d   = d1;
+        auto  d1 = open_reads(txn1, a.raw_off(), file1);
+        guard1.d = d1;
         run.enter("cold_read");
         read_plan(run, d1, out.plan, buffers);
         out.cold_ns = ns_since(cold_started);
@@ -2299,8 +2302,8 @@ run_reads(const reads_args_t &a)
         txn_guard_t guard2{txn2, -1, &guard.keep};
         CHECK(child == info.pin);
         hid_t file2{};
-        auto  d2   = open_reads(txn2, a.raw_off(), file2);
-        guard2.d   = d2;
+        auto  d2 = open_reads(txn2, a.raw_off(), file2);
+        guard2.d = d2;
         run.enter("reopen_read");
         read_plan(run, d2, out.plan, buffers);
         out.reopen_ns = ns_since(reopen_started);
@@ -2511,13 +2514,13 @@ check_reads()
     struct case_t {
         const char *layout, *cache, *pattern;
     };
-    const std::string policy = map_policy();
+    const std::string                                         policy = map_policy();
     std::map<std::string, std::map<std::string, std::string>> rows;
     for (const auto &c :
          {case_t{"contiguous", "default", "hot_tile"}, case_t{"chunk_64k", "default", "hot_tile"},
           case_t{"scaleoffset_64k", "raw_off", "random_4k"}}) {
         const auto        args = parse_reads({c.layout, c.cache, c.pattern});
-        const std::string x    = reads_csv(args), y = reads_csv(args);
+        const std::string x = reads_csv(args), y = reads_csv(args);
         CHECK(without_reads_time(x) == without_reads_time(y));
         std::istringstream in(x);
         std::string        header, row, extra;
