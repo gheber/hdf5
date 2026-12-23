@@ -4,8 +4,14 @@
 #include "objstore/engine.hpp"
 #include "objstore_vfd.h"
 #include <H5FDdevelop.h>
+#ifdef OBJSTORE_WITH_S3
+#include "../store/s3_transport.hpp"
+#endif
 
 namespace objstore::native_test {
+#ifdef OBJSTORE_WITH_S3
+m7_s3::http_sink_t set_s3_http_sink(m7_s3::http_sink_t sink) noexcept;
+#endif
 using bytes_t = std::vector<std::byte>;
 struct stamp_t {
     // order merges the two streams. sequence follows the per-transaction

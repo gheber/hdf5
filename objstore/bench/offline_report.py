@@ -39,8 +39,8 @@ PHASES = (["pin"] + ["base_" + s for s in READ_SUFFIXES] + ["update_" + s for s 
           ["new_" + s for s in READ_SUFFIXES] + ["old_" + s for s in READ_SUFFIXES] + ["end"])
 DATASET_BYTES, SLAB_BYTES, WRITE_BYTES = 262144, 4096, 4096
 SCOPES = ("base_full", "base_slab", "update", "new_full", "new_slab", "old_full", "old_slab")
-LIVE_SWITCHES = ("OBJSTORE_LIVE_S3_READ", "OBJSTORE_LIVE_S3_SMOKE")
-LIVE_BINARIES = ("test_store_s3_live_read", "test_store_s3_live_smoke")
+LIVE_SWITCHES = ("OBJSTORE_LIVE_S3_READ", "OBJSTORE_LIVE_S3_SMOKE", "OBJSTORE_LIVE_S3_BENCH")
+LIVE_BINARIES = ("test_store_s3_live_read", "test_store_s3_live_smoke", "bench_s3_live")
 
 
 class ReportError(Exception):

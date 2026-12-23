@@ -34,6 +34,7 @@ target_link_libraries(objstore_store PRIVATE OpenSSL::Crypto)
 target_compile_options(objstore_store PRIVATE -Wall -Wextra)
 
 option(OBJSTORE_WITH_S3 "Build the read-only S3 object store" OFF)
+option(OBJSTORE_LIVE_S3_BENCH "Build the manual M7.9d S3 read benchmark (requires runtime opt-in)" OFF)
 option(OBJSTORE_LIVE_S3_WRITE "Build the manual M7.8 S3 write qualifier (also requires runtime opt-in)" OFF)
 option(OBJSTORE_LIVE_S3_SLOTS "Build the manual M7.8d slot qualifier (also requires runtime opt-in)" OFF)
 if(OBJSTORE_LIVE_S3_SLOTS)
@@ -323,6 +324,10 @@ if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
   endif()
 endif()
 
+if(OBJSTORE_LIVE_S3_BENCH AND NOT (OBJSTORE_BUILD_PROBE AND OBJSTORE_WITH_S3 AND OBJSTORE_ENABLE_TEST_HOOKS))
+  message(FATAL_ERROR "OBJSTORE_LIVE_S3_BENCH requires shared HDF5, OBJSTORE_WITH_S3 and OBJSTORE_ENABLE_TEST_HOOKS")
+endif()
+
 if(OBJSTORE_LIVE_S3_WRITE AND (NOT OBJSTORE_BUILD_PROBE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"))
   message(FATAL_ERROR "OBJSTORE_LIVE_S3_WRITE requires shared HDF5 and Linux (/proc/self/exe)")
 endif()
@@ -444,6 +449,30 @@ if(OBJSTORE_BUILD_PROBE)
 
   if(OBJSTORE_ENABLE_TEST_HOOKS)
     if(OBJSTORE_WITH_S3)
+      # M7.9d: only the loopback binary can be run by CTest, even in a live build.
+      function(add_s3_characterization target)
+        add_executable(${target} bench/s3_characterize.cpp)
+        target_link_libraries(${target} PRIVATE objstore_vfd objstore_engine Threads::Threads)
+        target_include_directories(${target} PRIVATE tests/store src/store)
+        target_compile_definitions(${target} PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+      endfunction()
+      add_s3_characterization(bench_s3_loopback)
+      add_test(NAME bench_s3_loopback COMMAND bench_s3_loopback)
+      set_tests_properties(bench_s3_loopback PROPERTIES TIMEOUT 60)
+      find_package(Python3 COMPONENTS Interpreter)
+      if(Python3_FOUND AND CMAKE_BUILD_TYPE STREQUAL "Release" AND OBJSTORE_WITH_HDF5 STREQUAL "ON"
+         AND NOT OBJSTORE_LIVE_S3_BENCH AND NOT OBJSTORE_LIVE_S3_READ AND NOT OBJSTORE_LIVE_S3_SMOKE)
+        add_test(NAME bench_s3_report
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/test_s3_report.py
+                         ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(bench_s3_report PROPERTIES TIMEOUT 210)
+      endif()
+      if(OBJSTORE_LIVE_S3_BENCH)
+        add_s3_characterization(bench_s3_live)
+        target_compile_definitions(bench_s3_live PRIVATE OBJSTORE_LIVE_S3_BENCH=1)
+      endif()
+
       add_executable(test_native_s3_publish tests/native/s3_publish.cpp)
       target_link_libraries(test_native_s3_publish PRIVATE objstore_vfd objstore_engine Threads::Threads)
       target_include_directories(test_native_s3_publish PRIVATE tests/store src/store)
@@ -471,8 +500,7 @@ if(OBJSTORE_BUILD_PROBE)
     endforeach()
 
     # M7.9a.5: end-to-end regression of the consolidated offline report runner (stdlib Python).
-    if(OBJSTORE_LIVE_S3_SLOTS)
-      find_package(Python3 COMPONENTS Interpreter)
+    if(OBJSTORE_LIVE_S3_SLOTS AND NOT OBJSTORE_LIVE_S3_BENCH)
       if(Python3_FOUND)
         add_test(NAME bench_offline_report
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/test_offline_report.py

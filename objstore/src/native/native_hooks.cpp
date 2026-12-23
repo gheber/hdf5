@@ -3,6 +3,14 @@
 #include "../engine/stage_observer.hpp"
 
 namespace objstore::native_test {
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+m7_s3::http_sink_t
+set_s3_http_sink(m7_s3::http_sink_t sink) noexcept
+{
+    return m7_s3::set_http_sink(sink);
+}
+#endif
+
 trace_t &
 trace() noexcept
 {

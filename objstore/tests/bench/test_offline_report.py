@@ -65,7 +65,8 @@ if r.returncode == 0:
     check(all(os.path.getmtime(os.path.join(out, n)) <= mt for n in names), "manifest written last")
     blob = open(os.path.join(out, "manifest.json")).read()
     check(secret not in blob and "AWS_" not in blob, "no credentials or environment in the manifest")
-    check(m["build"]["live_switches"] == {"OBJSTORE_LIVE_S3_READ": "OFF", "OBJSTORE_LIVE_S3_SMOKE": "OFF"}, "live switches recorded OFF")
+    check(m["build"]["live_switches"] == {"OBJSTORE_LIVE_S3_READ": "OFF", "OBJSTORE_LIVE_S3_SMOKE": "OFF",
+                                           "OBJSTORE_LIVE_S3_BENCH": "OFF"}, "live switches recorded OFF")
     before = open(os.path.join(out, "discovery.csv")).read()
     r2 = run(build, out, "--measured", "1", "--warmup", "0")
     check(r2.returncode != 0 and "overwrite" in r2.stderr, "existing output is refused")
@@ -85,6 +86,18 @@ d = fake_build("live_bin")
 open(os.path.join(d, "test_store_s3_live_smoke"), "w").close()
 r = run(d, os.path.join(scratch, "o2"))
 check(r.returncode != 0 and "live executable" in r.stderr, "live executable refused")
+
+d = fake_build("bench_on", "OBJSTORE_LIVE_S3_BENCH:BOOL=ON\n")
+o = os.path.join(scratch, "bench_switch")
+r = run(d, o)
+check(r.returncode != 0 and "OBJSTORE_LIVE_S3_BENCH" in r.stderr and not os.path.exists(o),
+      "live benchmark switch refused before any output")
+d = fake_build("bench_bin")
+open(os.path.join(d, "bench_s3_live"), "w").close()
+o = os.path.join(scratch, "bench_binary")
+r = run(d, o)
+check(r.returncode != 0 and "bench_s3_live" in r.stderr and not os.path.exists(o),
+      "stale live benchmark refused even in an older build")
 
 # 4. A failing benchmark leaves no manifest and no csv.
 d = fake_build("failing")

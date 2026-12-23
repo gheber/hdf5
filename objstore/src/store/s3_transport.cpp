@@ -27,6 +27,16 @@
 #include "objstore/object_store.hpp"
 
 namespace m7_s3 {
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+static thread_local http_sink_t http_sink{};
+
+http_sink_t
+set_http_sink(http_sink_t sink) noexcept
+{
+    return std::exchange(http_sink, sink);
+}
+#endif
+
 namespace {
 
 aws_byte_cursor
@@ -132,6 +142,18 @@ struct request_t {
     bool         live_exchange = false;
     bool         ref_exchange  = false; // Test-only ref exchange: report every status, bounded body.
 
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+    using clock_t = std::chrono::steady_clock;
+    http_exchange_t     event{};
+    clock_t::time_point start{};
+    bool                measuring = false;
+
+    static std::uint64_t
+    elapsed(clock_t::time_point from)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t::now() - from).count();
+    }
+#endif
     static int
     headers(aws_http_stream *, aws_http_header_block block, const aws_http_header *fields, size_t count,
             void *data)
@@ -177,6 +199,10 @@ struct request_t {
             return AWS_OP_SUCCESS;
         auto &state = *static_cast<request_t *>(data);
         auto &out   = state.response;
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        if (state.measuring)
+            state.event.ttfb_ns = elapsed(state.start); // End of main headers, not first wire byte.
+#endif
         if (aws_http_stream_get_incoming_response_status(stream, &out.status))
             return AWS_OP_ERR;
         // Preserve the status for store error mapping, but never drain error
@@ -201,6 +227,10 @@ struct request_t {
     body(aws_http_stream *, const aws_byte_cursor *chunk, void *data)
     {
         auto &state = *static_cast<request_t *>(data);
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        if (state.measuring)
+            state.event.response_body_bytes += chunk->len;
+#endif
         auto &bytes = state.response.body;
         if (chunk->len > state.limit - bytes.size())
             return aws_raise_error(AWS_ERROR_SHORT_BUFFER);
@@ -326,12 +356,40 @@ class s3_transport_t final : public transport_t {
             lease.connection = connection;
             lease.ready.signal();
         };
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        const auto sink = http_sink;
+        state.measuring = sink.record != nullptr;
+        if (state.measuring) {
+            if (!sink.admit || !sink.admit(state.event.method, sink.user))
+                return {};
+            state.start = request_t::clock_t::now();
+        }
+#endif
         aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
         lease.ready.wait();
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        if (state.measuring)
+            state.event.acquire_ns = request_t::elapsed(state.start);
+#endif
         auto release = [this](aws_http_connection *connection) {
             aws_http_connection_manager_release_connection(pool.handle.get(), connection);
         };
         std::unique_ptr<aws_http_connection, decltype(release)> connection(lease.connection, release);
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        if (state.measuring) {
+            response_t reply{};
+            if (connection) {
+                state.start           = request_t::clock_t::now();
+                reply                 = state.send(connection.get(), message);
+                state.event.stream_ns = request_t::elapsed(state.start);
+                state.event.status    = reply.status;
+                state.event.ok        = reply.ok;
+            }
+            // send waits for on_destroy before we consume the CRT callback fields.
+            sink.record(state.event, sink.user);
+            return reply;
+        }
+#endif
         if (!connection)
             return {};
         return state.send(connection.get(), message);
@@ -463,6 +521,10 @@ class s3_transport_t final : public transport_t {
         state.head            = head;
         state.limit           = head ? 0 : limit;
         state.expected_status = range.empty() ? 200 : 206;
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+        state.event.method = head ? http_method_t::head : http_method_t::get;
+        state.event.ranged = !range.empty();
+#endif
         return exchange(message.get(), state);
     }
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
@@ -544,7 +606,11 @@ class s3_transport_t final : public transport_t {
         state.limit         = limit;
         state.ref_exchange  = true;
         state.live_exchange = scoped;
-        auto reply          = exchange(message.get(), state);
+#ifdef OBJSTORE_WITH_S3
+        state.event.method             = method == "PUT" ? http_method_t::put : http_method_t::get;
+        state.event.request_body_bytes = body.size();
+#endif
+        auto reply = exchange(message.get(), state);
         if (scoped && probe && if_none_match == "*" && reply.ok && reply.status == 200 &&
             !reply.etag.empty() && reply.body.empty())
             created_probe = true;

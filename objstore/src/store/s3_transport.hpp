@@ -1,11 +1,31 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace m7_s3 {
+#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+enum class http_method_t { head, get, put };
+struct http_exchange_t {
+    http_method_t method = http_method_t::get;
+    bool          ranged{}, ok{};
+    int           status{};
+    // Payload supplied to CRT and body chunks delivered by CRT, not wire traffic.
+    std::uint64_t request_body_bytes{}, response_body_bytes{};
+    std::uint64_t acquire_ns{}, ttfb_ns{}, stream_ns{};
+};
+struct http_sink_t {
+    bool (*admit)(http_method_t, void *) noexcept;
+    void (*record)(const http_exchange_t &, void *) noexcept;
+    void *user;
+};
+// Both callbacks run on the installing thread. Return the previous binding.
+http_sink_t set_http_sink(http_sink_t sink) noexcept;
+#endif
+
 struct response_t {
     int                        status = 0;
     bool                       ok     = false;
