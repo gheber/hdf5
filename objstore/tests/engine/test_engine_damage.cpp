@@ -557,7 +557,8 @@ page_cache()
         step(1, 1, [&] { check_bytes(*reader, 9000, std::span(expected).subspan(9000, 32)); });
     }
 
-    // Deletion or truncation after warming fails on stat (1), preserves caller output, and evicts pack + header.
+    // Deletion or truncation after warming fails on stat (1), preserves caller output, and evicts pack +
+    // header.
     const auto saved = f.dir.external_root() / "saved_pack_b";
     CHECK(fs::copy_file(b_path, saved));
     for (auto code : {errc_t::not_found, errc_t::short_object}) {
@@ -609,13 +610,13 @@ page_cache()
         root.level    = 1;
         root.slots[0] = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
         // Logical page 256 + 5 resolves to the same physical slice, with 251 required pages (pack has 200).
-        root.slots[1]     = {slot_kind_t::native_extent, short_pack.id, 64};
-        auto commit       = read_commit(*f.store, format_hex64(f.c1)).value();
-        commit.op_id      = mint_id128().value();
-        commit.eof        = 512 * 4096;
-        commit.height     = 2;
+        root.slots[1]       = {slot_kind_t::native_extent, short_pack.id, 64};
+        auto commit         = read_commit(*f.store, format_hex64(f.c1)).value();
+        commit.op_id        = mint_id128().value();
+        commit.eof          = 512 * 4096;
+        commit.height       = 2;
         commit.root_node_id = write_node(*f.store, root).value().id;
-        const auto id     = write_commit(*f.store, commit).value().id;
+        const auto id       = write_commit(*f.store, commit).value().id;
 
         auto reader = session_t::open_commit(calls, id, with_cache(1)).value();
         CHECK(reader->set_eoa(commit.eof));
@@ -645,11 +646,12 @@ page_cache()
     }
     CHECK(calls.external_reads == 0);
 
-    // A branch reader stays pinned to its commit: warm pages survive a branch advance, a fresh reader sees the tip.
+    // A branch reader stays pinned to its commit: warm pages survive a branch advance, a fresh reader sees
+    // the tip.
     {
         c1_fixture_t    g;
         counted_store_t gcalls(*g.store);
-        const auto      snaps = reference_snapshots();
+        const auto      snaps     = reference_snapshots();
         const auto     &old_bytes = snaps[0], &new_bytes = snaps[1];
         std::size_t     diff = 0;
         while (diff < std::min(old_bytes.size(), new_bytes.size()) && old_bytes[diff] == new_bytes[diff])
@@ -662,7 +664,7 @@ page_cache()
         check_bytes(*warm, diff, std::span(old_bytes).subspan(diff, 1));
 
         objstore_test::test_journal_t owner;
-        auto writer = session_t::open_branch_write(*g.store, *owner.journal, "main", {}).value();
+        auto       writer   = session_t::open_branch_write(*g.store, *owner.journal, "main", {}).value();
         const auto advanced = write_c2(*writer);
 
         const auto before = gcalls.reads;

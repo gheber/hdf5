@@ -323,8 +323,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
         if (hit != clean.end() && hit->second.pack == slot.object_id &&
             hit->second.byte_offset == slot.byte_offset) {
             // Still check existence, size and the whole remaining extent, not just this page.
-            auto checked = check_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages,
-                                            &headers);
+            auto checked =
+                check_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages, &headers);
             if (!checked)
                 return pack_error(std::move(checked.error()));
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
@@ -335,7 +335,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out)
     if (cacheable || out.size() != geometry.size())
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
-    auto read = read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers, required_pages);
+    auto read =
+        read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers, required_pages);
     if (!read)
         return pack_error(std::move(read.error()));
     if (!partial.empty())

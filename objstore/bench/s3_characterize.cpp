@@ -25,7 +25,8 @@ constexpr char    prefix[] = "experiments/publish/1797980045726985879";
 constexpr char    name[]   = "m78.h5";
 constexpr hsize_t count = 8192, start = 4096, slab = 16;
 constexpr size_t  pages = 9;
-static_assert(start + slab <= count && sizeof(int) == 4 && (2048 + count * sizeof(int) + 4095) / 4096 == pages);
+static_assert(start + slab <= count && sizeof(int) == 4 &&
+              (2048 + count * sizeof(int) + 4095) / 4096 == pages);
 
 #ifdef OBJSTORE_LIVE_S3_BENCH
 // The retained synthetic fixture in docs/m7-writable-qualification.md. No ref or marker lookup.
