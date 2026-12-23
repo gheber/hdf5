@@ -472,6 +472,256 @@ for policy_value in ("other", ""):
                        cwd=scratch, env=dict(os.environ, OBJSTORE_TEST_MAP=policy_value))
     check(p.returncode == 2, "native scaling refuses map policy " + repr(policy_value))
 
+# 11. M7.9b.4 layouts: synthetic rows from a small model, then corruption and policy agreement.
+LAYOUTS = {
+    "contiguous": ("none", 0, 0, 0), "chunk_1k": ("none", 16, 16, 1024), "chunk_4k": ("none", 32, 32, 4096),
+    "chunk_64k": ("none", 128, 128, 65536), "chunk_1m": ("none", 512, 512, 1048576),
+    "scaleoffset_64k": ("scaleoffset", 128, 128, 65536),
+}
+LWORK = {"tile_64k": 65536, "band_64k": 65536, "full_expand": 4194304, "full_compact": 4194304}
+check(report["LAYOUTS"] == LAYOUTS and report["LAYOUT_WORKLOADS"] == LWORK
+      and list(report["LAYOUTS"]) == list(LAYOUTS) and list(report["LAYOUT_WORKLOADS"]) == list(LWORK),
+      "layout tables and order")
+check(report["LAYOUT_DATASET_BYTES"] == 4194304 and report["LAYOUT_TILE_BYTES"] == 65536, "layout constants")
+lheader = report["LAYOUT_HEADER"]
+check(len(lheader) == 48 and lheader[:4] == ["policy", "layout", "workload", "filter"]
+      and lheader[-1] == "transaction_ns", "layout header width")
+LNAMES = list(LAYOUTS)
+
+
+def layout_row(policy_, layout_, workload_, elapsed=5, **override):
+    policy, layout, workload = policy_, layout_, workload_
+    filt, crows, ccols, cbytes = LAYOUTS[layout]
+    logical, hy, li = LWORK[workload], policy == "hybrid", LNAMES.index(layout)
+    if filt == "none":
+        base = child = 4194304
+        parent_eof = base + 8192
+        commit_eof = parent_eof + 4096
+    else:
+        base, parent_eof = 1000000, 1100000
+        child, commit_eof = (600000, 1099000) if workload == "full_compact" else (1050000, 1200000)
+    pack = logical + 100 + 1000 * li + (50 if hy else 0)
+    node, commit, ref = 3 * 12320, 64, 80
+    put = pack + node + commit + ref
+    v = dict(policy=policy, layout=layout, workload=workload, filter=filt, dataset_bytes=4194304,
+             chunk_rows=crows, chunk_cols=ccols, chunk_bytes=cbytes, logical_calls=1, logical_bytes=logical,
+             base_storage_bytes=base, child_storage_bytes=child, parent_eof=parent_eof, commit_eof=commit_eof,
+             commit_height=2, tree_nodes=2, leaf_nodes=1, native_extents=int(hy),
+             update_vfd_draw_read_bytes=logical, update_vfd_meta_read_bytes=4096,
+             update_vfd_draw_write_bytes=logical + 512, update_vfd_meta_write_bytes=1024 + li,
+             update_get_calls=2, update_get_bytes=8192 + li, update_put_calls=6, update_put_bytes=put,
+             update_stat_calls=1, update_stat_bytes=0, created_immutable_bytes=put - ref - 10,
+             pack_calls=1, pack_bytes=pack, node_calls=3, node_bytes=node, commit_calls=1, commit_bytes=commit,
+             ref_calls=1, ref_bytes=ref, tile_logical_bytes=65536, tile_get_calls=2,
+             tile_get_bytes=131072 + 1000 * li, tile_stat_calls=1, tile_stat_bytes=0,
+             post_logical_bytes=4194304, post_get_calls=2, post_get_bytes=child * 3 // 2 + (7 if hy else 0),
+             post_stat_calls=1, post_stat_bytes=0, transaction_ns=elapsed)
+    v.update(override)
+    return ",".join(lheader) + "\n" + ",".join(str(v[k]) for k in lheader) + "\n"
+
+
+def synthetic_layout(name, policy, argv, stage, trial):
+    check(argv[1] == "layout" and len(argv) == 4, "layout argv")
+    return layout_row(policy, argv[2], argv[3], 999 if stage == "warmup" else 21 - trial)
+
+
+yfiles = report["run_layout"]("bench_native_traffic", 20, 1, synthetic_layout)
+ysum = list(csv.DictReader(io.StringIO(yfiles["native_layout.csv"])))
+yraw = list(csv.DictReader(io.StringIO(yfiles["native_layout_samples.csv"])))
+check(len(ysum) == 48 and len(yraw) == 48 * 21 and sum(r["stage"] == "warmup" for r in yraw) == 48,
+      "layout matrix and raw samples")
+check(len(yraw) == 1008, "1,008 layout sample rows")
+check(list(yraw[0])[:2] == ["stage", "trial"] and list(yraw[0])[2:] == lheader, "layout samples header")
+check(list(ysum[0])[:47] == lheader[:-1] and list(ysum[0])[47:] == [
+    "storage_ratio", "eof_delta_bytes", "non_dataset_eof_bytes", "vfd_meta_write_share",
+    "transfer_amplification", "immutable_storage_amplification", "update_get_amplification",
+    "total_amplification", "tile_read_amplification", "post_read_amplification",
+    "put_bytes_vs_contiguous", "tile_get_bytes_vs_contiguous", "post_get_bytes_vs_contiguous",
+    "put_bytes_vs_fixed", "post_get_bytes_vs_fixed", "samples", "median_transaction_ns",
+    "p95_transaction_ns"], "layout summary header")
+check([(r["policy"], r["layout"], r["workload"]) for r in ysum]
+      == [(p, n, w) for p in ("fixed", "hybrid") for n in LAYOUTS for w in LWORK], "layout row order")
+check(all((r["samples"], r["median_transaction_ns"], r["p95_transaction_ns"]) == ("20", "10", "19")
+          for r in ysum), "layout warmup exclusion, floor median and nearest rank")
+yby = {(r["policy"], r["layout"], r["workload"]): r for r in ysum}
+for (pol, lay, w), r in yby.items():
+    n = lambda k: int(r[k])
+    put, get, lb = n("update_put_bytes"), n("update_get_bytes"), n("logical_bytes")
+    flat, fx = yby[(pol, "contiguous", w)], yby[("fixed", lay, w)]
+    dw, mw = n("update_vfd_draw_write_bytes"), n("update_vfd_meta_write_bytes")
+    check(float(r["storage_ratio"]) == n("child_storage_bytes") / 4194304
+          and int(r["eof_delta_bytes"]) == n("commit_eof") - n("parent_eof")
+          and int(r["non_dataset_eof_bytes"]) == n("commit_eof") - n("child_storage_bytes")
+          and float(r["vfd_meta_write_share"]) == mw / (dw + mw)
+          and float(r["transfer_amplification"]) == put / lb
+          and float(r["immutable_storage_amplification"]) == n("created_immutable_bytes") / lb
+          and float(r["update_get_amplification"]) == get / lb
+          and float(r["total_amplification"]) == (put + get) / lb
+          and float(r["tile_read_amplification"]) == n("tile_get_bytes") / 65536
+          and float(r["post_read_amplification"]) == n("post_get_bytes") / 4194304
+          and float(r["put_bytes_vs_contiguous"]) == put / int(flat["update_put_bytes"])
+          and float(r["tile_get_bytes_vs_contiguous"]) == n("tile_get_bytes") / int(flat["tile_get_bytes"])
+          and float(r["post_get_bytes_vs_contiguous"]) == n("post_get_bytes") / int(flat["post_get_bytes"])
+          and float(r["put_bytes_vs_fixed"]) == put / int(fx["update_put_bytes"])
+          and float(r["post_get_bytes_vs_fixed"]) == n("post_get_bytes") / int(fx["post_get_bytes"]),
+          f"layout ratios {pol} {lay} {w}")
+first = yby[("fixed", "contiguous", "tile_64k")]
+check(int(first["update_put_bytes"]) == 102740 and float(first["transfer_amplification"]) == 102740 / 65536
+      and first["put_bytes_vs_contiguous"] == "1.0" and first["put_bytes_vs_fixed"] == "1.0"
+      and int(first["eof_delta_bytes"]) == 4096 and float(first["storage_ratio"]) == 1.0, "contiguous tile values")
+shrunk = yby[("fixed", "scaleoffset_64k", "full_compact")]
+check(int(shrunk["eof_delta_bytes"]) == -1000 and int(shrunk["non_dataset_eof_bytes"]) == 499000
+      and float(shrunk["storage_ratio"]) < 1.0 and float(shrunk["post_read_amplification"]) < 1.0,
+      "scaleoffset full_compact shrinks")
+grown = yby[("fixed", "scaleoffset_64k", "full_expand")]
+check(int(grown["eof_delta_bytes"]) == 100000 and float(grown["storage_ratio"]) < 1.0, "scaleoffset full_expand grows")
+hyb = yby[("hybrid", "chunk_1k", "tile_64k")]
+check(float(hyb["put_bytes_vs_fixed"]) > 1.0 and float(hyb["put_bytes_vs_contiguous"]) > 1.0
+      and float(hyb["post_get_bytes_vs_fixed"]) > 1.0, "hybrid and chunked differ from the baselines")
+
+
+def row_fails(case=("hybrid", "chunk_64k", "band_64k"), **ov):
+    """One row through validate_layout alone, so only the single-row checks can refuse it."""
+    try:
+        report["validate_layout"](layout_row(*case, **ov), *case)
+    except report["ReportError"]:
+        return True
+    return False
+
+
+def layout_fails(case=("hybrid", "chunk_64k", "band_64k"), mode="always", **ov):
+    """The whole matrix through run_layout. mode: always (the one case), later (not in the warmup),
+    layout (every workload of the case's policy and layout)."""
+    def corrupt(name, pol, argv, stage, trial):
+        key = (pol, argv[2], argv[3])
+        if mode == "later" and stage == "warmup":
+            return layout_row(*key)
+        hit = key == case or (mode == "layout" and key[:2] == case[:2])
+        return layout_row(*key, **(ov if hit else {}))
+    try:
+        report["run_layout"]("bench_native_traffic", 1, 1 if mode == "later" else 0, corrupt)
+    except report["ReportError"]:
+        return True
+    return False
+
+
+SO = "scaleoffset_64k"
+check(not layout_fails(transaction_ns=7) and not row_fails(transaction_ns=7), "a valid layout override is accepted")
+for field, value in (("policy", "fixed"), ("layout", "chunk_1k"), ("workload", "tile_64k"), ("filter", "scaleoffset"),
+                     ("chunk_rows", 64), ("chunk_cols", 64), ("chunk_bytes", 1), ("dataset_bytes", 1),
+                     ("logical_calls", 2), ("logical_bytes", 65535), ("tile_logical_bytes", 1),
+                     ("post_logical_bytes", 1), ("base_storage_bytes", 4194303), ("child_storage_bytes", 4194303),
+                     ("update_vfd_draw_write_bytes", 1), ("update_vfd_draw_write_bytes", 0),
+                     ("update_vfd_meta_read_bytes", 0), ("parent_eof", 4194304), ("commit_eof", 4194304),
+                     ("commit_height", 0), ("commit_height", 9), ("leaf_nodes", 0), ("leaf_nodes", 4),
+                     ("tree_nodes", 3), ("tree_nodes", 1), ("commit_height", 1), ("native_extents", 5),
+                     ("update_put_calls", 99), ("update_put_bytes", 1), ("pack_calls", 0), ("pack_bytes", 0),
+                     ("node_calls", 0), ("node_bytes", 12320 * 3 + 1), ("commit_calls", 2), ("commit_bytes", 0),
+                     ("ref_calls", 0), ("ref_bytes", 0), ("created_immutable_bytes", 0),
+                     ("created_immutable_bytes", 10 ** 9), ("update_get_calls", 0), ("update_get_bytes", 0),
+                     ("update_stat_calls", 0), ("update_stat_bytes", 1), ("tile_get_calls", 0),
+                     ("tile_get_bytes", 0), ("tile_stat_calls", 0), ("tile_stat_bytes", 1),
+                     ("post_get_calls", 0), ("post_get_bytes", 0), ("post_get_bytes", 4194303),
+                     ("post_stat_calls", 0), ("post_stat_bytes", 1), ("transaction_ns", 0),
+                     ("logical_bytes", "x"), ("update_get_bytes", "-1")):
+    check(row_fails(**{field: value}), f"accepted invalid layout {field}={value}")
+# Consistent PUT breakdowns that are still wrong.
+base_put = int(layout_row("hybrid", "chunk_64k", "band_64k").splitlines()[1].split(",")[lheader.index("update_put_bytes")])
+check(row_fails(node_bytes=12320 * 3 + 1, update_put_bytes=base_put + 1), "node bytes not a multiple of 12,320")
+check(row_fails(ref_bytes=81, update_put_bytes=base_put + 1), "ref bytes other than 80")
+check(row_fails(native_extents=1, case=("fixed", "chunk_64k", "band_64k")), "fixed map with native extents")
+mapped = (4194304 + 8192 + 4096 + 4095) // 4096
+limit, regions = mapped // 256, (mapped + 255) // 256
+check(row_fails(native_extents=limit + 1), "hybrid native_extents above the EOF bound")
+check(not row_fails(native_extents=limit), "hybrid native_extents at the EOF bound")
+# Radix tree shape against the EOF.
+check(row_fails(commit_height=1, tree_nodes=1, leaf_nodes=1), "height-1 tree with native extents")
+check(row_fails(commit_height=1, tree_nodes=1, leaf_nodes=1, native_extents=0), "height-1 tree over 1 MiB of pages")
+check(not row_fails(case=("fixed", SO, "full_compact"), commit_height=1, tree_nodes=1, leaf_nodes=1,
+                    native_extents=0, commit_eof=1048576), "valid height-1 tree")
+check(row_fails(case=("fixed", SO, "full_compact"), commit_height=1, tree_nodes=2, leaf_nodes=1, native_extents=0,
+                commit_eof=1048576), "height-1 tree with two nodes")
+check(row_fails(commit_height=8), "height 8 on a 4 MiB EOF")
+check(row_fails(commit_height=3, tree_nodes=3, leaf_nodes=1), "height 3 on a 4 MiB EOF")
+check(row_fails(tree_nodes=3, leaf_nodes=1), "height-2 tree_nodes other than 1 + leaf_nodes")
+check(row_fails(tree_nodes=1 + regions + 1, leaf_nodes=regions + 1, native_extents=0),
+      "height-2 leaves above the region count")
+check(row_fails(tree_nodes=1 + regions, leaf_nodes=regions, native_extents=1), "height-2 leaves and extents above regions")
+check(not row_fails(tree_nodes=1 + regions - 1, leaf_nodes=regions - 1, native_extents=1), "height-2 leaves and extents at regions")
+check(row_fails(case=("fixed", SO, "full_compact"), child_storage_bytes=0, commit_eof=1099000), "scaleoffset full_compact zero child")
+# scaleoffset: filtered storage must shrink for full_compact and grow otherwise.
+check(row_fails(case=("fixed", SO, "full_compact"), child_storage_bytes=1000000),
+      "scaleoffset full_compact child equal to base")
+check(row_fails(case=("fixed", SO, "full_compact"), child_storage_bytes=1000001, commit_eof=1099999),
+      "scaleoffset full_compact child above base")
+for w in ("full_expand", "tile_64k", "band_64k"):
+    check(row_fails(case=("fixed", SO, w), child_storage_bytes=1000000), f"scaleoffset {w} child equal to base")
+    check(row_fails(case=("fixed", SO, w), child_storage_bytes=999999), f"scaleoffset {w} child below base")
+    check(row_fails(case=("fixed", SO, w), commit_eof=1100000), f"scaleoffset {w} commit_eof equal to parent_eof")
+    check(row_fails(case=("fixed", SO, w), commit_eof=1099999), f"scaleoffset {w} commit_eof below parent_eof")
+check(row_fails(case=("fixed", SO, "full_expand"), base_storage_bytes=0), "scaleoffset with empty base storage")
+check(row_fails(case=("fixed", SO, "full_expand"), base_storage_bytes=4194304, child_storage_bytes=4194305,
+                   parent_eof=4300000, commit_eof=4400000), "scaleoffset without compression")
+check(row_fails(case=("fixed", SO, "full_expand"), parent_eof=1000000), "scaleoffset parent_eof at base storage")
+check(row_fails(case=("fixed", SO, "full_expand"), commit_eof=1050000), "scaleoffset commit_eof at child storage")
+check(layout_fails(case=("fixed", "chunk_1k", "tile_64k"), mode="later", update_get_bytes=33),
+      "accepted a layout repeat with changed non-timing fields")
+# Base storage and parent EOF must not move between the workloads of one layout.
+check(layout_fails(case=("fixed", SO, "band_64k"), base_storage_bytes=999000), "base storage drift across workloads")
+check(layout_fails(case=("fixed", "chunk_64k", "band_64k"), parent_eof=4202497), "parent_eof drift across workloads")
+check(layout_fails(case=("fixed", SO, "tile_64k"), parent_eof=1100001), "parent_eof drift from the first workload")
+# Logical fields must agree between policies.
+for field, value in (("update_vfd_draw_write_bytes", 99999999), ("update_vfd_meta_write_bytes", 1),
+                     ("update_vfd_draw_read_bytes", 1), ("update_vfd_meta_read_bytes", 1),
+                     ("parent_eof", 4202497), ("commit_eof", 4210000)):
+    case = ("hybrid", "chunk_4k", "full_expand")
+    check(layout_fails(case=case, **{field: value}), f"policies disagree on {field}")
+check(layout_fails(case=("hybrid", SO, "full_compact"), child_storage_bytes=550000, commit_eof=1099000),
+      "policies disagree on child storage")
+# Consistent across every workload of the hybrid layout, so only the cross-policy agreement can refuse it.
+for field, value in (("update_vfd_draw_write_bytes", 99999999), ("update_vfd_meta_read_bytes", 1),
+                     ("parent_eof", 4202497), ("commit_eof", 4210000)):
+    case = ("hybrid", "chunk_4k", "tile_64k")
+    check(not row_fails(case=case, **{field: value}), f"single-policy rows accept {field}={value}")
+    check(layout_fails(case=case, mode="layout", **{field: value}), f"policies disagree on {field} in every workload")
+for bad_text in ("", "nonsense\n", layout_row("fixed", "contiguous", "tile_64k").rstrip("\n"),
+                 layout_row("fixed", "contiguous", "tile_64k") * 2,
+                 layout_row("fixed", "contiguous", "tile_64k").replace("policy", "Policy", 1)):
+    try:
+        report["validate_layout"](bad_text, "fixed", "contiguous", "tile_64k")
+        check(False, "validate_layout accepted malformed text")
+    except report["ReportError"]:
+        pass
+check(report["validate_layout"](layout_row("fixed", "contiguous", "tile_64k"), "fixed", "contiguous",
+                                "tile_64k")["logical_bytes"] == 65536, "validate_layout accepts a valid row")
+
+# 12. Real layout run (smallest trial counts), then the native CLI refusals.
+t0 = time.monotonic()
+out = os.path.join(scratch, "layout")
+r = run(build, out, "--layout", "--measured", "1", "--warmup", "0", env=env)
+print("real layout run: %.1f s" % (time.monotonic() - t0))
+check(r.returncode == 0, "real layout run exits 0: " + r.stderr)
+if r.returncode == 0:
+    m = json.load(open(os.path.join(out, "manifest.json")))
+    check(m["milestone"] == "M7.9b.4" and m["parameters"]["layout"] is True
+          and set(m["parameters"]["layouts"]) == set(LAYOUTS)
+          and m["parameters"]["layout_workloads"] == LWORK, "layout manifest")
+    check("native_layout.csv" in m["files"] and "native_layout_samples.csv" in m["files"]
+          and not any(k in m["files"] for k in ("native_sweep.csv", "native_locality.csv", "native_scaling.csv")),
+          "layout files digested, others absent")
+    check(sum(c["output"] == "native_layout_samples.csv" for c in m["commands"]) == 48, "48 layout commands")
+    rows = list(csv.DictReader(open(os.path.join(out, "native_layout.csv"))))
+    check(len(rows) == 48 and all(int(x["update_put_bytes"]) > 0 for x in rows), "real layout rows")
+    check("AWS_" not in json.dumps(m) and secret not in json.dumps(m), "no credentials in the layout manifest")
+for bad in ([], ["contiguous"], ["contiguous", "nonsense"], ["nonsense", "tile_64k"], ["deflate_64k", "tile_64k"],
+            ["CONTIGUOUS", "tile_64k"], ["contiguous", "TILE_64K"], ["contiguous", "tile_64k", "extra"], ["", ""]):
+    p = subprocess.run([traffic, "layout", *bad], capture_output=True, text=True, timeout=60, cwd=scratch)
+    check(p.returncode == 2 and p.stdout == "", "native layout refuses " + repr(bad))
+for policy_value in ("other", ""):
+    p = subprocess.run([traffic, "layout", "contiguous", "tile_64k"], capture_output=True, text=True, timeout=60,
+                       cwd=scratch, env=dict(os.environ, OBJSTORE_TEST_MAP=policy_value))
+    check(p.returncode == 2 and p.stdout == "", "native layout refuses map policy " + repr(policy_value))
+
 if failures:
     sys.exit(1)
 print("offline_report: all checks passed")

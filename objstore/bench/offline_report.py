@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md and docs/m79b-scaling.md.
+docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md and docs/m79b-layout.md.
 """
 import argparse
 import csv
@@ -492,6 +492,146 @@ def run_scaling(traffic, measured, warmup, execute):
     return {"native_scaling_samples.csv": raw.getvalue(), "native_scaling.csv": summary.getvalue()}
 
 
+LAYOUT_DATASET_BYTES, LAYOUT_TILE_BYTES = 4194304, 65536
+LAYOUTS = {
+    "contiguous": ("none", 0, 0, 0), "chunk_1k": ("none", 16, 16, 1024), "chunk_4k": ("none", 32, 32, 4096),
+    "chunk_64k": ("none", 128, 128, 65536), "chunk_1m": ("none", 512, 512, 1048576),
+    "scaleoffset_64k": ("scaleoffset", 128, 128, 65536),
+}
+LAYOUT_WORKLOADS = {"tile_64k": 65536, "band_64k": 65536, "full_expand": 4194304, "full_compact": 4194304}
+LAYOUT_HEADER = (
+    "policy layout workload filter dataset_bytes chunk_rows chunk_cols chunk_bytes logical_calls logical_bytes "
+    "base_storage_bytes child_storage_bytes parent_eof commit_eof commit_height tree_nodes leaf_nodes "
+    "native_extents update_vfd_draw_read_bytes update_vfd_meta_read_bytes update_vfd_draw_write_bytes "
+    "update_vfd_meta_write_bytes update_get_calls update_get_bytes update_put_calls update_put_bytes "
+    "update_stat_calls update_stat_bytes created_immutable_bytes pack_calls pack_bytes node_calls node_bytes "
+    "commit_calls commit_bytes ref_calls ref_bytes tile_logical_bytes tile_get_calls tile_get_bytes "
+    "tile_stat_calls tile_stat_bytes post_logical_bytes post_get_calls post_get_bytes post_stat_calls "
+    "post_stat_bytes transaction_ns").split()
+LAYOUT_LOGICAL = (
+    "filter", "dataset_bytes", "chunk_rows", "chunk_cols", "chunk_bytes", "logical_calls",
+    "logical_bytes", "base_storage_bytes", "child_storage_bytes", "parent_eof", "commit_eof",
+    "update_vfd_draw_read_bytes", "update_vfd_meta_read_bytes", "update_vfd_draw_write_bytes",
+    "update_vfd_meta_write_bytes", "tile_logical_bytes", "post_logical_bytes")
+
+def validate_layout(text, policy, layout, workload):
+    case = f"layout {policy} {layout} {workload}"
+    rows = rows_of(text, LAYOUT_HEADER, case)
+    need(len(rows) == 1, case + ": expected one row")
+    row = rows[0]
+    filt, crows, ccols, cbytes = LAYOUTS[layout]
+    need(row[:4] == [policy, layout, workload, filt], case + ": wrong policy, layout, workload or filter")
+    r = dict(zip(LAYOUT_HEADER[4:], (integer(c, case) for c in row[4:])))
+    need(r["dataset_bytes"] == LAYOUT_DATASET_BYTES
+         and (r["chunk_rows"], r["chunk_cols"], r["chunk_bytes"]) == (crows, ccols, cbytes),
+         case + ": dataset or chunk shape")
+    need(r["logical_calls"] == 1 and r["logical_bytes"] == LAYOUT_WORKLOADS[workload], case + ": logical write")
+    need(r["tile_logical_bytes"] == LAYOUT_TILE_BYTES and r["post_logical_bytes"] == LAYOUT_DATASET_BYTES,
+         case + ": tile or post read size")
+    base, child = r["base_storage_bytes"], r["child_storage_bytes"]
+    if filt == "none":
+        need(base == child == LAYOUT_DATASET_BYTES, case + ": uncompressed storage")
+        need(r["update_vfd_draw_write_bytes"] >= r["logical_bytes"], case + ": raw writes below logical bytes")
+    else:
+        need(0 < base < LAYOUT_DATASET_BYTES, case + ": compressed base storage")
+        if workload == "full_compact":
+            need(0 < child < base, case + ": filtered data did not shrink")
+        else:
+            need(child > base and r["commit_eof"] > r["parent_eof"], case + ": filtered data did not expand")
+    need(r["parent_eof"] > base and r["commit_eof"] > child, case + ": end of file")
+    need(r["update_vfd_meta_read_bytes"] > 0 and r["update_vfd_draw_write_bytes"] > 0, case + ": VFD traffic")
+    mapped_pages = (r["commit_eof"] + PAGE - 1) // PAGE
+    regions, whole_extents = (mapped_pages + 255) // 256, mapped_pages // 256
+    height = r["commit_height"]
+    need(1 <= height <= MAX_TREE_HEIGHT and 1 <= r["leaf_nodes"] <= r["tree_nodes"], case + ": tree shape")
+    if height == 1:
+        need(r["tree_nodes"] == 1 and r["leaf_nodes"] == 1 and r["native_extents"] == 0 and mapped_pages <= 256,
+             case + ": height-1 tree")
+    elif height == 2:
+        # Level-1 root slots partition the 1 MiB regions into leaves and native extents.
+        need(r["tree_nodes"] == 1 + r["leaf_nodes"] and r["leaf_nodes"] + r["native_extents"] <= regions,
+             case + ": height-2 tree")
+    else:
+        need(mapped_pages > (1 << (8 * (height - 1))) and r["tree_nodes"] >= (height - 1) + r["leaf_nodes"],
+             case + ": tree above height 2")
+    if policy == "fixed":
+        need(r["native_extents"] == 0, case + ": fixed map with native extents")
+    else:
+        need(r["native_extents"] <= whole_extents, case + ": native extents")
+    parts = ("pack", "node", "commit", "ref")
+    need(r["update_put_calls"] == sum(r[p + "_calls"] for p in parts)
+         and r["update_put_bytes"] == sum(r[p + "_bytes"] for p in parts), case + ": PUT breakdown")
+    need(r["pack_calls"] >= 1 and r["pack_bytes"] > 0 and r["node_calls"] >= 1
+         and r["node_bytes"] == r["node_calls"] * NODE_BYTES, case + ": pack or node PUTs")
+    need(r["commit_calls"] == 1 and r["commit_bytes"] > 0 and r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE,
+         case + ": publication")
+    need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], case + ": storage")
+    for scope in ("update", "tile", "post"):
+        need(r[scope + "_get_calls"] > 0 and r[scope + "_get_bytes"] > 0 and r[scope + "_stat_calls"] > 0
+             and r[scope + "_stat_bytes"] == 0, case + ": " + scope + " traffic")
+    need(r["post_get_bytes"] >= child, case + ": post read smaller than the child storage")
+    need(r["transaction_ns"] > 0, case + ": transaction time")
+    return {"policy": policy, "layout": layout, "workload": workload, "filter": filt, **r}
+
+
+def run_layout(traffic, measured, warmup, execute):
+    raw, summary = io.StringIO(), io.StringIO()
+    samples = csv.writer(raw, lineterminator="\n")
+    results = csv.writer(summary, lineterminator="\n")
+    samples.writerow(["stage", "trial"] + LAYOUT_HEADER)
+    results.writerow(LAYOUT_HEADER[:-1] + [
+        "storage_ratio", "eof_delta_bytes", "non_dataset_eof_bytes", "vfd_meta_write_share",
+        "transfer_amplification", "immutable_storage_amplification", "update_get_amplification",
+        "total_amplification", "tile_read_amplification", "post_read_amplification",
+        "put_bytes_vs_contiguous", "tile_get_bytes_vs_contiguous", "post_get_bytes_vs_contiguous",
+        "put_bytes_vs_fixed", "post_get_bytes_vs_fixed", "samples", "median_transaction_ns",
+        "p95_transaction_ns"])
+    done = {}
+    for policy in POLICIES:
+        for layout in LAYOUTS:
+            first = None
+            for workload in LAYOUT_WORKLOADS:
+                what = f"layout {policy} {layout} {workload}"
+                argv = [traffic, "layout", layout, workload]
+                baseline, times = None, []
+                for i in range(-warmup, measured):
+                    stage = "warmup" if i < 0 else "measured"
+                    trial = i + 1 + (warmup if i < 0 else 0)
+                    text = execute("native_layout_samples.csv", policy, argv, stage=stage, trial=trial)
+                    r = validate_layout(text, policy, layout, workload)
+                    elapsed = r.pop("transaction_ns")
+                    if baseline is None:
+                        baseline = r
+                    need(r == baseline, what + ": non-timing fields changed")
+                    samples.writerow([stage, trial, *r.values(), elapsed])
+                    if i >= 0:
+                        times.append(elapsed)
+                times.sort()
+                median = (times[(measured - 1) // 2] + times[measured // 2]) // 2
+                p95 = times[(95 * measured + 99) // 100 - 1]
+                if first is None:
+                    first = (r["base_storage_bytes"], r["parent_eof"])
+                need((r["base_storage_bytes"], r["parent_eof"]) == first,
+                     what + ": base storage or parent EOF differs between workloads")
+                done[(policy, layout, workload)] = r
+                flat, fixed = done[(policy, "contiguous", workload)], done[("fixed", layout, workload)]
+                logical, put, get = r["logical_bytes"], r["update_put_bytes"], r["update_get_bytes"]
+                draw_w, meta_w = r["update_vfd_draw_write_bytes"], r["update_vfd_meta_write_bytes"]
+                results.writerow([
+                    *r.values(), r["child_storage_bytes"] / r["dataset_bytes"], r["commit_eof"] - r["parent_eof"],
+                    r["commit_eof"] - r["child_storage_bytes"], meta_w / (draw_w + meta_w), put / logical,
+                    r["created_immutable_bytes"] / logical, get / logical, (put + get) / logical,
+                    r["tile_get_bytes"] / r["tile_logical_bytes"], r["post_get_bytes"] / r["post_logical_bytes"],
+                    put / flat["update_put_bytes"], r["tile_get_bytes"] / flat["tile_get_bytes"],
+                    r["post_get_bytes"] / flat["post_get_bytes"], put / fixed["update_put_bytes"],
+                    r["post_get_bytes"] / fixed["post_get_bytes"], measured, median, p95])
+    for layout in LAYOUTS:
+        for workload in LAYOUT_WORKLOADS:
+            f, h = done[("fixed", layout, workload)], done[("hybrid", layout, workload)]
+            need(all(f[k] == h[k] for k in LAYOUT_LOGICAL), f"layout {layout} {workload}: logical fields differ by policy")
+    return {"native_layout_samples.csv": raw.getvalue(), "native_layout.csv": summary.getvalue()}
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -571,6 +711,7 @@ def main(argv=None):
     ap.add_argument("--sweep", action="store_true", help="also run all 48 M7.9b.1 modification cases")
     ap.add_argument("--locality", action="store_true", help="also run the 14 M7.9b.2 locality cases")
     ap.add_argument("--scaling", action="store_true", help="also run the 36 M7.9b.3 dataset size cases")
+    ap.add_argument("--layout", action="store_true", help="also run the 48 M7.9b.4 dataset layout cases")
     args = ap.parse_args(argv)
     try:
         need(1 <= args.measured <= MAX_MEASURED, "--measured must be in [1, %d]" % MAX_MEASURED)
@@ -627,6 +768,8 @@ def main(argv=None):
             outputs.update(run_locality(traffic, args.measured, args.warmup, execute))
         if args.scaling:
             outputs.update(run_scaling(traffic, args.measured, args.warmup, execute))
+        if args.layout:
+            outputs.update(run_layout(traffic, args.measured, args.warmup, execute))
         need(not os.listdir(work), "benchmarks left files in the scratch directory")
         os.rmdir(work)
         files = {}
@@ -669,6 +812,19 @@ def main(argv=None):
             manifest["validation"] += (", scaling geometry recomputed from the dataset offset, tree height and "
                                        "extent demotion lineage, PUT accounting, non-timing repeat stability "
                                        "and policy agreement")
+        if args.layout:
+            manifest["milestone"] = "M7.9b.4"
+            manifest["parameters"].update(
+                layout=True,
+                layouts={k: {"filter": v[0], "chunk_rows": v[1], "chunk_cols": v[2], "chunk_bytes": v[3]}
+                         for k, v in LAYOUTS.items()},
+                layout_workloads=dict(LAYOUT_WORKLOADS),
+            )
+            manifest["validation"] += (
+                ", layout storage and EOF bounds, filter shrinkage/expansion, tree and extent bounds, "
+                "VFD and PUT accounting, tile and full-read traffic, non-timing repeat stability "
+                "and policy agreement"
+            )
         tmp = os.path.join(out, "manifest.json.tmp")
         create_new(tmp, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.rename(tmp, os.path.join(out, "manifest.json"))  # last: its presence means the report is complete

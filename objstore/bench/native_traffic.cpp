@@ -18,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -1460,6 +1461,524 @@ check_scaling()
     }
 }
 
+// ---- M7.9b.4: HDF5 dataset layouts ------------------------------------------------------------
+constexpr uint32_t layout_rows = 1024, layout_cols = 1024;
+constexpr uint64_t layout_dataset_bytes = uint64_t(layout_rows) * layout_cols * word;
+
+int32_t
+layout_original(uint32_t r, uint32_t c)
+{
+    return int32_t(((r * 17 + c * 31) & 63) + 100);
+}
+
+int32_t
+layout_wide(uint32_t r, uint32_t c)
+{
+    return -int32_t(((uint64_t(r) * 1024 + uint64_t(c)) * 65537ULL) & 0x7fffffffULL) - 1;
+}
+
+int32_t
+layout_compact(uint32_t r, uint32_t c)
+{
+    return -int32_t(((r * 3 + c * 5) & 3) + 10);
+}
+
+struct layout_t {
+    const char *name;
+    hsize_t     chunk_rows, chunk_cols; // 0 means contiguous
+    bool        scaleoffset;
+    const char *
+    filter() const
+    {
+        return scaleoffset ? "scaleoffset" : "none";
+    }
+    uint64_t
+    chunk_bytes() const
+    {
+        return chunk_rows * chunk_cols * word;
+    }
+};
+
+struct layout_workload_t {
+    const char *name;
+    uint32_t    row0, col0, rows, cols;
+    bool        compact;
+    uint64_t
+    bytes() const
+    {
+        return uint64_t(rows) * cols * word;
+    }
+};
+
+const layout_t layouts[] = {{"contiguous", 0, 0, false},      {"chunk_1k", 16, 16, false},
+                            {"chunk_4k", 32, 32, false},      {"chunk_64k", 128, 128, false},
+                            {"chunk_1m", 512, 512, false},    {"scaleoffset_64k", 128, 128, true}};
+const layout_workload_t layout_workloads[] = {{"tile_64k", 256, 256, 128, 128, false},
+                                              {"band_64k", 256, 0, 16, 1024, false},
+                                              {"full_expand", 0, 0, 1024, 1024, false},
+                                              {"full_compact", 0, 0, 1024, 1024, true}};
+
+struct layout_args_t {
+    layout_t          l;
+    layout_workload_t w;
+};
+
+layout_args_t
+parse_layout(const std::vector<std::string> &args)
+{
+    if (args.size() != 2)
+        throw std::invalid_argument("layout needs LAYOUT WORKLOAD");
+    for (const auto &l : layouts)
+        if (args[0] == l.name)
+            for (const auto &w : layout_workloads)
+                if (args[1] == w.name)
+                    return {l, w};
+    for (const auto &l : layouts)
+        if (args[0] == l.name)
+            throw std::invalid_argument("unknown layout workload " + args[1]);
+    throw std::invalid_argument("unknown layout " + args[0]);
+}
+
+// Owned HDF5 handle, closed on unwind. close() is the checked normal-path close.
+struct h5_guard_t {
+    hid_t id{-1};
+    herr_t (*closer)(hid_t);
+    h5_guard_t(hid_t i, herr_t (*c)(hid_t)) : id(i), closer(c) {}
+    h5_guard_t(const h5_guard_t &)            = delete;
+    h5_guard_t &operator=(const h5_guard_t &) = delete;
+    ~h5_guard_t()
+    {
+        if (id >= 0)
+            closer(id);
+    }
+    operator hid_t() const { return id; }
+    void close()
+    {
+        const hid_t i = id;
+        id            = -1;
+        CHECK(closer(i) >= 0);
+    }
+};
+
+struct store_guard_t {
+    os_store_t *&s;
+    ~store_guard_t()
+    {
+        if (s)
+            os_store_free(&s);
+    }
+};
+
+// Unwind-only cleanup of a transaction (and the dataset opened through it) that is still live. The
+// file id from os_open is borrowed from the transaction and is never closed here.
+struct txn_guard_t {
+    os_txn_t *&t;
+    hid_t      d{-1};
+    ~txn_guard_t()
+    {
+        if (!t)
+            return;
+        if (d >= 0)
+            H5Dclose(d);
+        os_info_t i;
+        if (os_info(t, &i) == OS_OK && (i.state == OS_OPENING || i.state == OS_ACTIVE))
+            os_close(t);
+        if (os_info(t, &i) == OS_OK && (i.state == OS_READY || i.state == OS_CLOSED ||
+                                        i.state == OS_ELIGIBLE || i.state == OS_FAILED))
+            os_abort(t);
+        os_free(&t);
+    }
+};
+
+int32_t
+layout_expected(const layout_args_t &a, uint32_t r, uint32_t c, bool child)
+{
+    const auto &w = a.w;
+    if (child && r >= w.row0 && r < w.row0 + w.rows && c >= w.col0 && c < w.col0 + w.cols)
+        return w.compact ? layout_compact(r, c) : layout_wide(r, c);
+    return layout_original(r, c);
+}
+
+void
+slab_io_2d(run_t &run, hid_t d, uint32_t row0, uint32_t col0, uint32_t rows, uint32_t cols,
+           std::vector<int32_t> &data, bool write)
+{
+    const hsize_t start[2] = {row0, col0}, count[2] = {rows, cols};
+    h5_guard_t    space(valid(H5Dget_space(d)), H5Sclose);
+    h5_guard_t    mem(valid(H5Screate_simple(2, count, nullptr)), H5Sclose);
+    CHECK(H5Sselect_hyperslab(space, H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0);
+    CHECK(data.size() == size_t(rows) * cols);
+    if (write)
+        CHECK(H5Dwrite(d, H5T_NATIVE_INT32, mem, space, H5P_DEFAULT, data.data()) >= 0);
+    else
+        CHECK(H5Dread(d, H5T_NATIVE_INT32, mem, space, H5P_DEFAULT, data.data()) >= 0);
+    run.add(nt::trace().phase, logical, write ? "H5Dwrite" : "H5Dread", uint64_t(rows) * cols * word);
+    mem.close();
+    space.close();
+}
+
+uint64_t
+setup_layout(const fs::path &dir, const layout_t &l)
+{
+    fs::create_directories(dir / "external");
+    const auto base = dir / "external" / "base.h5";
+    h5_guard_t p(valid(H5Pcreate(H5P_FILE_ACCESS)), H5Pclose);
+    CHECK(H5Pset_fapl_sec2(p) >= 0);
+    h5_guard_t f(valid(H5Fcreate(base.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, p)), H5Fclose); // owned: sec2
+    p.close();
+    const hsize_t dims[2] = {layout_rows, layout_cols};
+    h5_guard_t    space(valid(H5Screate_simple(2, dims, nullptr)), H5Sclose);
+    h5_guard_t    dcpl(valid(H5Pcreate(H5P_DATASET_CREATE)), H5Pclose);
+    // No wall-clock mtime in the object header, so bytes and traffic repeat across seconds.
+    CHECK(H5Pset_obj_track_times(dcpl, false) >= 0);
+    if (l.chunk_rows) {
+        const hsize_t chunk[2] = {l.chunk_rows, l.chunk_cols};
+        CHECK(H5Pset_chunk(dcpl, 2, chunk) >= 0);
+    }
+    if (l.scaleoffset) {
+        CHECK(H5Zfilter_avail(H5Z_FILTER_SCALEOFFSET) > 0);
+        CHECK(H5Pset_scaleoffset(dcpl, H5Z_SO_INT, H5Z_SO_INT_MINBITS_DEFAULT) >= 0);
+    }
+    h5_guard_t d(valid(H5Dcreate2(f, "data", H5T_STD_I32LE, space, H5P_DEFAULT, dcpl, H5P_DEFAULT)),
+                 H5Dclose);
+    std::vector<int32_t> v(size_t(layout_rows) * layout_cols);
+    for (uint32_t r = 0; r < layout_rows; ++r)
+        for (uint32_t c = 0; c < layout_cols; ++c)
+            v[size_t(r) * layout_cols + c] = layout_original(r, c);
+    CHECK(H5Dwrite(d, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, v.data()) >= 0);
+    CHECK(H5Fflush(f, H5F_SCOPE_GLOBAL) >= 0);
+    CHECK((H5Dget_offset(d) != HADDR_UNDEF) == (l.chunk_rows == 0));
+    const uint64_t storage = H5Dget_storage_size(d);
+    CHECK(storage > 0);
+    d.close();
+    dcpl.close();
+    space.close();
+    f.close();
+
+    std::ifstream          in(base, std::ios::binary);
+    std::vector<std::byte> bytes(fs::file_size(base));
+    CHECK(!bytes.empty() && in.read(reinterpret_cast<char *>(bytes.data()), bytes.size()));
+    auto digest = sha256(bytes);
+    CHECK(digest);
+    auto lineage = local_store_t::open({dir / "lineage", dir / "external", true});
+    CHECK(lineage);
+    auto           journal = objstore_test::native_journal(dir);
+    genesis_spec_t spec;
+    spec.branch = "main";
+    spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), *digest};
+    CHECK(create_genesis(**lineage, *journal, spec).status == publish_status_t::published);
+    return storage;
+}
+
+// Cold read session on `pin`: open, one read, verify, close. A parent read also checks the storage size
+// before reading; the child reads never ask for it, so their traffic is the read alone.
+void
+layout_read(run_t &run, os_store_t *store, const std::string &pin, const char *phase, const layout_args_t &a,
+            bool child, uint32_t row0, uint32_t col0, uint32_t rows, uint32_t cols, uint64_t *want_storage)
+{
+    run.enter(phase);
+    os_info_t     info;
+    auto          txn = begin(store, OS_COMMIT, pin, info);
+    txn_guard_t   guard{txn};
+    hid_t         file{};
+    auto          d = open(txn, file);
+    guard.d         = d;
+    CHECK(pin == info.pin);
+    if (want_storage)
+        CHECK(H5Dget_storage_size(d) == *want_storage);
+    std::vector<int32_t> data(size_t(rows) * cols);
+    slab_io_2d(run, d, row0, col0, rows, cols, data, false);
+    for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < cols; ++c)
+            CHECK(data[size_t(r) * cols + c] == layout_expected(a, row0 + r, col0 + c, child));
+    guard.d = -1;
+    CHECK(H5Dclose(d) >= 0);
+    CHECK(os_close(txn) == OS_OK);
+    CHECK(os_abort(txn) == OS_OK);
+    CHECK(os_free(&txn) == OS_OK);
+}
+
+// Storage size in a session of its own: H5Dget_storage_size walks the chunk index, which would add
+// traffic to, and warm the metadata cache of, a read probe.
+uint64_t
+layout_storage(run_t &run, os_store_t *store, const std::string &pin)
+{
+    run.enter("storage");
+    os_info_t   info;
+    auto        txn = begin(store, OS_COMMIT, pin, info);
+    txn_guard_t guard{txn};
+    hid_t       file{};
+    auto        d = open(txn, file);
+    guard.d       = d;
+    CHECK(pin == info.pin);
+    const uint64_t s = H5Dget_storage_size(d);
+    CHECK(s > 0);
+    guard.d = -1;
+    CHECK(H5Dclose(d) >= 0);
+    CHECK(os_close(txn) == OS_OK);
+    CHECK(os_abort(txn) == OS_OK);
+    CHECK(os_free(&txn) == OS_OK);
+    return s;
+}
+
+struct layout_run_t {
+    run_t                                  run;
+    uint64_t                               base_storage{}, child_storage{}, parent_eof{}, commit_eof{};
+    uint64_t                               transaction_ns{};
+    tree_t                                 child;
+};
+
+layout_run_t
+run_layout(const layout_args_t &a)
+{
+    char tmpl[] = "native-traffic-XXXXXX";
+    CHECK(mkdtemp(tmpl));
+    const auto dir = fs::absolute(tmpl);
+    struct guard_t {
+        fs::path d;
+        ~guard_t()
+        {
+            std::error_code ec;
+            fs::remove_all(d, ec);
+        }
+    } guard{dir};
+
+    layout_run_t out;
+    const auto  &l = a.l;
+    const auto  &w = a.w;
+    out.base_storage = setup_layout(dir, l);
+    std::vector<int32_t> payload(size_t(w.rows) * w.cols); // built before the timed transaction
+    for (uint32_t r = 0; r < w.rows; ++r)
+        for (uint32_t c = 0; c < w.cols; ++c)
+            payload[size_t(r) * w.cols + c] =
+                w.compact ? layout_compact(w.row0 + r, w.col0 + c) : layout_wide(w.row0 + r, w.col0 + c);
+
+    nt::trace()         = nt::trace_t{};
+    nt::trace().enabled = true;
+    auto       &run     = out.run;
+    os_store_t *store{};
+    store_guard_t store_guard{store};
+    CHECK(os_store_open((dir / "lineage").c_str(), (dir / "external").c_str(), &store) == OS_OK);
+    CHECK(objstore_test::bind_native(store, dir) == OS_OK);
+
+    os_info_t info;
+    run.enter("pin");
+    {
+        auto        t = begin(store, OS_BRANCH, "main", info);
+        txn_guard_t tg{t};
+        CHECK(os_abort(t) == OS_OK);
+        CHECK(os_free(&t) == OS_OK);
+    }
+    const std::string root = info.pin;
+
+    run.enter("update_begin");
+    const auto  started = steady::now();
+    auto        txn     = begin(store, OS_UPDATE, "main", info);
+    txn_guard_t update_guard{txn};
+    CHECK(root == info.pin);
+    run.enter("update_open");
+    hid_t file{};
+    auto  d = open(txn, file);
+    update_guard.d = d;
+    run.enter("update_write");
+    CHECK((H5Dget_offset(d) != HADDR_UNDEF) == (l.chunk_rows == 0));
+    slab_io_2d(run, d, w.row0, w.col0, w.rows, w.cols, payload, true);
+    run.enter("update_close");
+    update_guard.d = -1;
+    CHECK(H5Dclose(d) >= 0);
+    CHECK(os_close(txn) == OS_OK);
+    run.enter("update_decide");
+    CHECK(os_decide(txn, 1) == OS_OK);
+    run.enter("update_publish");
+    CHECK(os_publish(txn) == OS_OK);
+    run.enter("update_release");
+    CHECK(os_info(txn, &info) == OS_OK && info.state == OS_PUBLISHED);
+    const std::string child = info.attempted;
+    CHECK(child.size() == 64 && child != root);
+    CHECK(os_free(&txn) == OS_OK);
+    out.transaction_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(steady::now() - started).count();
+
+    layout_read(run, store, child, "tile", a, true, 256, 256, 128, 128, nullptr);
+    layout_read(run, store, child, "post", a, true, 0, 0, layout_rows, layout_cols, nullptr);
+    out.child_storage = layout_storage(run, store, child);
+    layout_read(run, store, root, "parent", a, false, 0, 0, layout_rows, layout_cols, &out.base_storage);
+    run.enter("end");
+    {
+        auto        t = begin(store, OS_BRANCH, "main", info);
+        txn_guard_t tg{t};
+        CHECK(child == info.pin);
+        CHECK(os_abort(t) == OS_OK);
+        CHECK(os_free(&t) == OS_OK);
+    }
+    run.stop();
+    CHECK(os_store_free(&store) == OS_OK);
+    aggregate(run);
+
+    auto local        = local_store_t::open({dir / "lineage", dir / "external", false}).value();
+    out.parent_eof    = read_commit(*local, root).value().eof;
+    out.commit_eof    = read_commit(*local, child).value().eof;
+    out.child         = inspect_tree(*local, child);
+    CHECK(inspect_tree(*local, root).height == 0);
+    return out;
+}
+
+std::string
+layout_csv(const layout_args_t &a)
+{
+    const std::string policy = map_policy();
+    const auto        r      = run_layout(a);
+    const auto       &run    = r.run;
+    const auto       &l      = a.l;
+    const auto       &w      = a.w;
+    uint64_t          draw_r = 0, meta_r = 0, draw_w = 0, meta_w = 0;
+    for (const auto &phase : run.phases)
+        if (phase.starts_with("update_")) {
+            const auto dr = run.sum(vfd, phase, "read_DRAW"), dw = run.sum(vfd, phase, "write_DRAW");
+            draw_r += dr;
+            meta_r += run.sum_prefix(vfd, phase, "read_") - dr;
+            draw_w += dw;
+            meta_w += run.sum_prefix(vfd, phase, "write_") - dw;
+        }
+    const uint64_t logical_calls = run.sum(logical, "update_write", "H5Dwrite", false);
+    const uint64_t logical_bytes = run.sum(logical, "update_write", "H5Dwrite");
+    const uint64_t tile_logical = run.sum(logical, "tile", "H5Dread");
+    const uint64_t post_logical = run.sum(logical, "post", "H5Dread");
+    const uint64_t created      = created_bytes(run);
+    auto           traffic_sum  = [&](const std::string &scope, const std::string &prefix) {
+        uint64_t calls = 0, bytes = 0;
+        for (const auto &phase : run.phases)
+            if (phase.starts_with(scope)) {
+                calls += run.sum_any(store, phase, prefix);
+                bytes += run.sum_prefix(store, phase, prefix);
+            }
+        return std::pair{calls, bytes};
+    };
+    const auto pack     = traffic_sum("update_", "put_immutable_pack");
+    const auto node     = traffic_sum("update_", "put_immutable_node");
+    const auto commit   = traffic_sum("update_", "put_immutable_commit");
+    const auto ref      = traffic_sum("update_", "put_ref");
+    const auto post_get = traffic_sum("post", "get_");
+    const auto tile_get = traffic_sum("tile", "get_");
+
+    CHECK(logical_calls == 1 && logical_bytes == w.bytes());
+    CHECK(tile_logical == 65536 && post_logical == layout_dataset_bytes);
+    if (!l.scaleoffset) {
+        CHECK(r.base_storage == layout_dataset_bytes && r.child_storage == layout_dataset_bytes);
+        CHECK(draw_w >= logical_bytes);
+    }
+    else {
+        CHECK(r.base_storage > 0 && r.base_storage < layout_dataset_bytes);
+        if (std::string(w.name) == "full_compact")
+            CHECK(r.child_storage > 0 && r.child_storage < r.base_storage);
+        else
+            CHECK(r.child_storage > r.base_storage);
+    }
+    CHECK(r.parent_eof > r.base_storage && r.commit_eof > r.child_storage);
+    CHECK(policy == "hybrid" || r.child.native_extents == 0);
+    CHECK(pack.first >= 1 && node.first >= 1 && commit.first == 1 && ref.first == 1 && created > 0);
+    CHECK(post_get.second >= r.child_storage && tile_get.second > 0);
+
+    std::ostringstream out;
+    out << "policy,layout,workload,filter,dataset_bytes,chunk_rows,chunk_cols,chunk_bytes,logical_calls,"
+           "logical_bytes,base_storage_bytes,child_storage_bytes,parent_eof,commit_eof,commit_height,"
+           "tree_nodes,leaf_nodes,native_extents,update_vfd_draw_read_bytes,update_vfd_meta_read_bytes,"
+           "update_vfd_draw_write_bytes,update_vfd_meta_write_bytes,update_get_calls,update_get_bytes,"
+           "update_put_calls,update_put_bytes,update_stat_calls,update_stat_bytes,created_immutable_bytes,"
+           "pack_calls,pack_bytes,node_calls,node_bytes,commit_calls,commit_bytes,ref_calls,ref_bytes,"
+           "tile_logical_bytes,tile_get_calls,tile_get_bytes,tile_stat_calls,tile_stat_bytes,"
+           "post_logical_bytes,post_get_calls,post_get_bytes,post_stat_calls,post_stat_bytes,transaction_ns\n";
+    out << policy << ',' << l.name << ',' << w.name << ',' << l.filter() << ',' << layout_dataset_bytes << ','
+        << l.chunk_rows << ',' << l.chunk_cols << ',' << l.chunk_bytes() << ',' << logical_calls << ','
+        << logical_bytes << ',' << r.base_storage << ',' << r.child_storage << ',' << r.parent_eof << ','
+        << r.commit_eof << ',' << r.child.height << ',' << r.child.tree_nodes << ',' << r.child.leaf_nodes << ','
+        << r.child.native_extents << ',' << draw_r << ',' << meta_r << ',' << draw_w << ',' << meta_w;
+    for (const auto *op : {"get_", "put_", "stat_"})
+        append_traffic(out, run, "update_", op);
+    out << ',' << created;
+    for (const auto *op : {"put_immutable_pack", "put_immutable_node", "put_immutable_commit", "put_ref"})
+        append_traffic(out, run, "update_", op);
+    out << ',' << tile_logical;
+    append_traffic(out, run, "tile", "get_");
+    append_traffic(out, run, "tile", "stat_");
+    out << ',' << post_logical;
+    append_traffic(out, run, "post", "get_");
+    append_traffic(out, run, "post", "stat_");
+    out << ',' << r.transaction_ns << '\n';
+    return out.str();
+}
+
+std::vector<std::string>
+layout_row(const std::string &csv_text, size_t cols)
+{
+    std::istringstream in(csv_text);
+    std::string        header, row, extra;
+    CHECK(std::getline(in, header) && std::getline(in, row) && !std::getline(in, extra));
+    CHECK(split_csv(header).size() == cols && split_csv(header)[0] == "policy");
+    CHECK(split_csv(header)[cols - 1] == "transaction_ns");
+    auto v = split_csv(row);
+    CHECK(v.size() == cols);
+    return v;
+}
+
+void
+check_layout()
+{
+    size_t pairs = 0;
+    for (const auto &l : layouts)
+        for (const auto &w : layout_workloads) {
+            const auto p = parse_layout({l.name, w.name});
+            CHECK(std::string(p.l.name) == l.name && std::string(p.w.name) == w.name);
+            ++pairs;
+        }
+    CHECK(pairs == 24);
+    CHECK(throws([] { parse_layout({}); }));
+    CHECK(throws([] { parse_layout({"contiguous"}); }));
+    CHECK(throws([] { parse_layout({"contiguous", "tile_64k", "extra"}); }));
+    for (const auto *b : {"", "chunk_8k", "deflate_64k", "CONTIGUOUS"})
+        CHECK(throws([&] { parse_layout({b, "tile_64k"}); }));
+    for (const auto *b : {"", "tail_4k", "TILE_64K"})
+        CHECK(throws([&] { parse_layout({"contiguous", b}); }));
+    for (uint32_t r = 0; r < layout_rows; ++r)
+        for (uint32_t c = 0; c < layout_cols; ++c) {
+            const auto o = layout_original(r, c), wd = layout_wide(r, c), cp = layout_compact(r, c);
+            CHECK(o != wd && o != cp && wd != cp);
+        }
+
+    struct case_t {
+        const char *layout, *workload;
+    };
+    const std::string policy = map_policy();
+    std::map<std::string, std::vector<std::string>> rows;
+    for (const auto &c : {case_t{"contiguous", "tile_64k"}, case_t{"chunk_64k", "tile_64k"},
+                          case_t{"scaleoffset_64k", "band_64k"}, case_t{"scaleoffset_64k", "full_compact"}}) {
+        const auto        args = parse_layout({c.layout, c.workload});
+        const std::string x = layout_csv(args), y = layout_csv(args);
+        CHECK(without_time(x) == without_time(y));
+        const auto v = layout_row(x, 48);
+        CHECK(v[0] == policy && v[1] == c.layout && v[2] == c.workload);
+        auto n = [&](size_t i) { return std::stoull(v.at(i)); };
+        const bool so = c.layout == std::string_view("scaleoffset_64k");
+        CHECK(v[3] == (so ? "scaleoffset" : "none") && n(4) == layout_dataset_bytes);
+        CHECK(n(8) == 1 && n(9) == args.w.bytes() && n(37) == 65536 && n(42) == layout_dataset_bytes);
+        // The tile and compact byte comparisons below are regression checks pinned to this fixture.
+        CHECK(n(7) == args.l.chunk_bytes() && n(5) == args.l.chunk_rows && n(6) == args.l.chunk_cols);
+        if (!so)
+            CHECK(n(10) == layout_dataset_bytes && n(11) == layout_dataset_bytes && n(20) >= n(9));
+        else if (std::string(c.workload) == "full_compact")
+            CHECK(n(10) > 0 && n(10) < layout_dataset_bytes && n(11) > 0 && n(11) < n(10) &&
+                  n(44) < layout_dataset_bytes);
+        else
+            CHECK(n(11) > n(10) && n(13) > n(12));
+        CHECK(n(12) > n(10) && n(13) > n(11) && (policy == "hybrid" || n(17) == 0));
+        CHECK(n(29) >= 1 && n(31) >= 1 && n(33) == 1 && n(35) == 1 && n(28) > 0);
+        CHECK(n(44) >= n(11) && n(39) > 0 && n(47) > 0);
+        rows[std::string(c.layout) + "/" + c.workload] = v;
+    }
+    const auto &flat = rows.at("contiguous/tile_64k"), &chunked = rows.at("chunk_64k/tile_64k");
+    CHECK(std::stoull(chunked[25]) < std::stoull(flat[25]));
+    CHECK(std::stoull(chunked[39]) < std::stoull(flat[39]));
+}
+
 void
 check_trials()
 {
@@ -1579,6 +2098,10 @@ try {
         std::cout << scaling_csv(parse_scaling(rest));
         return 0;
     }
+    if (mode == "layout") {
+        std::cout << layout_csv(parse_layout(rest));
+        return 0;
+    }
     if (mode == "trials") {
         std::cout << run_trials(parse_trials(rest));
         return 0;
@@ -1595,12 +2118,13 @@ try {
     }
     if (mode != "check")
         throw std::invalid_argument("unknown mode " + mode +
-                                    " (csv, amplification, trials, sweep, locality, scaling, check)");
+                                    " (csv, amplification, trials, sweep, locality, scaling, layout, check)");
     check_amplification();
     check_trials();
     check_sweep();
     check_locality();
     check_scaling();
+    check_layout();
     // Counts and bytes must repeat exactly. Only elapsed time may differ between runs.
     const auto a = run_once(), b = run_once();
     const auto first = csv(a, false);
@@ -1616,7 +2140,8 @@ catch (const std::invalid_argument &e) {
                  "       bench_native_traffic sweep BYTES aligned|shifted\n"
                  "       bench_native_traffic locality CASE\n"
                  "       bench_native_traffic scaling BYTES tail_4k|full_rewrite|demote_4k\n"
-                 "       bench_native_traffic trials --measured N --warmup W\n",
+                 "       bench_native_traffic trials --measured N --warmup W\n"
+                 "       bench_native_traffic layout LAYOUT WORKLOAD\n",
                  e.what());
     return 2;
 }
