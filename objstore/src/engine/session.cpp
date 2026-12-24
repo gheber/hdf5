@@ -392,8 +392,8 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const loca
 // Pages are coalesced only inside this one read and only among the pages it touches. A run is
 // consecutive logical pages that are also consecutive in one pack, share one mapping (one extent, or
 // plain page slots) and are either all warm or all cold. A warm run costs one fresh size and extent
-// check. A cold run costs one fresh size, a header read if needed, and two exact range reads. Every
-// CRC is validated before any page is admitted. Isolated pages take the established path.
+// check. A cold run checks the size by stat or on both exact range GETs with a known header.
+// Every CRC is validated before any page is admitted. Isolated pages take the established path.
 // Cached readers never have dirty or staged pages, so the radix result is the whole mapping.
 eresult_t<void>
 session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)

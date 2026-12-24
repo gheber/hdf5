@@ -14,6 +14,23 @@ from test_h5objstore import S3
 
 
 class ReadS3(S3):
+    def reply(self, status, data=b'', interval=None):
+        if '/packs/' in self.path and self.command in ('HEAD', 'GET'):
+            trace = self.server.pack_trace
+            request = (self.command, self.headers.get('Range'))
+            trace.append((self.path, request))
+            if self.server.fault and len(trace) == self.server.fault[0]:
+                _, fault = self.server.fault
+                self.server.fault = None  # Fault only the selected response.
+                if fault in (404, 416):
+                    return super().reply(fault)
+                if interval:
+                    bounds, total = interval.split('/')
+                    interval = f'{bounds}/{int(total) + fault}'
+                else:
+                    data = data[:-1]
+        super().reply(status, data, interval)
+
     def log_request(self, *args):
         super().log_request(*args)
         self.server.methods.append(self.command)
@@ -44,6 +61,50 @@ def compare_tools(run, tools, fixture, store, config):
         assert marker in plain_body, (args, plain_body)
         assert pinned_body == plain_body, ''.join(difflib.unified_diff(
             plain_body.splitlines(True), pinned_body.splitlines(True), 'original', 'objstore'))
+
+
+def check_pack_reads(server, dump, store, config, tmp, env):
+    # The first and last 50x50 chunks lie wholly in different 64 KiB import pages.
+    head = ('HEAD', None)
+    first = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
+    second = [('GET', 'bytes=65600-131135'), ('GET', 'bytes=131140-131143')]
+
+    def subset(start, prefix=None, fault=None, error=None):
+        server.pack_trace.clear()
+        server.fault = (len(prefix), fault) if prefix else None
+        stack = ['--enable-error-stack=2'] if prefix else []
+        p = subprocess.run([dump, *stack, '--vfd-name=objstore', '--vfd-info=' + config,
+                            '-d', '/DS_chunked_layout_4', '-s', start, '-c', '1,2', store],
+                           cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
+        trace = server.pack_trace
+        assert len({path for path, _ in trace}) == 1, trace
+        requests = [request for _, request in trace]
+        if prefix:
+            assert server.fault is None and requests[:len(prefix)] == prefix, (fault, prefix, requests)
+            # h5dump can return success with an empty subset on a failed read.
+            assert p.returncode in (0, 1) and 'H5Dread' in p.stderr and error in p.stderr, (fault, prefix, p)
+            assert not re.search(r'\(\d+,\s*\d+\):', p.stdout), (fault, prefix, p)
+        else:
+            assert p.returncode == 0 and not p.stderr and f'({start}): 100, 100' in p.stdout, p
+        return requests
+
+    warm = subset('0,0')
+    assert warm[:4] == first and warm[4:] and set(warm[4:]) == {head}, warm
+    # The same metadata reads, but replace one warm chunk HEAD with payload and CRC GETs.
+    cold = subset('99,198')
+    assert cold[:4] == first and cold.count(head) == warm.count(head) - 1, (warm, cold)
+    assert [r for r in cold[4:] if r != head] == second, cold
+    # Target the chunk's fresh HEAD, not an earlier metadata read of the same page.
+    chunk = cold.index(second[0])
+    assert warm[:chunk] == cold[:chunk] and warm[chunk] == head, (warm, cold)
+    for fault, error in ((-1, 'object shorter than expected'), (404, 'S3 object not found')):
+        failed = subset('0,0', warm[:chunk + 1], fault, error)
+        assert all(r == head for r in failed[chunk:]), failed
+    for request in second:
+        prefix = cold[:cold.index(request) + 1]
+        for fault, error in ((1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch'),
+                             (404, 'S3 object not found'), (416, 'S3 range no longer available')):
+            subset('99,198', prefix, fault, error)
 
 
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
@@ -79,6 +140,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         second_tip = import_commit(second_fixture)
         assert second_tip != tip, tip
     if server:
+        chunk_tip = import_commit(Path(fixture).with_name('bounds_latest_latest.h5'))
         config += f';region=us-east-2;loopback-port={server.server_port}'
         assert server.puts and not server.unexpected, (server.puts, server.unexpected)
         objects = server.objects.copy()
@@ -99,6 +161,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     if server:
         assert '/test-bucket/images/commits/' + tip in server.reads, server.reads
         assert any('/packs/' in path for path in server.reads), server.reads
+        check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'
@@ -134,6 +197,7 @@ def main(cli, plugins, fixture, mode, *tools):
             return
         with HTTPServer(('127.0.0.1', 0), ReadS3) as http:
             http.objects = {}
+            http.pack_trace, http.fault = [], None
             http.puts, http.reads, http.unexpected, http.methods = [], [], [], []
             thread = threading.Thread(target=http.serve_forever)
             thread.start()

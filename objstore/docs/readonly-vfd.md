@@ -29,6 +29,30 @@ chain; the reader needs access to the referenced objects. `;loopback-port=PORT`
 selects anonymous HTTP at `127.0.0.1` for tests only. Do not use S3 options for
 local paths. See [h5objstore](h5objstore.md) for how to prepare a store.
 
+## Try a page buffer for PAGE files
+
+Stock HDF5 2.4 `h5dump -d` normally traverses the object tree even for a small
+selection. If many small metadata reads dominate, try buffering one HDF5 file
+page. First run `h5stat -S` on the **original** file. Use this option only for
+`H5F_FSPACE_STRATEGY_PAGE`. The buffer size is in bytes: this ATL03 example
+assumes `File space page size: 8388608 bytes` (8 MiB), not the native store
+page size. Use the build and plugin path above and set `original` to your file.
+
+```sh
+original=PAGE8MiB_ATL03.h5
+h5stat -S "$original"
+store="$(mktemp -d)/atl03"
+id=$("$b/h5objstore" import "$original" "$store") &&
+h5dump --vfd-name=objstore --vfd-info="commit=$id" --page-buffer-size=8388608 \
+  -d /gt1l/heights/h_ph -s 0 -c 100 --format=%.9g "$store"
+```
+
+Repeat without `--page-buffer-size` for comparison. The plug-in does not enable
+this HDF5 buffer by default. Hits never reach the VFD, but filling whole file
+pages can transfer more data. Compare [M7.11 loopback results](verified-page-cache.md#m711-atl03-loopback).
+
+## Reader limits and diagnostics
+
 Use a self-contained image, such as a commit made by `h5objstore import`. The
 local reader uses only immutable `commits`, `nodes`, and `packs`; it does not
 create directories or a lock file. The plug-in cannot update or create files

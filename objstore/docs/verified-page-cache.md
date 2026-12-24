@@ -1,5 +1,33 @@
 # Verified pages in a pinned reader
 
+## M7.11 ATL03 loopback
+
+Stock HDF5 2.4 `h5dump` read indices 0–99 of `/gt1l/heights/h_ph` in the
+[ATL03 example](readonly-vfd.md#try-a-page-buffer-for-page-files). Each case
+matched the original's 100 values and dump after normalizing the filename and
+reference ID. Counts are per loopback invocation, including metadata reads.
+
+| Read-only plug-in | HDF5 page buffer | HEAD | GET | Response body (B) |
+|---|---:|---:|---:|---:|
+| M7.10 | off | 3,503 | 376 | 12,109,024 |
+| M7.11 | off | 3,322 | 376 | 12,109,024 |
+| M7.11 | 8, 16 or 32 MiB (each) | 11 | 58 | 25,217,024 |
+
+**Plug-in default:** M7.11 removed 181 pack HEADs with an identical GET ledger.
+For a cold run with a decoded header, the S3 plug-in derives the expected pack
+size from that header. Both payload and checksum GETs must return HTTP 206 with
+the exact interval, byte count and expected total in `Content-Range`. A header
+miss still needs a HEAD. A warm run has no GET, so it retains a fresh HEAD to
+validate pack size before serving cached bytes.
+
+**Explicit HDF5 buffer:** `--page-buffer-size=8388608` held one 8 MiB file page
+above the plug-in's 16 native page slots. Reading whole pages reduced repeated
+metadata requests but transferred about 2.08 times as many body bytes. Larger
+buffers saved no more requests here.
+
+## Standalone engine benchmark
+
+The following sections describe the engine without the plug-in's optimization.
 For a 64-byte selection on a cold page with a known header, the cached reader
 sends one HEAD and two range GETs instead of three HEADs and two range GETs.
 A second read of that page needs only one HEAD to check that the pack still
@@ -8,7 +36,7 @@ the same pack that are all warm or all cold share one pack stat per bounded run.
 These are loopback counts, not live S3 latency measurements. The
 [M7.9d live measurements](m79d-s3.md) used the uncached driver.
 
-## Opt in
+### Opt in
 
 Pass `max_pages` to `os_begin_read_cached(store, mode, selector, name, verify,
 max_pages, &txn)`. Use `OS_COMMIT` for a commit or `OS_BRANCH` for a local branch.
@@ -37,7 +65,7 @@ The cache assumes immutable packs: a same-size overwrite in storage cannot be de
 by a size check. Hits return the bytes verified on fill. Do not use this mode to audit
 stored data for later changes.
 
-## Reuse the pack size and coalesce runs within one read
+### Reuse the pack size and coalesce runs within one read
 
 When the page cache is enabled, one fresh pack size check covers the header (if
 needed), payload range and checksum range of one page access or one coalesced run.
@@ -94,7 +122,7 @@ For the C++ option to overlap cold runs from distinct packs in one call, see
 [Concurrent cold pack reads](concurrent-cold-pack-reads.md). The comparisons below
 use the serial default.
 
-## Compare identical reads on loopback
+### Compare identical reads on loopback
 
 Use the offline build from [M7.9d](m79d-s3.md). Run the binary directly. `--cache`
 is a loopback option only. The live binary and report runner retain the original
@@ -108,7 +136,7 @@ live S3 latency, throughput or cost.
 "$off/bench_s3_loopback" --sweep --cache
 ```
 
-The cache holds all nine 4 KiB file pages (36 KiB of payload). Counts are per session,
+The cache holds all nine 4 KiB native pages (36 KiB of payload). Counts are per session,
 including open and close in each total. Response bytes exclude headers. Each pair uses
 the same file offsets, call order and value checks, with a fresh reader for each trial.
 

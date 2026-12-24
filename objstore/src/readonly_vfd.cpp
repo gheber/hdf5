@@ -130,7 +130,8 @@ try {
         cfg.lineage_prefix = prefix;
         if (prefix == "external" || prefix.starts_with("external/"))
             cfg.external_prefix = "lineage";
-        cfg.loopback_port = options.loopback_port;
+        cfg.loopback_port          = options.loopback_port;
+        cfg.check_pack_size_on_get = true;
         file->name = location;
         file->store = require(s3_store_t::open(cfg));
 #else

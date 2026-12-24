@@ -10,6 +10,9 @@
 
 #include "format_internal.hpp"
 #include "objstore/store_io.hpp"
+#ifdef OBJSTORE_WITH_S3
+#include "objstore/s3_store.hpp"
+#endif
 
 namespace objstore {
 namespace {
@@ -194,9 +197,13 @@ read_pack(object_store_t &store, std::string_view pack_id_hex)
     return pack_object_t{header, std::move(*bytes)};
 }
 
+namespace {
+
+// Only page readers request a range total: they must pass it to both nonempty GETs.
 result_t<pack_header_t>
-check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
-                 std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache)
+prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                   std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache,
+                   std::optional<std::uint64_t> *range_total)
 {
     if (auto valid = validate_object_id(pack_id_hex); !valid)
         return std::unexpected(std::move(valid.error()));
@@ -204,10 +211,20 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
         page_size > (1ULL << k_max_page_log2) || !required_pages)
         return fail(errc_t::invalid_argument, "invalid page size or count");
 
+    const bool reuse        = hdr_cache && hdr_cache->reuse_page_stat;
+    bool       check_on_get = false;
+#ifdef OBJSTORE_WITH_S3
+    // The generic checked-range fallback does not verify Content-Range. Require direct S3.
+    if (range_total && reuse) {
+        const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
+        check_on_get = s3 && s3->checks_pack_size_on_get() &&
+                       hdr_cache->by_pack_id.contains(std::string(pack_id_hex));
+    }
+#endif
     // Share this access's stat even with a cold header GET. Keep header-first
     // error ordering for ordinary reads.
     std::optional<std::uint64_t> size;
-    if (hdr_cache && hdr_cache->reuse_page_stat) {
+    if (reuse && !check_on_get) {
         auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
         if (!meta)
             return std::unexpected(std::move(meta.error()));
@@ -216,7 +233,7 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
     auto header = read_header(store, pack_id_hex, hdr_cache, size);
     if (!header)
         return std::unexpected(std::move(header.error()));
-    if (!size) {
+    if (!reuse) {
         auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
         if (!meta)
             return std::unexpected(std::move(meta.error()));
@@ -226,8 +243,11 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
     if (header->page_log2 < k_min_page_log2 || header->page_log2 > k_max_page_log2 ||
         header->page_count == 0 || header->page_count > (k_max_pack_payload_bytes >> header->page_log2))
         return fail(errc_t::corrupt, "invalid cached pack geometry");
-    if (auto checked = check_size(*size, pack_size(*header)); !checked)
-        return std::unexpected(std::move(checked.error()));
+    const auto expected_size = pack_size(*header);
+    if (size) {
+        if (auto checked = check_size(*size, expected_size); !checked)
+            return std::unexpected(std::move(checked.error()));
+    }
     if ((1ULL << header->page_log2) != page_size)
         return fail(errc_t::corrupt, "pack page size mismatch");
     if (byte_offset < k_pack_header_bytes || (byte_offset - k_pack_header_bytes) % page_size != 0)
@@ -235,7 +255,18 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
     const auto index = (byte_offset - k_pack_header_bytes) / page_size;
     if (index >= header->page_count || required_pages > header->page_count - index)
         return fail(errc_t::corrupt, "pack page range outside payload");
+    if (range_total && reuse)
+        *range_total = expected_size;
     return header;
+}
+
+} // namespace
+
+result_t<pack_header_t>
+check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                 std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache)
+{
+    return prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache, nullptr);
 }
 
 result_t<void>
@@ -245,13 +276,12 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
 {
     if (out.size() != page_size)
         return fail(errc_t::invalid_argument, "invalid output size");
-    auto header = check_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache);
+    std::optional<std::uint64_t> checked_size;
+    auto header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache,
+                                     &checked_size);
     if (!header)
         return std::unexpected(std::move(header.error()));
 
-    std::optional<std::uint64_t> checked_size;
-    if (hdr_cache && hdr_cache->reuse_page_stat)
-        checked_size = pack_size(*header); // Equal to the fresh stat checked above.
     const auto index = (byte_offset - k_pack_header_bytes) / page_size;
 
     std::vector<std::byte>   page(page_size);
@@ -275,14 +305,12 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     if (!count || !page_size || !required_pages ||
         count > std::numeric_limits<std::size_t>::max() / page_size || out.size() != count * page_size)
         return fail(errc_t::invalid_argument, "invalid output size or page count");
-    auto header = check_pack_range(store, pack_id_hex, byte_offset, page_size,
-                                   std::max(required_pages, count), hdr_cache);
+    std::optional<std::uint64_t> checked_size;
+    auto header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
+                                     std::max(required_pages, count), hdr_cache, &checked_size);
     if (!header)
         return std::unexpected(std::move(header.error()));
 
-    std::optional<std::uint64_t> checked_size;
-    if (hdr_cache && hdr_cache->reuse_page_stat)
-        checked_size = pack_size(*header); // Equal to the fresh stat checked above.
     const auto index = (byte_offset - k_pack_header_bytes) / page_size;
 
     std::vector<std::byte> crcs(4 * count);

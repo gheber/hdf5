@@ -15,6 +15,8 @@ struct s3_store_config_t {
     std::string           external_prefix = "external";
     std::set<std::string> immutable_external_keys; // Relative keys allowed without a version ID.
     unsigned              loopback_port = 0; // Nonzero selects anonymous HTTP on 127.0.0.1 for fixtures.
+    // On a page miss with a decoded header, validate the total on both range GETs instead of HEAD.
+    bool check_pack_size_on_get = false;
 };
 
 class s3_store_t final : public object_store_t {
@@ -24,6 +26,7 @@ class s3_store_t final : public object_store_t {
 
     store_capabilities_t capabilities() const noexcept override;
     bool                 allows_parallel_pack_reads() const noexcept;
+    bool                 checks_pack_size_on_get() const noexcept;
 
     result_t<put_receipt_t>          put_immutable(immutable_kind_t kind, std::string_view id,
                                                    std::span<const std::byte> data) override;

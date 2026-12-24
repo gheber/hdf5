@@ -27,7 +27,7 @@ struct pack_object_t {
     std::vector<std::byte> pages; // Contiguous payload without the CRC table.
 };
 
-// Per session, externally synchronized. A hit skips only the header read, never stat.
+// Per session, externally synchronized. A page hit always requires a fresh stat.
 struct pack_header_cache_t {
     std::unordered_map<std::string, pack_header_t> by_pack_id;
     bool reuse_page_stat = false; // Only within one page access or one coalesced run, never across hits.

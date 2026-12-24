@@ -172,6 +172,12 @@ s3_store_t::capabilities() const noexcept
     return {.supports_external_versions = true};
 }
 
+bool
+s3_store_t::checks_pack_size_on_get() const noexcept
+{
+    return impl_->cfg.check_pack_size_on_get;
+}
+
 result_t<object_meta_t>
 s3_store_t::stat_immutable(immutable_kind_t kind, std::string_view id)
 {
