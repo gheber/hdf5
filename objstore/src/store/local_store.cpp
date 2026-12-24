@@ -311,6 +311,20 @@ struct lineage_t {
     result_t<fd_t> open_lock() const;
 };
 
+result_t<fs::path>
+lineage_path(const fs::path &root)
+{
+    std::error_code ec;
+    auto            path = fs::absolute(root, ec);
+    if (ec)
+        return os_error("resolve absolute lineage path", ec.value());
+    // Neither trailing separators nor '/.' may hide a final symlink. The path
+    // is absolute, so '.' denotes the current directory. Never fold symlink/..
+    while (path != path.root_path() && (path.filename().empty() || path.filename() == "."))
+        path = path.parent_path();
+    return path;
+}
+
 result_t<lineage_t>
 open_lineage(const fs::path &root, errc_t on_missing)
 {
@@ -1042,6 +1056,7 @@ struct local_store_t::impl_t {
     fd_t           external_root_fd;
     fd_t           lock_fd;
     std::mutex     ref_mu;
+    bool           immutable_reader = false;
 
     // Only the external root and lock descriptors survive open(). Check the
     // actual directory we will operate on, not a separate pathname probe.
@@ -1070,14 +1085,10 @@ local_store_t::open(const local_store_config_t &cfg)
         cfg.external_root.native().contains('\0'))
         return fail(errc_t::invalid_argument, "lineage and external directory paths are required");
 
-    std::error_code ec;
-    auto            path = fs::absolute(cfg.lineage_root, ec);
-    if (ec)
-        return os_error("resolve absolute lineage path", ec.value());
-    // Neither trailing separators nor '/.' may hide a final symlink. The path
-    // is absolute, so '.' denotes the current directory. Never fold symlink/..
-    while (path != path.root_path() && (path.filename().empty() || path.filename() == "."))
-        path = path.parent_path();
+    auto resolved = lineage_path(cfg.lineage_root);
+    if (!resolved)
+        return std::unexpected(std::move(resolved.error()));
+    auto path = std::move(*resolved);
 
     struct stat st {};
     if (::lstat(path.c_str(), &st) == 0) {
@@ -1216,15 +1227,41 @@ local_store_t::open(const local_store_config_t &cfg)
     return std::unique_ptr<local_store_t>(new local_store_t(std::move(impl)));
 }
 
+result_t<std::unique_ptr<local_store_t>>
+local_store_t::open_immutable_reader(const fs::path &root)
+{
+    if (root.empty() || root.native().contains('\0'))
+        return fail(errc_t::invalid_argument, "lineage directory path is required");
+    auto path = lineage_path(root);
+    if (!path)
+        return std::unexpected(std::move(path.error()));
+    auto lineage = open_lineage(*path, errc_t::not_found);
+    if (!lineage)
+        return std::unexpected(std::move(lineage.error()));
+    for (auto dir : {layout_dir_t::packs, layout_dir_t::nodes, layout_dir_t::commits}) {
+        auto fd = lineage->open_layout(dir);
+        if (!fd)
+            return std::unexpected(std::move(fd.error()));
+    }
+    auto impl              = std::make_unique<impl_t>();
+    impl->lineage_root     = std::move(*path);
+    impl->root_id          = lineage->root_id;
+    impl->immutable_reader = true;
+    return std::unique_ptr<local_store_t>(new local_store_t(std::move(impl)));
+}
+
 store_capabilities_t
 local_store_t::capabilities() const noexcept
 {
-    return {.writable_refs = true, .non_reusable_tokens = true, .supports_external_versions = false};
+    return {.writable_refs = !impl_->immutable_reader, .non_reusable_tokens = !impl_->immutable_reader,
+            .supports_external_versions = false};
 }
 
 result_t<put_receipt_t>
 local_store_t::put_immutable(immutable_kind_t kind, std::string_view id, std::span<const std::byte> data)
 {
+    if (impl_->immutable_reader)
+        return fail(errc_t::unsupported, "immutable reader cannot write objects");
     auto dir = validate_immutable(kind, id);
     if (!dir)
         return std::unexpected(std::move(dir.error()));
@@ -1280,8 +1317,10 @@ local_store_t::stat_immutable(immutable_kind_t kind, std::string_view id)
         return std::unexpected(std::move(file.error()));
     if (auto closed = file->fd.close_checked(); !closed)
         return std::unexpected(std::move(closed.error()));
-    if (auto synced = lineage->fsync_dir(*dir); !synced)
-        return std::unexpected(std::move(synced.error()));
+    if (!impl_->immutable_reader) {
+        if (auto synced = lineage->fsync_dir(*dir); !synced)
+            return std::unexpected(std::move(synced.error()));
+    }
     return object_meta_t{file->size(), {}};
 }
 
@@ -1312,8 +1351,10 @@ local_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::ui
         return std::unexpected(std::move(read.error()));
     if (auto closed = file->fd.close_checked(); !closed)
         return std::unexpected(std::move(closed.error()));
-    if (auto synced = lineage->fsync_dir(*dir); !synced)
-        return std::unexpected(std::move(synced.error()));
+    if (!impl_->immutable_reader) {
+        if (auto synced = lineage->fsync_dir(*dir); !synced)
+            return std::unexpected(std::move(synced.error()));
+    }
     return bytes;
 }
 
@@ -1334,9 +1375,11 @@ local_store_t::get_immutable_range(immutable_kind_t kind, std::string_view id, s
         return std::unexpected(std::move(file.error()));
     if (!range_fits(file->size(), offset, out.size()))
         return fail(errc_t::short_object, "immutable range exceeds the file size");
-    // Sync the directory entry we just observed before touching caller bytes.
-    if (auto synced = lineage->fsync_dir(*dir); !synced)
-        return synced;
+    // Skip the publisher's durability barrier for pinned readers.
+    if (!impl_->immutable_reader) {
+        if (auto synced = lineage->fsync_dir(*dir); !synced)
+            return synced;
+    }
     if (auto read = pread_exact(file->fd.get(), offset, out); !read)
         return read;
     return file->fd.close_checked();
@@ -1345,6 +1388,8 @@ local_store_t::get_immutable_range(immutable_kind_t kind, std::string_view id, s
 result_t<object_meta_t>
 local_store_t::stat_external(const external_ref_t &ext)
 {
+    if (impl_->immutable_reader)
+        return fail(errc_t::unsupported, "immutable reader has no external root");
     if (auto valid = validate_external_key(ext.key); !valid)
         return std::unexpected(std::move(valid.error()));
     if (!ext.version.empty())
@@ -1360,6 +1405,8 @@ local_store_t::stat_external(const external_ref_t &ext)
 result_t<void>
 local_store_t::get_external_range(const external_ref_t &ext, std::uint64_t offset, std::span<std::byte> out)
 {
+    if (impl_->immutable_reader)
+        return fail(errc_t::unsupported, "immutable reader has no external root");
     if (auto valid = validate_external_key(ext.key); !valid)
         return valid;
     if (!valid_range(offset, out.size()))
@@ -1379,6 +1426,8 @@ local_store_t::get_external_range(const external_ref_t &ext, std::uint64_t offse
 result_t<ref_object_t>
 local_store_t::get_ref(std::string_view branch)
 {
+    if (impl_->immutable_reader)
+        return fail(errc_t::unsupported, "immutable reader cannot resolve refs");
     if (auto valid = validate_branch_name(branch); !valid)
         return std::unexpected(std::move(valid.error()));
     const std::string name(branch);
@@ -1407,6 +1456,8 @@ local_store_t::get_ref(std::string_view branch)
 put_ref_result_t
 local_store_t::put_ref(std::string_view branch, std::span<const std::byte> body, const ref_condition_t &cond)
 {
+    if (impl_->immutable_reader)
+        return pre_cas({errc_t::unsupported, "immutable reader cannot write refs"});
     bool may_have_committed = false;
     try {
         return impl_->put_ref(branch, body, cond, may_have_committed);

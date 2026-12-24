@@ -387,6 +387,61 @@ if(OBJSTORE_BUILD_PROBE)
   # M3: keep the storage engine private to the installed C adapter.
   include(GNUInstallDirs)
   set_target_properties(objstore_store objstore_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  if(HDF5_VERSION VERSION_EQUAL "2.4.0")
+    add_library(objstore_vfd_plugin MODULE src/readonly_vfd.cpp)
+    target_link_libraries(objstore_vfd_plugin PRIVATE objstore_engine ${OBJSTORE_HDF5_TARGET})
+    target_compile_options(objstore_vfd_plugin PRIVATE -Wall -Wextra)
+    set_target_properties(objstore_vfd_plugin PROPERTIES
+      OUTPUT_NAME h5fd_objstore
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins"
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN YES)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      target_link_options(objstore_vfd_plugin PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+
+    if(Python3_Interpreter_FOUND)
+      add_executable(test_readonly_vfd tests/tools/test_readonly_vfd.c)
+      target_link_libraries(test_readonly_vfd PRIVATE ${OBJSTORE_HDF5_TARGET})
+      add_dependencies(test_readonly_vfd objstore_vfd_plugin h5objstore)
+      set(readonly_vfd_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_readonly_vfd.py)
+      set(readonly_vfd_args $<TARGET_FILE:h5objstore> $<TARGET_FILE_DIR:objstore_vfd_plugin>
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles/twithub.h5)
+      add_test(NAME readonly_vfd_api COMMAND ${Python3_EXECUTABLE} -EB ${readonly_vfd_test}
+               ${readonly_vfd_args} api $<TARGET_FILE:test_readonly_vfd>)
+      set_tests_properties(readonly_vfd_api PROPERTIES TIMEOUT 60)
+
+      # Do not pick up unrelated stock tools from PATH.
+      set(readonly_tools_match TRUE)
+      foreach(tool h5dump h5stat)
+        set(readonly_${tool} "${HDF5_TOOLS_DIR}/${tool}${CMAKE_EXECUTABLE_SUFFIX}")
+        if(NOT CMAKE_CROSSCOMPILING AND HDF5_TOOLS_DIR AND EXISTS "${readonly_${tool}}")
+          execute_process(COMMAND "${readonly_${tool}}" -V RESULT_VARIABLE result
+                          OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE
+                          ERROR_QUIET TIMEOUT 5)
+          if(NOT result STREQUAL "0" OR NOT version STREQUAL "${tool}: Version ${HDF5_VERSION}")
+            set(readonly_tools_match FALSE)
+          endif()
+        else()
+          set(readonly_tools_match FALSE)
+        endif()
+      endforeach()
+      if(readonly_tools_match)
+        set(readonly_modes local)
+        if(OBJSTORE_WITH_S3)
+          list(APPEND readonly_modes loopback)
+        endif()
+        foreach(mode IN LISTS readonly_modes)
+          add_test(NAME readonly_vfd_${mode} COMMAND ${Python3_EXECUTABLE} -EB ${readonly_vfd_test}
+                   ${readonly_vfd_args} ${mode} "${readonly_h5dump}" "${readonly_h5stat}")
+          set_tests_properties(readonly_vfd_${mode} PROPERTIES TIMEOUT 60)
+        endforeach()
+      else()
+        message(STATUS "Matching HDF5 tools unavailable; skipping stock objstore VFD tool tests")
+      endif()
+    endif()
+  endif()
+
   add_library(objstore_vfd SHARED src/native/vfd.cpp src/native/transaction.cpp)
   target_include_directories(objstore_vfd PUBLIC include)
   target_link_libraries(objstore_vfd PUBLIC ${OBJSTORE_HDF5_TARGET} PRIVATE objstore_engine)

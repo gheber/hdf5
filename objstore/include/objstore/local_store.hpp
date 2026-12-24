@@ -24,6 +24,9 @@ class local_store_t final : public object_store_t {
   public:
     static result_t<std::unique_ptr<local_store_t>> open(const local_store_config_t &cfg);
 
+    // Pinned commits only: no lock, publication metadata, fsync, or external root.
+    static result_t<std::unique_ptr<local_store_t>> open_immutable_reader(const std::filesystem::path &root);
+
     ~local_store_t() override;
 
     local_store_t(const local_store_t &)            = delete;
