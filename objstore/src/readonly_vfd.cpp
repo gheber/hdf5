@@ -27,13 +27,14 @@ struct options_t {
     sha256_t         commit{};
     std::string_view region;
     unsigned         loopback_port = 0;
+    page_validation_t validation   = page_validation_t::strict;
 };
 
 options_t
 parse_options(std::string_view text)
 {
     options_t options;
-    bool      have_commit = false;
+    bool      have_commit = false, have_validation = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -59,6 +60,17 @@ parse_options(std::string_view text)
                 options.loopback_port == 0 || options.loopback_port > 65535)
                 throw std::invalid_argument("invalid loopback port");
         }
+        else if (field.starts_with("validation=") && !have_validation) {
+            // Exact lowercase words only. A repeated key is ambiguous even when the values agree.
+            const auto value = field.substr(11);
+            if (value == "strict")
+                options.validation = page_validation_t::strict;
+            else if (value == "reuse")
+                options.validation = page_validation_t::reuse;
+            else
+                throw std::invalid_argument("expected validation=strict or validation=reuse");
+            have_validation = true;
+        }
         else
             throw std::invalid_argument("unknown, duplicate, or empty objstore option");
         if (separator == std::string_view::npos)
@@ -74,6 +86,7 @@ struct file_t : H5FD_t {
     std::string name;
     std::string region;
     unsigned    loopback_port;
+    page_validation_t validation;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
     std::unique_ptr<session_t>      session;
@@ -111,6 +124,7 @@ try {
     auto                   file = std::make_unique<file_t>();
     file->region                = options.region;
     file->loopback_port         = options.loopback_port;
+    file->validation            = options.validation;
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
         const auto slash = location.find('/', 5);
@@ -149,6 +163,7 @@ try {
     }
     engine_config_t config;
     config.page_cache_max = cache_pages;
+    config.page_validation = options.validation;
     file->session         = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
@@ -175,7 +190,7 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
-        return std::tie(f.name, f.region, f.loopback_port, f.session->pinned_commit());
+        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;

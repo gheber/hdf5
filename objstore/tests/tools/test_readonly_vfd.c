@@ -37,6 +37,37 @@ main(int argc, char **argv)
     hid_t original, copy, second, files[2], space;
     char  config[80];
 
+    if (argc == 5 && strcmp(argv[1], "--policies") == 0) {
+        /* argv[2] is the store; argv[3] and argv[4] name the same commit, with validation=reuse only in the
+         * second. Equal policies may share one open file, but different policies must not collapse. */
+        hid_t    fapl[2], same, file[3];
+        unsigned long long number[3];
+
+        CHECK((fapl[0] = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(fapl[0], "objstore", argv[3]) >= 0);
+        CHECK((fapl[1] = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(fapl[1], "objstore", argv[4]) >= 0);
+        CHECK((same = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(same, "objstore", argv[3]) >= 0);
+        CHECK((file[0] = H5Fopen(argv[2], H5F_ACC_RDONLY, fapl[0])) >= 0);
+        CHECK((file[1] = H5Fopen(argv[2], H5F_ACC_RDONLY, fapl[1])) >= 0);
+        CHECK((file[2] = H5Fopen(argv[2], H5F_ACC_RDONLY, same)) >= 0);
+        for (int i = 0; i < 3; i++) {
+            unsigned long n = 0;
+            CHECK(H5Fget_fileno(file[i], &n) >= 0);
+            number[i] = n;
+        }
+        CHECK(number[0] == number[2]);
+        CHECK(number[0] != number[1]);
+        for (int i = 2; i >= 0; i--)
+            CHECK(H5Fclose(file[i]) >= 0);
+        CHECK(H5Pclose(same) >= 0);
+        CHECK(H5Pclose(fapl[1]) >= 0);
+        CHECK(H5Pclose(fapl[0]) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
     CHECK(argc == 4);
     if (strcmp(argv[1], "--make-fixtures") == 0) {
         CHECK(make_fixture(argv[2], expected[0]) == EXIT_SUCCESS);

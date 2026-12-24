@@ -65,6 +65,18 @@ The cache assumes immutable packs: a same-size overwrite in storage cannot be de
 by a size check. Hits return the bytes verified on fill. Do not use this mode to audit
 stored data for later changes.
 
+### Experimental: skip the stat on warm hits
+
+`engine_config_t::page_validation` is `strict` by default. Setting it to
+`page_validation_t::reuse` (read-only plug-in option `validation=reuse`, see
+[readonly-vfd.md](readonly-vfd.md#experimental-reuse-validation-of-warm-pages))
+lets a verified warm native page hit, single page or coalesced run, skip the
+pack existence and size stat. The cached header still bounds the page and the
+remaining extent locally. Cold pages, headers that are missing, and writers are
+unchanged. A pack deleted, truncated or enlarged after warming is not seen until
+a cold page of that pack is read. The setting does nothing when `page_cache_max`
+is zero.
+
 ### Reuse the pack size and coalesce runs within one read
 
 When the page cache is enabled, one fresh pack size check covers the header (if

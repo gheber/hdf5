@@ -71,6 +71,13 @@ class node_cache_t {
     std::unique_ptr<impl_t> impl_;
 };
 
+// Experimental. How a warm page-cache hit treats the pack it came from.
+// strict: every hit stats the pack (existence and exact size) before returning cached bytes.
+// reuse: a verified warm hit skips that stat and checks only the cached header and slice bounds locally.
+//   Deleted, truncated or enlarged packs are then NOT noticed for pages already cached, and same-size
+//   overwrites are never noticed in either mode. Cold fills are always checked in full.
+enum class page_validation_t : std::uint8_t { strict, reuse };
+
 struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;
     base_verify_t base_verify       = base_verify_t::off;
@@ -79,6 +86,8 @@ struct engine_config_t {
     // Verified native pages per reader, direct-mapped by logical page modulo capacity.
     // Zero disables caching. Writers ignore this setting.
     std::size_t page_cache_max = 0;
+    // Only meaningful with page_cache_max != 0. Writers ignore it.
+    page_validation_t page_validation = page_validation_t::strict;
     // Concurrent cold runs in distinct packs for cached direct S3 readers only (clamped to 1..4).
     std::size_t pack_read_concurrency = 1;
     // Borrowed by readers only, independent of node_cache_max. Writers and exports ignore it.

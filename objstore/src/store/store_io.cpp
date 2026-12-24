@@ -199,6 +199,25 @@ read_pack(object_store_t &store, std::string_view pack_id_hex)
 
 namespace {
 
+// Everything about a slice that a decoded header can prove without touching the store.
+// The public cache can also be populated by callers. Guard the shift and product.
+result_t<void>
+check_header_range(const pack_header_t &header, std::uint64_t byte_offset, std::size_t page_size,
+                   std::size_t required_pages)
+{
+    if (header.page_log2 < k_min_page_log2 || header.page_log2 > k_max_page_log2 || header.page_count == 0 ||
+        header.page_count > (k_max_pack_payload_bytes >> header.page_log2))
+        return fail(errc_t::corrupt, "invalid cached pack geometry");
+    if ((1ULL << header.page_log2) != page_size)
+        return fail(errc_t::corrupt, "pack page size mismatch");
+    if (byte_offset < k_pack_header_bytes || (byte_offset - k_pack_header_bytes) % page_size != 0)
+        return fail(errc_t::corrupt, "misaligned pack page offset");
+    const auto index = (byte_offset - k_pack_header_bytes) / page_size;
+    if (index >= header.page_count || required_pages > header.page_count - index)
+        return fail(errc_t::corrupt, "pack page range outside payload");
+    return {};
+}
+
 // Only page readers request a range total: they must pass it to both nonempty GETs.
 result_t<pack_header_t>
 prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
@@ -239,7 +258,6 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
             return std::unexpected(std::move(meta.error()));
         size = meta->size;
     }
-    // The public cache can also be populated by callers. Guard the shift and product.
     if (header->page_log2 < k_min_page_log2 || header->page_log2 > k_max_page_log2 ||
         header->page_count == 0 || header->page_count > (k_max_pack_payload_bytes >> header->page_log2))
         return fail(errc_t::corrupt, "invalid cached pack geometry");
@@ -248,13 +266,8 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
         if (auto checked = check_size(*size, expected_size); !checked)
             return std::unexpected(std::move(checked.error()));
     }
-    if ((1ULL << header->page_log2) != page_size)
-        return fail(errc_t::corrupt, "pack page size mismatch");
-    if (byte_offset < k_pack_header_bytes || (byte_offset - k_pack_header_bytes) % page_size != 0)
-        return fail(errc_t::corrupt, "misaligned pack page offset");
-    const auto index = (byte_offset - k_pack_header_bytes) / page_size;
-    if (index >= header->page_count || required_pages > header->page_count - index)
-        return fail(errc_t::corrupt, "pack page range outside payload");
+    if (auto local = check_header_range(*header, byte_offset, page_size, required_pages); !local)
+        return std::unexpected(std::move(local.error()));
     if (range_total && reuse)
         *range_total = expected_size;
     return header;
@@ -267,6 +280,27 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
                  std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache)
 {
     return prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache, nullptr);
+}
+
+result_t<pack_header_t>
+check_warm_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
+                      std::size_t page_size, std::size_t required_pages, pack_header_cache_t &hdr_cache,
+                      bool reuse_validation)
+{
+    if (reuse_validation) {
+        if (auto valid = validate_object_id(pack_id_hex); !valid)
+            return std::unexpected(std::move(valid.error()));
+        if (!std::has_single_bit(page_size) || page_size < (1ULL << k_min_page_log2) ||
+            page_size > (1ULL << k_max_page_log2) || !required_pages)
+            return fail(errc_t::invalid_argument, "invalid page size or count");
+        // A verified fill always leaves its header behind. Without one, fall back to a full check.
+        if (const auto it = hdr_cache.by_pack_id.find(std::string(pack_id_hex)); it != hdr_cache.by_pack_id.end()) {
+            if (auto local = check_header_range(it->second, byte_offset, page_size, required_pages); !local)
+                return std::unexpected(std::move(local.error()));
+            return it->second;
+        }
+    }
+    return check_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, &hdr_cache);
 }
 
 result_t<void>

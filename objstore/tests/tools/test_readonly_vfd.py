@@ -107,6 +107,48 @@ def check_pack_reads(server, dump, store, config, tmp, env):
             subset('99,198', prefix, fault, error)
 
 
+def check_validation(server, dump, store, config, tmp, env):
+    # validation=reuse removes only the HEAD of a verified warm hit. Cold reads, and every GET, stay as is.
+    head = ('HEAD', None)
+    reuse = config + ';validation=reuse'
+
+    def trace(info, start, prefix=None, fault=None, error=None):
+        server.pack_trace.clear()
+        server.fault = (len(prefix), fault) if prefix else None
+        p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info,
+                            '-d', '/DS_chunked_layout_4', '-s', start, '-c', '1,2', store],
+                           cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
+        requests = [request for _, request in server.pack_trace]
+        if prefix:
+            assert server.fault is None and requests[:len(prefix)] == prefix, (fault, prefix, requests)
+            assert p.returncode in (0, 1) and error in p.stderr, (fault, prefix, p)
+            assert not re.search(r'\(\d+,\s*\d+\):', p.stdout), (fault, prefix, p)
+        else:
+            assert p.returncode == 0 and not p.stderr and f'({start}): 100, 100' in p.stdout, p
+        return requests
+
+    for start in ('0,0', '99,198'):
+        strict = trace(config, start)
+        assert trace(config + ';validation=strict', start) == strict, start
+        reused = trace(reuse, start)
+        assert [r for r in reused if r != head] == [r for r in strict if r != head], (strict, reused)
+        assert reused.count(head) < strict.count(head), (strict, reused)
+        # One HEAD stats the cold first page. A cold second page in the same pack checks the size from the
+        # Content-Range of its GETs, so it adds no HEAD.
+        assert reused.count(head) == 1, reused
+    first = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
+    second = [('GET', 'bytes=65600-131135'), ('GET', 'bytes=131140-131143')]
+    assert trace(reuse, '0,0') == first
+    cold = trace(reuse, '99,198')
+    assert cold == first + second, cold
+    # The cold second page is validated only by its GET responses, so corrupt each Content-Range.
+    for request in second:
+        prefix = cold[:cold.index(request) + 1]
+        for fault, error in ((1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch'),
+                             (404, 'S3 object not found'), (416, 'S3 range no longer available')):
+            trace(reuse, '99,198', prefix, fault, error)
+
+
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     env = {'HOME': str(tmp), 'TMPDIR': str(tmp), 'LC_ALL': 'C',
            'AWS_EC2_METADATA_DISABLED': 'true', 'HDF5_PLUGIN_PATH': plugins,
@@ -155,6 +197,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     if mode == 'api':
         _, err = run(tools[0], store, config, 'commit=' + second_tip)
         assert 'objstore requires a name, read-only access without SWMR' in err, err
+        run(tools[0], '--policies', store, config, config + ';validation=reuse')
     else:
         compare_tools(run, tools, fixture, store, config)
 
@@ -162,6 +205,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         assert '/test-bucket/images/commits/' + tip in server.reads, server.reads
         assert any('/packs/' in path for path in server.reads), server.reads
         check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        check_validation(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'
@@ -175,6 +219,17 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         bad(store, 'commit=' + '0' * 64, 'expected a nonzero lowercase 64-digit commit ID')
         missing_id = 'f' * 64
         bad(store, 'commit=' + missing_id, missing_id + ': No such file or directory')
+        policy = 'expected validation=strict or validation=reuse'
+        for value in ('', 'Reuse', 'STRICT', 'reuse ', ' reuse', 'on', 'true', '1', 'reuse,strict'):
+            bad(store, config + ';validation=' + value, policy)
+        ambiguous = 'unknown, duplicate, or empty objstore option'
+        for info in (config + ';validation', config + ';Validation=reuse', config + ';validation=reuse;',
+                     config + ';;validation=reuse', config + ';validation=reuse;validation=reuse',
+                     config + ';validation=strict;validation=reuse', 'validation=reuse;' + config + ';validation=strict'):
+            bad(store, info, ambiguous)
+        bad(store, 'validation=reuse', 'commit is required')
+        for info in (config + ';validation=strict', config + ';validation=reuse', 'validation=reuse;' + config):
+            run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
         absent = tmp / 'missing' / 'store'
         bad(absent, config, str(absent) + ': No such file or directory')
         assert not absent.parent.exists()

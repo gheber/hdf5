@@ -345,8 +345,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         if (hit != clean.end() && hit->second.pack == slot.object_id &&
             hit->second.byte_offset == slot.byte_offset) {
             // Still check existence, size and the whole remaining extent, not just this page.
-            auto checked =
-                check_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages, &headers);
+            auto checked = check_warm_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages,
+                                                 headers, config.page_validation == page_validation_t::reuse);
             if (!checked)
                 return pack_error(std::move(checked.error()));
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
@@ -633,7 +633,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         };
 
         if (warm) {
-            auto checked = check_pack_range(store, id, *head_off, psize, std::max(required, count), &headers);
+            auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count), headers,
+                                                 config.page_validation == page_validation_t::reuse);
             if (!checked) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(checked.error())));

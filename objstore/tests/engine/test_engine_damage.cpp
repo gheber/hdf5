@@ -897,6 +897,164 @@ page_cache()
     }
 }
 
+// Experimental validation=reuse: only a verified warm native hit skips the pack stat. Strict runs the
+// same script as the control and must still stat on every hit.
+void
+page_validation()
+{
+    CHECK(engine_config_t{}.page_validation == page_validation_t::strict);
+    c1_fixture_t    f;
+    const auto      expected = reference_snapshots().front();
+    const auto      b_path   = pack_b(f);
+    counted_store_t calls(*f.store);
+    const auto      saved = f.dir.external_root() / "saved_pack_b_reuse";
+    CHECK(fs::copy_file(b_path, saved));
+    auto restore = [&] {
+        (void)fs::remove(b_path);
+        CHECK(fs::copy_file(saved, b_path));
+    };
+    auto open = [&](page_validation_t mode, std::size_t slots = 4) {
+        engine_config_t cfg;
+        cfg.page_cache_max  = slots;
+        cfg.page_validation = mode;
+        auto reader         = session_t::open_commit(calls, f.c1, cfg).value();
+        CHECK(reader->set_eoa(16384));
+        return reader;
+    };
+    // Counts (reads, pack stats) spent by one call.
+    auto spent = [&](auto &&fn) {
+        const auto r = calls.reads, s = calls.pack_stats;
+        fn();
+        return std::pair{calls.reads - r, calls.pack_stats - s};
+    };
+    using counts_t = std::pair<unsigned, unsigned>;
+    auto page      = [&](session_t &r, std::size_t pg, std::size_t len = 64) {
+        check_bytes(r, pg * 4096, std::span(expected).subspan(pg * 4096, len));
+    };
+    auto pages = [&](session_t &r, std::size_t first, std::size_t n) {
+        check_bytes(r, first * 4096, std::span(expected).subspan(first * 4096, n * 4096));
+    };
+
+    for (auto mode : {page_validation_t::strict, page_validation_t::reuse}) {
+        const bool     reuse = mode == page_validation_t::reuse;
+        const unsigned hit   = reuse ? 0 : 1; // Pack stats on a warm hit.
+
+        // Cold fills are fully checked either way. Warm single and multi hits skip the stat only on reuse.
+        {
+            auto reader = open(mode);
+            CHECK(spent([&] { page(*reader, 0); }) == (counts_t{5, 1}));
+            CHECK(spent([&] { pages(*reader, 1, 2); }).second == 1); // Cold run of two pages in pack B.
+            CHECK(spent([&] { page(*reader, 1, 32); }) == (counts_t{hit, hit}));
+            CHECK(spent([&] { page(*reader, 0, 32); }) == (counts_t{hit, hit}));
+            CHECK(spent([&] { pages(*reader, 1, 2); }) == (counts_t{hit, hit})); // Warm multi-page run.
+            CHECK(spent([&] { page(*reader, 2, 32); }) == (counts_t{hit, hit}));
+        }
+
+        // A pack that vanishes or changes length after warming: strict reports it on the next hit, reuse
+        // keeps serving the cached bytes (the documented risk) but still fails every cold page.
+        for (auto code : {errc_t::not_found, errc_t::short_object, errc_t::corrupt}) {
+            auto reader = open(mode);
+            page(*reader, 0);
+            pages(*reader, 1, 1); // Page 2 stays cold; pack B's header is now cached.
+            if (code == errc_t::corrupt)
+                fs::resize_file(b_path, fs::file_size(b_path) + 1);
+            else
+                damage(b_path, code, 0, 4);
+            if (reuse) {
+                CHECK(spent([&] { page(*reader, 1, 48); }) == (counts_t{0, 0}));
+                CHECK(spent([&] { pages(*reader, 1, 1); }) == (counts_t{0, 0}));
+                CHECK(spent([&] { page(*reader, 0, 48); }) == (counts_t{0, 0}));
+                // Cold page 2 in the same damaged pack still stats and fails, and evicts the pack.
+                CHECK(spent([&] { failed_read(*reader, 8192, code); }).second == 1);
+                CHECK(spent([&] { failed_read(*reader, 4096, code); }).second == 1);
+            }
+            else {
+                CHECK(spent([&] { failed_read(*reader, 4096, code); }) == (counts_t{1, 1}));
+                CHECK(spent([&] { failed_read(*reader, 8192, code); }).second == 1);
+            }
+            restore();
+            page(*reader, 1); // Recovery after restoring the pack works in both modes.
+            page(*reader, 2);
+        }
+
+        // A multi-page warm run fails as a whole under strict and leaves the caller's buffer alone.
+        if (!reuse) {
+            auto reader = open(mode);
+            pages(*reader, 1, 2);
+            damage(b_path, errc_t::not_found, 0);
+            std::vector<std::byte> out(2 * 4096, std::byte{0xa5});
+            check_error(reader->read(4096, out), errc_t::not_found);
+            CHECK(std::ranges::all_of(out, [](auto v) { return v == std::byte{0xa5}; }));
+            restore();
+        }
+
+        // A cold page whose payload is damaged still fails its CRC while a warm sibling is reused.
+        {
+            auto reader = open(mode);
+            page(*reader, 0);
+            page(*reader, 1);
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+            page(*reader, 1, 32);
+            failed_read(*reader, 8192, errc_t::corrupt);
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7); // Undo the flip.
+            page(*reader, 2);
+        }
+
+        // Local range checks are not skipped: a warm page may not satisfy an extent running past the pack.
+        {
+            std::vector<std::byte> span(200 * 4096);
+            for (std::size_t i = 0; i < span.size(); ++i)
+                span[i] = static_cast<std::byte>(((i / 4096) * 7 + (i % 241) + 3) & 255);
+            const auto short_pack = write_pack(*f.store, 12, span).value();
+            node_t     leaf;
+            leaf.level          = 0;
+            leaf.slots[5]       = {slot_kind_t::page, short_pack.id, 64 + 5 * 4096};
+            node_t root;
+            root.level          = 1;
+            root.slots[0]       = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
+            root.slots[1]       = {slot_kind_t::native_extent, short_pack.id, 64};
+            auto commit         = read_commit(*f.store, format_hex64(f.c1)).value();
+            commit.op_id        = mint_id128().value();
+            commit.eof          = 512 * 4096;
+            commit.height       = 2;
+            commit.root_node_id = write_node(*f.store, root).value().id;
+            const auto id       = write_commit(*f.store, commit).value().id;
+
+            engine_config_t cfg;
+            cfg.page_cache_max  = 1;
+            cfg.page_validation = mode;
+            auto reader         = session_t::open_commit(calls, id, cfg).value();
+            CHECK(reader->set_eoa(commit.eof));
+            check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64));
+            CHECK(spent([&] { check_bytes(*reader, 5 * 4096 + 10, std::span(span).subspan(5 * 4096 + 10, 20)); }).second ==
+                  hit);
+            CHECK(spent([&] { failed_read(*reader, 261 * 4096, errc_t::corrupt); }).second == hit);
+            check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64)); // Evicted, cold again.
+        }
+
+        // No warm page means no reuse: a brand-new reader on a deleted pack fails on the cold stat.
+        {
+            damage(b_path, errc_t::not_found, 0);
+            auto reader = open(mode);
+            CHECK(spent([&] { failed_read(*reader, 4096, errc_t::not_found); }).second == 1);
+            restore();
+        }
+
+        // Writers ignore the setting entirely and stat on every read.
+        {
+            objstore_test::test_journal_t owner;
+            engine_config_t               cfg;
+            cfg.page_cache_max  = 4;
+            cfg.page_validation = mode;
+            auto writer         = session_t::open_branch_write(calls, *owner.journal, "main", cfg).value();
+            CHECK(writer->set_eoa(16384));
+            page(*writer, 1);
+            CHECK(spent([&] { page(*writer, 1, 32); }).second == 1);
+            CHECK(writer->abort());
+        }
+    }
+}
+
 } // namespace
 
 int
@@ -934,5 +1092,6 @@ main()
         shared_node_damage();
         shared_node_eviction();
         page_cache();
+        page_validation();
     });
 }

@@ -29,6 +29,46 @@ chain; the reader needs access to the referenced objects. `;loopback-port=PORT`
 selects anonymous HTTP at `127.0.0.1` for tests only. Do not use S3 options for
 local paths. See [h5objstore](h5objstore.md) for how to prepare a store.
 
+## Experimental: reuse validation of warm pages
+
+The configuration string accepts one more field, `validation=strict` or
+`validation=reuse`. The default is `strict`, which is the behavior documented in
+[Verified pages in a pinned reader](verified-page-cache.md): every warm page hit
+still stats the pack (on S3, a HEAD) before it returns cached bytes.
+
+```sh
+h5dump --vfd-name=objstore --vfd-info="commit=$id;validation=reuse" -H "$store"
+```
+
+Syntax is strict. The value is exactly the lowercase word `strict` or `reuse`,
+with no spaces, no quotes and no other spelling (`Reuse`, `on`, `1` and an empty
+value are rejected). The key may appear at most once, even with the same value
+twice, and may be placed anywhere among the `;`-separated fields. Any other
+unknown, empty or repeated field is still an open error. `validation` is not a
+global setting: it belongs to the file access property list that carries it.
+Two opens of the same store and commit with different policies are different
+files to HDF5 (`H5FDcmp` compares the policy), so they never share one reader.
+
+With `reuse`, a hit skips the pack stat only when all of these hold: the read
+is a native `page` or `native_extent` page that already passed range and CRC32C
+checks on fill in this reader, and the decoded pack header is still cached. The
+reader still checks the pack geometry, page size, offset alignment and the whole
+remaining extent against the cached header, locally. A cold page, a page that
+was evicted, an external base page, a missing header and every writer path use
+the ordinary checks, including the stat.
+
+**Risk.** Under `reuse`, a pack that is deleted, truncated or enlarged after a
+page was warmed is not noticed for that page: the reader returns the bytes it
+verified when it filled the cache. A cold page of the same damaged pack still
+fails and evicts the pack. A same-size overwrite is not detected by either
+policy. Do not use `reuse` to audit a store. Use it only when you can promise
+that the packs of the pinned commit stay unchanged and in place for the whole
+life of the open file, for example an immutable S3 prefix with versioning or
+retention (no lifecycle expiry, no manual deletion or compaction) for as long as
+a reader may be open. The size check that `strict` runs is a defense against
+accidental damage, not a guarantee of integrity. This option is experimental and
+may change or be removed.
+
 ## Try a page buffer for PAGE files
 
 Stock HDF5 2.4 `h5dump -d` normally traverses the object tree even for a small
