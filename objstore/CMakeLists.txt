@@ -351,6 +351,29 @@ if(OBJSTORE_BUILD_PROBE)
     message(FATAL_ERROR "no shared HDF5 C target found")
   endif()
 
+  add_executable(h5objstore tools/h5objstore.cpp)
+  target_link_libraries(h5objstore PRIVATE objstore_engine ${OBJSTORE_HDF5_TARGET})
+  target_compile_options(h5objstore PRIVATE -Wall -Wextra)
+  if(OBJSTORE_WITH_S3)
+    target_sources(h5objstore PRIVATE tools/upload.cpp)
+    target_link_libraries(h5objstore PRIVATE AWS::aws-c-s3)
+  endif()
+  install(TARGETS h5objstore)
+
+  find_package(Python3 3.7 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    set(cli_modes local)
+    if(OBJSTORE_WITH_S3)
+      list(APPEND cli_modes loopback)
+    endif()
+    foreach(mode IN LISTS cli_modes)
+      add_test(NAME h5objstore_${mode}
+               COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_h5objstore.py
+                       $<TARGET_FILE:h5objstore> ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles ${mode})
+      set_tests_properties(h5objstore_${mode} PROPERTIES TIMEOUT 60)
+    endforeach()
+  endif()
+
   # M4: only this comparison needs stock HDF5, not the importer or wire corpus.
   add_executable(test_onion_stock tests/onion/test_onion_stock.cpp)
   target_include_directories(test_onion_stock PRIVATE tests/store)

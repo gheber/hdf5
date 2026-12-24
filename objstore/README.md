@@ -5,6 +5,10 @@ This directory holds the proof-of-concept implementation for the
 experiment. It is not a release proposal, it has no stable wire format, and
 this branch must not be merged into `develop` as a finished feature.
 
+Use [h5objstore](docs/h5objstore.md) to import a closed HDF5 file into a local
+store or S3 and export it by commit ID. The CLI can create immutable S3 objects;
+the public S3 store remains read-only.
+
 ## Reproducibility record
 
 | Item | Value |
