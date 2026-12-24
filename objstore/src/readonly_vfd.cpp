@@ -23,18 +23,18 @@ namespace {
 
 using namespace objstore;
 
-constexpr haddr_t     max_address = HADDR_MAX;
-constexpr std::uint64_t cache_unit        = 64 * 1024;
-constexpr std::uint64_t cache_limit       = 128 * 1024 * 1024;
-constexpr std::size_t   cache_pages       = 16; // Omitted cache_bytes: the historical 16 native pages.
-constexpr std::uint64_t prefetch_chunk    = 1024 * 1024;
+constexpr haddr_t       max_address    = HADDR_MAX;
+constexpr std::uint64_t cache_unit     = 64 * 1024;
+constexpr std::uint64_t cache_limit    = 128 * 1024 * 1024;
+constexpr std::size_t   cache_pages    = 16; // Omitted cache_bytes: the historical 16 native pages.
+constexpr std::uint64_t prefetch_chunk = 1024 * 1024;
 
 struct options_t {
-    sha256_t         commit{};
-    std::string_view region;
-    unsigned         loopback_port = 0;
-    page_validation_t validation   = page_validation_t::strict;
-    page_locality_t   locality     = page_locality_t::normal;
+    sha256_t          commit{};
+    std::string_view  region;
+    unsigned          loopback_port    = 0;
+    page_validation_t validation       = page_validation_t::strict;
+    page_locality_t   locality         = page_locality_t::normal;
     bool              have_cache_bytes = false;
     std::uint64_t     cache_bytes      = 0;
     std::uint64_t     prefetch_bytes   = 0;
@@ -44,9 +44,9 @@ struct options_t {
 std::uint64_t
 parse_size(std::string_view value, const char *key)
 {
-    std::uint64_t bytes = 0;
-    const auto    end   = value.data() + value.size();
-    const auto    [stop, ec] = std::from_chars(value.data(), end, bytes);
+    std::uint64_t bytes   = 0;
+    const auto    end     = value.data() + value.size();
+    const auto [stop, ec] = std::from_chars(value.data(), end, bytes);
     if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') ||
         !std::isdigit(static_cast<unsigned char>(value[0])) || bytes > cache_limit || bytes % cache_unit != 0)
         throw std::invalid_argument(std::string("expected ") + key +
@@ -59,7 +59,7 @@ parse_options(std::string_view text)
 {
     options_t options;
     bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false,
-              have_prefetch = false;
+         have_prefetch = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -127,9 +127,9 @@ parse_options(std::string_view text)
 }
 
 struct file_t : H5FD_t {
-    std::string name;
-    std::string region;
-    unsigned    loopback_port;
+    std::string       name;
+    std::string       region;
+    unsigned          loopback_port;
     page_validation_t validation;
     page_locality_t   locality;
     bool              have_cache_bytes;
@@ -249,19 +249,21 @@ try {
         file->store     = require(local_store_t::open_immutable_reader(path));
     }
     engine_config_t config;
-    // Omitted: exactly 16 native pages whatever the geometry. Explicit zero: no cache (the engine reads a zero
-    // byte budget as "unset", so leave page_cache_max at zero). Explicit N: the engine derives N / page size.
+    // Omitted: exactly 16 native pages whatever the geometry. Explicit zero: no cache (the engine reads a
+    // zero byte budget as "unset", so leave page_cache_max at zero). Explicit N: the engine derives N / page
+    // size.
     config.page_cache_max   = options.have_cache_bytes ? 0 : cache_pages;
     config.page_cache_bytes = static_cast<std::size_t>(options.cache_bytes);
     config.page_validation  = options.validation;
     config.page_locality    = options.locality;
-    file->session         = require(session_t::open_commit(*file->store, options.commit, config));
+    file->session           = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
     if (options.prefetch_bytes) {
         // Effective payload capacity: what the cache can retain for this commit's page size.
-        const auto page     = file->session->page_size();
-        const auto capacity = options.have_cache_bytes ? options.cache_bytes / page * page : cache_pages * page;
+        const auto page = file->session->page_size();
+        const auto capacity =
+            options.have_cache_bytes ? options.cache_bytes / page * page : cache_pages * page;
         if (options.prefetch_bytes > capacity)
             throw std::invalid_argument("prefetch_bytes exceeds the page cache payload capacity");
         prefetch_prefix(*file->session, options.prefetch_bytes);
@@ -289,7 +291,8 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
-        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes, f.cache_bytes, f.prefetch_bytes, f.session->pinned_commit());
+        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes,
+                        f.cache_bytes, f.prefetch_bytes, f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;

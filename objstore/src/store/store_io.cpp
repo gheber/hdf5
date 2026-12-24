@@ -294,7 +294,8 @@ check_warm_pack_range(object_store_t &store, std::string_view pack_id_hex, std::
             page_size > (1ULL << k_max_page_log2) || !required_pages)
             return fail(errc_t::invalid_argument, "invalid page size or count");
         // A verified fill always leaves its header behind. Without one, fall back to a full check.
-        if (const auto it = hdr_cache.by_pack_id.find(std::string(pack_id_hex)); it != hdr_cache.by_pack_id.end()) {
+        if (const auto it = hdr_cache.by_pack_id.find(std::string(pack_id_hex));
+            it != hdr_cache.by_pack_id.end()) {
             if (auto local = check_header_range(it->second, byte_offset, page_size, required_pages); !local)
                 return std::unexpected(std::move(local.error()));
             return it->second;

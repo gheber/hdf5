@@ -38,9 +38,10 @@ main(int argc, char **argv)
     char  config[80];
 
     if (argc == 5 && strcmp(argv[1], "--policies") == 0) {
-        /* argv[2] is the store; argv[3] and argv[4] name the same commit, that differ in one policy field (validation,
-         * locality or cache_bytes) in the second. Equal policies may share one open file, but different policies must not collapse. */
-        hid_t    fapl[2], same, file[3];
+        /* argv[2] is the store; argv[3] and argv[4] name the same commit, that differ in one policy field
+         * (validation, locality or cache_bytes) in the second. Equal policies may share one open file, but
+         * different policies must not collapse. */
+        hid_t              fapl[2], same, file[3];
         unsigned long long number[3];
 
         CHECK((fapl[0] = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
