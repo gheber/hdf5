@@ -78,6 +78,12 @@ class node_cache_t {
 //   overwrites are never noticed in either mode. Cold fills are always checked in full.
 enum class page_validation_t : std::uint8_t { strict, reuse };
 
+// Which verified pages a full reader cache keeps. Neither mode reads anything speculatively.
+// normal: direct-mapped by logical page modulo capacity, a later page replaces its slot.
+// prefix: keyed by logical page, capacity holds the lowest pages read on demand. A page above all cached
+//   pages is not admitted into a full cache, and a lower page evicts the highest. A hot prefix survives scans.
+enum class page_locality_t : std::uint8_t { normal, prefix };
+
 struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;
     base_verify_t base_verify       = base_verify_t::off;
@@ -88,6 +94,10 @@ struct engine_config_t {
     std::size_t page_cache_max = 0;
     // Only meaningful with page_cache_max != 0. Writers ignore it.
     page_validation_t page_validation = page_validation_t::strict;
+    page_locality_t   page_locality   = page_locality_t::normal;
+    // When nonzero, a reader opens with page_cache_max = page_cache_bytes / page size (retained payload
+    // never exceeds this budget, a page larger than the budget disables caching). Overrides page_cache_max.
+    std::size_t page_cache_bytes = 0;
     // Concurrent cold runs in distinct packs for cached direct S3 readers only (clamped to 1..4).
     std::size_t pack_read_concurrency = 1;
     // Borrowed by readers only, independent of node_cache_max. Writers and exports ignore it.

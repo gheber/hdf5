@@ -77,6 +77,15 @@ unchanged. A pack deleted, truncated or enlarged after warming is not seen until
 a cold page of that pack is read. The setting does nothing when `page_cache_max`
 is zero.
 
+### Budget and prefix locality
+
+`engine_config_t::page_cache_bytes` (read-only plug-in option `cache_bytes=`, see
+[readonly-vfd.md](readonly-vfd.md#experimental-page-cache-budget-and-locality)) sets `page_cache_max` to the byte
+budget divided by the page size when it is nonzero. The plug-in sets `page_cache_max` to 16 when the option is
+omitted and to zero for an explicit `cache_bytes=0`. `engine_config_t::page_locality` selects the eviction.
+`page_locality_t::prefix` keys the cache by logical page and holds the lowest pages read on demand. It never reads
+more than `normal` does, and it only changes which verified pages stay.
+
 ### Reuse the pack size and coalesce runs within one read
 
 When the page cache is enabled, one fresh pack size check covers the header (if

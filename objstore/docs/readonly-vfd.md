@@ -69,6 +69,34 @@ a reader may be open. The size check that `strict` runs is a defense against
 accidental damage, not a guarantee of integrity. This option is experimental and
 may change or be removed.
 
+## Experimental: page cache budget and locality
+
+Two more fields tune the verified page cache of one open file. Both belong to the file access property list
+that carries them, and both are part of the file comparison, so opens that differ in either one never share a
+reader (as with `validation`). Each key may appear at most once, in any position.
+
+- `cache_bytes=N`: the budget for retained native page payload, in bytes. Plain decimal digits only (no sign,
+  space, hex, leading zero or unit). It must be a multiple of 65536 and at most 134217728 (128 MiB). When the key is
+  omitted the cache keeps exactly 16 native pages, whatever the page size (as before this option existed).
+  `cache_bytes=0` disables the page cache. The reader keeps `N / page size` pages, so the
+  retained payload never exceeds `N`. A budget below one page keeps nothing. Anything else, including a number
+  that overflows 64 bits, is an open error.
+- `locality=normal` (default) or `locality=prefix`. `normal` keeps the direct-mapped eviction: a page replaces
+  whatever shares its slot. `prefix` favors the lowest logical offsets: a full cache never admits a page above all
+  cached pages, and a lower page evicts the highest cached one. A hot prefix such as the superblock and root
+  metadata therefore survives a scan of the rest of the file. Pages are still filled only by the read that needs
+  them: neither mode reads ahead or speculates.
+
+```sh
+h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=4194304;locality=prefix" -H "$store"
+```
+
+Neither field changes any integrity check. A page is still range and CRC32C checked on fill, a hit is still
+stat checked under `validation=strict`, and `validation=reuse` keeps the risks described above. An omitted
+`cache_bytes` is not the same as an explicit one: omitted keeps 16 pages, while `cache_bytes=1048576` keeps
+1 MiB, which is 16 pages only for 64 KiB pages. The two never share a reader. A page larger than an explicit
+budget leaves nothing cached.
+
 ## Try a page buffer for PAGE files
 
 Stock HDF5 2.4 `h5dump -d` normally traverses the object tree even for a small

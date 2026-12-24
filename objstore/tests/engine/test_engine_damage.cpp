@@ -1055,6 +1055,97 @@ page_validation()
     }
 }
 
+// Locality and the byte budget: a warm strict hit costs exactly one read and one pack stat. A cold page costs more.
+void
+page_locality()
+{
+    CHECK(engine_config_t{}.page_locality == page_locality_t::normal);
+    CHECK(engine_config_t{}.page_cache_bytes == 0);
+    c1_fixture_t    f;
+    const auto      expected = reference_snapshots().front();
+    counted_store_t calls(*f.store);
+    using counts_t = std::pair<unsigned, unsigned>;
+    counts_t       warm{1, 1};
+    auto           open = [&](page_locality_t loc, std::size_t slots, std::size_t bytes = 0,
+                    page_validation_t v = page_validation_t::strict) {
+        engine_config_t cfg;
+        cfg.page_cache_max   = slots;
+        cfg.page_cache_bytes = bytes;
+        cfg.page_locality    = loc;
+        cfg.page_validation  = v;
+        auto reader          = session_t::open_commit(calls, f.c1, cfg).value();
+        CHECK(reader->set_eoa(16384));
+        return reader;
+    };
+    auto touch = [&](session_t &r, std::size_t pg) {
+        const auto before_reads = calls.reads, before_stats = calls.pack_stats;
+        check_bytes(r, pg * 4096, std::span(expected).subspan(pg * 4096, 64));
+        return counts_t{calls.reads - before_reads, calls.pack_stats - before_stats};
+    };
+    auto is_warm = [&](session_t &r, std::size_t pg) { return touch(r, pg) == warm; };
+
+    // Normal: capacity 2, page 2 collides with page 0 and evicts it. Page 1 stays.
+    {
+        auto r = open(page_locality_t::normal, 2);
+        touch(*r, 0);
+        touch(*r, 1);
+        touch(*r, 2);
+        CHECK(is_warm(*r, 1));
+        CHECK(!is_warm(*r, 0));
+    }
+    // Prefix: the same scan does not displace the hot pages 0 and 1, and page 2 is never admitted.
+    for (auto mode : {page_validation_t::strict, page_validation_t::reuse}) {
+        warm   = mode == page_validation_t::reuse ? counts_t{0, 0} : counts_t{1, 1};
+        auto r = open(page_locality_t::prefix, 2, 0, mode);
+        touch(*r, 0);
+        touch(*r, 1);
+        for (int round = 0; round < 3; ++round) {
+            const auto cold = touch(*r, 2);
+            CHECK(cold.first > 1); // Scanned page is read again every time, not retained.
+            CHECK(is_warm(*r, 0));
+            CHECK(is_warm(*r, 1));
+        }
+    }
+    warm = {1, 1};
+    // Prefix: a lower page evicts the highest cached one, found by on-demand reads only.
+    {
+        auto r = open(page_locality_t::prefix, 2);
+        touch(*r, 2);
+        touch(*r, 1);
+        CHECK(is_warm(*r, 2) && is_warm(*r, 1));
+        touch(*r, 0); // Evicts page 2.
+        CHECK(is_warm(*r, 0) && is_warm(*r, 1));
+        CHECK(!is_warm(*r, 2));
+    }
+    // A cold run of pages 1 and 2 with room for one page keeps only the lower page.
+    {
+        auto r = open(page_locality_t::prefix, 1);
+        check_bytes(*r, 4096, std::span(expected).subspan(4096, 2 * 4096));
+        CHECK(is_warm(*r, 1));
+        CHECK(!is_warm(*r, 2));
+    }
+    // Byte budget: 8192 bytes holds two 4096-byte pages, overriding page_cache_max. Zero bytes keeps max.
+    {
+        auto r = open(page_locality_t::prefix, 16, 8192);
+        touch(*r, 0);
+        touch(*r, 1);
+        touch(*r, 2);
+        CHECK(is_warm(*r, 0) && is_warm(*r, 1));
+        CHECK(!is_warm(*r, 2));
+        // A budget below one page retains nothing.
+        auto tiny = open(page_locality_t::prefix, 16, 4095);
+        touch(*tiny, 0);
+        CHECK(!is_warm(*tiny, 0));
+    }
+    // Page contents are identical for every policy.
+    for (auto loc : {page_locality_t::normal, page_locality_t::prefix}) {
+        auto r = open(loc, 1);
+        for (std::size_t pg : {2, 0, 1, 2, 1, 0})
+            touch(*r, pg);
+        check_bytes(*r, 0, std::span(expected).first(3 * 4096));
+    }
+}
+
 } // namespace
 
 int
@@ -1093,5 +1184,6 @@ main()
         shared_node_eviction();
         page_cache();
         page_validation();
+        page_locality();
     });
 }

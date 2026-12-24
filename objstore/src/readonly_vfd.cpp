@@ -1,4 +1,5 @@
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <filesystem>
 #include <memory>
@@ -21,20 +22,25 @@ namespace {
 using namespace objstore;
 
 constexpr haddr_t     max_address = HADDR_MAX;
-constexpr std::size_t cache_pages = 16;
+constexpr std::uint64_t cache_unit        = 64 * 1024;
+constexpr std::uint64_t cache_limit       = 128 * 1024 * 1024;
+constexpr std::size_t   cache_pages       = 16; // Omitted cache_bytes: the historical 16 native pages.
 
 struct options_t {
     sha256_t         commit{};
     std::string_view region;
     unsigned         loopback_port = 0;
     page_validation_t validation   = page_validation_t::strict;
+    page_locality_t   locality     = page_locality_t::normal;
+    bool              have_cache_bytes = false;
+    std::uint64_t     cache_bytes      = 0;
 };
 
 options_t
 parse_options(std::string_view text)
 {
     options_t options;
-    bool      have_commit = false, have_validation = false;
+    bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -71,6 +77,31 @@ parse_options(std::string_view text)
                 throw std::invalid_argument("expected validation=strict or validation=reuse");
             have_validation = true;
         }
+        else if (field.starts_with("cache_bytes=") && !have_bytes) {
+            // Canonical decimal digits only: no sign, space, hex or leading zero. Reject overflow before use.
+            const auto value = field.substr(12);
+            std::uint64_t bytes = 0;
+            const auto    end   = value.data() + value.size();
+            const auto    [stop, ec] = std::from_chars(value.data(), end, bytes);
+            if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') ||
+                !std::isdigit(static_cast<unsigned char>(value[0])) || bytes > cache_limit ||
+                bytes % cache_unit != 0)
+                throw std::invalid_argument(
+                    "expected cache_bytes as decimal digits, a multiple of 65536, at most 134217728");
+            options.cache_bytes      = bytes;
+            options.have_cache_bytes = true;
+            have_bytes               = true;
+        }
+        else if (field.starts_with("locality=") && !have_locality) {
+            const auto value = field.substr(9);
+            if (value == "normal")
+                options.locality = page_locality_t::normal;
+            else if (value == "prefix")
+                options.locality = page_locality_t::prefix;
+            else
+                throw std::invalid_argument("expected locality=normal or locality=prefix");
+            have_locality = true;
+        }
         else
             throw std::invalid_argument("unknown, duplicate, or empty objstore option");
         if (separator == std::string_view::npos)
@@ -87,6 +118,9 @@ struct file_t : H5FD_t {
     std::string region;
     unsigned    loopback_port;
     page_validation_t validation;
+    page_locality_t   locality;
+    bool              have_cache_bytes;
+    std::uint64_t     cache_bytes;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
     std::unique_ptr<session_t>      session;
@@ -125,6 +159,9 @@ try {
     file->region                = options.region;
     file->loopback_port         = options.loopback_port;
     file->validation            = options.validation;
+    file->locality              = options.locality;
+    file->have_cache_bytes      = options.have_cache_bytes;
+    file->cache_bytes           = options.cache_bytes;
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
         const auto slash = location.find('/', 5);
@@ -162,8 +199,12 @@ try {
         file->store     = require(local_store_t::open_immutable_reader(path));
     }
     engine_config_t config;
-    config.page_cache_max = cache_pages;
-    config.page_validation = options.validation;
+    // Omitted: exactly 16 native pages whatever the geometry. Explicit zero: no cache (the engine reads a zero
+    // byte budget as "unset", so leave page_cache_max at zero). Explicit N: the engine derives N / page size.
+    config.page_cache_max   = options.have_cache_bytes ? 0 : cache_pages;
+    config.page_cache_bytes = static_cast<std::size_t>(options.cache_bytes);
+    config.page_validation  = options.validation;
+    config.page_locality    = options.locality;
     file->session         = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
@@ -190,7 +231,7 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
-        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.session->pinned_commit());
+        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes, f.cache_bytes, f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;

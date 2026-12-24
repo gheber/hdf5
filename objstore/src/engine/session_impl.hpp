@@ -65,6 +65,28 @@ struct session_impl_t {
         bytes_t       bytes;
     };
     std::map<std::uint64_t, cached_page_t> clean;
+    // normal: logical page modulo capacity. prefix: the logical page itself.
+    std::uint64_t
+    cache_key(std::uint64_t page) const
+    {
+        return config.page_locality == page_locality_t::prefix ? page : page % config.page_cache_max;
+    }
+    // Never exceeds page_cache_max entries. Prefix keeps the lowest keys: a key above every cached key is
+    // dropped from a full cache, a lower one evicts the highest.
+    void
+    admit_page(std::uint64_t key, cached_page_t entry)
+    {
+        if (config.page_locality == page_locality_t::normal || clean.contains(key) ||
+            clean.size() < config.page_cache_max) {
+            clean.insert_or_assign(key, std::move(entry));
+            return;
+        }
+        const auto highest = std::prev(clean.end());
+        if (key >= highest->first)
+            return;
+        clean.erase(highest);
+        clean.emplace(key, std::move(entry));
+    }
 
     // A failed read can implicate aliases and siblings even after the logical page is gone.
     std::set<sha256_t> suspect_packs;

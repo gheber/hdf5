@@ -198,6 +198,11 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         _, err = run(tools[0], store, config, 'commit=' + second_tip)
         assert 'objstore requires a name, read-only access without SWMR' in err, err
         run(tools[0], '--policies', store, config, config + ';validation=reuse')
+        run(tools[0], '--policies', store, config, config + ';locality=prefix')
+        run(tools[0], '--policies', store, config, config + ';cache_bytes=65536')
+        run(tools[0], '--policies', store, config + ';cache_bytes=1048576', config + ';cache_bytes=0')
+        # Omitted means 16 native pages, so it is a different policy from any explicit budget.
+        run(tools[0], '--policies', store, config, config + ';cache_bytes=1048576')
     else:
         compare_tools(run, tools, fixture, store, config)
 
@@ -228,6 +233,21 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
                      config + ';validation=strict;validation=reuse', 'validation=reuse;' + config + ';validation=strict'):
             bad(store, info, ambiguous)
         bad(store, 'validation=reuse', 'commit is required')
+        size = 'expected cache_bytes as decimal digits, a multiple of 65536, at most 134217728'
+        for value in ('', '-65536', '+65536', '65536 ', ' 65536', '0x10000', '065536', '00', '1', '65535', '65537',
+                      '134283264', '18446744073709551616', '99999999999999999999999', '1e6', '1MiB', '١٢٣'):
+            bad(store, config + ';cache_bytes=' + value, size)
+        place = 'expected locality=normal or locality=prefix'
+        for value in ('', 'Prefix', 'NORMAL', 'prefix ', 'low', '1'):
+            bad(store, config + ';locality=' + value, place)
+        for info in (config + ';cache_bytes=65536;cache_bytes=65536', config + ';cache_bytes=0;cache_bytes=65536',
+                     config + ';locality=prefix;locality=prefix', config + ';locality=normal;locality=prefix',
+                     config + ';cache_bytes', config + ';locality', config + ';Cache_bytes=0'):
+            bad(store, info, ambiguous)
+        for info in (config + ';cache_bytes=0', config + ';cache_bytes=65536;locality=prefix',
+                     config + ';cache_bytes=134217728', 'locality=prefix;' + config + ';cache_bytes=131072;validation=reuse',
+                     config + ';locality=normal'):
+            run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
         for info in (config + ';validation=strict', config + ';validation=reuse', 'validation=reuse;' + config):
             run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
         absent = tmp / 'missing' / 'store'

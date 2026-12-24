@@ -49,9 +49,12 @@ session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_c
             return std::unexpected(store_error(std::move(binding_id.error())));
         binding = radix_binding_t{*binding_id, sidecar->size};
     }
+    auto effective = config;
+    if (config.page_cache_bytes)
+        effective.page_cache_max = config.page_cache_bytes / geometry->size();
     auto session = std::unique_ptr<session_t>(new session_t);
     session->impl_ =
-        std::make_unique<session_impl_t>(store, config, id, std::move(*commit), *geometry, binding);
+        std::make_unique<session_impl_t>(store, effective, id, std::move(*commit), *geometry, binding);
     return session;
 }
 
@@ -330,7 +333,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     // Writers must see backend failures even for staged or previously verified slices.
     const bool cacheable    = !prior && config.page_cache_max != 0;
     headers.reuse_page_stat = cacheable;
-    const auto index        = cacheable ? page % config.page_cache_max : 0;
+    const auto index        = cacheable ? cache_key(page) : 0;
     auto       pack_error   = [&](error_t error) -> eresult_t<bool> {
         if (prior)
             suspect_packs.insert(slot.object_id);
@@ -364,7 +367,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (!partial.empty())
         std::ranges::copy(target.subspan(offset, out.size()), out.begin());
     if (cacheable)
-        clean.insert_or_assign(index, cached_page_t{slot.object_id, slot.byte_offset, std::move(partial)});
+        admit_page(index, cached_page_t{slot.object_id, slot.byte_offset, std::move(partial)});
     return true;
 }
 
@@ -430,7 +433,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     };
     // The cached bytes when this exact physical page is cached, else null. Map nodes stay put until erased.
     auto warm_at = [&](std::uint64_t pg, std::uint64_t offset, const sha256_t &pack) -> const bytes_t * {
-        const auto it = clean.find(pg % cache_slots);
+        const auto it = clean.find(cache_key(pg));
         if (it == clean.end() || it->second.pack != pack || it->second.byte_offset != offset)
             return nullptr;
         return &it->second.bytes;
@@ -443,11 +446,11 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                      std::span<const std::byte> all) {
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
-        for (std::size_t k = count > cache_slots ? count - cache_slots : 0; k < count; ++k) {
+        const bool prefix = config.page_locality == page_locality_t::prefix;
+        for (std::size_t k = count > cache_slots && !prefix ? count - cache_slots : 0; k < count; ++k) {
             const auto page = all.subspan(k * psize, psize);
-            clean.insert_or_assign(
-                (first + k) % cache_slots,
-                cached_page_t{pack, offset + k * std::uint64_t{psize}, bytes_t(page.begin(), page.end())});
+            admit_page(cache_key(first + k), cached_page_t{pack, offset + k * std::uint64_t{psize},
+                                                          bytes_t(page.begin(), page.end())});
         }
     };
 
