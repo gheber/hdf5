@@ -157,27 +157,38 @@ require(std::expected<T, E> result)
 }
 
 // Warms the logical prefix through the ordinary verified read path, in chunks of at most 1 MiB, clipped to
-// EOF. The EOA is always restored. A read error only ends the warm-up: the open still succeeds, and a later
-// read of the same bytes reports its own error.
+// EOF. The EOA is always restored first. A read or EOA error is not best effort: it is rethrown after the
+// restore, so the open fails.
 void
 prefetch_prefix(session_t &session, std::uint64_t bytes)
 {
-    const auto old_eoa = session.eoa();
-    const auto n       = std::min<std::uint64_t>(bytes, session.eof());
+    const auto  old_eoa = session.eoa();
+    const auto  n       = std::min<std::uint64_t>(bytes, session.eof());
+    std::string failure;
     try {
-        if (n && session.set_eoa(n)) {
-            std::vector<std::byte> buf(static_cast<std::size_t>(std::min(prefetch_chunk, n)));
-            for (std::uint64_t a = 0; a < n; a += buf.size()) {
-                const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), n - a));
-                if (!session.read(a, std::span(buf.data(), len)))
-                    break;
+        if (n) {
+            if (auto set = session.set_eoa(n); !set)
+                failure = set.error().message;
+            else {
+                std::vector<std::byte> buf(static_cast<std::size_t>(std::min(prefetch_chunk, n)));
+                for (std::uint64_t a = 0; a < n && failure.empty(); a += buf.size()) {
+                    const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), n - a));
+                    if (auto read = session.read(a, std::span(buf.data(), len)); !read)
+                        failure = read.error().message;
+                }
             }
         }
     }
+    catch (const std::exception &e) {
+        failure = e.what();
+    }
     catch (...) {
+        failure = "unexpected prefetch failure";
     }
     if (auto restored = session.set_eoa(old_eoa); !restored)
         throw std::runtime_error("prefetch could not restore the EOA: " + restored.error().message);
+    if (!failure.empty())
+        throw std::runtime_error(failure);
 }
 
 H5FD_t *

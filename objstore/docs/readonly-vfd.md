@@ -109,9 +109,9 @@ The value must not exceed the page payload the cache can keep: 16 native pages w
 larger value is an open error. `prefetch_bytes` is part of the file comparison, so opens that differ in it never
 share a reader.
 
-The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up only
-ends it: the open still succeeds, and the later read of the same bytes reports its own error. It transfers the
-prefix even if the caller never reads it, and with `locality=normal` later reads can still evict warmed pages.
+The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
+ignored: after the EOA is restored, the open fails (`H5Fopen` returns a failure) and reports that error. It
+transfers the prefix even if the caller never reads it, and with `locality=normal` later reads can still evict warmed pages.
 Writers are unchanged.
 
 ```sh

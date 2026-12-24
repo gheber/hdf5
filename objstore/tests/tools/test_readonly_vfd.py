@@ -173,11 +173,18 @@ def check_prefetch(server, dump, store, config, tmp, env):
     assert second in warmed and warmed.count(second) == 1, warmed
     gets = [r for r in warmed if r[0] == 'GET']
     assert [r for r in trace(pf, '99,198') if r[0] == 'GET'] == gets
-    # The prefetch fails open: a fault in the prefetch GET does not fail the open. The page is read again later.
+    # A fault in the prefetch GET fails the open: h5dump cannot open the file and prints no object.
     at = warmed.index(second) + 1
-    for fault in (404, 416, 1, -1):
-        trace(pf, '99,198', (at, fault))
+    for fault, error in ((404, 'S3 object not found'), (416, 'S3 range no longer available'),
+                         (1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch')):
+        server.pack_trace.clear()
+        server.fault = (at, fault)
+        p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + pf,
+                            '-d', '/DS_chunked_layout_4', '-s', '99,198', '-c', '1,2', store],
+                           cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
         assert server.fault is None, fault
+        assert p.returncode == 1 and error in p.stderr, (fault, p)
+        assert not re.search(r'\(\d+,\s*\d+\):', p.stdout) and 'DATASET' not in p.stdout, (fault, p)
 
 
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
@@ -314,7 +321,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         pack.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
         before = snapshot(tmp)
         bad(store, config, 'pack page checksum mismatch')
-        # A failed prefetch read fails open. The later ordinary read reports the same damage.
+        # A failed prefetch read fails the open with the read's own error.
         bad(store, config + ';prefetch_bytes=65536', 'pack page checksum mismatch')
     assert snapshot(tmp) == before, 'reader created a path or changed existing files'
 

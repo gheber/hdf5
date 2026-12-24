@@ -90,7 +90,8 @@ more than `normal` does, and it only changes which verified pages stay.
 
 The read-only plug-in option `prefetch_bytes=` (see [readonly-vfd.md](readonly-vfd.md#experimental-prefetch-the-logical-prefix))
 reads the logical prefix through `session_t::read` in chunks of at most 1 MiB right after the commit opens, with the
-EOA set to the clipped prefix length and restored afterwards. It adds no engine setting and no writer path.
+EOA set to the clipped prefix length and restored afterwards. A read error fails the open after the restore.
+It adds no engine setting and no writer path.
 
 ### Reuse the pack size and coalesce runs within one read
 
