@@ -2,8 +2,11 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <span>
 #include <stdexcept>
@@ -17,6 +20,7 @@
 #include "objstore/local_store.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
+#include "store/s3_transport.hpp"
 #endif
 
 namespace {
@@ -126,6 +130,56 @@ parse_options(std::string_view text)
     return options;
 }
 
+struct http_stats_t {
+    std::uint64_t head       = 0;
+    std::uint64_t get        = 0;
+    std::uint64_t body_bytes = 0;
+};
+
+#ifdef OBJSTORE_WITH_S3
+class http_scope_t {
+  public:
+    explicit http_scope_t(http_stats_t *stats) noexcept : stats_(stats)
+    {
+        if (stats_)
+            previous_ = m7_s3::set_http_sink({admit, record, this});
+    }
+    ~http_scope_t()
+    {
+        if (stats_)
+            m7_s3::set_http_sink(previous_);
+    }
+    http_scope_t(const http_scope_t &)            = delete;
+    http_scope_t &operator=(const http_scope_t &) = delete;
+
+  private:
+    static bool
+    admit(m7_s3::http_method_t method, void *user) noexcept
+    {
+        const auto &self = *static_cast<const http_scope_t *>(user);
+        if (self.previous_.record)
+            return self.previous_.admit && self.previous_.admit(method, self.previous_.user);
+        return true;
+    }
+
+    static void
+    record(const m7_s3::http_exchange_t &exchange, void *user) noexcept
+    {
+        const auto &self = *static_cast<const http_scope_t *>(user);
+        if (exchange.method == m7_s3::http_method_t::head)
+            ++self.stats_->head;
+        else if (exchange.method == m7_s3::http_method_t::get)
+            ++self.stats_->get;
+        self.stats_->body_bytes += exchange.response_body_bytes;
+        if (self.previous_.record)
+            self.previous_.record(exchange, self.previous_.user);
+    }
+
+    http_stats_t      *stats_ = nullptr;
+    m7_s3::http_sink_t previous_{};
+};
+#endif
+
 struct file_t : H5FD_t {
     std::string name;
     std::string region;
@@ -135,10 +189,81 @@ struct file_t : H5FD_t {
     bool              have_cache_bytes;
     std::uint64_t     cache_bytes;
     std::uint64_t     prefetch_bytes;
+    bool                        emit_stats = false;
+    std::uint64_t               read_calls = 0;
+    std::uint64_t               read_bytes = 0;
+    std::optional<http_stats_t> http;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
     std::unique_ptr<session_t>      session;
 };
+
+bool
+stats_enabled() noexcept
+{
+    const char *value = std::getenv("HDF5_OBJSTORE_STATS");
+    return value && std::string_view(value) == "1";
+}
+
+void
+write_stats(const file_t &file) noexcept
+{
+    if (!file.session)
+        return;
+    const auto             s = file.session->read_stats();
+    std::array<char, 1024> buffer{};
+    char                  *out  = buffer.data();
+    char                  *last = buffer.data() + buffer.size();
+    auto                   put  = [&](std::string_view text) noexcept {
+        const auto n = text.size();
+        if (static_cast<std::size_t>(last - out) < n)
+            return false;
+        std::char_traits<char>::copy(out, text.data(), n);
+        out += n;
+        return true;
+    };
+    auto field = [&](std::string_view key, std::uint64_t value, bool comma = true) noexcept {
+        if ((comma && !put(",")) || !put("\"") || !put(key) || !put("\":"))
+            return false;
+        const auto [end, ec] = std::to_chars(out, last, value);
+        if (ec != std::errc{})
+            return false;
+        out = end;
+        return true;
+    };
+    auto nullable = [&](std::string_view key, std::optional<std::uint64_t> value) noexcept {
+        if (value)
+            return field(key, *value);
+        return put(",\"") && put(key) && put("\":null");
+    };
+    const auto head = file.http ? std::optional(file.http->head) : std::nullopt;
+    const auto get  = file.http ? std::optional(file.http->get) : std::nullopt;
+    const auto body = file.http ? std::optional(file.http->body_bytes) : std::nullopt;
+    if (put("{") &&
+        field("read_calls", file.read_calls, false) &&
+        field("read_bytes", file.read_bytes) &&
+        field("page_hits", s.page_hits) &&
+        field("page_misses", s.page_misses) &&
+        field("admissions", s.admissions) &&
+        field("evictions", s.evictions) &&
+        field("rejections", s.rejections) &&
+        field("invalidations", s.invalidations) &&
+        field("prefetch_pages", s.prefetch_pages) &&
+        field("prefetch_admitted", s.prefetch_admitted) &&
+        field("prefetch_used", s.prefetch_used) &&
+        field("prefetch_unused", s.prefetch_unused) &&
+        field("warm_check_reused", s.warm_check_reused) &&
+        field("warm_check_fresh", s.warm_check_fresh) &&
+        field("coalesced_runs", s.coalesced_runs) &&
+        field("coalesced_pages", s.coalesced_pages) &&
+        nullable("http_head", head) &&
+        nullable("http_get", get) &&
+        nullable("http_body_bytes", body) &&
+        put("}\n")) {
+        std::fwrite(buffer.data(), 1, static_cast<std::size_t>(out - buffer.data()), stderr);
+        std::fflush(stderr);
+    }
+}
 
 herr_t
 report(const char *function, hid_t minor, const char *message) noexcept
@@ -162,6 +287,17 @@ require(std::expected<T, E> result)
 void
 prefetch_prefix(session_t &session, std::uint64_t bytes)
 {
+    struct prefetch_scope_t {
+        session_t &session;
+        explicit prefetch_scope_t(session_t &s) noexcept : session(s)
+        {
+            session.set_prefetching(true);
+        }
+        ~prefetch_scope_t()
+        {
+            session.set_prefetching(false);
+        }
+    } scope(session);
     const auto  old_eoa = session.eoa();
     const auto  n       = std::min<std::uint64_t>(bytes, session.eof());
     std::string failure;
@@ -205,6 +341,7 @@ try {
     const auto             options = parse_options({info.data(), static_cast<std::size_t>(len)});
     const std::string_view location(name);
     auto                   file = std::make_unique<file_t>();
+    file->emit_stats            = stats_enabled();
     file->region                = options.region;
     file->loopback_port         = options.loopback_port;
     file->validation            = options.validation;
@@ -212,6 +349,9 @@ try {
     file->have_cache_bytes      = options.have_cache_bytes;
     file->cache_bytes           = options.cache_bytes;
     file->prefetch_bytes        = options.prefetch_bytes;
+#ifdef OBJSTORE_WITH_S3
+    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace() : nullptr);
+#endif
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
         const auto slash = location.find('/', 5);
@@ -280,7 +420,10 @@ catch (...) {
 herr_t
 close_file(H5FD_t *file) noexcept
 {
-    delete static_cast<file_t *>(file);
+    auto *f = static_cast<file_t *>(file);
+    if (f && f->emit_stats)
+        write_stats(*f);
+    delete f;
     return 0;
 }
 
@@ -324,10 +467,17 @@ read_file(H5FD_t *file, H5FD_mem_t, hid_t, haddr_t addr, size_t size, void *buf)
 try {
     if ((!buf && size) || addr > file->maxaddr || size > file->maxaddr - addr)
         return report(__func__, H5E_OVERFLOW, "invalid objstore read buffer or address range");
-    auto      &session = *static_cast<file_t *>(file)->session;
+    auto &f = *static_cast<file_t *>(file);
+#ifdef OBJSTORE_WITH_S3
+    http_scope_t http_scope(f.http ? &*f.http : nullptr);
+#endif
     const auto result =
-        session.read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
-    return result ? 0 : report(__func__, H5E_READERROR, result.error().message.c_str());
+        f.session->read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
+    if (!result)
+        return report(__func__, H5E_READERROR, result.error().message.c_str());
+    ++f.read_calls;
+    f.read_bytes += size;
+    return 0;
 }
 catch (...) {
     return report(__func__, H5E_READERROR, "unexpected objstore read failure");

@@ -63,8 +63,58 @@ struct session_impl_t {
         sha256_t      pack;
         std::uint64_t byte_offset;
         bytes_t       bytes;
+        bool          unused_prefetch = false;
     };
     std::map<std::uint64_t, cached_page_t> clean;
+
+    session_t::read_stats_t counters;
+    bool                    prefetching = false;
+    void
+    drop_pack(const sha256_t &pack)
+    {
+        counters.invalidations += std::erase_if(clean, [&](const auto &entry) {
+            return entry.second.pack == pack;
+        });
+    }
+    void
+    count_pages(bool warm, std::uint64_t n)
+    {
+        if (!prefetching)
+            (warm ? counters.page_hits : counters.page_misses) += n;
+        else if (!warm)
+            counters.prefetch_pages += n;
+    }
+    void
+    count_warm_check(bool reused)
+    {
+        ++(reused ? counters.warm_check_reused : counters.warm_check_fresh);
+    }
+    void
+    count_run(std::uint64_t pages)
+    {
+        if (pages > 1) {
+            ++counters.coalesced_runs;
+            counters.coalesced_pages += pages;
+        }
+    }
+    // A demand hit on a prefetched page counts it as used, once.
+    void
+    touch_page(std::uint64_t page)
+    {
+        if (prefetching)
+            return;
+        const auto it = clean.find(cache_key(page));
+        if (it != clean.end() && it->second.unused_prefetch) {
+            it->second.unused_prefetch = false;
+            ++counters.prefetch_used;
+        }
+    }
+    // Whether the next warm check is answered from the cached header. Mirrors check_warm_pack_range.
+    bool
+    warm_check_is_local(const std::string &pack_id) const
+    {
+        return config.page_validation == page_validation_t::reuse && headers.by_pack_id.contains(pack_id);
+    }
     // normal: logical page modulo capacity. prefix: the logical page itself.
     std::uint64_t
     cache_key(std::uint64_t page) const
@@ -76,14 +126,25 @@ struct session_impl_t {
     void
     admit_page(std::uint64_t key, cached_page_t entry)
     {
-        if (config.page_locality == page_locality_t::normal || clean.contains(key) ||
+        entry.unused_prefetch = prefetching;
+        const auto existing = clean.find(key);
+        if (config.page_locality == page_locality_t::normal || existing != clean.end() ||
             clean.size() < config.page_cache_max) {
+            if (existing != clean.end())
+                ++counters.evictions;
+            ++counters.admissions;
+            counters.prefetch_admitted += prefetching;
             clean.insert_or_assign(key, std::move(entry));
             return;
         }
         const auto highest = std::prev(clean.end());
-        if (key >= highest->first)
+        if (key >= highest->first) {
+            ++counters.rejections;
             return;
+        }
+        ++counters.evictions;
+        ++counters.admissions;
+        counters.prefetch_admitted += prefetching;
         clean.erase(highest);
         clean.emplace(key, std::move(entry));
     }

@@ -28,7 +28,7 @@
 #include "objstore/s3_store.hpp"
 
 namespace m7_s3 {
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
 static thread_local http_sink_t http_sink{};
 
 http_sink_t
@@ -143,7 +143,7 @@ struct request_t {
     bool         live_exchange = false;
     bool         ref_exchange  = false; // Test-only ref exchange: report every status, bounded body.
 
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
     using clock_t = std::chrono::steady_clock;
     http_exchange_t     event{};
     clock_t::time_point start{};
@@ -200,7 +200,7 @@ struct request_t {
             return AWS_OP_SUCCESS;
         auto &state = *static_cast<request_t *>(data);
         auto &out   = state.response;
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         if (state.measuring)
             state.event.ttfb_ns = elapsed(state.start); // End of main headers, not first wire byte.
 #endif
@@ -228,7 +228,7 @@ struct request_t {
     body(aws_http_stream *, const aws_byte_cursor *chunk, void *data)
     {
         auto &state = *static_cast<request_t *>(data);
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         if (state.measuring)
             state.event.response_body_bytes += chunk->len;
 #endif
@@ -357,7 +357,7 @@ class s3_transport_t final : public transport_t {
             lease.connection = connection;
             lease.ready.signal();
         };
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         const auto sink = http_sink;
         state.measuring = sink.record != nullptr;
         if (state.measuring) {
@@ -368,7 +368,7 @@ class s3_transport_t final : public transport_t {
 #endif
         aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
         lease.ready.wait();
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         if (state.measuring)
             state.event.acquire_ns = request_t::elapsed(state.start);
 #endif
@@ -376,7 +376,7 @@ class s3_transport_t final : public transport_t {
             aws_http_connection_manager_release_connection(pool.handle.get(), connection);
         };
         std::unique_ptr<aws_http_connection, decltype(release)> connection(lease.connection, release);
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         if (state.measuring) {
             response_t reply{};
             if (connection) {
@@ -522,7 +522,7 @@ class s3_transport_t final : public transport_t {
         state.head            = head;
         state.limit           = head ? 0 : limit;
         state.expected_status = range.empty() ? 200 : 206;
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
         state.event.method = head ? http_method_t::head : http_method_t::get;
         state.event.ranged = !range.empty();
 #endif
@@ -697,7 +697,7 @@ objstore::s3_store_t::allows_parallel_pack_reads() const noexcept
 {
     // Request, signing and lease state are per exchange. The CRT manager pools four connections.
     // Workers cannot inherit the caller's admission and recording hooks.
-#ifdef OBJSTORE_ENABLE_TEST_HOOKS
+#ifdef OBJSTORE_WITH_S3
     const auto &sink = m7_s3::http_sink;
     return !sink.record && !sink.admit && !sink.user;
 #else

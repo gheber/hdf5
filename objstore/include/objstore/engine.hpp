@@ -191,6 +191,27 @@ class session_t {
     };
     stats_t stats() const;
 
+    // Native pages in successfully processed cache runs, even if a later run fails.
+    // Prefetch fills are separate from demand hits and misses.
+    struct read_stats_t {
+        std::uint64_t page_hits = 0, page_misses = 0;
+        std::uint64_t admissions    = 0; // Verified pages stored in the cache.
+        std::uint64_t evictions     = 0; // Cached pages replaced or displaced by an admission.
+        std::uint64_t rejections    = 0; // Verified pages not retained (cache full, or cut by the run clip).
+        std::uint64_t invalidations = 0; // Cached pages dropped because a read or check of their pack failed.
+        std::uint64_t prefetch_pages = 0, prefetch_admitted = 0;
+        std::uint64_t prefetch_used   = 0; // Prefetched pages later served to a demand read at least once.
+        std::uint64_t prefetch_unused = 0; // Gauge: prefetch_admitted minus prefetch_used, not monotone.
+        // Warm pack check attempts, including failures. Cold fills check size inside the read.
+        std::uint64_t warm_check_reused = 0; // Answered locally from the cached header, no store call.
+        std::uint64_t warm_check_fresh  = 0; // Asked the store for the pack size.
+        // Warm and cold runs of two or more pages and their total pages, including prefetch.
+        std::uint64_t coalesced_runs = 0, coalesced_pages = 0;
+    };
+    read_stats_t read_stats() const noexcept;
+    // Marks pages admitted while set as prefetched. Not thread safe, like every session call.
+    void set_prefetching(bool on) noexcept;
+
   private:
     std::unique_ptr<session_impl_t> impl_;
 };

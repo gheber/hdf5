@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace m7_s3 {
-#if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
+#ifdef OBJSTORE_WITH_S3
 enum class http_method_t { head, get, put };
 struct http_exchange_t {
     http_method_t method = http_method_t::get;

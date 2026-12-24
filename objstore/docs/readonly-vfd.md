@@ -118,6 +118,37 @@ Writers are unchanged.
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;prefetch_bytes=8388608" -H "$store"
 ```
 
+## Opt-in reader statistics
+
+Set `HDF5_OBJSTORE_STATS=1` before opening the file. Only the exact value `1` enables reporting.
+The driver writes one JSON object on a single line to standard error when each reader closes.
+The tool's standard output is unchanged.
+
+```sh
+HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore --vfd-info="commit=$id" -H "$store"
+```
+
+- `read_calls` counts successful VFD read calls and `read_bytes` sums their requested sizes. Neither
+  includes the driver's open-time prefetch.
+- `page_hits` and `page_misses` count native pages served from the cache and filled on demand,
+  respectively. A partial page counts as one page. The driver counts pages for each successfully
+  processed cache run, even if a later run in the same read fails.
+- `admissions` counts verified pages stored in the cache, including prefetch. `evictions` counts pages
+  replaced or displaced by admissions. `rejections` counts verified pages not retained because of the
+  cache policy, including pages skipped at the start of an oversized run. `invalidations` counts pages
+  removed after a pack read or validation failure.
+- `prefetch_pages` counts native pages fetched during prefetch. `prefetch_admitted` counts those admitted
+  to the cache. `prefetch_used` counts each admission once, on its first demand hit. `prefetch_unused`
+  is a gauge: `prefetch_admitted` minus `prefetch_used`. It can decrease and includes pages dropped
+  before use, not just pages still in the cache.
+- `warm_check_reused` counts warm pack checks attempted with a cached header. `warm_check_fresh` counts
+  attempts that request the pack size from the store. Both include failed attempts, not cold fills.
+- `coalesced_runs` counts processed runs of two or more pages. `coalesced_pages` counts all pages in
+  those runs. Both include warm and cold runs, including prefetch.
+- `http_head` and `http_get` count S3 HEAD and GET attempts during open and reads, including prefetch.
+  `http_body_bytes` counts response body bytes, excluding headers. All three fields are `null` for local
+  stores.
+
 ## Try a page buffer for PAGE files
 
 Stock HDF5 2.4 `h5dump -d` normally traverses the object tree even for a small

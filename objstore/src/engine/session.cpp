@@ -143,6 +143,20 @@ session_t::stats() const
     return {impl_->dirty.size(), impl_->staged.size(), impl_->mask_from, impl_->packs_uploaded};
 }
 
+session_t::read_stats_t
+session_t::read_stats() const noexcept
+{
+    auto out = impl_->counters;
+    out.prefetch_unused = out.prefetch_admitted - out.prefetch_used;
+    return out;
+}
+
+void
+session_t::set_prefetching(bool on) noexcept
+{
+    impl_->prefetching = on;
+}
+
 eresult_t<void>
 session_impl_t::inspectable() const
 {
@@ -343,7 +357,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         if (prior)
             suspect_packs.insert(slot.object_id);
         else if (cacheable) {
-            std::erase_if(clean, [&](const auto &entry) { return entry.second.pack == slot.object_id; });
+            drop_pack(slot.object_id);
             headers.by_pack_id.erase(id);
         }
         return std::unexpected(store_error(std::move(error)));
@@ -353,11 +367,14 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         if (hit != clean.end() && hit->second.pack == slot.object_id &&
             hit->second.byte_offset == slot.byte_offset) {
             // Still check existence, size and the whole remaining extent, not just this page.
+            count_warm_check(warm_check_is_local(id));
             auto checked = check_warm_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages,
                                                  headers, config.page_validation == page_validation_t::reuse);
             if (!checked)
                 return pack_error(std::move(checked.error()));
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
+            count_pages(true, 1);
+            touch_page(page);
             return true;
         }
     }
@@ -371,8 +388,10 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         return pack_error(std::move(read.error()));
     if (!partial.empty())
         std::ranges::copy(target.subspan(offset, out.size()), out.begin());
-    if (cacheable)
+    if (cacheable) {
+        count_pages(false, 1);
         admit_page(index, cached_page_t{slot.object_id, slot.byte_offset, std::move(partial)});
+    }
     return true;
 }
 
@@ -444,7 +463,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         return &it->second.bytes;
     };
     auto evict_pack = [&](const sha256_t &pack, const std::string &id) {
-        std::erase_if(clean, [&](const auto &entry) { return entry.second.pack == pack; });
+        drop_pack(pack);
         headers.by_pack_id.erase(id);
     };
     auto admit = [&](std::uint64_t first, const sha256_t &pack, std::uint64_t offset,
@@ -452,7 +471,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
         const bool prefix = config.page_locality == page_locality_t::prefix;
-        for (std::size_t k = count > cache_slots && !prefix ? count - cache_slots : 0; k < count; ++k) {
+        const std::size_t clipped = count > cache_slots && !prefix ? count - cache_slots : 0;
+        counters.rejections += clipped;
+        for (std::size_t k = clipped; k < count; ++k) {
             const auto page = all.subspan(k * psize, psize);
             admit_page(cache_key(first + k), cached_page_t{pack, offset + k * std::uint64_t{psize},
                                                           bytes_t(page.begin(), page.end())});
@@ -518,6 +539,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         for (auto &run : wave) {
             headers.by_pack_id.merge(run.cache.by_pack_id);
+            count_pages(false, run.pages.size() / psize);
+            count_run(run.pages.size() / psize);
             admit(run.first, run.pack, run.offset, run.pages);
             const auto bytes = std::span(run.pages).subspan(geometry.offset_of(addr));
             const auto n     = std::min<std::uint64_t>({bytes.size(), out.size(), eof - addr});
@@ -641,14 +664,19 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         };
 
         if (warm) {
+            count_warm_check(warm_check_is_local(id));
             auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count), headers,
                                                  config.page_validation == page_validation_t::reuse);
             if (!checked) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(checked.error())));
             }
-            for (std::size_t k = 0; k < count; ++k)
+            for (std::size_t k = 0; k < count; ++k) {
                 emit(k, *hits[k]);
+                touch_page(first + k);
+            }
+            count_pages(true, count);
+            count_run(count);
         }
         else {
             bytes_t buffer(count * psize);
@@ -660,6 +688,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             const std::span<const std::byte> all(buffer);
             for (std::size_t k = 0; k < count; ++k)
                 emit(k, all.subspan(k * psize, psize));
+            count_pages(false, count);
+            count_run(count);
             admit(first, hs.object_id, *head_off, all);
         }
         addr += delivered;

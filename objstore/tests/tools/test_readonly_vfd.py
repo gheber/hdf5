@@ -2,6 +2,7 @@
 
 import difflib
 from http.server import HTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -23,12 +24,20 @@ class ReadS3(S3):
                 _, fault = self.server.fault
                 self.server.fault = None  # Fault only the selected response.
                 if fault in (404, 416):
-                    return super().reply(fault)
+                    return self.emit(fault)
                 if interval:
                     bounds, total = interval.split('/')
                     interval = f'{bounds}/{int(total) + fault}'
                 else:
                     data = data[:-1]
+        self.emit(status, data, interval)
+
+    def emit(self, status, data=b'', interval=None):
+        # Independent ledger of what the server really sent, for commits, nodes and packs alike.
+        ledger = self.server.ledger
+        ledger[self.command] = ledger.get(self.command, 0) + 1
+        if self.command != 'HEAD':
+            ledger['body'] = ledger.get('body', 0) + len(data)
         super().reply(status, data, interval)
 
     def log_request(self, *args):
@@ -187,6 +196,66 @@ def check_prefetch(server, dump, store, config, tmp, env):
         assert not re.search(r'\(\d+,\s*\d+\):', p.stdout) and 'DATASET' not in p.stdout, (fault, p)
 
 
+STATS = ('read_calls', 'read_bytes', 'page_hits', 'page_misses', 'admissions', 'evictions',
+         'rejections', 'invalidations', 'prefetch_pages', 'prefetch_admitted', 'prefetch_used',
+         'prefetch_unused', 'warm_check_reused', 'warm_check_fresh', 'coalesced_runs',
+         'coalesced_pages', 'http_head', 'http_get', 'http_body_bytes')
+
+
+def check_stats(server, dump, store, config, tmp, env):
+    # HDF5_OBJSTORE_STATS=1 prints one plain JSON line per reader at close; it is off by default.
+    pf = config + ';prefetch_bytes=131072'
+
+    def run(info, start, stats):
+        server.ledger.clear()
+        e = dict(env, HDF5_OBJSTORE_STATS='1') if stats else env
+        p = subprocess.run([dump, '--vfd-name=objstore', '--vfd-info=' + info,
+                            '-d', '/DS_chunked_layout_4', '-s', start, '-c', '1,2', store],
+                           cwd=tmp, env=e, timeout=10, capture_output=True, text=True)
+        assert p.returncode == 0 and f'({start}): 100, 100' in p.stdout, p
+        ledger = dict(server.ledger)
+        if not stats:
+            assert p.stderr == '', p.stderr
+            return p.stdout, None
+        lines = p.stderr.splitlines()
+        assert len(lines) == 1, p.stderr
+        total = json.loads(lines[0])
+        assert set(total) == set(STATS), total
+        assert all(type(v) is int and v >= 0 for v in total.values()), total
+        assert total['read_calls'] > 0 and total['read_bytes'] > 0, total
+        # HTTP counts and body bytes must match the server's own count of commits, nodes and packs.
+        assert total['http_head'] == ledger.get('HEAD', 0), (total, ledger)
+        assert total['http_get'] == ledger.get('GET', 0), (total, ledger)
+        assert total['http_body_bytes'] == ledger.get('body', 0), (total, ledger)
+        assert total['http_get'] > 0 and total['page_hits'] > 0, total
+        assert total['prefetch_used'] + total['prefetch_unused'] == total['prefetch_admitted'], total
+        assert total['page_misses'] + total['prefetch_pages'] == total['admissions'] + total['rejections'], total
+        active, inactive = 'warm_check_reused', 'warm_check_fresh'
+        if 'validation=reuse' not in info:
+            active, inactive = inactive, active
+        assert total[active] > 0 and total[inactive] == 0, total
+        return p.stdout, total
+
+    for tail in ('', ';validation=reuse'):
+        info, fetch = config + tail, pf + tail
+        for start, used in (('0,0', 1), ('99,198', 2)):
+            plain_out, plain = run(info, start, True)
+            assert plain['prefetch_pages'] == plain['prefetch_used'] == 0, plain
+            assert plain['page_misses'] == plain['admissions'] == used, plain
+            assert run(info, start, False)[0] == plain_out
+            fetched_out, fetched = run(fetch, start, True)
+            assert fetched['prefetch_pages'] == fetched['prefetch_admitted'] == 2, fetched
+            assert fetched['prefetch_used'] == used and fetched['page_misses'] == 0, fetched
+            assert fetched['coalesced_runs'] == 1 and fetched['coalesced_pages'] == 2, fetched
+            assert fetched['page_hits'] == plain['page_hits'] + used, fetched
+            assert run(fetch, start, False)[0] == fetched_out == plain_out
+        # A full one-page prefix cache rejects the last chunk instead of evicting page zero.
+        limited = info + ';cache_bytes=65536;locality=prefix'
+        _, rejected = run(limited, '99,198', True)
+        assert rejected['rejections'] == 1 and rejected['admissions'] == 1, rejected
+        assert rejected['evictions'] == 0, rejected
+
+
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     env = {'HOME': str(tmp), 'TMPDIR': str(tmp), 'LC_ALL': 'C',
            'AWS_EC2_METADATA_DISABLED': 'true', 'HDF5_PLUGIN_PATH': plugins,
@@ -252,10 +321,19 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_validation(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_prefetch(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        check_stats(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'
     elif mode == 'local':
+        p = subprocess.run([tools[0], '--vfd-name=objstore', '--vfd-info=' + config, '-H', store],
+                           cwd=tmp, env=dict(env, HDF5_OBJSTORE_STATS='1'), timeout=10,
+                           capture_output=True, text=True, check=True)
+        line, = p.stderr.splitlines()
+        record = json.loads(line)
+        assert set(record) == set(STATS) and record['read_calls'] > 0, record
+        assert all(record[k] is None for k in STATS if k.startswith('http_')), record
+
         def bad(location, info, error):
             run(tools[0], '--enable-error-stack=2', '--vfd-name=objstore',
                 '--vfd-info=' + info, '-H', location, error=error)
@@ -334,7 +412,7 @@ def main(cli, plugins, fixture, mode, *tools):
             return
         with HTTPServer(('127.0.0.1', 0), ReadS3) as http:
             http.objects = {}
-            http.pack_trace, http.fault = [], None
+            http.pack_trace, http.fault, http.ledger = [], None, {}
             http.puts, http.reads, http.unexpected, http.methods = [], [], [], []
             thread = threading.Thread(target=http.serve_forever)
             thread.start()
