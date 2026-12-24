@@ -1253,7 +1253,8 @@ local_store_t::open_immutable_reader(const fs::path &root)
 store_capabilities_t
 local_store_t::capabilities() const noexcept
 {
-    return {.writable_refs = !impl_->immutable_reader, .non_reusable_tokens = !impl_->immutable_reader,
+    return {.writable_refs              = !impl_->immutable_reader,
+            .non_reusable_tokens        = !impl_->immutable_reader,
             .supports_external_versions = false};
 }
 

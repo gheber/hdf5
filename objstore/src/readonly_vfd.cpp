@@ -20,29 +20,29 @@ namespace {
 
 using namespace objstore;
 
-constexpr haddr_t max_address = HADDR_MAX;
+constexpr haddr_t     max_address = HADDR_MAX;
 constexpr std::size_t cache_pages = 16;
 
 struct options_t {
-    sha256_t commit{};
+    sha256_t         commit{};
     std::string_view region;
-    unsigned loopback_port = 0;
+    unsigned         loopback_port = 0;
 };
 
 options_t
 parse_options(std::string_view text)
 {
     options_t options;
-    bool have_commit = false;
+    bool      have_commit = false;
     for (;;) {
         const auto separator = text.find(';');
-        auto field = text.substr(0, separator);
+        auto       field     = text.substr(0, separator);
         if (field.starts_with("commit=") && !have_commit) {
             const auto id = parse_hex64(field.substr(7));
             if (!id || is_all_zero(*id))
                 throw std::invalid_argument("expected a nonzero lowercase 64-digit commit ID");
             options.commit = *id;
-            have_commit = true;
+            have_commit    = true;
         }
         else if (field.starts_with("region=") && options.region.empty()) {
             const auto region = field.substr(7);
@@ -53,7 +53,8 @@ parse_options(std::string_view text)
         }
         else if (field.starts_with("loopback-port=") && options.loopback_port == 0) {
             const auto port = field.substr(14);
-            const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), options.loopback_port);
+            const auto [end, ec] =
+                std::from_chars(port.data(), port.data() + port.size(), options.loopback_port);
             if (ec != std::errc{} || end != port.data() + port.size() || port.size() > 5 ||
                 options.loopback_port == 0 || options.loopback_port > 65535)
                 throw std::invalid_argument("invalid loopback port");
@@ -72,10 +73,10 @@ parse_options(std::string_view text)
 struct file_t : H5FD_t {
     std::string name;
     std::string region;
-    unsigned loopback_port;
+    unsigned    loopback_port;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
-    std::unique_ptr<session_t> session;
+    std::unique_ptr<session_t>      session;
 };
 
 herr_t
@@ -98,17 +99,18 @@ H5FD_t *
 open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcept
 try {
     if (!name || !*name || flags != H5F_ACC_RDONLY || !maxaddr || maxaddr > max_address)
-        throw std::invalid_argument("objstore requires a name, read-only access without SWMR, and a valid address limit");
+        throw std::invalid_argument(
+            "objstore requires a name, read-only access without SWMR, and a valid address limit");
 
     std::array<char, 192> info{};
-    const auto len = H5Pget_driver_config_str(fapl, info.data(), info.size());
+    const auto            len = H5Pget_driver_config_str(fapl, info.data(), info.size());
     if (len <= 0 || static_cast<std::size_t>(len) >= info.size())
         throw std::invalid_argument("missing or oversized objstore configuration");
-    const auto options = parse_options({info.data(), static_cast<std::size_t>(len)});
+    const auto             options = parse_options({info.data(), static_cast<std::size_t>(len)});
     const std::string_view location(name);
-    auto file = std::make_unique<file_t>();
-    file->region = options.region;
-    file->loopback_port = options.loopback_port;
+    auto                   file = std::make_unique<file_t>();
+    file->region                = options.region;
+    file->loopback_port         = options.loopback_port;
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
         const auto slash = location.find('/', 5);
@@ -125,14 +127,14 @@ try {
                 std::string_view::npos)
             throw std::invalid_argument("invalid S3 prefix");
         s3_store_config_t cfg;
-        cfg.bucket = bucket;
-        cfg.region = options.region;
+        cfg.bucket         = bucket;
+        cfg.region         = options.region;
         cfg.lineage_prefix = prefix;
         if (prefix == "external" || prefix.starts_with("external/"))
             cfg.external_prefix = "lineage";
         cfg.loopback_port = options.loopback_port;
-        file->name = location;
-        file->store = require(s3_store_t::open(cfg));
+        file->name        = location;
+        file->store       = require(s3_store_t::open(cfg));
 #else
         throw std::invalid_argument("objstore was built without S3 support");
 #endif
@@ -141,12 +143,12 @@ try {
         if (location.contains("://") || !options.region.empty() || options.loopback_port)
             throw std::invalid_argument("invalid local store name or S3 options for local storage");
         const auto path = std::filesystem::absolute(name);
-        file->name = path.native();
-        file->store = require(local_store_t::open_immutable_reader(path));
+        file->name      = path.native();
+        file->store     = require(local_store_t::open_immutable_reader(path));
     }
     engine_config_t config;
     config.page_cache_max = cache_pages;
-    file->session = require(session_t::open_commit(*file->store, options.commit, config));
+    file->session         = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
     return file.release();
@@ -207,9 +209,9 @@ read_file(H5FD_t *file, H5FD_mem_t, hid_t, haddr_t addr, size_t size, void *buf)
 try {
     if ((!buf && size) || addr > file->maxaddr || size > file->maxaddr - addr)
         return report(__func__, H5E_OVERFLOW, "invalid objstore read buffer or address range");
-    auto &session = *static_cast<file_t *>(file)->session;
-    const auto result = session.read(addr, size ? std::span(static_cast<std::byte *>(buf), size)
-                                                : std::span<std::byte>{});
+    auto      &session = *static_cast<file_t *>(file)->session;
+    const auto result =
+        session.read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
     return result ? 0 : report(__func__, H5E_READERROR, result.error().message.c_str());
 }
 catch (...) {
@@ -236,21 +238,21 @@ delete_file(const char *, hid_t) noexcept
 
 const H5FD_class_t driver = [] {
     H5FD_class_t cls{};
-    cls.version = H5FD_CLASS_VERSION;
-    cls.value = static_cast<H5FD_class_value_t>(515); // Experimental; the native adapter uses 514.
-    cls.name = "objstore";
-    cls.maxaddr = max_address;
+    cls.version   = H5FD_CLASS_VERSION;
+    cls.value     = static_cast<H5FD_class_value_t>(515); // Experimental; the native adapter uses 514.
+    cls.name      = "objstore";
+    cls.maxaddr   = max_address;
     cls.fc_degree = H5F_CLOSE_WEAK;
-    cls.open = open_file;
-    cls.close = close_file;
-    cls.cmp = compare;
-    cls.get_eoa = get_eoa;
-    cls.set_eoa = set_eoa;
-    cls.get_eof = get_eof;
-    cls.read = read_file;
-    cls.write = write_file;
-    cls.truncate = truncate_file;
-    cls.del = delete_file;
+    cls.open      = open_file;
+    cls.close     = close_file;
+    cls.cmp       = compare;
+    cls.get_eoa   = get_eoa;
+    cls.set_eoa   = set_eoa;
+    cls.get_eof   = get_eof;
+    cls.read      = read_file;
+    cls.write     = write_file;
+    cls.truncate  = truncate_file;
+    cls.del       = delete_file;
     for (auto &type : cls.fl_map)
         type = H5FD_MEM_SUPER;
     return cls;
