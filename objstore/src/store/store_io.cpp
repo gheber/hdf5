@@ -217,8 +217,8 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
     // The generic checked-range fallback does not verify Content-Range. Require direct S3.
     if (range_total && reuse) {
         const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-        check_on_get = s3 && s3->checks_pack_size_on_get() &&
-                       hdr_cache->by_pack_id.contains(std::string(pack_id_hex));
+        check_on_get =
+            s3 && s3->checks_pack_size_on_get() && hdr_cache->by_pack_id.contains(std::string(pack_id_hex));
     }
 #endif
     // Share this access's stat even with a cold header GET. Keep header-first
@@ -306,8 +306,8 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
         count > std::numeric_limits<std::size_t>::max() / page_size || out.size() != count * page_size)
         return fail(errc_t::invalid_argument, "invalid output size or page count");
     std::optional<std::uint64_t> checked_size;
-    auto header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
-                                     std::max(required_pages, count), hdr_cache, &checked_size);
+    auto                         header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
+                                                             std::max(required_pages, count), hdr_cache, &checked_size);
     if (!header)
         return std::unexpected(std::move(header.error()));
 
