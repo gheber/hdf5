@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <filesystem>
 #include <memory>
+#include <vector>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -25,6 +27,7 @@ constexpr haddr_t     max_address = HADDR_MAX;
 constexpr std::uint64_t cache_unit        = 64 * 1024;
 constexpr std::uint64_t cache_limit       = 128 * 1024 * 1024;
 constexpr std::size_t   cache_pages       = 16; // Omitted cache_bytes: the historical 16 native pages.
+constexpr std::uint64_t prefetch_chunk    = 1024 * 1024;
 
 struct options_t {
     sha256_t         commit{};
@@ -34,13 +37,29 @@ struct options_t {
     page_locality_t   locality     = page_locality_t::normal;
     bool              have_cache_bytes = false;
     std::uint64_t     cache_bytes      = 0;
+    std::uint64_t     prefetch_bytes   = 0;
 };
+
+// Canonical decimal digits only: no sign, space, hex or leading zero. Reject overflow before use.
+std::uint64_t
+parse_size(std::string_view value, const char *key)
+{
+    std::uint64_t bytes = 0;
+    const auto    end   = value.data() + value.size();
+    const auto    [stop, ec] = std::from_chars(value.data(), end, bytes);
+    if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') ||
+        !std::isdigit(static_cast<unsigned char>(value[0])) || bytes > cache_limit || bytes % cache_unit != 0)
+        throw std::invalid_argument(std::string("expected ") + key +
+                                    " as decimal digits, a multiple of 65536, at most 134217728");
+    return bytes;
+}
 
 options_t
 parse_options(std::string_view text)
 {
     options_t options;
-    bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false;
+    bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false,
+              have_prefetch = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -78,19 +97,13 @@ parse_options(std::string_view text)
             have_validation = true;
         }
         else if (field.starts_with("cache_bytes=") && !have_bytes) {
-            // Canonical decimal digits only: no sign, space, hex or leading zero. Reject overflow before use.
-            const auto value = field.substr(12);
-            std::uint64_t bytes = 0;
-            const auto    end   = value.data() + value.size();
-            const auto    [stop, ec] = std::from_chars(value.data(), end, bytes);
-            if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') ||
-                !std::isdigit(static_cast<unsigned char>(value[0])) || bytes > cache_limit ||
-                bytes % cache_unit != 0)
-                throw std::invalid_argument(
-                    "expected cache_bytes as decimal digits, a multiple of 65536, at most 134217728");
-            options.cache_bytes      = bytes;
+            options.cache_bytes      = parse_size(field.substr(12), "cache_bytes");
             options.have_cache_bytes = true;
             have_bytes               = true;
+        }
+        else if (field.starts_with("prefetch_bytes=") && !have_prefetch) {
+            options.prefetch_bytes = parse_size(field.substr(15), "prefetch_bytes");
+            have_prefetch          = true;
         }
         else if (field.starts_with("locality=") && !have_locality) {
             const auto value = field.substr(9);
@@ -121,6 +134,7 @@ struct file_t : H5FD_t {
     page_locality_t   locality;
     bool              have_cache_bytes;
     std::uint64_t     cache_bytes;
+    std::uint64_t     prefetch_bytes;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
     std::unique_ptr<session_t>      session;
@@ -140,6 +154,30 @@ require(std::expected<T, E> result)
     if (!result)
         throw std::runtime_error(result.error().message);
     return std::move(*result);
+}
+
+// Warms the logical prefix through the ordinary verified read path, in chunks of at most 1 MiB, clipped to
+// EOF. The EOA is always restored. A read error only ends the warm-up: the open still succeeds, and a later
+// read of the same bytes reports its own error.
+void
+prefetch_prefix(session_t &session, std::uint64_t bytes)
+{
+    const auto old_eoa = session.eoa();
+    const auto n       = std::min<std::uint64_t>(bytes, session.eof());
+    try {
+        if (n && session.set_eoa(n)) {
+            std::vector<std::byte> buf(static_cast<std::size_t>(std::min(prefetch_chunk, n)));
+            for (std::uint64_t a = 0; a < n; a += buf.size()) {
+                const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), n - a));
+                if (!session.read(a, std::span(buf.data(), len)))
+                    break;
+            }
+        }
+    }
+    catch (...) {
+    }
+    if (auto restored = session.set_eoa(old_eoa); !restored)
+        throw std::runtime_error("prefetch could not restore the EOA: " + restored.error().message);
 }
 
 H5FD_t *
@@ -162,6 +200,7 @@ try {
     file->locality              = options.locality;
     file->have_cache_bytes      = options.have_cache_bytes;
     file->cache_bytes           = options.cache_bytes;
+    file->prefetch_bytes        = options.prefetch_bytes;
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
         const auto slash = location.find('/', 5);
@@ -208,6 +247,14 @@ try {
     file->session         = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
+    if (options.prefetch_bytes) {
+        // Effective payload capacity: what the cache can retain for this commit's page size.
+        const auto page     = file->session->page_size();
+        const auto capacity = options.have_cache_bytes ? options.cache_bytes / page * page : cache_pages * page;
+        if (options.prefetch_bytes > capacity)
+            throw std::invalid_argument("prefetch_bytes exceeds the page cache payload capacity");
+        prefetch_prefix(*file->session, options.prefetch_bytes);
+    }
     return file.release();
 }
 catch (const std::exception &e) {
@@ -231,7 +278,7 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
-        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes, f.cache_bytes, f.session->pinned_commit());
+        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes, f.cache_bytes, f.prefetch_bytes, f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;

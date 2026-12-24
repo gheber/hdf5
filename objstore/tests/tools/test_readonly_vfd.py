@@ -149,6 +149,37 @@ def check_validation(server, dump, store, config, tmp, env):
             trace(reuse, '99,198', prefix, fault, error)
 
 
+def check_prefetch(server, dump, store, config, tmp, env):
+    # prefetch_bytes warms the logical prefix at open through ordinary verified reads. Both pages of this
+    # pack are 64 KiB, so 131072 bytes cover the whole prefix that the two subsets below need.
+    head = ('HEAD', None)
+    pf = config + ';prefetch_bytes=131072'
+
+    def trace(info, start, fault=None):
+        server.pack_trace.clear()
+        server.fault = fault
+        p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info,
+                            '-d', '/DS_chunked_layout_4', '-s', start, '-c', '1,2', store],
+                           cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
+        assert p.returncode == 0 and not p.stderr and f'({start}): 100, 100' in p.stdout, p
+        return [request for _, request in server.pack_trace]
+
+    # Prefetch reads both pages as one coalesced run: one payload GET and one CRC GET.
+    second = ('GET', 'bytes=64-131135')
+    plain = trace(config, '0,0')
+    assert second not in plain and ('GET', 'bytes=65600-131135') not in plain, plain
+    warmed = trace(pf, '0,0')
+    # The second page is read at open although this subset never needs it, and no later GET repeats it.
+    assert second in warmed and warmed.count(second) == 1, warmed
+    gets = [r for r in warmed if r[0] == 'GET']
+    assert [r for r in trace(pf, '99,198') if r[0] == 'GET'] == gets
+    # The prefetch fails open: a fault in the prefetch GET does not fail the open. The page is read again later.
+    at = warmed.index(second) + 1
+    for fault in (404, 416, 1, -1):
+        trace(pf, '99,198', (at, fault))
+        assert server.fault is None, fault
+
+
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     env = {'HOME': str(tmp), 'TMPDIR': str(tmp), 'LC_ALL': 'C',
            'AWS_EC2_METADATA_DISABLED': 'true', 'HDF5_PLUGIN_PATH': plugins,
@@ -203,6 +234,8 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         run(tools[0], '--policies', store, config + ';cache_bytes=1048576', config + ';cache_bytes=0')
         # Omitted means 16 native pages, so it is a different policy from any explicit budget.
         run(tools[0], '--policies', store, config, config + ';cache_bytes=1048576')
+        run(tools[0], '--policies', store, config, config + ';prefetch_bytes=65536')
+        run(tools[0], '--policies', store, config + ';prefetch_bytes=65536', config + ';prefetch_bytes=131072')
     else:
         compare_tools(run, tools, fixture, store, config)
 
@@ -211,6 +244,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         assert any('/packs/' in path for path in server.reads), server.reads
         check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_validation(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        check_prefetch(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'
@@ -250,6 +284,25 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
             run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
         for info in (config + ';validation=strict', config + ';validation=reuse', 'validation=reuse;' + config):
             run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
+        fetch = 'expected prefetch_bytes as decimal digits, a multiple of 65536, at most 134217728'
+        for value in ('', '-65536', '+65536', '65536 ', '0x10000', '065536', '00', '1', '65535', '134283264',
+                      '18446744073709551616', '1MiB', '١٢٣'):
+            bad(store, config + ';prefetch_bytes=' + value, fetch)
+        for info in (config + ';prefetch_bytes=65536;prefetch_bytes=65536', config + ';prefetch_bytes=0;prefetch_bytes=0',
+                     config + ';prefetch_bytes', config + ';Prefetch_bytes=0'):
+            bad(store, info, ambiguous)
+        # Larger than the effective page payload capacity: 16 pages when cache_bytes is omitted, none when zero.
+        capacity = 'prefetch_bytes exceeds the page cache payload capacity'
+        bad(store, config + ';prefetch_bytes=' + str(17 * 65536), capacity)
+        bad(store, config + ';cache_bytes=0;prefetch_bytes=65536', capacity)
+        bad(store, config + ';cache_bytes=131072;prefetch_bytes=196608', capacity)
+        for info in (config + ';prefetch_bytes=0', config + ';cache_bytes=0;prefetch_bytes=0',
+                     config + ';prefetch_bytes=65536', config + ';prefetch_bytes=' + str(16 * 65536),
+                     # The fixture is far smaller than the request, so the prefix is clipped at EOF.
+                     config + ';cache_bytes=131072;prefetch_bytes=131072;locality=prefix',
+                     config + ';validation=reuse;prefetch_bytes=1048576;cache_bytes=134217728'):
+            run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
+        compare_tools(run, tools, fixture, store, config + ';prefetch_bytes=1048576')
         absent = tmp / 'missing' / 'store'
         bad(absent, config, str(absent) + ': No such file or directory')
         assert not absent.parent.exists()
@@ -261,6 +314,8 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         pack.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
         before = snapshot(tmp)
         bad(store, config, 'pack page checksum mismatch')
+        # A failed prefetch read fails open. The later ordinary read reports the same damage.
+        bad(store, config + ';prefetch_bytes=65536', 'pack page checksum mismatch')
     assert snapshot(tmp) == before, 'reader created a path or changed existing files'
 
 

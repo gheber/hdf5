@@ -126,6 +126,11 @@ session_t::base_limit() const noexcept
 {
     return impl_->base_limit;
 }
+std::uint64_t
+session_t::page_size() const noexcept
+{
+    return impl_->geometry.size();
+}
 const sha256_t &
 session_t::pinned_commit() const noexcept
 {

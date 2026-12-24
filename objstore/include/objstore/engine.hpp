@@ -180,6 +180,7 @@ class session_t {
     std::uint64_t                 eoa() const noexcept;
     std::uint64_t                 eof() const noexcept;
     std::uint64_t                 base_limit() const noexcept;
+    std::uint64_t                 page_size() const noexcept;
     const sha256_t               &pinned_commit() const noexcept;
 
     struct stats_t {

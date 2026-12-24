@@ -97,6 +97,27 @@ stat checked under `validation=strict`, and `validation=reuse` keeps the risks d
 1 MiB, which is 16 pages only for 64 KiB pages. The two never share a reader. A page larger than an explicit
 budget leaves nothing cached.
 
+## Experimental: prefetch the logical prefix
+
+`prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. It uses the same verified
+reads as any other access (range and CRC32C checks, and the active `validation` policy), in chunks of at most 1 MiB,
+clipped to the end of the file. The default is `0`: nothing is read at open. The value follows the `cache_bytes`
+syntax: plain decimal digits, a multiple of 65536, at most 134217728, at most once per string.
+
+The value must not exceed the page payload the cache can keep: 16 native pages when `cache_bytes` is omitted, or
+`cache_bytes` rounded down to whole pages when it is given. So `cache_bytes=0` allows only `prefetch_bytes=0`. A
+larger value is an open error. `prefetch_bytes` is part of the file comparison, so opens that differ in it never
+share a reader.
+
+The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up only
+ends it: the open still succeeds, and the later read of the same bytes reports its own error. It transfers the
+prefix even if the caller never reads it, and with `locality=normal` later reads can still evict warmed pages.
+Writers are unchanged.
+
+```sh
+h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;prefetch_bytes=8388608" -H "$store"
+```
+
 ## Try a page buffer for PAGE files
 
 Stock HDF5 2.4 `h5dump -d` normally traverses the object tree even for a small
