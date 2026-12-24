@@ -4,15 +4,16 @@
 
 #include "hdf5.h"
 
-#define CHECK(expr) do {                                                    \
-    if (!(expr)) {                                                          \
-        fprintf(stderr, "line %d: %s failed\n", __LINE__, #expr);              \
-        return EXIT_FAILURE;                                                \
-    }                                                                       \
-} while (0)
+#define CHECK(expr)                                                                                          \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            fprintf(stderr, "line %d: %s failed\n", __LINE__, #expr);                                        \
+            return EXIT_FAILURE;                                                                             \
+        }                                                                                                    \
+    } while (0)
 
 static const char dataset_name[] = "/value";
-static const int expected[] = {17, 42};
+static const int  expected[]     = {17, 42};
 
 static int
 make_fixture(const char *path, int value)
@@ -22,7 +23,7 @@ make_fixture(const char *path, int value)
     CHECK((file = H5Fcreate(path, H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT)) >= 0);
     CHECK((space = H5Screate(H5S_SCALAR)) >= 0);
     CHECK((dataset = H5Dcreate2(file, dataset_name, H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT,
-                               H5P_DEFAULT)) >= 0);
+                                H5P_DEFAULT)) >= 0);
     CHECK(H5Dwrite(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value) >= 0);
     CHECK(H5Dclose(dataset) >= 0);
     CHECK(H5Sclose(space) >= 0);
@@ -34,7 +35,7 @@ int
 main(int argc, char **argv)
 {
     hid_t original, copy, second, files[2], space;
-    char config[80];
+    char  config[80];
 
     CHECK(argc == 4);
     if (strcmp(argv[1], "--make-fixtures") == 0) {
@@ -58,7 +59,7 @@ main(int argc, char **argv)
     CHECK((space = H5Screate(H5S_SCALAR)) >= 0);
     for (int i = 0; i < 2; i++) {
         hid_t dataset;
-        int value = 0;
+        int   value = 0;
 
         CHECK((dataset = H5Dopen2(files[i], dataset_name, H5P_DEFAULT)) >= 0);
         CHECK(H5Dread(dataset, H5T_NATIVE_INT, space, H5S_ALL, H5P_DEFAULT, &value) >= 0);
