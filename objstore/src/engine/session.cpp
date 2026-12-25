@@ -501,9 +501,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 pack = mapping.object_id;
             if (mapping.object_id != pack || physical(pg, mapping) != k_pack_header_bytes + i * psize)
                 break;
-            const auto span = mapping.kind == slot_kind_t::native_extent
-                                  ? k_node_fanout_m1 - pg % k_node_fanout_m1
-                                  : 1;
+            const auto span =
+                mapping.kind == slot_kind_t::native_extent ? k_node_fanout_m1 - pg % k_node_fanout_m1 : 1;
             if (span > count - i)
                 break;
             const auto end = i + span;
@@ -530,7 +529,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 #ifdef OBJSTORE_WITH_S3
     constexpr std::size_t max_width = 4;
     std::size_t           width     = 1;
-    m7_s3::http_sink_t wave_sink{};
+    m7_s3::http_sink_t    wave_sink{};
     if (config.pack_read_concurrency > 1) {
         const auto *s3   = dynamic_cast<const s3_store_t *>(&store);
         const auto  sink = m7_s3::current_http_sink();
@@ -564,7 +563,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 }
             } restore{m7_s3::set_http_sink({wave_sink.admit, wave_sink.record, wave_sink.user, parallel})};
             return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize, run.pages,
-                                                                                               &run.cache);
+                                                 &run.cache);
         };
         for (std::size_t i = 0; i + 1 < wave.size(); ++i) {
             try {

@@ -20,7 +20,7 @@ struct http_exchange_t {
 struct http_sink_t {
     bool (*admit)(http_method_t, void *) noexcept;
     void (*record)(const http_exchange_t &, void *) noexcept;
-    void *user;
+    void    *user;
     bool     parallel_ranges = false; // Opt in only with worker-safe callbacks.
     unsigned vfd_slots       = 0;     // Only a VFD scope without inherited hooks may authorize waves.
 };

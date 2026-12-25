@@ -144,8 +144,8 @@ parse_options(std::string_view text)
 
 struct http_stats_t {
     std::mutex    mutex;
-    std::uint64_t head       = 0;
-    std::uint64_t get        = 0;
+    std::uint64_t head        = 0;
+    std::uint64_t get         = 0;
     std::uint64_t body_bytes  = 0;
     std::uint64_t outstanding = 0;
     std::uint64_t peak        = 0;
@@ -179,8 +179,8 @@ class http_scope_t {
     admit(m7_s3::http_method_t method, void *user) noexcept
     {
         const auto &self = *static_cast<const http_scope_t *>(user);
-        const bool allowed = self.previous_.admit ? self.previous_.admit(method, self.previous_.user)
-                                                  : !self.previous_.record;
+        const bool  allowed =
+            self.previous_.admit ? self.previous_.admit(method, self.previous_.user) : !self.previous_.record;
         if (!allowed)
             return false;
         std::lock_guard lock(self.stats_->mutex);
@@ -373,7 +373,8 @@ try {
     file->cache_bytes           = options.cache_bytes;
     file->prefetch_bytes        = options.prefetch_bytes;
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace() : nullptr,
+    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
+                                                                              : nullptr,
                             file->concurrency);
 #endif
     if (location.starts_with("s3://")) {
