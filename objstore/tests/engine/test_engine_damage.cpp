@@ -1007,8 +1007,8 @@ page_validation()
                 span[i] = static_cast<std::byte>(((i / 4096) * 7 + (i % 241) + 3) & 255);
             const auto short_pack = write_pack(*f.store, 12, span).value();
             node_t     leaf;
-            leaf.level          = 0;
-            leaf.slots[5]       = {slot_kind_t::page, short_pack.id, 64 + 5 * 4096};
+            leaf.level    = 0;
+            leaf.slots[5] = {slot_kind_t::page, short_pack.id, 64 + 5 * 4096};
             node_t root;
             root.level          = 1;
             root.slots[0]       = {slot_kind_t::child, write_node(*f.store, leaf).value().id, 0};
@@ -1026,8 +1026,9 @@ page_validation()
             auto reader         = session_t::open_commit(calls, id, cfg).value();
             CHECK(reader->set_eoa(commit.eof));
             check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64));
-            CHECK(spent([&] { check_bytes(*reader, 5 * 4096 + 10, std::span(span).subspan(5 * 4096 + 10, 20)); }).second ==
-                  hit);
+            CHECK(spent([&] {
+                      check_bytes(*reader, 5 * 4096 + 10, std::span(span).subspan(5 * 4096 + 10, 20));
+                  }).second == hit);
             CHECK(spent([&] { failed_read(*reader, 261 * 4096, errc_t::corrupt); }).second == hit);
             check_bytes(*reader, 5 * 4096, std::span(span).subspan(5 * 4096, 64)); // Evicted, cold again.
         }
@@ -1055,7 +1056,8 @@ page_validation()
     }
 }
 
-// Locality and the byte budget: a warm strict hit costs exactly one read and one pack stat. A cold page costs more.
+// Locality and the byte budget: a warm strict hit costs exactly one read and one pack stat. A cold page costs
+// more.
 void
 page_locality()
 {
@@ -1065,8 +1067,8 @@ page_locality()
     const auto      expected = reference_snapshots().front();
     counted_store_t calls(*f.store);
     using counts_t = std::pair<unsigned, unsigned>;
-    counts_t       warm{1, 1};
-    auto           open = [&](page_locality_t loc, std::size_t slots, std::size_t bytes = 0,
+    counts_t warm{1, 1};
+    auto     open = [&](page_locality_t loc, std::size_t slots, std::size_t bytes = 0,
                     page_validation_t v = page_validation_t::strict) {
         engine_config_t cfg;
         cfg.page_cache_max   = slots;

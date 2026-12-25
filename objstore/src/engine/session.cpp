@@ -476,7 +476,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         for (std::size_t k = clipped; k < count; ++k) {
             const auto page = all.subspan(k * psize, psize);
             admit_page(cache_key(first + k), cached_page_t{pack, offset + k * std::uint64_t{psize},
-                                                          bytes_t(page.begin(), page.end())});
+                                                           bytes_t(page.begin(), page.end())});
         }
     };
 
@@ -665,8 +665,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 
         if (warm) {
             count_warm_check(warm_check_is_local(id));
-            auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count), headers,
-                                                 config.page_validation == page_validation_t::reuse);
+            auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count),
+                                                 headers, config.page_validation == page_validation_t::reuse);
             if (!checked) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(checked.error())));

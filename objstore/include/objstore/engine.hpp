@@ -81,7 +81,8 @@ enum class page_validation_t : std::uint8_t { strict, reuse };
 // Which verified pages a full reader cache keeps. No mode reads anything speculatively.
 // normal: direct-mapped by logical page modulo capacity, a later page replaces its slot.
 // prefix: keyed by logical page, capacity holds the lowest pages read on demand. A page above all cached
-//   pages is not admitted into a full cache, and a lower page evicts the highest. A hot prefix survives scans.
+//   pages is not admitted into a full cache, and a lower page evicts the highest. A hot prefix survives
+//   scans.
 // adaptive: keyed by logical page. Every demanded page is admitted. A full cache evicts the unused prefetched
 //   page with the highest logical page first, and the least recently used page once none remains. A
 //   validated demand hit makes a page most recently used and no longer an unused prefetch.
