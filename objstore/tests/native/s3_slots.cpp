@@ -311,6 +311,8 @@ offline(std::string_view which)
         guards(server, run);
     else if (which.starts_with("restart_"))
         slot_restart::exercise(server, run, which);
+    else if (which.starts_with("race"))
+        slot_restart::race(server, run, which);
     else if (which == "protocol")
         protocol(server, run);
     else {
@@ -331,7 +333,8 @@ int
 main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    return objstore_test::run_test_main([&] {
+    int status = 0; // A race child reports its publication outcome here.
+    const int rc = objstore_test::run_test_main([&] {
         if (argc == 7 && std::string_view(argv[1]) == "--recover-slots") {
             auto port = std::stoul(argv[5]);
 #ifdef OBJSTORE_LIVE_S3_SLOTS
@@ -349,15 +352,23 @@ main(int argc, char **argv)
         }
         exercise({argv[2], argv[3], new_prefix(), true});
 #else
-        if (argc == 7 && std::string_view(argv[1]) == "--restart") {
+        const std::string_view role = argc > 1 ? argv[1] : "";
+        if ((argc == 7 && role == "--restart") || (argc == 9 && role == "--race") ||
+            (argc == 8 && role == "--race-read")) {
             const auto port = std::stoul(argv[3]);
             CHECK(port > 0 && port <= 65535);
-            slot_restart::child({"bucket", "us-east-1", argv[2], true, unsigned(port)}, argv[4], argv[5],
-                                argv[6]);
+            const live_write_config_t run{"bucket", "us-east-1", argv[2], true, unsigned(port)};
+            if (role == "--race")
+                status = slot_restart::race_writer(run, argv[4], argv[5], argv[6], std::stoi(argv[7]), argv[8]);
+            else if (role == "--race-read")
+                slot_restart::race_reader(run, argv[4], argv[5], argv[6], std::stoi(argv[7]));
+            else
+                slot_restart::child(run, argv[4], argv[5], argv[6]);
             return;
         }
         CHECK(argc == 2);
         offline(argv[1]);
 #endif
     });
+    return rc ? rc : status;
 }
