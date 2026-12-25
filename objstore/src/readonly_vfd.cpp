@@ -93,9 +93,10 @@ parse_options(std::string_view text)
                 throw std::invalid_argument("invalid loopback port");
         }
         else if (field.starts_with("concurrency=") && !have_concurrency) {
-            if (field != "concurrency=1" && field != "concurrency=2")
-                throw std::invalid_argument("expected concurrency=1 or concurrency=2");
-            options.concurrency = field == "concurrency=2" ? 2 : 1;
+            const auto value = field.substr(12);
+            if (value.size() != 1 || value.front() < '1' || value.front() > '4')
+                throw std::invalid_argument("expected concurrency=1, 2, 3 or 4");
+            options.concurrency = static_cast<unsigned>(value.front() - '0');
             have_concurrency    = true;
         }
         else if (field.starts_with("validation=") && !have_validation) {
@@ -145,7 +146,9 @@ struct http_stats_t {
     std::mutex    mutex;
     std::uint64_t head       = 0;
     std::uint64_t get        = 0;
-    std::uint64_t body_bytes = 0;
+    std::uint64_t body_bytes  = 0;
+    std::uint64_t outstanding = 0;
+    std::uint64_t peak        = 0;
 };
 
 #ifdef OBJSTORE_WITH_S3
@@ -155,11 +158,14 @@ class http_scope_t {
     {
         previous_ = m7_s3::current_http_sink();
         // Never forward an existing thread-bound admission or recording hook to a worker.
-        const bool parallel = concurrency == 2 && !previous_.record && !previous_.admit && !previous_.user;
+        const bool safe = !previous_.record && !previous_.admit && !previous_.user &&
+                          !previous_.parallel_ranges && !previous_.vfd_slots;
+        // Keep a serial VFD binding even when there are no callbacks or stats.
+        const unsigned slots = safe ? concurrency : 1;
         if (stats_)
-            m7_s3::set_http_sink({admit, record, this, parallel});
+            m7_s3::set_http_sink({admit, record, this, slots >= 2, slots});
         else
-            m7_s3::set_http_sink({previous_.admit, previous_.record, previous_.user, parallel});
+            m7_s3::set_http_sink({previous_.admit, previous_.record, previous_.user, slots >= 2, slots});
     }
     ~http_scope_t()
     {
@@ -173,9 +179,14 @@ class http_scope_t {
     admit(m7_s3::http_method_t method, void *user) noexcept
     {
         const auto &self = *static_cast<const http_scope_t *>(user);
-        if (self.previous_.admit)
-            return self.previous_.admit(method, self.previous_.user);
-        return !self.previous_.record;
+        const bool allowed = self.previous_.admit ? self.previous_.admit(method, self.previous_.user)
+                                                  : !self.previous_.record;
+        if (!allowed)
+            return false;
+        std::lock_guard lock(self.stats_->mutex);
+        ++self.stats_->outstanding;
+        self.stats_->peak = std::max(self.stats_->peak, self.stats_->outstanding);
+        return true;
     }
 
     static void
@@ -184,6 +195,7 @@ class http_scope_t {
         const auto &self = *static_cast<const http_scope_t *>(user);
         {
             std::lock_guard lock(self.stats_->mutex);
+            --self.stats_->outstanding;
             if (exchange.method == m7_s3::http_method_t::head)
                 ++self.stats_->head;
             else if (exchange.method == m7_s3::http_method_t::get)
@@ -258,6 +270,7 @@ write_stats(const file_t &file) noexcept
     };
     const auto head = file.http ? std::optional(file.http->head) : std::nullopt;
     const auto get  = file.http ? std::optional(file.http->get) : std::nullopt;
+    const auto peak = file.http ? std::optional(file.http->peak) : std::nullopt;
     const auto body = file.http ? std::optional(file.http->body_bytes) : std::nullopt;
     if (put("{") && field("read_calls", file.read_calls, false) && field("read_bytes", file.read_bytes) &&
         field("page_hits", s.page_hits) && field("page_misses", s.page_misses) &&
@@ -268,7 +281,7 @@ write_stats(const file_t &file) noexcept
         field("warm_check_reused", s.warm_check_reused) && field("warm_check_fresh", s.warm_check_fresh) &&
         field("coalesced_runs", s.coalesced_runs) && field("coalesced_pages", s.coalesced_pages) &&
         nullable("http_head", head) && nullable("http_get", get) && nullable("http_body_bytes", body) &&
-        put("}\n")) {
+        nullable("http_peak", peak) && put("}\n")) {
         std::fwrite(buffer.data(), 1, static_cast<std::size_t>(out - buffer.data()), stderr);
         std::fflush(stderr);
     }
@@ -407,7 +420,9 @@ try {
     config.page_cache_bytes = static_cast<std::size_t>(options.cache_bytes);
     config.page_validation  = options.validation;
     config.page_locality    = options.locality;
-    file->session           = require(session_t::open_commit(*file->store, options.commit, config));
+    if (options.concurrency >= 3 && location.starts_with("s3://"))
+        config.pack_read_concurrency = 2;
+    file->session = require(session_t::open_commit(*file->store, options.commit, config));
     if (file->session->eof() > maxaddr)
         throw std::invalid_argument("commit EOF exceeds the address limit");
     if (options.prefetch_bytes) {

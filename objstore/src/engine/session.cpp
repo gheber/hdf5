@@ -9,6 +9,7 @@
 #include <future>
 
 #include "objstore/s3_store.hpp"
+#include "../store/s3_transport.hpp"
 #endif
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
@@ -529,9 +530,15 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 #ifdef OBJSTORE_WITH_S3
     constexpr std::size_t max_width = 4;
     std::size_t           width     = 1;
+    m7_s3::http_sink_t wave_sink{};
     if (config.pack_read_concurrency > 1) {
-        const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-        if (s3 && s3->allows_parallel_pack_reads())
+        const auto *s3   = dynamic_cast<const s3_store_t *>(&store);
+        const auto  sink = m7_s3::current_http_sink();
+        if (s3 && sink.parallel_ranges && (sink.vfd_slots == 3 || sink.vfd_slots == 4)) {
+            width     = 2;
+            wave_sink = sink;
+        }
+        else if (s3 && s3->allows_parallel_pack_reads())
             width = std::min(max_width, config.pack_read_concurrency);
     }
     struct run_t {
@@ -546,13 +553,22 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     auto               fetch_wave = [&]() -> eresult_t<void> {
         // Planning is complete. No vector relocation until all futures have joined, even on unwind.
         std::array<std::future<result_t<void>>, max_width> jobs;
-        auto                                               fetch = [&backend = store, psize](run_t &run) {
+        auto fetch = [&backend = store, psize, wave_sink](run_t &run, std::size_t index) {
+            // With three slots only the first pack can overlap its CRC and payload GETs.
+            const bool parallel = wave_sink.vfd_slots == 4 || (wave_sink.vfd_slots == 3 && index == 0);
+            struct restore_t {
+                m7_s3::http_sink_t previous;
+                ~restore_t()
+                {
+                    m7_s3::set_http_sink(previous);
+                }
+            } restore{m7_s3::set_http_sink({wave_sink.admit, wave_sink.record, wave_sink.user, parallel})};
             return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize, run.pages,
                                                                                                &run.cache);
         };
         for (std::size_t i = 0; i + 1 < wave.size(); ++i) {
             try {
-                jobs[i] = std::async(std::launch::async, fetch, std::ref(wave[i]));
+                jobs[i] = std::async(std::launch::async, fetch, std::ref(wave[i]), i);
             }
             catch (...) {
                 // Avoid further future allocations. The caller handles all unlaunched runs.
@@ -564,7 +580,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         for (auto i = wave.size(); i-- > 0;) {
             auto &run = wave[i];
             try {
-                run.outcome = jobs[i].valid() ? jobs[i].get() : fetch(run);
+                run.outcome = jobs[i].valid() ? jobs[i].get() : fetch(run, i);
             }
             catch (...) {
                 run.outcome.reset();
@@ -668,6 +684,16 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 if (next.kind != slot_kind_t::page || next.object_id == pack ||
                     warm_at(stash->first, next.byte_offset, next.object_id))
                     return false;
+                // Pending admissions could evict a warm page and lengthen the next cold run.
+                // Check its possible contiguous suffix without extra radix lookups.
+                auto offset = next.byte_offset;
+                for (std::size_t i = 1; i < max_run && i <= last - stash->first; ++i) {
+                    if (offset > u64_max - psize)
+                        break;
+                    offset += psize;
+                    if (warm_at(stash->first + i, offset, next.object_id))
+                        return false;
+                }
                 return std::ranges::none_of(wave, [&](const run_t &r) { return r.pack == next.object_id; });
             };
             const bool more = can_extend();

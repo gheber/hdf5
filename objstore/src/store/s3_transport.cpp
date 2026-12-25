@@ -705,7 +705,7 @@ objstore::s3_store_t::allows_parallel_pack_reads() const noexcept
     // Workers cannot inherit the caller's admission and recording hooks.
 #ifdef OBJSTORE_WITH_S3
     const auto &sink = m7_s3::http_sink;
-    return !sink.parallel_ranges && !sink.record && !sink.admit && !sink.user;
+    return !sink.vfd_slots && !sink.parallel_ranges && !sink.record && !sink.admit && !sink.user;
 #else
     return true;
 #endif

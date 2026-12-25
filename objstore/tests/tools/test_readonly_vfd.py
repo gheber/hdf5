@@ -22,12 +22,15 @@ class ReadS3(S3):
                 trace = self.server.pack_trace
                 trace.append((self.path, request))
                 pair = self.server.pair
+                # At concurrency 3 the fourth range must not start another barrier cycle.
+                if pair and request in pair[0] and sum(r in pair[0] for _, r in trace) == pair[1].parties:
+                    self.server.pair = None
                 fault = self.server.range_faults.pop(request, None)
                 if self.server.fault and len(trace) == self.server.fault[0]:
                     _, fault = self.server.fault
                     self.server.fault = None
             if pair and request in pair[0]:
-                # Hold both replies until both requests arrive. A serial client breaks the barrier.
+                # Hold replies until the requested number of ranges arrive. A serial client breaks the barrier.
                 try:
                     pair[1].wait()
                 except threading.BrokenBarrierError:
@@ -286,7 +289,65 @@ def check_complete_pack(server, run, dump, store, config):
 STATS = ('read_calls', 'read_bytes', 'page_hits', 'page_misses', 'admissions', 'evictions',
          'rejections', 'invalidations', 'prefetch_pages', 'prefetch_admitted', 'prefetch_used',
          'prefetch_unused', 'warm_check_reused', 'warm_check_fresh', 'coalesced_runs',
-         'coalesced_pages', 'http_head', 'http_get', 'http_body_bytes')
+         'coalesced_pages', 'http_head', 'http_get', 'http_body_bytes', 'http_peak')
+
+
+def check_pack_wave(server, helper, store, config, tmp, env):
+    # Last page of a full pack and first page of a two-page pack. Neither is a whole-pack read.
+    left = [('GET', 'bytes=8323136-8388671'), ('GET', 'bytes=8389180-8389183')]
+    right = [('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
+    prefix = [('HEAD', None), ('GET', 'bytes=0-63')]
+    ranges = left + right
+
+    def wave(limit, stats, fault=False):
+        e = dict(env, HDF5_OBJSTORE_STATS='1') if stats else env
+        barrier = threading.Barrier(limit, timeout=3)
+        with server.lock:
+            server.pack_trace.clear()
+            server.ledger.clear()
+            server.pair = ranges, barrier
+            server.range_faults = {right[1]: 416} if fault else {}
+        try:
+            p = subprocess.run([helper, '--read-boundary', store, config + f';concurrency={limit}'],
+                               cwd=tmp, env=e, timeout=10, capture_output=True, text=True)
+        finally:
+            with server.lock:
+                server.pair = None
+                remaining, server.range_faults = server.range_faults, {}
+                trace = server.pack_trace.copy()
+                ledger = server.ledger.copy()
+        assert not remaining and not p.stdout, (remaining, p)
+        assert not barrier.broken, (limit, stats, trace)
+        # The first limit arrivals form the barrier. At three slots the right CRC must wait.
+        arrivals = [request for _, request in trace if request in ranges]
+        assert sorted(arrivals[:limit]) == sorted(ranges[:limit]), (limit, stats, trace)
+        if limit == 1:
+            assert arrivals == ranges, trace
+        assert len({path for path, _ in trace}) == 2, trace
+        for pack in (left, right):
+            path, = {path for path, request in trace if request in pack}
+            requests = [request for key, request in trace if key == path]
+            assert requests[:2] == prefix and sorted(requests[2:]) == sorted(pack), trace
+        if fault:
+            # The helper exits at the failed read, before H5FDclose can print statistics.
+            assert p.returncode == 1 and 'H5FDread' in p.stderr, p
+            assert 'S3 range no longer available' in p.stderr, p
+            return
+        assert p.returncode == 0, p
+        if not stats:
+            assert not p.stderr, p
+            return
+        total = json.loads(p.stderr)
+        assert set(total) == set(STATS) and total['http_peak'] == limit, total
+        assert total['read_calls'] == 1 and total['read_bytes'] == 131072, total
+        assert total['page_misses'] == 2 and total['page_hits'] == 0, total
+        assert total['http_head'] == ledger['HEAD'] and total['http_get'] == ledger['GET'], total
+        assert total['http_body_bytes'] == ledger['body'], total
+
+    for stats in (False, True):
+        for limit in (1, 2, 3, 4):
+            wave(limit, stats)
+        wave(4, stats, fault=True)
 
 
 def check_stats(server, dump, store, config, tmp, env):
@@ -328,7 +389,7 @@ def check_stats(server, dump, store, config, tmp, env):
     ranges = [('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
 
     def cold_fill(option, stats):
-        parallel = option == ';concurrency=2'
+        parallel = option not in ('', ';concurrency=1')
         barrier = threading.Barrier(2, timeout=3 if parallel else 0.5)
         with server.lock:
             server.pack_trace.clear()
@@ -348,9 +409,10 @@ def check_stats(server, dump, store, config, tmp, env):
         return result
 
     baseline = cold_fill('', True)
-    for option in (';concurrency=1', ';concurrency=2'):
-        result = cold_fill(option, True)
-        assert result == baseline, (option, result, baseline)
+    assert baseline[1]['http_peak'] == 1, baseline
+    for limit in (1, 2, 3, 4):
+        result = cold_fill(f';concurrency={limit}', True)
+        assert result == (baseline[0], dict(baseline[1], http_peak=min(limit, 2))), (limit, result, baseline)
     assert cold_fill(';concurrency=2', False) == (baseline[0], None)
 
     for tail in ('', ';validation=reuse'):
@@ -371,7 +433,10 @@ def check_stats(server, dump, store, config, tmp, env):
         rejected_out, rejected = run(limited, '99,198', True)
         assert rejected['rejections'] == 1 and rejected['admissions'] == 1, rejected
         assert rejected['evictions'] == 0, rejected
-        assert run(limited + ';concurrency=2', '99,198', True) == (rejected_out, rejected)
+        assert rejected['http_peak'] == 1, rejected
+        out, total = run(limited + ';concurrency=2', '99,198', True)
+        assert total['http_peak'] in (1, 2) and out == rejected_out, total
+        assert dict(total, http_peak=1) == rejected, total
         # The same one-page cache with adaptive always admits and evicts. Output and counters do not depend on
         # whether statistics are printed.
         for extra in ('', ';prefetch_bytes=65536'):
@@ -424,6 +489,10 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         padded = tmp / 'padded.h5'
         padded.write_bytes(Path(fixture).read_bytes().ljust(8388608, b'\0'))
         padded_tip = import_commit(padded)
+        with padded.open('r+b') as image:
+            image.seek(8388608 - 65536)
+            image.write(b'\x35' * 65536 + b'\xca' * 65536 + b'\0' * 65536)
+        wave_tip = import_commit(padded)
         padded.unlink()
         config += f';region=us-east-2;loopback-port={server.server_port}'
         assert server.puts and not server.unexpected, (server.puts, server.unexpected)
@@ -440,6 +509,9 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         _, err = run(tools[0], store, config, 'commit=' + second_tip)
         assert 'objstore requires a name, read-only access without SWMR' in err, err
         run(tools[0], '--policies', store, config, config + ';concurrency=2')
+        for limit in (3, 4):
+            run(tools[0], '--policies', store, config + f';concurrency={limit - 1}',
+                config + f';concurrency={limit}')
         run(tools[0], '--policies', store, config, config + ';validation=reuse')
         run(tools[0], '--policies', store, config, config + ';locality=prefix')
         run(tools[0], '--policies', store, config, config + ';locality=adaptive')
@@ -461,6 +533,8 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_prefetch(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_complete_pack(server, run, tools[0], store, config.replace(tip, padded_tip))
         check_stats(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        helper = Path(cli).with_name('test_readonly_vfd' + Path(cli).suffix)
+        check_pack_wave(server, helper, store, config.replace(tip, wave_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'
@@ -486,10 +560,10 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         for value in ('', 'Reuse', 'STRICT', 'reuse ', ' reuse', 'on', 'true', '1', 'reuse,strict'):
             bad(store, config + ';validation=' + value, policy)
         ambiguous = 'unknown, duplicate, or empty objstore option'
-        for value in ('', '0', '3', '01', '02', '-1', '+2', ' 2', '2 ', '2.0', 'two'):
-            bad(store, config + ';concurrency=' + value, 'expected concurrency=1 or concurrency=2')
+        for value in ('', '0', '5', '10', '01', '02', '03', '04', '-1', '+2', '+4', ' 3', '4 ', '2.0', 'two', '４'):
+            bad(store, config + ';concurrency=' + value, 'expected concurrency')
         for suffix in (';concurrency', ';Concurrency=2', ';concurrency=1;concurrency=2',
-                       ';concurrency=2;concurrency=2'):
+                       ';concurrency=2;concurrency=2', ';concurrency=3;concurrency=4', ';concurrency=4;concurrency=4'):
             bad(store, config + suffix, ambiguous)
         for info in (config + ';validation', config + ';Validation=reuse', config + ';validation=reuse;',
                      config + ';;validation=reuse', config + ';validation=reuse;validation=reuse',

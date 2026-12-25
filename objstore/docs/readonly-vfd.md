@@ -134,10 +134,10 @@ Writers are unchanged.
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;locality=adaptive;prefetch_bytes=8388608" -H "$store"
 ```
 
-## Experimental: overlap two S3 range reads (M7.13d)
+## Experimental: overlap S3 requests
 
 `concurrency=1` (the default) reads the payload and its CRC32C entries in sequence.
-With `concurrency=2`, a direct S3 range read can issue both GETs at once, but only
+With `concurrency=2` or higher, a direct S3 range read can issue both GETs at once, but only
 after the reader has checked the pack header and geometry. The reader checks both
 responses and verifies the page checksums before it returns or caches the data.
 A failure in either range fails the read. This option does not change warm page
@@ -148,7 +148,17 @@ HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore \
   --vfd-info="commit=$id;region=us-east-2;concurrency=2" -H "s3://bucket/prefix"
 ```
 
-Specify `concurrency` at most once, with exactly `1` or `2`. Other values, including
+The driver partitions HTTP request slots statically. At `1` and `2` it reads one pack
+at a time. At `3` it gives the first pack two slots and the second one slot, so the
+second pack's GETs run in sequence. At `4` each pack gets two slots. Idle slots are
+not reassigned. A single pack can use at most two slots.
+
+Two packs can overlap only within one direct S3 read with the page cache enabled.
+The reader pairs consecutive cold runs of plain native `page` slots from distinct
+packs. A hit, repeated pack, extent, hole or external mapping ends the group.
+An inherited thread-local HTTP hook disables overlap; the driver's own statistics do not.
+
+Specify `concurrency` at most once, as one ASCII digit from `1` through `4`. Other values, including
 `0`, `02` and values with spaces, fail the open. Opens with different concurrency
 settings do not share a reader. Overlap changes when the requests run, not how they
 are counted: both GETs and both response bodies contribute to the totals below.
@@ -181,8 +191,9 @@ HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore --vfd-info="commit=$id" -H "$st
 - `coalesced_runs` counts processed runs of two or more pages. `coalesced_pages` counts all pages in
   those runs. Both include warm and cold runs, including prefetch.
 - `http_head` and `http_get` count S3 HEAD and GET attempts during open and reads, including prefetch.
-  `http_body_bytes` counts response body bytes, excluding headers. All three fields are `null` for local
-  stores.
+  `http_body_bytes` counts response body bytes, excluding headers. `http_peak` is the largest number
+  of requests outstanding at once for this reader, from admission until completion is recorded.
+  It can be below the configured limit. All four HTTP fields are `null` for local stores.
 
 ## Try a page buffer for PAGE files
 
