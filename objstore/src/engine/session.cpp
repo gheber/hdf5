@@ -516,7 +516,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 break;
         }
         if (i == count) {
-            // The pack payload is always whole pages. A partial final page is cached padded, like any page read.
+            // The pack payload is always whole pages. A partial final page is cached padded, like any page
+            // read.
             bytes_t padded;
             auto    target = out;
             if (out.size() % psize) {

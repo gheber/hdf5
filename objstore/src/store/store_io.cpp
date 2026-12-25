@@ -239,9 +239,9 @@ prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t 
         page_size < (1ULL << k_min_page_log2) || page_size > (1ULL << k_max_page_log2) ||
         out.size() % page_size != 0)
         return fail(errc_t::invalid_argument, "invalid prefetch geometry");
-    const auto count = out.size() / page_size;
-    const auto total = k_pack_header_bytes + out.size() + 4 * count;
-    const auto id    = format_hex64(pack);
+    const auto             count = out.size() / page_size;
+    const auto             total = k_pack_header_bytes + out.size() + 4 * count;
+    const auto             id    = format_hex64(pack);
     std::vector<std::byte> bytes;
     std::uint64_t          observed = total;
 #ifdef OBJSTORE_WITH_S3

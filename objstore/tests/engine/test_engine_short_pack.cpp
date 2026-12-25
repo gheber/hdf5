@@ -19,11 +19,11 @@ constexpr std::uint64_t eof_bytes = 5209400;
 using bytes_t                     = std::vector<std::byte>;
 
 struct fixture_t : base_fixture_t {
-    commit_t                         snapshot = read_commit(*store, format_hex64(genesis)).value();
-    node_t                           leaf;
-    bytes_t                          payload = bytes_t(pages * page);
-    std::array<std::size_t, pages>   where{}; // Pack page holding each logical page.
-    write_object_result_t            pack;
+    commit_t                       snapshot = read_commit(*store, format_hex64(genesis)).value();
+    node_t                         leaf;
+    bytes_t                        payload = bytes_t(pages * page);
+    std::array<std::size_t, pages> where{}; // Pack page holding each logical page.
+    write_object_result_t          pack;
 
     explicit fixture_t(std::size_t extra_pages = 0, bool swap = false)
     {
@@ -96,25 +96,35 @@ whole_snapshot_single_get(page_validation_t v)
     fixture_t       f;
     const auto      pin = f.save();
     counted_store_t calls(*f.store);
-    auto            r = session_t::open_commit(calls, pin, config(8 << 20, v)).value();
+    auto            r          = session_t::open_commit(calls, pin, config(8 << 20, v)).value();
     const auto      reads_open = calls.reads, stats_open = calls.pack_stats;
-    { auto w = warm(*r); if (!w) std::fprintf(stderr, "warm: %s\n", w.error().message.c_str()); CHECK(w); }
+    {
+        auto w = warm(*r);
+        if (!w)
+            std::fprintf(stderr, "warm: %s\n", w.error().message.c_str());
+        CHECK(w);
+    }
     const auto s = r->read_stats();
     CHECK(s.prefetch_pages == pages && s.prefetch_admitted == pages && s.page_misses == 0);
     CHECK(s.coalesced_runs == 1 && s.coalesced_pages == pages);
     // One stat and one whole-object GET of header + 80 padded pages + 80 CRCs.
     CHECK(calls.pack_stats - stats_open == 1 && calls.ranges.empty());
     const auto reads_after_warm = calls.reads;
-    std::fprintf(stderr, "warm reads=%u stats=%u\n", reads_after_warm - reads_open, calls.pack_stats - stats_open);
-    CHECK(reads_after_warm - reads_open == 3); // stat plus the checked whole-object read (local store counts two)
+    std::fprintf(stderr, "warm reads=%u stats=%u\n", reads_after_warm - reads_open,
+                 calls.pack_stats - stats_open);
+    CHECK(reads_after_warm - reads_open ==
+          3); // stat plus the checked whole-object read (local store counts two)
 
     // The cached partial final page serves demand reads, padding included. Strict mode still checks the pack.
     const auto exp = f.expected();
     bytes_t    out(eof_bytes, std::byte{0xa5});
     CHECK(r->read(0, out) && out == exp);
     const auto d = r->read_stats();
-    std::fprintf(stderr, "demand hits=%llu used=%llu reads=%u\n", (unsigned long long)d.page_hits, (unsigned long long)d.prefetch_used, calls.reads - reads_after_warm);
-    CHECK(d.page_hits == pages && d.prefetch_used == pages && (v == page_validation_t::strict ? calls.reads > reads_after_warm : calls.reads == reads_after_warm));
+    std::fprintf(stderr, "demand hits=%llu used=%llu reads=%u\n", (unsigned long long)d.page_hits,
+                 (unsigned long long)d.prefetch_used, calls.reads - reads_after_warm);
+    CHECK(
+        d.page_hits == pages && d.prefetch_used == pages &&
+        (v == page_validation_t::strict ? calls.reads > reads_after_warm : calls.reads == reads_after_warm));
 }
 
 void
@@ -123,11 +133,11 @@ fallback(const char *why, fixture_t &f, std::size_t cache_bytes, std::uint64_t e
     std::fprintf(stderr, "fallback: %s\n", why);
     const auto      pin = f.save();
     counted_store_t calls(*f.store);
-    auto            r = session_t::open_commit(calls, pin, config(cache_bytes)).value();
-    const auto before = calls.reads;
+    auto            r      = session_t::open_commit(calls, pin, config(cache_bytes)).value();
+    const auto      before = calls.reads;
     CHECK(warm(*r, eoa));
     const auto warm_reads = calls.reads - before;
-    bytes_t out(eoa, std::byte{0xa5});
+    bytes_t    out(eoa, std::byte{0xa5});
     // One named vector: iterators of two separate expected() temporaries must never be paired.
     const auto exp = f.expected();
     CHECK(r->read(0, out) && out == bytes_t(exp.begin(), exp.begin() + eoa));
@@ -139,7 +149,7 @@ fallback(const char *why, fixture_t &f, std::size_t cache_bytes, std::uint64_t e
 void
 damaged()
 {
-    fixture_t f;
+    fixture_t  f;
     const auto pin = f.save();
     { // CRC table entry of the last page.
         std::fstream file(f.pack_path(), std::ios::in | std::ios::out | std::ios::binary);
