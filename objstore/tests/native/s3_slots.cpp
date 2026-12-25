@@ -333,8 +333,8 @@ int
 main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    int status = 0; // A race child reports its publication outcome here.
-    const int rc = objstore_test::run_test_main([&] {
+    int       status = 0; // A race child reports its publication outcome here.
+    const int rc     = objstore_test::run_test_main([&] {
         if (argc == 7 && std::string_view(argv[1]) == "--recover-slots") {
             auto port = std::stoul(argv[5]);
 #ifdef OBJSTORE_LIVE_S3_SLOTS
@@ -359,7 +359,8 @@ main(int argc, char **argv)
             CHECK(port > 0 && port <= 65535);
             const live_write_config_t run{"bucket", "us-east-1", argv[2], true, unsigned(port)};
             if (role == "--race")
-                status = slot_restart::race_writer(run, argv[4], argv[5], argv[6], std::stoi(argv[7]), argv[8]);
+                status =
+                    slot_restart::race_writer(run, argv[4], argv[5], argv[6], std::stoi(argv[7]), argv[8]);
             else if (role == "--race-read")
                 slot_restart::race_reader(run, argv[4], argv[5], argv[6], std::stoi(argv[7]));
             else

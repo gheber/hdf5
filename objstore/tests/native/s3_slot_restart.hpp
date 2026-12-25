@@ -176,7 +176,7 @@ race(server_t &server, run_t run, std::string_view which)
 
     std::string exe = "/proc/self/exe", port = std::to_string(run.loopback_port);
     auto        start_writer = [&](std::string &dir, std::string value) {
-        std::string flag = "--race", mode(which);
+        std::string flag   = "--race", mode(which);
         char       *args[] = {exe.data(), flag.data(), run.prefix.data(), port.data(), identity.data(),
                               dir.data(), base.data(), value.data(),      mode.data(), nullptr};
         pid_t       pid{};
@@ -259,10 +259,9 @@ race(server_t &server, run_t run, std::string_view which)
 
     {
         std::string flag = "--race-read", visible = std::to_string(left_won ? -42 : -99);
-        char       *args[] = {exe.data(),          flag.data(),          run.prefix.data(),
-                              port.data(),         identity.data(),      base.data(),
-                              winner_commit.data(), visible.data(),      nullptr};
-        pid_t       pid{};
+        char *args[] = {exe.data(),  flag.data(),          run.prefix.data(), port.data(), identity.data(),
+                        base.data(), winner_commit.data(), visible.data(),    nullptr};
+        pid_t pid{};
         CHECK(posix_spawn(&pid, exe.c_str(), nullptr, nullptr, args, environ) == 0);
         int status = 0;
         CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);

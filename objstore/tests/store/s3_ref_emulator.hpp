@@ -161,12 +161,12 @@ struct s3_ref_emulator_t {
     // applied, then release them together. The mutex decides which one applies first. On timeout the
     // gate opens anyway and records it, so a missing party fails the test instead of hanging it.
     struct gate_t {
-        std::mutex              mu;
-        std::condition_variable cv;
-        std::string             key;
+        std::mutex                mu;
+        std::condition_variable   cv;
+        std::string               key;
         std::chrono::milliseconds limit{0};
-        unsigned                parties = 0, arrived = 0, present = 0; // present: key already stored on arrival.
-        bool                    open = false, timed_out = false;
+        unsigned parties = 0, arrived = 0, present = 0; // present: key already stored on arrival.
+        bool     open = false, timed_out = false;
     } gate;
 
     void
@@ -294,8 +294,8 @@ struct s3_ref_emulator_t {
         std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
         observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
         hold_at_gate(method, key);
-        std::string       out;
-        bool              drop = false;
+        std::string out;
+        bool        drop = false;
         {
             std::lock_guard g(mu);
             if (signed_req)
