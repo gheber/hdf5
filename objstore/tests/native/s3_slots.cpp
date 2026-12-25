@@ -10,6 +10,7 @@
 #ifndef OBJSTORE_LIVE_S3_SLOTS
 #include "s3_ref_emulator.hpp"
 #include "s3_slot_restart.hpp"
+#include "s3_slot_protected.hpp"
 #endif
 
 namespace {
@@ -306,7 +307,14 @@ offline(std::string_view which)
     server.run_prefix = run.prefix + "/";
     server.slots = server.mixed = true;
     server.tokens               = server_t::tokens_t::content;
+    if (which.starts_with("restart_") || which.starts_with("race") || which == "protected")
+        server.slot_contract = "M8.3/create-only/retained/no-lifecycle/loopback:" +
+                               std::to_string(server.port) + "/us-east-1/bucket/" + run.prefix;
     server.start();
+    if (which == "protected") {
+        slot_protected::exercise(server, run);
+        return; // This case checks intentional violations separately.
+    }
     if (which == "guards")
         guards(server, run);
     else if (which.starts_with("restart_"))
