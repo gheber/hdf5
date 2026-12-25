@@ -93,12 +93,13 @@ pack from both orderings before any promotion. The extra state is one list and o
 `page_cache_max` entries, and every operation is logarithmic or constant time. The pack check, the CRC checks and
 `validation=strict` or `validation=reuse` are not affected. Statistics are counted whether or not they are printed.
 
-### Prefetch at open
+### Prefix prefetch
 
 The read-only plug-in option `prefetch_bytes=` (see [readonly-vfd.md](readonly-vfd.md#experimental-prefetch-the-logical-prefix))
-reads the logical prefix through `session_t::read` in chunks of at most 1 MiB right after the commit opens, with the
-EOA set to the clipped prefix length and restored afterwards. A read error fails the open after the restore.
-It adds no engine setting and no writer path.
+reads the logical prefix through `session_t::read` in chunks of at most 8 MiB. The default is no
+prefetch. `page_locality_t::probe` uses adaptive eviction, but lets the driver defer or cancel
+prefix growth. The driver restores EOA after each stage and propagates failures to the open or
+triggering read. See the [partial read policy](readonly-vfd.md#m811-partial-pack-reads-and-bounded-prefix-probing).
 
 ### Reuse the pack size and coalesce runs within one read
 
@@ -107,9 +108,9 @@ needed), payload range and checksum range of one page access or one coalesced ru
 Each S3 range GET must return status 206, the requested interval, the exact byte
 count and the same total size in `Content-Range`. The reader also compares the size
 with the decoded pack geometry. A mismatch fails the read. The decoded header can
-survive between accesses, but the observed size cannot replace the next HEAD, even
-when the next run or call belongs to the same pack. This keeps missing, truncated
-and enlarged packs detectable on repeated reads.
+survive between accesses. Direct S3 can use the checked header GET itself to learn the
+size without HEAD. A warm strict hit still needs a fresh stat. Reuse allows local warm
+checks and up to 16 checksum tables of 4 KiB each per pinned direct S3 reader.
 
 Coalescing operates strictly inside one `session_t::read` call over the logical pages
 that call touches, clipped to `eof`. There is no speculative read-ahead beyond the
@@ -121,8 +122,8 @@ physical pages (`byte_offset` advancing by `page_size`) in one native pack, shar
 mapping kind (plain leaf `page` slots or one `native_extent` slot) and are homogeneous
 in cache state (either all warm hits or all cold misses):
 
-* **Cap and extent boundaries**: each run covers at most `1 MiB` (`max(1, (1 << 20) /
-  page_size)`, or 256 pages at 4 KiB). A run inside a `native_extent` reuses the
+* **Cap and extent boundaries**: each ordinary run covers at most `1 MiB` (`max(1, (1 << 20) /
+  page_size)`, or 256 pages at 4 KiB). Explicit probe prefetch can coalesce up to 8 MiB. A run inside a `native_extent` reuses the
   resolved 256-page slot without repeating radix lookups, stops at that extent boundary
   and still validates the pack range through the last page of the extent. Plain leaf
   slots do not merge with a `native_extent`, and two adjacent extents do not merge. The
@@ -130,13 +131,12 @@ in cache state (either all warm hits or all cold misses):
   up that page twice.
 * **Hit/miss splits**: any transition between a warm hit and a cold miss (or any pack
   change, non-contiguous offset, unmapped hole or external slot) terminates the current
-  run and starts a new run with its own fresh stat. In serial mode, a single-page run
+  run and starts a new run with its own validation. In serial mode, a single-page run
   uses the established one-page path.
-* **Warm and cold runs**: a warm run of `count` pages performs one fresh pack size and
-  range check (`HEAD` on S3) before copying from the direct-mapped slots. A cold run of
-  `count` pages performs one fresh pack size check (`HEAD`, plus one 64-byte header GET
-  when cold), one contiguous range GET of `count * page_size` payload bytes and one
-  contiguous range GET of `4 * count` CRC32C bytes.
+* **Warm and cold runs**: warm runs check the cached range and, under strict validation,
+  stat the pack. Cold runs check the size and fetch contiguous payload and checksum ranges
+  unless the checksum table is already available. Probe mode can combine a cold header and
+  the first payload range on direct S3. Neither optimization skips CRC32C validation.
 * **Per-page CRC and direct-map fill**: `read_pack_pages` checks every page's individual
   CRC32C against its 4-byte checksum entry before admitting any page. When `count` exceeds
   `max_pages`, all `count` verified pages satisfy the caller's output, and only the last

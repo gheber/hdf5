@@ -77,7 +77,8 @@ struct session_impl_t {
     bool
     adaptive() const noexcept
     {
-        return config.page_locality == page_locality_t::adaptive;
+        return config.page_locality == page_locality_t::adaptive ||
+               config.page_locality == page_locality_t::probe;
     }
     clean_t::iterator
     erase_clean(clean_t::iterator it)

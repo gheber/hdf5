@@ -86,7 +86,8 @@ enum class page_validation_t : std::uint8_t { strict, reuse };
 // adaptive: keyed by logical page. Every demanded page is admitted. A full cache evicts the unused prefetched
 //   page with the highest logical page first, and the least recently used page once none remains. A
 //   validated demand hit makes a page most recently used and no longer an unused prefetch.
-enum class page_locality_t : std::uint8_t { normal, prefix, adaptive };
+// probe: adaptive eviction, with larger runs for explicit prefetch only. The VFD decides when to grow.
+enum class page_locality_t : std::uint8_t { normal, prefix, adaptive, probe };
 
 struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;

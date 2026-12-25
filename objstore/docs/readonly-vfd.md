@@ -81,7 +81,7 @@ reader (as with `validation`). Each key may appear at most once, in any position
   `cache_bytes=0` disables the page cache. The reader keeps `N / page size` pages, so the
   retained payload never exceeds `N`. A budget below one page keeps nothing. Anything else, including a number
   that overflows 64 bits, is an open error.
-- `locality=normal` (default), `locality=prefix` or `locality=adaptive`. `normal` keeps the direct-mapped eviction: a page replaces
+- `locality=normal` (default), `locality=prefix`, `locality=adaptive` or `locality=probe`. `normal` keeps the direct-mapped eviction: a page replaces
   whatever shares its slot. `prefix` favors the lowest logical offsets: a full cache never admits a page above all
   cached pages, and a lower page evicts the highest cached one. A hot prefix such as the superblock and root
   metadata therefore survives a scan of the rest of the file. Pages are still filled only by the read that needs
@@ -89,7 +89,7 @@ reader (as with `validation`). Each key may appear at most once, in any position
   prefetched pages as disposable until they are used. It always admits a demanded page. A full cache evicts
   the unused prefetched page with the highest logical offset first. Once no unused prefetched page remains it
   evicts the least recently used page. A validated demand hit makes a page most recently used and counts a
-  prefetched page as used, so it is no longer a first victim. Only `prefetch_bytes` reads ahead, as before.
+  prefetched page as used, so it is no longer a first victim. `probe` uses the same eviction rules but can stop prefetch early.
 
 ```sh
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=4194304;locality=prefix" -H "$store"
@@ -103,7 +103,7 @@ budget leaves nothing cached.
 
 ## Experimental: prefetch the logical prefix
 
-`prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. The reader works in
+Except with `locality=probe`, `prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. The reader works in
 chunks of at most 8 MiB, clipped to the end of the file. The default is `0`: nothing is prefetched.
 The value follows the `cache_bytes` syntax: plain decimal digits, a multiple of 65536, at most 134217728, at most once per string.
 
@@ -143,7 +143,7 @@ The pack buffer holds up to 8 MiB plus a 64-byte header and four bytes
 per page (576 bytes of overhead for 128 pages). The reader sizes this buffer from the expected geometry,
 not the reported object size. These limits exclude transport buffers and cache metadata.
 
-The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
+The eager warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
 ignored: after the EOA is restored, the open fails (`H5Fopen` returns a failure) and reports that error. It
 transfers the prefix even if the caller never reads it, and with `locality=normal` later reads can still evict warmed pages.
 Writers are unchanged.
@@ -151,6 +151,50 @@ Writers are unchanged.
 ```sh
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;locality=adaptive;prefetch_bytes=8388608" -H "$store"
 ```
+
+### M8.11: partial pack reads and bounded prefix probing
+
+With the page cache enabled, a direct S3 reader can check a cold header without a
+preliminary HEAD. The exact 206 response must report the requested interval and a
+canonical total that matches the decoded pack geometry. Subsequent range GETs must
+agree with that size. An invalid response fails the operation without a HEAD retry.
+This applies under both validation policies. It does not remove strict warm checks.
+
+With `validation=reuse`, the reader also fetches a pack's complete CRC32C table
+instead of just the requested entries if it fits in 4 KiB. It keeps at most 16 such
+tables per open (64 KiB of checksum bytes, separate from `cache_bytes`), evicting
+the least recently used table first. A parallel worker can hold one private table.
+Every cold payload still needs a checked GET and every page must match its entry.
+Unused entries are checked only when their pages are read. As with warm hits, this
+assumes immutable packs: a later change to the stored checksum alone can go unseen.
+`strict` and larger tables use fresh checksum ranges. A pack error discards that
+pack's cached pages, header and table.
+
+For scattered partial reads, try this opt-in configuration:
+
+```sh
+HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore \
+  --vfd-info="commit=$id;region=us-east-2;validation=reuse;locality=probe;cache_bytes=8388608;prefetch_bytes=8388608;concurrency=2" \
+  -H "$store"
+```
+
+`probe` treats `prefetch_bytes` as a ceiling, capped at 8 MiB. Zero still disables
+prefetch. A snapshot within that ceiling is warmed in full as before. Otherwise the
+reader warms at most the first 1 MiB (at least one native page for larger pages),
+limited by the ceiling. The first valid nonempty read extending past that initial
+range decides once: if the read ends within the ceiling, warm the remaining prefix
+before serving it. Otherwise cancel growth, even if later reads return to the prefix.
+There is no moving window or further speculation. The reader restores the end of
+allocation after each stage. A deferred transfer or checksum error fails the triggering
+read, not the earlier open. Bytes never fetched are not verified. A split prefix uses
+page checksums, not the complete pack digest. Use eager `adaptive` when open-time
+verification matters. A single nearby read can still cause overfetch, and an early
+jump can suppress useful prefetch. Compare `prefetch_used` and `prefetch_unused`.
+
+In this mode a cold direct S3 slice starting at the first pack page can include the
+header in the payload GET, even with prefetch disabled. Only explicit prefetch can
+coalesce up to 8 MiB per run; ordinary demand keeps its 1 MiB limit. The joined
+response can require an extra temporary buffer of one run plus the header.
 
 ## Experimental: overlap S3 requests
 
