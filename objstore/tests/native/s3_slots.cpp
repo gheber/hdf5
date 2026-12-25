@@ -2,9 +2,11 @@
 #include <barrier>
 #include <chrono>
 #include <future>
+#include <iostream>
 #include <spawn.h>
 #include <sys/wait.h>
 
+#include "../../bench/s3_http_telemetry.hpp"
 #include "s3_publish_fixture.hpp"
 #include "s3_slot_store.hpp"
 #ifndef OBJSTORE_LIVE_S3_SLOTS
@@ -35,6 +37,87 @@ bind(os_store_t &store, const live_write_config_t &run, const char *journal)
     // Each run has one lineage. The namespace must also match on journal reopen.
     CHECK(os_store_bind_journal(&store, journal, slot_namespace(run).c_str(),
                                 "00000000000000000000000000000001") == OS_OK);
+}
+
+// Pin after checked close, but do not open HDF5 until the branch has advanced.
+void
+verify_old_pin(os_txn_t *reader, const std::string &base)
+{
+    hid_t fapl = H5Pcreate(H5P_FILE_ACCESS), file = -1;
+    CHECK(H5Pset_fapl_objstore(fapl, reader) >= 0 && os_open(reader, fapl, &file) == OS_OK);
+    CHECK(H5Pclose(fapl) >= 0);
+    hid_t    dataset = H5Dopen2(file, "values", H5P_DEFAULT);
+    values_t values{};
+    CHECK(dataset >= 0 && H5Dread(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+    for (size_t i = 0; i < values.size(); ++i)
+        CHECK(values[i] == int(i) + 1);
+    CHECK(H5Dclose(dataset) >= 0 && os_close(reader) == OS_OK && base == reader->info.pin);
+    CHECK(os_abort(reader) == OS_OK && os_free(&reader) == OS_OK);
+}
+
+void
+m87(live_write_config_t run)
+{
+    CHECK(run.allow_write && m7_s3::valid_run(run));
+    std::string journal = std::string(OBJSTORE_TEST_DIR) + "/m87-journal-XXXXXX";
+    CHECK(::mkdtemp(journal.data()));
+    std::printf("M8.7 bucket=%s region=%s prefix=%s (retained) journal=%s max_dispatch=2048\n",
+                run.bucket.c_str(), run.region.c_str(), run.prefix.c_str(), journal.c_str());
+
+    // One admission budget across both transport copies, including reservation and read-only recovery.
+    objstore_bench::http_collector_t       collector(true, 2048);
+    objstore_bench::http_telemetry_scope_t scope(collector);
+    std::string                           base, edited;
+    const auto report = collector.measure_phase([&] {
+        {
+            os_store_t store;
+            store.backend = s3_slot_store_t::open(run);
+            CHECK(store.backend);
+            bind(store, run, journal.c_str());
+            genesis_spec_t spec;
+            spec.branch = "main";
+            CHECK(create_genesis(*store.backend, *store.journal, spec).status == publish_status_t::published);
+            base = access_file(store, "main", true, false);
+            auto *writer = closed_file(store, "main", true, true);
+            os_info_t info{};
+            CHECK(os_info(writer, &info) == OS_OK && info.state == OS_CLOSED && !info.veto &&
+                  !info.first_failure && !info.attachments && !info.owns_file && base == info.pin);
+            CHECK(os_publish(writer) == OS_REFUSED);
+            os_txn_t *reader = nullptr;
+            CHECK(os_begin(&store, OS_BRANCH, "main", nullptr, "native.h5", 1, &reader) == OS_OK);
+            CHECK(base == reader->info.pin);
+            std::printf("checked close: main still at base=%s\n", base.c_str());
+            CHECK(os_decide(writer, 1) == OS_OK && os_publish(writer) == OS_OK);
+            CHECK(os_info(writer, &info) == OS_OK && info.state == OS_PUBLISHED);
+            edited = info.attempted;
+            CHECK(edited != base && os_free(&writer) == OS_OK);
+            std::printf("published op=%s commit=%s\n", info.operation, edited.c_str());
+            verify_old_pin(reader, base);
+            CHECK(access_file(store, "main", false, true) == edited && !store.users);
+        }
+        // Drop the writer and journal lock, not the collector. No child with a fresh budget.
+        run.allow_write = false;
+        os_store_t reopened;
+        reopened.backend = s3_slot_store_t::open(run);
+        CHECK(reopened.backend && !reopened.backend->capabilities().writable_refs);
+        bind(reopened, run, journal.c_str());
+        CHECK(access_file(reopened, "main", false, true) == edited);
+        auto &log = *reopened.journal;
+        const auto scan = log.scan();
+        CHECK(scan.complete() && scan.intents.size() == 3);
+        for (const auto &record : scan.intents) {
+            const auto proof = reconcile(*reopened.backend, log.binding(), log, record.op, 2);
+            CHECK(proof.outcome == recovery_outcome_t::ok && !proof.attempted && !proof.backend_violation);
+            CHECK(retire(*reopened.backend, log.binding(), log, record.op, 2).cleanup == cleanup_t::retired);
+        }
+    });
+    std::cout << objstore_bench::k_http_csv_header << '\n';
+    report.write_csv(std::cout);
+    std::cout << std::endl;
+    CHECK(report.s3_put_200_calls && report.s3_get_206_calls && !report.s3_put_other_calls &&
+          !report.s3_read_other_calls);
+    CHECK(::rmdir(journal.c_str()) == 0);
+    std::puts("M8.7 verified pinned and fresh snapshots and read-only journal recovery");
 }
 
 void
@@ -320,7 +403,11 @@ offline(std::string_view which)
         slot_protected::exercise(server, run);
         return; // This case checks intentional violations separately.
     }
-    if (which == "guards")
+    if (which == "m87") {
+        m87(run);
+        server.stop();
+    }
+    else if (which == "guards")
         guards(server, run);
     else if (which == "budget")
         slot_budget::exercise(server, run);
@@ -365,6 +452,12 @@ main(int argc, char **argv)
             return;
         }
 #ifdef OBJSTORE_LIVE_S3_SLOTS
+        if (argc == 4 && std::string_view(argv[1]) == "--allow-live-s3-m87") {
+            CHECK(std::string_view(argv[2]) == "gheber-hdf5-objstore-test" &&
+                  std::string_view(argv[3]) == "us-east-2");
+            m87({argv[2], argv[3], new_prefix(), true});
+            return;
+        }
         if (argc != 4 || std::string_view(argv[1]) != "--allow-live-s3-slots") {
             std::fprintf(stderr, "usage: %s --allow-live-s3-slots BUCKET REGION\n", argv[0]);
             throw failure_t("slot writes require separate opt-in");

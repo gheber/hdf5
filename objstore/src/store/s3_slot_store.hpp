@@ -60,7 +60,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
 
     static std::string directory(std::string_view branch);
     void               remember(const std::string &dir, std::uint64_t n);
-    static bool        missing(const response_t &r);
+    bool               missing(const response_t &r, std::string_view key) const;
 
     struct chain_t {
         objstore::ref_object_t head;
@@ -71,7 +71,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
 
     std::unique_ptr<transport_t>          client_;
     std::unique_ptr<objstore::s3_store_t> reader_;
-    std::string                           namespace_, identity_;
+    std::string                           namespace_, identity_, run_root_;
     bool                                  writer_;
     std::mutex                            mu_;
     std::map<std::string, std::uint64_t>  seen_;

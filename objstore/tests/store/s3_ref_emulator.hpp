@@ -71,7 +71,10 @@ struct s3_ref_emulator_t {
     };
 
     std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
-    enum class missing_t { normal, truncated, malformed, other, denied };
+    enum class missing_t {
+        normal, truncated, malformed, other, denied, aws, duplicate_code, duplicate_key, mismatched,
+        wrong_prefix, wrong_key, bad_text, trailing, delete_marker, versioned, tagged
+    };
     missing_t missing        = missing_t::normal;
     bool      slots          = false; // No mutable refs; only a scoped marker and create-only objects.
     bool      mixed          = false; // Serve refs and create-only immutables together.
@@ -379,12 +382,37 @@ struct s3_ref_emulator_t {
                     obs.status = 403;
                 }
                 else if (it == objects.end()) {
-                    const char *error = missing == missing_t::other
-                                            ? "<Error><Code>NoSuchBucket</Code></Error>"
-                                            : "<Error><Code>NoSuchKey</Code></Error>";
-                    if (missing == missing_t::malformed)
+                    std::string error = "<Error><Code>NoSuchKey</Code></Error>";
+                    if (missing == missing_t::other)
+                        error = "<Error><Code>NoSuchBucket</Code></Error>";
+                    else if (missing == missing_t::malformed)
                         error = "<Error><Code>NoSuchKey</Code><Broken></Error>";
+                    else if (slot && missing != missing_t::normal && missing != missing_t::truncated) {
+                        error = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code>";
+                        if (missing == missing_t::duplicate_code)
+                            error += "<Code>NoSuchKey</Code>";
+                        error += "<Message>The specified key does not exist.</Message><Key>";
+                        if (missing == missing_t::wrong_prefix)
+                            error += "other/";
+                        error += key;
+                        if (missing == missing_t::wrong_key)
+                            error += "0";
+                        if (missing == missing_t::bad_text)
+                            error += "&broken";
+                        error += missing == missing_t::mismatched ? "</Message>" : "</Key>";
+                        if (missing == missing_t::duplicate_key)
+                            error += "<Key>other</Key>";
+                        error += "<RequestId>ABC123</RequestId><HostId>a+b/c==</HostId></Error>\r\n";
+                        if (missing == missing_t::trailing)
+                            error += "<Error><Code>AccessDenied</Code></Error>";
+                    }
                     out = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
+                    if (slot && missing == missing_t::delete_marker)
+                        out.insert(out.find("Content-Length:"), "x-amz-delete-marker: true\r\n");
+                    if (slot && missing == missing_t::versioned)
+                        out.insert(out.find("Content-Length:"), "x-amz-version-id: v1\r\n");
+                    if (slot && missing == missing_t::tagged)
+                        out.insert(out.find("Content-Length:"), "ETag: \"v1\"\r\n");
                     if (slot && missing == missing_t::truncated)
                         out.pop_back();
                     obs.status = 404;
