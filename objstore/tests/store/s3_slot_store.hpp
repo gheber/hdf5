@@ -32,7 +32,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
 
     bool
     accepts_recovery(const objstore::journal_binding_t &binding,
-                     const objstore::journal_intent_t &intent) override
+                     const objstore::journal_intent_t  &intent) override
     {
         using namespace objstore;
         if (binding.store_namespace != namespace_)
@@ -236,23 +236,24 @@ class s3_slot_store_t final : public objstore::object_store_t {
                 return std::unexpected(objstore::error_t{errc_t::io_error, "unexpected slot GET status"});
             remember(dir, i);
             const auto bytes = std::as_bytes(std::span(r.body));
-            const auto head = decode_ref(bytes);
+            const auto head  = decode_ref(bytes);
             if (!head)
                 return std::unexpected(objstore::error_t{errc_t::corrupt, "invalid slot body"});
             if (request) {
                 const auto &prior = request->prior();
                 if (prior && prior->version_token == namespace_ + "/" + key && prior->head != *head)
                     return std::unexpected(objstore::error_t{errc_t::corrupt, "changed predecessor"});
-                if (i == chain.successor && (prior ? head->tip_commit_id == request->head().tip_commit_id
-                                                   : head->incarnation == request->head().incarnation) &&
+                if (i == chain.successor &&
+                    (prior ? head->tip_commit_id == request->head().tip_commit_id
+                           : head->incarnation == request->head().incarnation) &&
                     !std::ranges::equal(bytes, request->body()))
                     return std::unexpected(objstore::error_t{errc_t::corrupt, "changed proposal"});
                 if (chain.last) {
                     const auto previous = decode_ref(chain.head.body).value();
                     const auto commit   = read_commit(*this, format_hex64(head->tip_commit_id));
                     if (!commit || commit->branch != request->branch() ||
-                        commit->parent_id != previous.tip_commit_id || head->incarnation != previous.incarnation ||
-                        head->generation == previous.generation)
+                        commit->parent_id != previous.tip_commit_id ||
+                        head->incarnation != previous.incarnation || head->generation == previous.generation)
                         return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
                 }
             }

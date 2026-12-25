@@ -323,7 +323,7 @@ struct s3_ref_emulator_t {
             }
             else {
                 auto fault = fault_key.empty() || fault_key == key ? std::exchange(next_fault, fault_t::none)
-                                                                  : fault_t::none;
+                                                                   : fault_t::none;
                 if (fault == fault_t::delay_until_retry) {
                     // Disconnect, but retain the parsed PUT. Let the retry's GET see the old head.
                     delayed = obs;

@@ -77,8 +77,8 @@ reconcile_impl(object_store_t &store, const journal_binding_t &binding, const lo
         if (binding != journal.binding())
             return {};
         auto intent = load_intent(journal, op, installed);
-        if (!intent || !store.capabilities().non_reusable_tokens || !store.accepts_recovery(binding, *intent) ||
-            !valid_target(store, *intent))
+        if (!intent || !store.capabilities().non_reusable_tokens ||
+            !store.accepts_recovery(binding, *intent) || !valid_target(store, *intent))
             return {};
         auto result = observe(store, *intent, walk_limit);
         result.retryable &= store.capabilities().writable_refs;

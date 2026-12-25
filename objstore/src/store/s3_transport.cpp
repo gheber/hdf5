@@ -466,8 +466,7 @@ class s3_transport_t final : public transport_t {
 
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     bool
-    init_slots(const live_write_config_t &config, const std::string &expected = "M7.8d",
-               bool attach = false)
+    init_slots(const live_write_config_t &config, const std::string &expected = "M7.8d", bool attach = false)
     {
         slots = true;
         if (config.allow_write && !attach)
@@ -486,7 +485,7 @@ class s3_transport_t final : public transport_t {
     reserve(const std::string &run, const std::string &marker = "M7.8")
     {
         prefix += run + "/";
-        scoped = true;
+        scoped           = true;
         const auto reply = ref_request("PUT", "_reserved", "*", {}, marker, 4096);
         reserved         = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
         return reserved;
@@ -690,8 +689,8 @@ loopback_slots(const live_write_config_t &config, slot_access_t access, const st
         objstore::is_all_zero(*id) || objstore::format_hex32(*id) != identity)
         return nullptr;
     auto client = connect(config.bucket, config.region, config.loopback_port);
-    if (!client || !static_cast<s3_transport_t &>(*client).init_slots(
-                       config, "M8.1/" + identity, access == slot_access_t::attach))
+    if (!client || !static_cast<s3_transport_t &>(*client).init_slots(config, "M8.1/" + identity,
+                                                                      access == slot_access_t::attach))
         return nullptr;
     return client;
 }

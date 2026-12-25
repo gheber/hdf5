@@ -76,32 +76,34 @@ exercise(server_t &server, run_t run, std::string_view which)
     std::string identity = format_hex32(mint_id128().value());
     auto        journal  = journal_dir();
     auto        setup    = journal_dir();
-    auto spawn = [&](std::string role, std::string path, bool killed = false) {
+    auto        spawn    = [&](std::string role, std::string path, bool killed = false) {
         std::string exe = "/proc/self/exe", flag = "--restart", port = std::to_string(run.loopback_port);
-        char *args[] = {exe.data(), flag.data(), run.prefix.data(), port.data(), identity.data(),
-                        path.data(), role.data(), nullptr};
-        pid_t pid;
+        char       *args[] = {exe.data(),      flag.data(), run.prefix.data(), port.data(),
+                              identity.data(), path.data(), role.data(),       nullptr};
+        pid_t       pid;
         CHECK(posix_spawn(&pid, exe.c_str(), nullptr, nullptr, args, environ) == 0);
         int status;
         CHECK(waitpid(pid, &status, 0) == pid);
         CHECK(killed ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL
-                     : WIFEXITED(status) && WEXITSTATUS(status) == 0);
+                               : WIFEXITED(status) && WEXITSTATUS(status) == 0);
     };
-    auto bad = run;
+    auto bad          = run;
     bad.loopback_port = 0;
     CHECK(!s3_slot_store_t::loopback(bad, access_t::attach, identity));
-    bad = run;
+    bad             = run;
     bad.allow_write = false;
     CHECK(!s3_slot_store_t::loopback(bad, access_t::attach, identity));
     CHECK(!s3_slot_store_t::loopback(run, access_t::attach, identity));
     {
         os_store_t store;
         store.backend = s3_slot_store_t::loopback(run, access_t::provision, identity);
-        CHECK(store.backend && !s3_slot_store_t::loopback(run, access_t::attach, format_hex32(mint_id128().value())));
-        CHECK(os_store_bind_journal(&store, setup.c_str(), slot_namespace(run).c_str(), identity.c_str()) == OS_OK);
+        CHECK(store.backend &&
+              !s3_slot_store_t::loopback(run, access_t::attach, format_hex32(mint_id128().value())));
+        CHECK(os_store_bind_journal(&store, setup.c_str(), slot_namespace(run).c_str(), identity.c_str()) ==
+              OS_OK);
         genesis_spec_t spec;
         spec.branch = "main";
-        auto &log = *store.journal;
+        auto &log   = *store.journal;
         CHECK(create_genesis(*store.backend, log, spec).status == publish_status_t::published);
         access_file(store, "main", true, false);
         const auto scan = log.scan();
@@ -113,9 +115,11 @@ exercise(server_t &server, run_t run, std::string_view which)
     const auto key  = root + "3";
     const bool lost = which == "restart_lost", delayed = which == "restart_delayed";
     const bool compete = which == "restart_compete";
-    using fault = server_t::fault_t;
-    server.fault_next(lost ? fault::drop_reply_after_apply : delayed ? fault::delay_until_retry
-                                                                    : fault::drop_before_apply, key);
+    using fault        = server_t::fault_t;
+    server.fault_next(lost      ? fault::drop_reply_after_apply
+                      : delayed ? fault::delay_until_retry
+                                : fault::drop_before_apply,
+                      key);
     spawn("writer", journal, true);
     if (lost || compete)
         spawn("other", setup);
@@ -154,8 +158,8 @@ exercise(server_t &server, run_t run, std::string_view which)
             const auto  prior  = decode_ref(std::as_bytes(std::span(second))).value();
             CHECK(head.tip_commit_id != prior.tip_commit_id);
             head.tip_commit_id = prior.tip_commit_id;
-            const auto bytes = encode_ref(head).value();
-            original = first;
+            const auto bytes   = encode_ref(head).value();
+            original           = first;
             first.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
         }
         spawn("unknown", journal);
@@ -165,12 +169,12 @@ exercise(server_t &server, run_t run, std::string_view which)
             for (size_t i = recovery; i < server.log.size(); ++i)
                 CHECK(server.log[i].method != "PUT");
         }
-        auto foreign = run;
-        foreign.region = "us-west-2";
-        auto wrong = s3_slot_store_t::loopback(foreign, access_t::attach, identity);
+        auto foreign            = run;
+        foreign.region          = "us-west-2";
+        auto              wrong = s3_slot_store_t::loopback(foreign, access_t::attach, identity);
         journal_binding_t binding{slot_namespace(run), parse_hex32(identity).value()};
-        auto log = local_journal_t::open(journal, binding).value();
-        const auto op = log->scan().intents.at(0).op;
+        auto              log = local_journal_t::open(journal, binding).value();
+        const auto        op  = log->scan().intents.at(0).op;
         CHECK(wrong && !retry_exact(*wrong, binding, *log, op).attempted);
         CHECK(retire(*wrong, binding, *log, op, 8).cleanup == cleanup_t::refused);
     }
@@ -180,7 +184,7 @@ exercise(server_t &server, run_t run, std::string_view which)
     server.stop();
     CHECK(::rmdir(setup.c_str()) == 0 && ::rmdir(journal.c_str()) == 0);
     std::vector<server_t::observed_t> puts;
-    size_t markers = 0, retries = 0;
+    size_t                            markers = 0, retries = 0;
     for (size_t i = 0; i < server.log.size(); ++i) {
         const auto &r = server.log[i];
         if (r.method != "PUT")
