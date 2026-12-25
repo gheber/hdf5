@@ -2,6 +2,9 @@
 #include <array>
 #include <bit>
 #include <concepts>
+#ifdef OBJSTORE_WITH_S3
+#include <future>
+#endif
 #include <limits>
 #include <memory>
 #include <utility>
@@ -12,6 +15,7 @@
 #include "objstore/store_io.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
+#include "s3_transport.hpp"
 #endif
 
 namespace objstore {
@@ -101,6 +105,48 @@ pack_range(object_store_t &store, std::string_view id, std::optional<std::uint64
     if (checked_size)
         return store.get_checked_pack_range(id, *checked_size, offset, out);
     return store.get_immutable_range(immutable_kind_t::pack, id, offset, out);
+}
+
+result_t<void>
+read_pack_ranges(object_store_t &store, std::string_view id, std::optional<std::uint64_t> checked_size,
+                 std::uint64_t offset, std::span<std::byte> payload, std::uint64_t crc_offset,
+                 std::span<std::byte> crcs)
+{
+    auto read_crc = [&] { return pack_range(store, id, checked_size, crc_offset, crcs); };
+#ifdef OBJSTORE_WITH_S3
+    const auto sink = m7_s3::current_http_sink();
+    if (sink.parallel_ranges && dynamic_cast<s3_store_t *>(&store)) {
+        std::future<result_t<void>> job;
+        try {
+            job = std::async(std::launch::async, [&, sink] {
+                struct restore_sink_t {
+                    m7_s3::http_sink_t previous;
+                    ~restore_sink_t()
+                    {
+                        m7_s3::set_http_sink(previous);
+                    }
+                } restore{m7_s3::set_http_sink({sink.admit, sink.record, sink.user})};
+                return read_crc();
+            });
+        }
+        catch (...) {
+            // Only a failed launch leaves both ranges safe to read serially.
+        }
+        if (job.valid()) {
+            try {
+                auto data = pack_range(store, id, checked_size, offset, payload);
+                auto crc  = job.get();
+                return data ? std::move(crc) : std::move(data);
+            }
+            catch (...) {
+                return fail(errc_t::io_error, "parallel pack range read failed");
+            }
+        }
+    }
+#endif
+    if (auto data = pack_range(store, id, checked_size, offset, payload); !data)
+        return data;
+    return read_crc();
 }
 
 result_t<pack_header_t>
@@ -373,9 +419,8 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
     std::vector<std::byte>   page(page_size);
     std::array<std::byte, 4> crc;
     const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
-    if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, page); !read)
-        return read;
-    if (auto read = pack_range(store, pack_id_hex, checked_size, crc_offset, crc); !read)
+    if (auto read = read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, page, crc_offset, crc);
+        !read)
         return read;
     if (crc32c(page) != read_le<std::uint32_t>(crc))
         return fail(errc_t::corrupt, "pack page checksum mismatch");
@@ -401,9 +446,8 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
 
     std::vector<std::byte> crcs(4 * count);
     const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
-    if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, out); !read)
-        return read;
-    if (auto read = pack_range(store, pack_id_hex, checked_size, crc_offset, crcs); !read)
+    if (auto read = read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, out, crc_offset, crcs);
+        !read)
         return read;
     for (std::size_t i = 0; i < count; ++i) {
         if (crc32c(out.subspan(i * page_size, page_size)) != read_le<std::uint32_t>(crcs, 4 * i))

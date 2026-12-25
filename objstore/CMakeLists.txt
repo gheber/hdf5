@@ -12,6 +12,7 @@ enable_testing()
 # M1: HDF5-independent local object store and experimental format library
 # ---------------------------------------------------------------------------
 find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
   "Enable test hooks and additional store and native VFD tests" OFF)
@@ -52,7 +53,7 @@ endif()
 if(OBJSTORE_WITH_S3)
   find_package(aws-c-s3 CONFIG REQUIRED)
   target_sources(objstore_store PRIVATE src/store/s3_store.cpp src/store/s3_transport.cpp)
-  target_link_libraries(objstore_store PRIVATE AWS::aws-c-s3)
+  target_link_libraries(objstore_store PRIVATE AWS::aws-c-s3 Threads::Threads)
   target_compile_definitions(objstore_store PUBLIC OBJSTORE_WITH_S3=1)
 endif()
 
@@ -152,7 +153,6 @@ if(OBJSTORE_ENABLE_TEST_HOOKS)
   target_include_directories(test_engine_publication PRIVATE src/store)
 endif()
 
-find_package(Threads REQUIRED)
 target_link_libraries(objstore_engine PUBLIC Threads::Threads)
 
 if(OBJSTORE_WITH_S3)

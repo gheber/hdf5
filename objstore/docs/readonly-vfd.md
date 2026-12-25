@@ -134,6 +134,25 @@ Writers are unchanged.
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;locality=adaptive;prefetch_bytes=8388608" -H "$store"
 ```
 
+## Experimental: overlap two S3 range reads (M7.13d)
+
+`concurrency=1` (the default) reads the payload and its CRC32C entries in sequence.
+With `concurrency=2`, a direct S3 range read can issue both GETs at once, but only
+after the reader has checked the pack header and geometry. The reader checks both
+responses and verifies the page checksums before it returns or caches the data.
+A failure in either range fails the read. This option does not change warm page
+validation or local reads. Complete pack prefetch still uses one HEAD and one ranged GET.
+
+```sh
+HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore \
+  --vfd-info="commit=$id;region=us-east-2;concurrency=2" -H "s3://bucket/prefix"
+```
+
+Specify `concurrency` at most once, with exactly `1` or `2`. Other values, including
+`0`, `02` and values with spaces, fail the open. Opens with different concurrency
+settings do not share a reader. Overlap changes when the requests run, not how they
+are counted: both GETs and both response bodies contribute to the totals below.
+
 ## Opt-in reader statistics
 
 Set `HDF5_OBJSTORE_STATS=1` before opening the file. Only the exact value `1` enables reporting.

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 #include <span>
@@ -37,6 +38,7 @@ constexpr std::uint64_t prefetch_chunk = k_prefetch_payload_bytes;
 struct options_t {
     sha256_t          commit{};
     std::string_view  region;
+    unsigned          concurrency      = 1;
     unsigned          loopback_port    = 0;
     page_validation_t validation       = page_validation_t::strict;
     page_locality_t   locality         = page_locality_t::normal;
@@ -64,7 +66,7 @@ parse_options(std::string_view text)
 {
     options_t options;
     bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false,
-         have_prefetch = false;
+         have_prefetch = false, have_concurrency = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -89,6 +91,12 @@ parse_options(std::string_view text)
             if (ec != std::errc{} || end != port.data() + port.size() || port.size() > 5 ||
                 options.loopback_port == 0 || options.loopback_port > 65535)
                 throw std::invalid_argument("invalid loopback port");
+        }
+        else if (field.starts_with("concurrency=") && !have_concurrency) {
+            if (field != "concurrency=1" && field != "concurrency=2")
+                throw std::invalid_argument("expected concurrency=1 or concurrency=2");
+            options.concurrency = field == "concurrency=2" ? 2 : 1;
+            have_concurrency    = true;
         }
         else if (field.starts_with("validation=") && !have_validation) {
             // Exact lowercase words only. A repeated key is ambiguous even when the values agree.
@@ -134,6 +142,7 @@ parse_options(std::string_view text)
 }
 
 struct http_stats_t {
+    std::mutex    mutex;
     std::uint64_t head       = 0;
     std::uint64_t get        = 0;
     std::uint64_t body_bytes = 0;
@@ -142,15 +151,19 @@ struct http_stats_t {
 #ifdef OBJSTORE_WITH_S3
 class http_scope_t {
   public:
-    explicit http_scope_t(http_stats_t *stats) noexcept : stats_(stats)
+    http_scope_t(http_stats_t *stats, unsigned concurrency) noexcept : stats_(stats)
     {
+        previous_ = m7_s3::current_http_sink();
+        // Never forward an existing thread-bound admission or recording hook to a worker.
+        const bool parallel = concurrency == 2 && !previous_.record && !previous_.admit && !previous_.user;
         if (stats_)
-            previous_ = m7_s3::set_http_sink({admit, record, this});
+            m7_s3::set_http_sink({admit, record, this, parallel});
+        else
+            m7_s3::set_http_sink({previous_.admit, previous_.record, previous_.user, parallel});
     }
     ~http_scope_t()
     {
-        if (stats_)
-            m7_s3::set_http_sink(previous_);
+        m7_s3::set_http_sink(previous_);
     }
     http_scope_t(const http_scope_t &)            = delete;
     http_scope_t &operator=(const http_scope_t &) = delete;
@@ -160,20 +173,23 @@ class http_scope_t {
     admit(m7_s3::http_method_t method, void *user) noexcept
     {
         const auto &self = *static_cast<const http_scope_t *>(user);
-        if (self.previous_.record)
-            return self.previous_.admit && self.previous_.admit(method, self.previous_.user);
-        return true;
+        if (self.previous_.admit)
+            return self.previous_.admit(method, self.previous_.user);
+        return !self.previous_.record;
     }
 
     static void
     record(const m7_s3::http_exchange_t &exchange, void *user) noexcept
     {
         const auto &self = *static_cast<const http_scope_t *>(user);
-        if (exchange.method == m7_s3::http_method_t::head)
-            ++self.stats_->head;
-        else if (exchange.method == m7_s3::http_method_t::get)
-            ++self.stats_->get;
-        self.stats_->body_bytes += exchange.response_body_bytes;
+        {
+            std::lock_guard lock(self.stats_->mutex);
+            if (exchange.method == m7_s3::http_method_t::head)
+                ++self.stats_->head;
+            else if (exchange.method == m7_s3::http_method_t::get)
+                ++self.stats_->get;
+            self.stats_->body_bytes += exchange.response_body_bytes;
+        }
         if (self.previous_.record)
             self.previous_.record(exchange, self.previous_.user);
     }
@@ -186,6 +202,7 @@ class http_scope_t {
 struct file_t : H5FD_t {
     std::string                 name;
     std::string                 region;
+    unsigned                    concurrency;
     unsigned                    loopback_port;
     page_validation_t           validation;
     page_locality_t             locality;
@@ -326,7 +343,7 @@ try {
         throw std::invalid_argument(
             "objstore requires a name, read-only access without SWMR, and a valid address limit");
 
-    std::array<char, 192> info{};
+    std::array<char, 512> info{};
     const auto            len = H5Pget_driver_config_str(fapl, info.data(), info.size());
     if (len <= 0 || static_cast<std::size_t>(len) >= info.size())
         throw std::invalid_argument("missing or oversized objstore configuration");
@@ -336,14 +353,15 @@ try {
     file->emit_stats            = stats_enabled();
     file->region                = options.region;
     file->loopback_port         = options.loopback_port;
+    file->concurrency           = options.concurrency;
     file->validation            = options.validation;
     file->locality              = options.locality;
     file->have_cache_bytes      = options.have_cache_bytes;
     file->cache_bytes           = options.cache_bytes;
     file->prefetch_bytes        = options.prefetch_bytes;
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
-                                                                              : nullptr);
+    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace() : nullptr,
+                            file->concurrency);
 #endif
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
@@ -428,7 +446,7 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
         return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes,
-                        f.cache_bytes, f.prefetch_bytes, f.session->pinned_commit());
+                        f.cache_bytes, f.prefetch_bytes, f.concurrency, f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;
@@ -465,7 +483,7 @@ try {
         return report(__func__, H5E_OVERFLOW, "invalid objstore read buffer or address range");
     auto &f = *static_cast<file_t *>(file);
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(f.http ? &*f.http : nullptr);
+    http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency);
 #endif
     const auto result =
         f.session->read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
