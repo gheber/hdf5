@@ -23,9 +23,10 @@ require(bool ok, const char *message)
 }
 
 struct handle_t {
-    hid_t    id;
+    hid_t id;
     herr_t (*close_id)(hid_t);
-    void close()
+    void
+    close()
     {
         require(id >= 0 && close_id(id) >= 0, "HDF5 close failed");
         id = H5I_INVALID_HID;
@@ -73,7 +74,8 @@ struct session_t {
     os_store_t *store = nullptr;
     os_txn_t   *txn   = nullptr;
 
-    os_info_t publish()
+    os_info_t
+    publish()
     {
         os_info_t info{};
         require(os_decide(txn, 1) == OS_OK && os_publish(txn) == OS_OK && os_info(txn, &info) == OS_OK,
@@ -107,13 +109,13 @@ try {
     require(argc == 4, "usage: workload_child STORE PARENT_HEX JOURNAL");
     const auto parent = objstore::parse_hex64(argv[2]);
     require(parent.has_value(), "invalid parent hex");
-    const auto root = std::filesystem::canonical(argv[1]).string();
+    const auto root   = std::filesystem::canonical(argv[1]).string();
     auto       reader = objstore::local_store_t::open_immutable_reader(root).value();
     const auto source = objstore::read_commit(*reader, argv[2]);
     require(source.has_value(), "cannot read parent commit");
     require(!source->base && !source->onion_v1, "parent has an external base or Onion binding");
     const auto lineage = objstore::sha256_hex(std::as_bytes(std::span(root))).value().substr(0, 32);
-    const auto branch = "workload-" + objstore::format_hex32(objstore::mint_id128().value());
+    const auto branch  = "workload-" + objstore::format_hex32(objstore::mint_id128().value());
     require(::mkdir(argv[3], 0700) == 0 || errno == EEXIST, "cannot create journal");
     session_t s;
     // The local API requires a disjoint external root even for a fully packed import.
