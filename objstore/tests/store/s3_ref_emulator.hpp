@@ -129,7 +129,11 @@ struct s3_ref_emulator_t {
     stop()
     {
         if (acceptor.joinable()) {
-            stopping = true;
+            {
+                std::lock_guard g(stall_mu);
+                stopping = true;
+            }
+            stall_cv.notify_all();
             ::shutdown(listener.fd, SHUT_RDWR);
             acceptor.join();
             for (auto &w : workers)
@@ -159,6 +163,25 @@ struct s3_ref_emulator_t {
         fault_key  = std::move(key);
     }
 
+    void
+    fault_get_503(unsigned count, std::string key = {})
+    {
+        std::lock_guard g(mu);
+        get_503_count = count;
+        get_503_key   = std::move(key);
+    }
+
+    void
+    arm_stall(std::chrono::milliseconds hold, std::string method = {}, std::string key = {},
+              unsigned count = 1)
+    {
+        std::lock_guard g(mu);
+        stall_hold   = hold;
+        stall_method = std::move(method);
+        stall_key    = std::move(key);
+        stall_count  = hold.count() > 0 ? count : 0;
+    }
+
     // Bounded rendezvous: hold the first `parties` PUTs to `key` after they are parsed and before any is
     // applied, then release them together. The mutex decides which one applies first. On timeout the
     // gate opens anyway and records it, so a missing party fails the test instead of hanging it.
@@ -181,8 +204,12 @@ struct s3_ref_emulator_t {
     }
 
   private:
-    std::string               fault_key;
-    fault_t                   next_fault = fault_t::none;
+    std::string               fault_key, get_503_key, stall_method, stall_key;
+    fault_t                   next_fault    = fault_t::none;
+    unsigned                  get_503_count = 0, stall_count = 0;
+    std::chrono::milliseconds stall_hold{0};
+    std::mutex                stall_mu;
+    std::condition_variable   stall_cv;
     std::optional<observed_t> delayed;
 
     void
@@ -299,8 +326,9 @@ struct s3_ref_emulator_t {
         std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
         observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
         hold_at_gate(method, key);
-        std::string out;
-        bool        drop = false;
+        std::string               out;
+        bool                      drop = false;
+        std::chrono::milliseconds hold{0};
         {
             std::lock_guard g(mu);
             if (signed_req)
@@ -322,7 +350,20 @@ struct s3_ref_emulator_t {
                 ((immutable_only || mixed) && immutable && (method == "HEAD" || method == "GET" || create)) ||
                 (!slots && !immutable_only && relative.starts_with("lineage/refs/") &&
                  (method == "GET" || method == "PUT"));
-            if (contract && !signed_req) {
+            const bool valid_req = (contract || allowed) && !signed_req;
+            if (valid_req && stall_count && (stall_method.empty() || stall_method == method) &&
+                (stall_key.empty() || stall_key == key)) {
+                --stall_count;
+                hold = stall_hold;
+                drop = true;
+            }
+            else if (valid_req && method == "GET" && get_503_count &&
+                     (get_503_key.empty() || get_503_key == key)) {
+                --get_503_count;
+                out        = reply(503, "Service Unavailable", {}, "SlowDown");
+                obs.status = 503;
+            }
+            else if (contract && !signed_req) {
                 obs.status = slot_contract.empty() ? 404 : 200;
                 out        = reply(obs.status, slot_contract.empty() ? "Not Found" : "OK", {}, slot_contract);
             }
@@ -401,6 +442,10 @@ struct s3_ref_emulator_t {
             if (!drop)
                 obs.response_body_bytes = out.size() - (out.find("\r\n\r\n") + 4);
             log.push_back(obs);
+        }
+        if (hold.count() > 0) {
+            std::unique_lock lock(stall_mu);
+            stall_cv.wait_for(lock, hold, [this] { return stopping.load(); });
         }
         if (!drop)
             send_all(client.fd, out);

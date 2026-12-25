@@ -60,6 +60,10 @@ struct live_write_config_t {
     std::string bucket, region, prefix;
     bool        allow_write   = false;
     unsigned    loopback_port = 0; // Anonymous IPv4 loopback only for the offline control.
+    // Only loopback_slots: admission and retries share the client count and wall clock.
+    unsigned max_requests = 4096;
+    unsigned max_retries  = 2; // Extra attempts per transient GET.
+    unsigned timeout_ms   = 60000;
 };
 bool valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.
