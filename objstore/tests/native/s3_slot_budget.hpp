@@ -72,7 +72,8 @@ exercise(server_t &server, const run_t &run)
     const auto slots_main  = root + "lineage/slots/main/";
     const auto slots_empty = root + "lineage/slots/empty/";
 
-    // 1. Zero limits refuse open before any wire traffic; admission shares max_requests and never replays PUT.
+    // 1. Zero limits refuse open before any wire traffic; admission shares max_requests and never replays
+    // PUT.
     {
         auto zero_req         = run;
         zero_req.max_requests = 0;
@@ -97,7 +98,8 @@ exercise(server_t &server, const run_t &run)
         CHECK(res_503.count("PUT", root + "_reserved", 503) == 1 && !has_object(server, root + "_reserved"));
     }
 
-    // Seed three committed slots on "main" (genesis + initial dataset + hyperslab update); "empty" stays at 0.
+    // Seed three committed slots on "main" (genesis + initial dataset + hyperslab update); "empty" stays at
+    // 0.
     std::string base, updated;
     {
         auto       setup      = slot_restart::journal_dir();
@@ -209,10 +211,10 @@ exercise(server_t &server, const run_t &run)
     // 4. Client max_requests budget cut mid-discovery and on terminal probe (never treated as absence).
     {
         // 2 requests cover attach admission (_contract + _reserved), leaving 0 for slot 1 of "empty".
-        auto mark        = log_cursor(server);
-        auto cfg2        = run;
+        auto mark         = log_cursor(server);
+        auto cfg2         = run;
         cfg2.max_requests = 2;
-        auto b2          = s3_slot_store_t::loopback(cfg2, access_t::attach, identity);
+        auto b2           = s3_slot_store_t::loopback(cfg2, access_t::attach, identity);
         CHECK(b2);
         const auto b2_get = b2->get_ref("empty");
         const auto b2_put = b2->put_ref("empty", candidate_ref, if_none_match_star_t{});
@@ -223,8 +225,8 @@ exercise(server_t &server, const run_t &run)
         CHECK(!has_object(server, slots_empty + "1"));
 
         // 4 requests: 2 admission + main/1 + main/2, cut mid-discovery before main/3.
-        mark             = log_cursor(server);
-        auto cfg4        = run;
+        mark              = log_cursor(server);
+        auto cfg4         = run;
         cfg4.max_requests = 4;
         os_store_t b4;
         b4.backend = s3_slot_store_t::loopback(cfg4, access_t::attach, identity);
@@ -237,11 +239,11 @@ exercise(server_t &server, const run_t &run)
               b4_tr.count("GET", slots_main + "2", 200) == 1 && b4_tr.count("GET", slots_main + "3") == 0);
 
         // 5 requests: 2 admission + main/1..3 (all 200), cut right before terminal 404 probe main/4.
-        mark             = log_cursor(server);
-        auto cfg5        = run;
+        mark              = log_cursor(server);
+        auto cfg5         = run;
         cfg5.max_requests = 5;
-        auto b5_get_s    = s3_slot_store_t::loopback(cfg5, access_t::attach, identity);
-        auto b5_put_s    = s3_slot_store_t::loopback(cfg5, access_t::attach, identity);
+        auto b5_get_s     = s3_slot_store_t::loopback(cfg5, access_t::attach, identity);
+        auto b5_put_s     = s3_slot_store_t::loopback(cfg5, access_t::attach, identity);
         CHECK(b5_get_s && b5_put_s);
         const auto b5_get = b5_get_s->get_ref("main");
         const auto b5_put = b5_put_s->put_ref("main", candidate_ref, if_match_t{slot3_token});
@@ -252,10 +254,10 @@ exercise(server_t &server, const run_t &run)
         CHECK(!has_object(server, slots_main + "4"));
 
         // 6 requests: exact budget succeeds without 503, but 1 transient retry consumes budget before main/4.
-        mark             = log_cursor(server);
-        auto cfg6        = run;
+        mark              = log_cursor(server);
+        auto cfg6         = run;
         cfg6.max_requests = 6;
-        auto b6_ok       = s3_slot_store_t::loopback(cfg6, access_t::attach, identity);
+        auto b6_ok        = s3_slot_store_t::loopback(cfg6, access_t::attach, identity);
         CHECK(b6_ok);
         const auto ok6   = b6_ok->get_ref("main");
         const auto next6 = b6_ok->get_ref("main");

@@ -309,8 +309,8 @@ class s3_transport_t final : public transport_t {
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     bool slots = false, read_only = false;
 #endif
-    std::atomic<bool> created_probe = false;
-    deadline_t        deadline      = deadline_t::max();
+    std::atomic<bool>     created_probe = false;
+    deadline_t            deadline      = deadline_t::max();
     std::atomic<unsigned> remaining{0};
     unsigned              max_retries = 0;
 
@@ -453,8 +453,8 @@ class s3_transport_t final : public transport_t {
             };
             auto pending     = std::make_unique<pending_t>();
             pending->manager = pool.handle.get();
-            auto finish = [](aws_http_connection *connection, int, void *data) {
-                auto *p = static_cast<pending_t *>(data);
+            auto finish      = [](aws_http_connection *connection, int, void *data) {
+                auto            *p = static_cast<pending_t *>(data);
                 std::unique_lock lock(p->ready.mutex);
                 if (p->abandoned) {
                     lock.unlock();
@@ -809,7 +809,7 @@ loopback_slots(const live_write_config_t &config, slot_access_t access, const st
         return nullptr;
     // Bound pending TCP setup too: manager shutdown waits for outstanding connects.
     const auto connect_ms = config.timeout_ms < 10000 ? config.timeout_ms : 10000u;
-    auto client = connect_impl(config.bucket, config.region, config.loopback_port, connect_ms);
+    auto       client     = connect_impl(config.bucket, config.region, config.loopback_port, connect_ms);
     if (!client)
         return nullptr;
     client->limit_slots(config, end);
