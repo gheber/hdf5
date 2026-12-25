@@ -40,15 +40,15 @@ struct pack_header_cache_t {
     std::unordered_map<std::string, pack_header_t> by_pack_id;
     bool reuse_page_stat = false; // Only within one page access or one coalesced run, never across hits.
     // Per-reader LRU. A worker only needs a private copy of its own pack's table.
-    static constexpr std::size_t max_crc_table = 4096;
-    static constexpr std::size_t max_crc_packs = 16;
-    bool reuse_crc   = false;
-    bool join_prefix = false;
+    static constexpr std::size_t                              max_crc_table = 4096;
+    static constexpr std::size_t                              max_crc_packs = 16;
+    bool                                                      reuse_crc     = false;
+    bool                                                      join_prefix   = false;
     std::list<std::pair<std::string, std::vector<std::byte>>> crc_tables;
 
     std::span<const std::byte> find_crc(std::string_view id);
-    void save_crc(std::string_view id, std::vector<std::byte> table);
-    void forget_pack(const std::string &id);
+    void                       save_crc(std::string_view id, std::vector<std::byte> table);
+    void                       forget_pack(const std::string &id);
 };
 
 struct loaded_ref_t {
@@ -109,8 +109,8 @@ result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_he
                               std::size_t page_size, std::span<std::byte> out,
                               pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1);
 
-// Read count consecutive pages with one fresh checked size, one range GET for the pages and at most one for their
-// CRCs. Every CRC is validated before success. out must hold exactly count pages and is unspecified on
+// Read count consecutive pages with one fresh checked size, one range GET for the pages and at most one for
+// their CRCs. Every CRC is validated before success. out must hold exactly count pages and is unspecified on
 // failure, so pass a private buffer. The checked range covers max(required_pages, count) pages.
 // count and required_pages must be nonzero.
 result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
