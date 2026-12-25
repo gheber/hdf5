@@ -205,7 +205,7 @@ struct session_impl_t {
         if (adaptive())
             return admit_adaptive(key, std::move(entry));
         entry.unused_prefetch = prefetching;
-        const auto existing = clean.find(key);
+        const auto existing   = clean.find(key);
         if (config.page_locality == page_locality_t::normal || existing != clean.end() ||
             clean.size() < config.page_cache_max) {
             if (existing != clean.end())

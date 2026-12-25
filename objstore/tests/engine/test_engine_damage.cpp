@@ -1183,9 +1183,9 @@ page_adaptive()
     };
     auto snap = [](const session_t &r) {
         const auto s = r.read_stats();
-        return stats_t{s.page_hits,      s.page_misses,     s.admissions,      s.evictions,
-                       s.rejections,     s.invalidations,   s.prefetch_pages,  s.prefetch_admitted,
-                       s.prefetch_used,  s.prefetch_unused, s.coalesced_runs,  s.coalesced_pages};
+        return stats_t{s.page_hits,     s.page_misses,     s.admissions,     s.evictions,
+                       s.rejections,    s.invalidations,   s.prefetch_pages, s.prefetch_admitted,
+                       s.prefetch_used, s.prefetch_unused, s.coalesced_runs, s.coalesced_pages};
     };
     auto resident = [](const session_t &r) {
         const auto s = r.read_stats();
@@ -1194,8 +1194,8 @@ page_adaptive()
 
     // Everything except the warm check counters must be identical under strict and reuse.
     auto script = [&](page_validation_t mode) {
-        const counts_t warm = mode == page_validation_t::reuse ? counts_t{0, 0} : counts_t{1, 1};
-        auto is_warm        = [&](session_t &r, std::size_t pg) { return touch(r, pg) == warm; };
+        const counts_t       warm    = mode == page_validation_t::reuse ? counts_t{0, 0} : counts_t{1, 1};
+        auto                 is_warm = [&](session_t &r, std::size_t pg) { return touch(r, pg) == warm; };
         std::vector<stats_t> out;
 
         { // Unused prefetched pages go first, whatever their age. Page 2 is admitted above every cached page.
