@@ -12,6 +12,7 @@
 #include <aws/auth/signing.h>
 #include <aws/auth/signing_result.h>
 #include <aws/common/shutdown_types.h>
+#include <aws/http/connection.h>
 #include <aws/http/connection_manager.h>
 #include <aws/http/proxy.h>
 #include <aws/http/request_response.h>
@@ -98,6 +99,9 @@ slot_path(std::string_view path)
 }
 #endif
 
+using steady_clock_t = std::chrono::steady_clock;
+using deadline_t     = steady_clock_t::time_point;
+
 struct completion_t {
     std::mutex              mutex;
     std::condition_variable cv;
@@ -115,6 +119,13 @@ struct completion_t {
     notify(void *data)
     {
         static_cast<completion_t *>(data)->signal();
+    }
+
+    bool
+    wait_until(deadline_t deadline)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_until(lock, deadline, [this] { return done; });
     }
 
     void
@@ -252,8 +263,10 @@ struct request_t {
     }
 
     response_t
-    send(aws_http_connection *connection, aws_http_message *message)
+    send(aws_http_connection *connection, aws_http_message *message, deadline_t deadline)
     {
+        if (deadline != deadline_t::max() && steady_clock_t::now() >= deadline)
+            return {};
         aws_http_make_request_options options{};
         options.self_size                     = sizeof(options);
         options.request                       = message;
@@ -271,7 +284,15 @@ struct request_t {
         const int failed = aws_http_stream_activate(stream);
         aws_http_stream_release(stream);
         // Unlike on_complete, on_destroy also runs if activation failed.
-        destroyed.wait();
+        // This HTTP/1.1 lease is exclusive. Close even on a stalled upload or partial
+        // reply, then drain callbacks before releasing the stack state and PUT buffer.
+        if (deadline == deadline_t::max())
+            destroyed.wait();
+        else if (!destroyed.wait_until(deadline)) {
+            aws_http_connection_close(connection);
+            destroyed.wait();
+            return {};
+        }
         return failed ? response_t{} : std::move(response);
     }
 };
@@ -289,6 +310,9 @@ class s3_transport_t final : public transport_t {
     bool slots = false, read_only = false;
 #endif
     std::atomic<bool> created_probe = false;
+    deadline_t        deadline      = deadline_t::max();
+    std::atomic<unsigned> remaining{0};
+    unsigned              max_retries = 0;
 
     bool
     init_io()
@@ -352,7 +376,51 @@ class s3_transport_t final : public transport_t {
     }
 
     response_t
-    exchange(aws_http_message *message, request_t &state)
+    exchange(aws_http_message *message, request_t &state, bool get)
+    {
+        if (deadline == deadline_t::max())
+            return attempt(message, state);
+
+        for (unsigned retries = 0;; ++retries) {
+            auto left = remaining.load();
+            while (left && !remaining.compare_exchange_weak(left, left - 1)) {
+            }
+            if (!left || steady_clock_t::now() >= deadline)
+                return {};
+
+            // Each retry needs fresh callback state, including the destruction latch.
+            request_t next{};
+            next.limit           = state.limit;
+            next.head            = state.head;
+            next.expected_status = state.expected_status;
+            next.live_exchange   = state.live_exchange;
+            next.ref_exchange    = state.ref_exchange;
+#ifdef OBJSTORE_WITH_S3
+            next.event = state.event;
+#endif
+            auto reply = attempt(message, next);
+            if (steady_clock_t::now() >= deadline)
+                return {};
+            if (!get)
+                return reply;
+            switch (reply.status) {
+                case 408:
+                case 429:
+                case 500:
+                case 502:
+                case 503:
+                case 504:
+                    if (retries == max_retries)
+                        return {};
+                    break;
+                default:
+                    return reply;
+            }
+        }
+    }
+
+    response_t
+    attempt(aws_http_message *message, request_t &state)
     {
         struct acquisition_t {
             completion_t         ready;
@@ -372,8 +440,40 @@ class s3_transport_t final : public transport_t {
             state.start = request_t::clock_t::now();
         }
 #endif
-        aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
-        lease.ready.wait();
+        if (deadline == deadline_t::max()) {
+            aws_http_connection_manager_acquire_connection(pool.handle.get(), acquired, &lease);
+            lease.ready.wait();
+        }
+        else {
+            // A timed-out waiter transfers ownership to the callback under the same
+            // lock. CRT fails outstanding acquisitions during manager shutdown.
+            struct pending_t : acquisition_t {
+                aws_http_connection_manager *manager{};
+                bool                         abandoned = false;
+            };
+            auto pending     = std::make_unique<pending_t>();
+            pending->manager = pool.handle.get();
+            auto finish = [](aws_http_connection *connection, int, void *data) {
+                auto *p = static_cast<pending_t *>(data);
+                std::unique_lock lock(p->ready.mutex);
+                if (p->abandoned) {
+                    lock.unlock();
+                    std::unique_ptr<pending_t> cleanup(p);
+                    if (connection)
+                        aws_http_connection_manager_release_connection(p->manager, connection);
+                    return;
+                }
+                p->connection = connection;
+                p->ready.done = true;
+                p->ready.cv.notify_one();
+            };
+            aws_http_connection_manager_acquire_connection(pool.handle.get(), finish, pending.get());
+            std::unique_lock lock(pending->ready.mutex);
+            if (!pending->ready.cv.wait_until(lock, deadline, [&] { return pending->ready.done; }))
+                pending.release()->abandoned = true;
+            else
+                lease.connection = pending->connection;
+        }
 #ifdef OBJSTORE_WITH_S3
         if (state.measuring)
             state.event.acquire_ns = request_t::elapsed(state.start);
@@ -387,7 +487,7 @@ class s3_transport_t final : public transport_t {
             response_t reply{};
             if (connection) {
                 state.start           = request_t::clock_t::now();
-                reply                 = state.send(connection.get(), message);
+                reply                 = state.send(connection.get(), message, deadline);
                 state.event.stream_ns = request_t::elapsed(state.start);
                 state.event.status    = reply.status;
                 state.event.ok        = reply.ok;
@@ -399,12 +499,12 @@ class s3_transport_t final : public transport_t {
 #endif
         if (!connection)
             return {};
-        return state.send(connection.get(), message);
+        return state.send(connection.get(), message, deadline);
     }
 
   public:
     bool
-    init(const std::string &bucket, const std::string &aws_region, unsigned port)
+    init(const std::string &bucket, const std::string &aws_region, unsigned port, unsigned connect_ms)
     {
         if (!init_io())
             return false;
@@ -413,7 +513,7 @@ class s3_transport_t final : public transport_t {
         aws_socket_options socket{};
         socket.type               = AWS_SOCKET_STREAM;
         socket.domain             = AWS_SOCKET_IPV4;
-        socket.connect_timeout_ms = 10000;
+        socket.connect_timeout_ms = connect_ms;
         aws_http_connection_manager_options options{};
         options.bootstrap                   = bootstrap.handle.get();
         options.socket_options              = &socket;
@@ -465,6 +565,14 @@ class s3_transport_t final : public transport_t {
     }
 
 #ifdef OBJSTORE_LIVE_S3_SLOTS
+    void
+    limit_slots(const live_write_config_t &config, deadline_t end)
+    {
+        deadline    = end;
+        remaining   = config.max_requests;
+        max_retries = config.max_retries;
+    }
+
     bool
     init_slots(const live_write_config_t &config, const std::string &expected = "M7.8d", bool attach = false)
     {
@@ -528,7 +636,7 @@ class s3_transport_t final : public transport_t {
         state.event.method = head ? http_method_t::head : http_method_t::get;
         state.event.ranged = !range.empty();
 #endif
-        return exchange(message.get(), state);
+        return exchange(message.get(), state, !head);
     }
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
     response_t
@@ -613,7 +721,7 @@ class s3_transport_t final : public transport_t {
         state.event.method             = method == "PUT" ? http_method_t::put : http_method_t::get;
         state.event.request_body_bytes = body.size();
 #endif
-        auto reply = exchange(message.get(), state);
+        auto reply = exchange(message.get(), state, method == "GET");
         if (scoped && probe && if_none_match == "*" && reply.ok && reply.status == 200 &&
             !reply.etag.empty() && reply.body.empty())
             created_probe = true;
@@ -622,10 +730,8 @@ class s3_transport_t final : public transport_t {
 #endif
 };
 
-} // namespace
-
-std::unique_ptr<transport_t>
-connect(const std::string &bucket, const std::string &region, unsigned port)
+std::unique_ptr<s3_transport_t>
+connect_impl(const std::string &bucket, const std::string &region, unsigned port, unsigned connect_ms)
 {
     if (port > 65535 || bucket.empty() || region.empty() ||
         bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
@@ -636,9 +742,17 @@ connect(const std::string &bucket, const std::string &region, unsigned port)
     static std::once_flag initialized;
     std::call_once(initialized, [] { aws_s3_library_init(aws_default_allocator()); });
     auto transport = std::make_unique<s3_transport_t>();
-    if (!transport->init(bucket, region, port))
+    if (!transport->init(bucket, region, port, connect_ms))
         return nullptr;
     return transport;
+}
+
+} // namespace
+
+std::unique_ptr<transport_t>
+connect(const std::string &bucket, const std::string &region, unsigned port)
+{
+    return connect_impl(bucket, region, port, 10000);
 }
 
 bool
@@ -684,15 +798,21 @@ connect_live_write(const live_write_config_t &config)
 std::unique_ptr<transport_t>
 loopback_slots(const live_write_config_t &config, slot_access_t access, const std::string &identity)
 {
+    const auto end = steady_clock_t::now() + std::chrono::milliseconds(config.timeout_ms);
+    if (!config.max_requests || !config.timeout_ms)
+        return nullptr;
     const auto id = objstore::parse_hex32(identity);
     if (!config.loopback_port || !config.allow_write || !valid_run(config) || !id ||
         objstore::is_all_zero(*id) || objstore::format_hex32(*id) != identity)
         return nullptr;
     if (access != slot_access_t::attach && access != slot_access_t::provision)
         return nullptr;
-    auto client = connect(config.bucket, config.region, config.loopback_port);
+    // Bound pending TCP setup too: manager shutdown waits for outstanding connects.
+    const auto connect_ms = config.timeout_ms < 10000 ? config.timeout_ms : 10000u;
+    auto client = connect_impl(config.bucket, config.region, config.loopback_port, connect_ms);
     if (!client)
         return nullptr;
+    client->limit_slots(config, end);
     // Synthetic control-plane GET on loopback only, before even attempting a marker PUT.
     const auto expected = "M8.3/create-only/retained/no-lifecycle/loopback:" +
                           std::to_string(config.loopback_port) + "/" + config.region + "/" + config.bucket +
@@ -701,8 +821,7 @@ loopback_slots(const live_write_config_t &config, slot_access_t access, const st
     if (!profile.ok || profile.status != 200 || !profile.range.empty() || !profile.version.empty() ||
         std::string(profile.body.begin(), profile.body.end()) != expected)
         return nullptr;
-    if (!static_cast<s3_transport_t &>(*client).init_slots(config, "M8.1/" + identity,
-                                                         access == slot_access_t::attach))
+    if (!client->init_slots(config, "M8.1/" + identity, access == slot_access_t::attach))
         return nullptr;
     return client;
 }
