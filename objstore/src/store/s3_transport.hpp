@@ -20,9 +20,13 @@ struct http_exchange_t {
 struct http_sink_t {
     bool (*admit)(http_method_t, void *) noexcept;
     void (*record)(const http_exchange_t &, void *) noexcept;
-    void *user;
+    void    *user;
+    bool     parallel_ranges = false; // Opt in only with worker-safe callbacks.
+    unsigned vfd_slots       = 0;     // Only a VFD scope without inherited hooks may authorize waves.
 };
-// Both callbacks run on the installing thread. Return the previous binding.
+// Bindings are thread-local. With parallel_ranges, callbacks may also run concurrently
+// on CRC and pack workers. set_http_sink returns the previous binding on the calling thread.
+http_sink_t current_http_sink() noexcept;
 http_sink_t set_http_sink(http_sink_t sink) noexcept;
 #endif
 

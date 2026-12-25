@@ -32,6 +32,12 @@ namespace m7_s3 {
 static thread_local http_sink_t http_sink{};
 
 http_sink_t
+current_http_sink() noexcept
+{
+    return http_sink;
+}
+
+http_sink_t
 set_http_sink(http_sink_t sink) noexcept
 {
     return std::exchange(http_sink, sink);
@@ -699,7 +705,7 @@ objstore::s3_store_t::allows_parallel_pack_reads() const noexcept
     // Workers cannot inherit the caller's admission and recording hooks.
 #ifdef OBJSTORE_WITH_S3
     const auto &sink = m7_s3::http_sink;
-    return !sink.record && !sink.admit && !sink.user;
+    return !sink.vfd_slots && !sink.parallel_ranges && !sink.record && !sink.admit && !sink.user;
 #else
     return true;
 #endif

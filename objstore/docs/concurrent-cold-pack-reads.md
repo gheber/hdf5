@@ -28,6 +28,23 @@ fills the same direct-mapped cache in logical order. On fetch failure it admits
 nothing from that group, evicts every failed pack's header and pages, and leaves
 the caller's output untouched. Earlier successful groups can remain cached.
 
+## Read-only VFD: request slots versus pack width
+
+The [read-only VFD](readonly-vfd.md#experimental-overlap-s3-requests) counts HTTP
+request slots, not packs. `concurrency=1` (default) is serial. At `2`, one pack can
+fetch its payload and CRC32C entries together after header and geometry checks.
+At `3` and `4`, the driver sets the S3 pack width to **two**, subject to the same
+cache and cold run requirements above. The partition is static: `3` assigns two
+slots to the first logical run and one to the second; `4` assigns two to each.
+The second run at `3` issues its GETs in sequence even if the first finishes early.
+A single run can use at most two slots. Separate reads never form a group.
+
+An inherited HTTP hook disables VFD overlap. With `HDF5_OBJSTORE_STATS=1`, the
+VFD measures `http_peak` across workers. It counts the maximum number of outstanding
+requests per reader from admission to recording, not distinct packs in service
+(`peak_packs` below). Timing can keep the peak below the slot limit.
+The following results measure C++ pack width, not VFD concurrency.
+
 ## Loopback results
 
 Each cell gives **median / p95 / observed maximum** in milliseconds. Pool the
