@@ -183,14 +183,14 @@ class http_scope_t {
 #endif
 
 struct file_t : H5FD_t {
-    std::string       name;
-    std::string       region;
-    unsigned          loopback_port;
-    page_validation_t validation;
-    page_locality_t   locality;
-    bool              have_cache_bytes;
-    std::uint64_t     cache_bytes;
-    std::uint64_t     prefetch_bytes;
+    std::string                 name;
+    std::string                 region;
+    unsigned                    loopback_port;
+    page_validation_t           validation;
+    page_locality_t             locality;
+    bool                        have_cache_bytes;
+    std::uint64_t               cache_bytes;
+    std::uint64_t               prefetch_bytes;
     bool                        emit_stats = false;
     std::uint64_t               read_calls = 0;
     std::uint64_t               read_bytes = 0;
@@ -241,26 +241,15 @@ write_stats(const file_t &file) noexcept
     const auto head = file.http ? std::optional(file.http->head) : std::nullopt;
     const auto get  = file.http ? std::optional(file.http->get) : std::nullopt;
     const auto body = file.http ? std::optional(file.http->body_bytes) : std::nullopt;
-    if (put("{") &&
-        field("read_calls", file.read_calls, false) &&
-        field("read_bytes", file.read_bytes) &&
-        field("page_hits", s.page_hits) &&
-        field("page_misses", s.page_misses) &&
-        field("admissions", s.admissions) &&
-        field("evictions", s.evictions) &&
-        field("rejections", s.rejections) &&
-        field("invalidations", s.invalidations) &&
-        field("prefetch_pages", s.prefetch_pages) &&
-        field("prefetch_admitted", s.prefetch_admitted) &&
-        field("prefetch_used", s.prefetch_used) &&
-        field("prefetch_unused", s.prefetch_unused) &&
-        field("warm_check_reused", s.warm_check_reused) &&
-        field("warm_check_fresh", s.warm_check_fresh) &&
-        field("coalesced_runs", s.coalesced_runs) &&
-        field("coalesced_pages", s.coalesced_pages) &&
-        nullable("http_head", head) &&
-        nullable("http_get", get) &&
-        nullable("http_body_bytes", body) &&
+    if (put("{") && field("read_calls", file.read_calls, false) && field("read_bytes", file.read_bytes) &&
+        field("page_hits", s.page_hits) && field("page_misses", s.page_misses) &&
+        field("admissions", s.admissions) && field("evictions", s.evictions) &&
+        field("rejections", s.rejections) && field("invalidations", s.invalidations) &&
+        field("prefetch_pages", s.prefetch_pages) && field("prefetch_admitted", s.prefetch_admitted) &&
+        field("prefetch_used", s.prefetch_used) && field("prefetch_unused", s.prefetch_unused) &&
+        field("warm_check_reused", s.warm_check_reused) && field("warm_check_fresh", s.warm_check_fresh) &&
+        field("coalesced_runs", s.coalesced_runs) && field("coalesced_pages", s.coalesced_pages) &&
+        nullable("http_head", head) && nullable("http_get", get) && nullable("http_body_bytes", body) &&
         put("}\n")) {
         std::fwrite(buffer.data(), 1, static_cast<std::size_t>(out - buffer.data()), stderr);
         std::fflush(stderr);
@@ -352,7 +341,8 @@ try {
     file->cache_bytes           = options.cache_bytes;
     file->prefetch_bytes        = options.prefetch_bytes;
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace() : nullptr);
+    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
+                                                                              : nullptr);
 #endif
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3

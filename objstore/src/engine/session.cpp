@@ -146,7 +146,7 @@ session_t::stats() const
 session_t::read_stats_t
 session_t::read_stats() const noexcept
 {
-    auto out = impl_->counters;
+    auto out            = impl_->counters;
     out.prefetch_unused = out.prefetch_admitted - out.prefetch_used;
     return out;
 }
@@ -470,7 +470,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                      std::span<const std::byte> all) {
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
-        const bool direct = config.page_locality == page_locality_t::normal;
+        const bool        direct  = config.page_locality == page_locality_t::normal;
         const std::size_t clipped = count > cache_slots && direct ? count - cache_slots : 0;
         counters.rejections += clipped;
         for (std::size_t k = clipped; k < count; ++k) {
