@@ -371,7 +371,7 @@ s3_slot_store_t::missing(const response_t &r, std::string_view key) const
     const std::string          body(r.body.begin(), r.body.end());
     std::string_view           xml(body);
     constexpr std::string_view declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
-    const bool declared = xml.starts_with(declaration);
+    const bool                 declared    = xml.starts_with(declaration);
     if (declared)
         xml.remove_prefix(declaration.size());
     while (!xml.empty() && (xml.front() == '\n' || xml.front() == '\r'))
@@ -400,8 +400,9 @@ s3_slot_store_t::missing(const response_t &r, std::string_view key) const
         xml.remove_prefix(end);
         return consume(close);
     };
-    return declared && consume("<Error><Code>NoSuchKey</Code>"
-                               "<Message>The specified key does not exist.</Message>") &&
+    return declared &&
+           consume("<Error><Code>NoSuchKey</Code>"
+                   "<Message>The specified key does not exist.</Message>") &&
            consume("<Key>") && consume(run_root_) && consume(key) && consume("</Key>") &&
            field("<RequestId>", "</RequestId>") && field("<HostId>", "</HostId>") && xml == "</Error>";
 }

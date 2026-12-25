@@ -48,7 +48,8 @@ verify_old_pin(os_txn_t *reader, const std::string &base)
     CHECK(H5Pclose(fapl) >= 0);
     hid_t    dataset = H5Dopen2(file, "values", H5P_DEFAULT);
     values_t values{};
-    CHECK(dataset >= 0 && H5Dread(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
+    CHECK(dataset >= 0 &&
+          H5Dread(dataset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
     for (size_t i = 0; i < values.size(); ++i)
         CHECK(values[i] == int(i) + 1);
     CHECK(H5Dclose(dataset) >= 0 && os_close(reader) == OS_OK && base == reader->info.pin);
@@ -67,8 +68,8 @@ m87(live_write_config_t run)
     // One admission budget across both transport copies, including reservation and read-only recovery.
     objstore_bench::http_collector_t       collector(true, 2048);
     objstore_bench::http_telemetry_scope_t scope(collector);
-    std::string                           base, edited;
-    const auto report = collector.measure_phase([&] {
+    std::string                            base, edited;
+    const auto                             report = collector.measure_phase([&] {
         {
             os_store_t store;
             store.backend = s3_slot_store_t::open(run);
@@ -77,11 +78,11 @@ m87(live_write_config_t run)
             genesis_spec_t spec;
             spec.branch = "main";
             CHECK(create_genesis(*store.backend, *store.journal, spec).status == publish_status_t::published);
-            base = access_file(store, "main", true, false);
-            auto *writer = closed_file(store, "main", true, true);
+            base             = access_file(store, "main", true, false);
+            auto     *writer = closed_file(store, "main", true, true);
             os_info_t info{};
             CHECK(os_info(writer, &info) == OS_OK && info.state == OS_CLOSED && !info.veto &&
-                  !info.first_failure && !info.attachments && !info.owns_file && base == info.pin);
+                                              !info.first_failure && !info.attachments && !info.owns_file && base == info.pin);
             CHECK(os_publish(writer) == OS_REFUSED);
             os_txn_t *reader = nullptr;
             CHECK(os_begin(&store, OS_BRANCH, "main", nullptr, "native.h5", 1, &reader) == OS_OK);
@@ -102,7 +103,7 @@ m87(live_write_config_t run)
         CHECK(reopened.backend && !reopened.backend->capabilities().writable_refs);
         bind(reopened, run, journal.c_str());
         CHECK(access_file(reopened, "main", false, true) == edited);
-        auto &log = *reopened.journal;
+        auto      &log  = *reopened.journal;
         const auto scan = log.scan();
         CHECK(scan.complete() && scan.intents.size() == 3);
         for (const auto &record : scan.intents) {

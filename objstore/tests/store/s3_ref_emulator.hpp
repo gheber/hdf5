@@ -72,8 +72,22 @@ struct s3_ref_emulator_t {
 
     std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
     enum class missing_t {
-        normal, truncated, malformed, other, denied, aws, duplicate_code, duplicate_key, mismatched,
-        wrong_prefix, wrong_key, bad_text, trailing, delete_marker, versioned, tagged
+        normal,
+        truncated,
+        malformed,
+        other,
+        denied,
+        aws,
+        duplicate_code,
+        duplicate_key,
+        mismatched,
+        wrong_prefix,
+        wrong_key,
+        bad_text,
+        trailing,
+        delete_marker,
+        versioned,
+        tagged
     };
     missing_t missing        = missing_t::normal;
     bool      slots          = false; // No mutable refs; only a scoped marker and create-only objects.

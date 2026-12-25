@@ -334,7 +334,7 @@ exercise(server_t &server, const run_t &run)
     set_missing(server_t::missing_t::aws);
     for (const auto *branch : {"h0", "h1"}) {
         const auto &baseline = std::string_view(branch) == "h0" ? ref_h0 : ref_h1;
-        const auto linear =
+        const auto  linear =
             measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref(branch); });
         const auto fast =
             measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref_fast(branch); });
