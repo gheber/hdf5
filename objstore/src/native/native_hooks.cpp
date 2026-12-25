@@ -172,6 +172,11 @@ class observed_t final : public object_store_t, public stage_observer_t {
     {
         return backend.capabilities();
     }
+    bool
+    accepts_recovery(const journal_binding_t &binding, const journal_intent_t &intent) override
+    {
+        return backend.accepts_recovery(binding, intent);
+    }
 
     result_t<put_receipt_t>
     put_immutable(kind_t kind, std::string_view id, input_t data) override

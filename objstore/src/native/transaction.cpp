@@ -3,6 +3,9 @@
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
 #endif
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+#include "s3_slot_store.hpp"
+#endif
 
 namespace {
 using namespace objstore;
@@ -204,6 +207,37 @@ try {
         store->local   = std::move(*local);
         store->backend = std::make_unique<objstore::routed_store_t>(*store->source, *store->local);
     }
+    *out = store.release();
+    return OS_OK;
+#else
+    return OS_REFUSED;
+#endif
+}
+catch (...) {
+    return OS_ERROR;
+}
+
+os_result_t
+os_store_open_s3_slots(const os_s3_slot_config_t *s3, os_store_t **out)
+try {
+    if (!out)
+        return OS_INVALID;
+    *out = nullptr;
+    if (!s3 || !s3->bucket || !*s3->bucket || !s3->region || !*s3->region || !s3->prefix ||
+        !*s3->prefix || !s3->lineage_id || !*s3->lineage_id || !s3->journal_dir || !*s3->journal_dir ||
+        !s3->loopback_port || s3->loopback_port > 65535 || !s3->max_requests || !s3->timeout_ms)
+        return OS_INVALID;
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    const m7_s3::live_write_config_t run{s3->bucket, s3->region, s3->prefix, true, s3->loopback_port,
+                                         s3->max_requests, s3->max_retries, s3->timeout_ms};
+    auto store = std::make_unique<os_store>();
+    store->backend = m7_s3::s3_slot_store_t::loopback(run, m7_s3::slot_access_t::attach, s3->lineage_id);
+    if (!store->backend)
+        return OS_REFUSED;
+    auto rc = os_store_bind_journal(store.get(), s3->journal_dir, m7_s3::slot_namespace(run).c_str(),
+                                    s3->lineage_id);
+    if (rc != OS_OK)
+        return rc;
     *out = store.release();
     return OS_OK;
 #else

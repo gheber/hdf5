@@ -63,6 +63,16 @@ typedef struct {
 } os_s3_config_t;
 os_result_t os_store_open_s3(const os_s3_config_t *s3, const char *lineage, const char *external,
                              os_store_t **out);
+/* Qualification only: attach to a provisioned lineage on 127.0.0.1 (port 1..65535).
+ * Each attach requires experiments/publish/<nanoseconds> with a decimal Unix timestamp
+ * (no leading zero) between now minus five minutes and now, inclusive.
+ * Automatically binds the private journal directory. Other builds return OS_REFUSED. */
+typedef struct {
+    const char *bucket, *region, *prefix, *lineage_id, *journal_dir;
+    unsigned    loopback_port, max_requests, max_retries, timeout_ms;
+} os_s3_slot_config_t;
+os_result_t os_store_open_s3_slots(const os_s3_slot_config_t *s3, os_store_t **out);
+
 /* Required before OS_UPDATE or OS_FORK. The store holds the directory lock until free.
  * The directory must be private, durable and outside the store. Supply a stable namespace
  * and 32 hex digits identifying the lineage. Readers need no journal. */

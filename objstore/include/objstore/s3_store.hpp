@@ -6,6 +6,11 @@
 
 #include "objstore/object_store.hpp"
 
+namespace m7_s3 {
+class s3_slot_store_t;
+class transport_t;
+} // namespace m7_s3
+
 namespace objstore {
 
 struct s3_store_config_t {
@@ -47,6 +52,9 @@ class s3_store_t final : public object_store_t {
                                    const ref_condition_t &cond) override;
 
   private:
+    friend class m7_s3::s3_slot_store_t;
+    static result_t<std::unique_ptr<s3_store_t>> open_impl(const s3_store_config_t &cfg,
+                                                           m7_s3::transport_t *slot_client);
     struct impl_t;
     explicit s3_store_t(std::unique_ptr<impl_t> impl) noexcept;
     std::unique_ptr<impl_t> impl_;
