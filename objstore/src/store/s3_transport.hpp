@@ -68,6 +68,10 @@ std::unique_ptr<transport_t> connect_live_write(const live_write_config_t &confi
 // only read access to an existing slot run is possible (fresh-process recovery).
 std::unique_ptr<transport_t> connect_slots(const live_write_config_t &config);
 
+enum class slot_access_t { provision, attach };
+std::unique_ptr<transport_t> loopback_slots(const live_write_config_t &config, slot_access_t access,
+                                             const std::string &identity);
+
 std::unique_ptr<transport_t> connect(const std::string &bucket, const std::string &region,
                                      unsigned loopback_port);
 } // namespace m7_s3

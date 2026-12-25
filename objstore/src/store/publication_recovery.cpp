@@ -35,7 +35,8 @@ observe(object_store_t &store, const journal_intent_t &intent, std::size_t limit
         if (!commit)
             return {};
         if (commit->op_id == intent.op && commit->branch == request.branch())
-            return {outcome::ok};
+            return tip == request.head().tip_commit_id ? recovery_result_t{outcome::ok}
+                                                       : recovery_result_t{.backend_violation = true};
         if (tip == prior->head.tip_commit_id)
             return {outcome::lost};
         if (!commit->parent_id)
@@ -76,7 +77,8 @@ reconcile_impl(object_store_t &store, const journal_binding_t &binding, const lo
         if (binding != journal.binding())
             return {};
         auto intent = load_intent(journal, op, installed);
-        if (!intent || !store.capabilities().non_reusable_tokens || !valid_target(store, *intent))
+        if (!intent || !store.capabilities().non_reusable_tokens || !store.accepts_recovery(binding, *intent) ||
+            !valid_target(store, *intent))
             return {};
         auto result = observe(store, *intent, walk_limit);
         result.retryable &= store.capabilities().writable_refs;
@@ -130,7 +132,7 @@ retry_impl(object_store_t &store, const journal_binding_t &binding, const local_
         if (binding != journal.binding() || !caps.writable_refs || !caps.non_reusable_tokens)
             return {};
         auto intent = load_intent(journal, op, installed);
-        if (!intent)
+        if (!intent || !store.accepts_recovery(binding, *intent))
             return {};
         // A changed token already precludes retry. Leave ancestry proofs to reconcile.
         auto observation = observe(store, *intent, 0);

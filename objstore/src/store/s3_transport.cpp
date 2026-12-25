@@ -466,30 +466,27 @@ class s3_transport_t final : public transport_t {
 
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     bool
-    init_slots(const live_write_config_t &config)
+    init_slots(const live_write_config_t &config, const std::string &expected = "M7.8d",
+               bool attach = false)
     {
         slots = true;
-        if (config.allow_write)
-            return reserve(config.prefix);
+        if (config.allow_write && !attach)
+            return reserve(config.prefix, expected);
         prefix += config.prefix + "/";
         read_only = scoped = true;
         const auto marker  = ref_request("GET", "_reserved", {}, {}, {}, 4096);
         reserved           = marker.ok && marker.status == 200 && marker.range.empty() &&
-                   std::string(marker.body.begin(), marker.body.end()) == "M7.8d";
+                   std::string(marker.body.begin(), marker.body.end()) == expected;
+        read_only = !reserved || !config.allow_write;
         return reserved;
     }
 #endif
 #ifdef OBJSTORE_LIVE_S3_WRITE
     bool
-    reserve(const std::string &run)
+    reserve(const std::string &run, const std::string &marker = "M7.8")
     {
         prefix += run + "/";
-        scoped             = true;
-        const char *marker = "M7.8";
-#ifdef OBJSTORE_LIVE_S3_SLOTS
-        if (slots)
-            marker = "M7.8d";
-#endif
+        scoped = true;
         const auto reply = ref_request("PUT", "_reserved", "*", {}, marker, 4096);
         reserved         = reply.ok && reply.status == 200 && !reply.etag.empty() && reply.body.empty();
         return reserved;
@@ -685,6 +682,20 @@ connect_live_write(const live_write_config_t &config)
 #endif
 }
 #ifdef OBJSTORE_LIVE_S3_SLOTS
+std::unique_ptr<transport_t>
+loopback_slots(const live_write_config_t &config, slot_access_t access, const std::string &identity)
+{
+    const auto id = objstore::parse_hex32(identity);
+    if (!config.loopback_port || !config.allow_write || !valid_run(config) || !id ||
+        objstore::is_all_zero(*id) || objstore::format_hex32(*id) != identity)
+        return nullptr;
+    auto client = connect(config.bucket, config.region, config.loopback_port);
+    if (!client || !static_cast<s3_transport_t &>(*client).init_slots(
+                       config, "M8.1/" + identity, access == slot_access_t::attach))
+        return nullptr;
+    return client;
+}
+
 std::unique_ptr<transport_t>
 connect_slots(const live_write_config_t &config)
 {

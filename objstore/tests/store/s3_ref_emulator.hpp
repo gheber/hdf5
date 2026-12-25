@@ -69,7 +69,7 @@ struct s3_ref_emulator_t {
     };
 
     std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
-    enum class missing_t { normal, truncated, other, denied };
+    enum class missing_t { normal, truncated, malformed, other, denied };
     missing_t missing        = missing_t::normal;
     bool      slots          = false; // No mutable refs; only a scoped marker and create-only objects.
     bool      mixed          = false; // Serve refs and create-only immutables together.
@@ -148,13 +148,15 @@ struct s3_ref_emulator_t {
     }
 
     void
-    fault_next(fault_t fault)
+    fault_next(fault_t fault, std::string key = {})
     {
         std::lock_guard g(mu);
         next_fault = fault;
+        fault_key  = std::move(key);
     }
 
   private:
+    std::string               fault_key;
     fault_t                   next_fault = fault_t::none;
     std::optional<observed_t> delayed;
 
@@ -282,7 +284,9 @@ struct s3_ref_emulator_t {
                     const char *error = missing == missing_t::other
                                             ? "<Error><Code>NoSuchBucket</Code></Error>"
                                             : "<Error><Code>NoSuchKey</Code></Error>";
-                    out               = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
+                    if (missing == missing_t::malformed)
+                        error = "<Error><Code>NoSuchKey</Code><Broken></Error>";
+                    out = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
                     if (slot && missing == missing_t::truncated)
                         out.pop_back();
                     obs.status = 404;
@@ -318,13 +322,14 @@ struct s3_ref_emulator_t {
                     out.resize(out.find("\r\n\r\n") + 4);
             }
             else {
-                auto fault = std::exchange(next_fault, fault_t::none);
+                auto fault = fault_key.empty() || fault_key == key ? std::exchange(next_fault, fault_t::none)
+                                                                  : fault_t::none;
                 if (fault == fault_t::delay_until_retry) {
                     // Disconnect, but retain the parsed PUT. Let the retry's GET see the old head.
                     delayed = obs;
                     return;
                 }
-                if (delayed) {
+                if (delayed && delayed->key == key) {
                     // Linearize the original immediately before the retry under the same lock.
                     auto retry = obs;
                     obs        = std::move(*delayed);

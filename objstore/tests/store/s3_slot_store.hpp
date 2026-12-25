@@ -1,10 +1,11 @@
 #pragma once
 
-// M7.8d only. The reservation, strong consistency, exclusive conditional creation
+// M7.8d and M8.1 fixtures. The reservation, strong consistency, exclusive conditional creation
 // and permanent retention of every slot are prerequisites, not measured properties.
 #include <map>
 #include <mutex>
 
+#include "objstore/publication_journal.hpp"
 #include "s3_ref_store.hpp"
 
 namespace objstore_test {
@@ -20,16 +21,56 @@ class s3_slot_store_t final : public objstore::object_store_t {
     static std::unique_ptr<s3_slot_store_t>
     open(const m7_s3::live_write_config_t &run)
     {
-        auto client = m7_s3::connect_slots(run);
+        return make(run, m7_s3::connect_slots(run), {});
+    }
+
+    static std::unique_ptr<s3_slot_store_t>
+    loopback(const m7_s3::live_write_config_t &run, m7_s3::slot_access_t access, const std::string &identity)
+    {
+        return make(run, m7_s3::loopback_slots(run, access, identity), identity);
+    }
+
+    bool
+    accepts_recovery(const objstore::journal_binding_t &binding,
+                     const objstore::journal_intent_t &intent) override
+    {
+        using namespace objstore;
+        if (binding.store_namespace != namespace_)
+            return false;
+        if (identity_.empty())
+            return true; // M7 qualification.
+        if (format_hex32(binding.lineage) != identity_)
+            return false;
+        const auto &req   = intent.request;
+        const auto *match = std::get_if<if_match_t>(&req.condition());
+        if (!scan(directory(req.branch()), match, &req))
+            return false;
+        staged_ledger_t verified;
+        for (const auto &obj : intent.staged) {
+            // Treat every entry as reuse: compare version, size and digest, not just existence.
+            put_receipt_t expected{std::string(kind_prefix(obj.kind)) + '/' + format_hex64(obj.id),
+                                   obj.version, obj.size, obj.id, false};
+            if (!verified.record(*this, obj.kind, obj.id, obj.size, expected))
+                return false;
+        }
+        return true;
+    }
+
+  private:
+    static std::unique_ptr<s3_slot_store_t>
+    make(const m7_s3::live_write_config_t &run, std::unique_ptr<m7_s3::transport_t> client,
+         const std::string &identity)
+    {
         if (!client)
             return {};
         auto reader = objstore::s3_store_t::open(run_reader(run));
         if (!reader)
             return {};
         return std::unique_ptr<s3_slot_store_t>(
-            new s3_slot_store_t(run, std::move(client), std::move(*reader)));
+            new s3_slot_store_t(run, std::move(client), std::move(*reader), identity));
     }
 
+  public:
     objstore::store_capabilities_t
     capabilities() const noexcept override
     {
@@ -126,9 +167,9 @@ class s3_slot_store_t final : public objstore::object_store_t {
 
   private:
     s3_slot_store_t(const m7_s3::live_write_config_t &run, std::unique_ptr<m7_s3::transport_t> client,
-                    std::unique_ptr<objstore::s3_store_t> reader)
+                    std::unique_ptr<objstore::s3_store_t> reader, const std::string &identity)
         : client_(std::move(client)), reader_(std::move(reader)), namespace_(slot_namespace(run)),
-          writer_(run.allow_write)
+          identity_(identity), writer_(run.allow_write)
     {
     }
     static std::string
@@ -159,16 +200,15 @@ class s3_slot_store_t final : public objstore::object_store_t {
             xml.remove_prefix(1);
         while (!xml.empty() && (xml.back() == '\n' || xml.back() == '\r'))
             xml.remove_suffix(1);
-        constexpr std::string_view start = "<Error><Code>NoSuchKey</Code>";
-        return xml.starts_with(start) && xml.ends_with("</Error>") &&
-               !xml.substr(start.size()).contains("<Code>");
+        return xml == "<Error><Code>NoSuchKey</Code></Error>";
     }
     struct chain_t {
         objstore::ref_object_t head;
         uint64_t               last = 0, successor = 1;
     };
     objstore::result_t<chain_t>
-    scan(const std::string &dir, const objstore::if_match_t *match = nullptr)
+    scan(const std::string &dir, const objstore::if_match_t *match = nullptr,
+         const objstore::frozen_ref_request_t *request = nullptr)
     {
         using namespace objstore;
         // Concurrent creates after scan start can legitimately race a missing GET.
@@ -196,8 +236,26 @@ class s3_slot_store_t final : public objstore::object_store_t {
                 return std::unexpected(objstore::error_t{errc_t::io_error, "unexpected slot GET status"});
             remember(dir, i);
             const auto bytes = std::as_bytes(std::span(r.body));
-            if (!decode_ref(bytes))
+            const auto head = decode_ref(bytes);
+            if (!head)
                 return std::unexpected(objstore::error_t{errc_t::corrupt, "invalid slot body"});
+            if (request) {
+                const auto &prior = request->prior();
+                if (prior && prior->version_token == namespace_ + "/" + key && prior->head != *head)
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "changed predecessor"});
+                if (i == chain.successor && (prior ? head->tip_commit_id == request->head().tip_commit_id
+                                                   : head->incarnation == request->head().incarnation) &&
+                    !std::ranges::equal(bytes, request->body()))
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "changed proposal"});
+                if (chain.last) {
+                    const auto previous = decode_ref(chain.head.body).value();
+                    const auto commit   = read_commit(*this, format_hex64(head->tip_commit_id));
+                    if (!commit || commit->branch != request->branch() ||
+                        commit->parent_id != previous.tip_commit_id || head->incarnation != previous.incarnation ||
+                        head->generation == previous.generation)
+                        return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
+                }
+            }
             chain.last = i;
             chain.head.body.assign(bytes.begin(), bytes.end());
             chain.head.version_token = namespace_ + "/" + key;
@@ -208,7 +266,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
     }
     std::unique_ptr<m7_s3::transport_t>   client_;
     std::unique_ptr<objstore::s3_store_t> reader_;
-    std::string                           namespace_;
+    std::string                           namespace_, identity_;
     bool                                  writer_;
     std::mutex                            mu_;
     std::map<std::string, uint64_t>       seen_;
