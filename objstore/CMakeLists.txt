@@ -510,6 +510,10 @@ if(OBJSTORE_BUILD_PROBE)
   install(TARGETS objstore_vfd)
   install(FILES include/objstore_vfd.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+  add_executable(workload_child bench/workload_child.cpp)
+  target_link_libraries(workload_child PRIVATE objstore_vfd objstore_store)
+  target_compile_options(workload_child PRIVATE -Wall -Wextra)
+
   add_executable(test_native_smoke tests/native/smoke.c tests/native/smoke_fixture.cpp)
   target_link_libraries(test_native_smoke PRIVATE objstore_vfd objstore_engine)
   target_compile_options(test_native_smoke PRIVATE -Wall -Wextra)
