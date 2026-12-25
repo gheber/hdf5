@@ -205,11 +205,28 @@ s3_store_t::stat_immutable(immutable_kind_t kind, std::string_view id)
 result_t<std::vector<std::byte>>
 s3_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t max_size)
 {
-    auto ref  = impl_->immutable(kind, id);
+    auto ref = impl_->immutable(kind, id);
+    if (!ref)
+        return std::unexpected(ref.error());
+    const auto limit = std::min(max_size, class_max(kind));
+    if (kind != immutable_kind_t::pack && checks_pack_size_on_get() && !impl_->slot_client) {
+        const auto response = impl_->transport->bounded_get(ref->key, limit);
+        auto       length   = response_length(response, 200, {});
+        if (!length)
+            return std::unexpected(length.error());
+        if (*length > limit || response.body.size() > *length)
+            return fail(errc_t::corrupt, "S3 object exceeds size limit");
+        if (response.body.size() < *length)
+            return fail(errc_t::short_object, "short S3 read");
+        if (!response.ok)
+            return fail(errc_t::io_error, "S3 GET failed");
+        auto bytes = std::as_bytes(std::span(response.body));
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    }
     auto meta = impl_->head(ref);
     if (!meta)
         return std::unexpected(meta.error());
-    if (meta->size > std::min(max_size, class_max(kind)))
+    if (meta->size > limit)
         return fail(errc_t::corrupt, "S3 object exceeds size limit");
     std::vector<std::byte> bytes(meta->size);
     if (auto read = impl_->fetch(*ref, meta->size, 0, bytes, false); !read)
@@ -232,6 +249,38 @@ s3_store_t::get_checked_pack_range(std::string_view id, std::uint64_t checked_si
     if (ref)
         ref->checked_size = checked_size;
     return impl_->range(ref, offset, out);
+}
+
+result_t<std::uint64_t>
+s3_store_t::get_pack_prefix(std::string_view id, std::span<std::byte> out)
+{
+    if (out.empty() || out.size() > k_max_pack_bytes)
+        return fail(errc_t::invalid_argument, "invalid pack prefix size");
+    auto ref = impl_->immutable(immutable_kind_t::pack, id);
+    if (!ref)
+        return std::unexpected(ref.error());
+    const auto interval = "0-" + std::to_string(out.size() - 1);
+    const auto response = impl_->request(false, *ref, "bytes=" + interval, out.size());
+    auto       length   = response_length(response, 206, {});
+    if (!length)
+        return std::unexpected(length.error());
+    if (*length > out.size() || response.body.size() > out.size())
+        return fail(errc_t::corrupt, "excess S3 data");
+    if (*length < out.size() || response.body.size() < out.size())
+        return fail(errc_t::short_object, "short S3 read");
+    if (!response.ok)
+        return fail(errc_t::io_error, "S3 GET failed");
+    const auto prefix = "bytes " + interval + "/";
+    if (!response.range.starts_with(prefix))
+        return fail(errc_t::corrupt, "S3 Content-Range mismatch");
+    const auto    end = response.range.data() + response.range.size();
+    std::uint64_t total;
+    auto [ptr, ec] = std::from_chars(response.range.data() + prefix.size(), end, total);
+    if (ec != std::errc{} || ptr != end || total < out.size() || total > k_max_pack_bytes ||
+        response.range != prefix + std::to_string(total))
+        return fail(errc_t::corrupt, "S3 Content-Range mismatch");
+    std::memcpy(out.data(), response.body.data(), out.size());
+    return total;
 }
 
 result_t<object_meta_t>

@@ -483,10 +483,14 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 
     // Only explicit prefetch can cross mapping boundaries. Prove each physical slot and
     // require the full suffix of every extent to fit before bypassing the slice reader.
-    if (prefetching && out.size() == k_prefetch_payload_bytes && geometry.offset_of(addr) == 0 &&
-        addr < eof && eof - addr >= out.size() && out.size() % psize == 0) {
+    // Two shapes: a full 8 MiB chunk, or the whole snapshot (addr 0, length == EOF) of at most 8 MiB whose
+    // last page may be partial. The pack then holds ceil(EOF / psize) pages and must fit the page cache.
+    const bool whole_snapshot = out.size() < k_prefetch_payload_bytes && addr == 0 && out.size() == eof &&
+                                !out.empty() && (out.size() + psize - 1) / psize <= cache_slots;
+    if (prefetching && geometry.offset_of(addr) == 0 && addr < eof && eof - addr >= out.size() &&
+        ((out.size() == k_prefetch_payload_bytes && out.size() % psize == 0) || whole_snapshot)) {
         const auto  first = geometry.page_of(addr);
-        const auto  count = out.size() / psize;
+        const auto  count = (out.size() + psize - 1) / psize;
         sha256_t    pack{};
         std::size_t i = 0;
         while (i < count) {
@@ -512,7 +516,14 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 break;
         }
         if (i == count) {
-            auto fetched = prefetch_complete_pack(store, pack, psize, out, headers);
+            // The pack payload is always whole pages. A partial final page is cached padded, like any page read.
+            bytes_t padded;
+            auto    target = out;
+            if (out.size() % psize) {
+                padded.resize(count * psize);
+                target = padded;
+            }
+            auto fetched = prefetch_complete_pack(store, pack, psize, target, headers);
             if (!fetched) {
                 evict_pack(pack, format_hex64(pack));
                 return std::unexpected(store_error(std::move(fetched.error())));
@@ -520,7 +531,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             if (*fetched) {
                 count_pages(false, count);
                 count_run(count);
-                admit(first, pack, k_pack_header_bytes, out);
+                admit(first, pack, k_pack_header_bytes, target);
+                if (!padded.empty())
+                    std::ranges::copy(std::span(padded).first(out.size()), out.begin());
                 return {};
             }
         }

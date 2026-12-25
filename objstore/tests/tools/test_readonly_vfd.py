@@ -49,9 +49,12 @@ class ReadS3(S3):
         # Independent ledger of what the server really sent, for commits, nodes and packs alike.
         ledger = self.server.ledger
         with self.server.lock:
+            self.server.requests.append((self.command, self.path, self.headers.get('Range')))
             ledger[self.command] = ledger.get(self.command, 0) + 1
             if self.command != 'HEAD':
                 ledger['body'] = ledger.get('body', 0) + len(data)
+        if self.path == self.server.bad_range_path:
+            interval = f'bytes 0-{len(data) - 1}/{len(data)}'
         super().reply(status, data, interval)
 
     def log_request(self, *args):
@@ -188,27 +191,99 @@ def check_prefetch(server, dump, store, config, tmp, env):
         assert p.returncode == 0 and not p.stderr and f'({start}): 100, 100' in p.stdout, p
         return [request for _, request in server.pack_trace]
 
-    # Prefetch reads both pages as one coalesced run: one payload GET and one CRC GET.
-    second = ('GET', 'bytes=64-131135')
+    # The snapshot is two pages and EOF lies inside the second, so prefetch_bytes=131072 is clipped to EOF.
+    # That is an eligible whole snapshot: exactly one GET of the complete pack and no slice or CRC GET.
+    whole = ('GET', 'bytes=0-131143')
     plain = trace(config, '0,0')
-    assert second not in plain and ('GET', 'bytes=65600-131135') not in plain, plain
+    assert whole not in plain and ('GET', 'bytes=64-131135') not in plain, plain
     warmed = trace(pf, '0,0')
-    # The second page is read at open although this subset never needs it, and no later GET repeats it.
-    assert second in warmed and warmed.count(second) == 1, warmed
     gets = [r for r in warmed if r[0] == 'GET']
+    assert gets == [whole], warmed
     assert [r for r in trace(pf, '99,198') if r[0] == 'GET'] == gets
-    # A fault in the prefetch GET fails the open: h5dump cannot open the file and prints no object.
-    at = warmed.index(second) + 1
-    for fault, error in ((404, 'S3 object not found'), (416, 'S3 range no longer available'),
-                         (1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch')):
+    # A fault in the whole-pack GET fails the open: h5dump cannot open the file and prints no object.
+
+    def failing(info, at, fault, error):
         server.pack_trace.clear()
         server.fault = (at, fault)
-        p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + pf,
+        p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info,
                             '-d', '/DS_chunked_layout_4', '-s', '99,198', '-c', '1,2', store],
                            cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
         assert server.fault is None, fault
         assert p.returncode == 1 and error in p.stderr, (fault, p)
         assert not re.search(r'\(\d+,\s*\d+\):', p.stdout) and 'DATASET' not in p.stdout, (fault, p)
+
+    faults = ((404, 'S3 object not found'), (416, 'S3 range no longer available'),
+              (1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch'))
+    at = warmed.index(whole) + 1
+    for fault, error in faults:
+        failing(pf, at, fault, error)
+
+    # The full digest of the one complete pack is verified: a flipped byte of page two's CRC, which the
+    # partial path below never reads, is rejected as a digest mismatch with the same single GET and no
+    # fallback to slices.
+    def corrupt(info, offset, error):
+        damaged = bytearray(pack)
+        damaged[offset] ^= 1
+        server.objects[path] = bytes(damaged)
+        try:
+            server.pack_trace.clear()
+            p = subprocess.run([dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info,
+                                '-d', '/DS_chunked_layout_4', '-s', '99,198', '-c', '1,2', store],
+                               cwd=tmp, env=env, timeout=10, capture_output=True, text=True)
+            assert p.returncode == 1 and error in p.stderr and 'DATASET' not in p.stdout, (offset, p)
+            return [r for _, r in server.pack_trace if r[0] == 'GET']
+        finally:
+            server.objects[path] = pack
+
+    path, = {path for path, _ in server.pack_trace}
+    pack = server.objects[path]
+    assert len(pack) == 131144, len(pack)
+    assert corrupt(pf, len(pack) - 1, 'immutable object digest mismatch') == [whole]
+    assert corrupt(pf, 64, 'immutable object digest mismatch') == [whole]
+
+    # Ineligible input: 65536 bytes is not the whole snapshot, since EOF lies in page two. This keeps the
+    # explicit partial path: one payload GET and one CRC GET for page one, each range and CRC checked.
+    pf1 = config + ';prefetch_bytes=65536'
+    payload, crc = ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')
+    requests = trace(pf1, '0,0')
+    assert whole not in requests and payload in requests and crc in requests, requests
+    for target in (payload, crc):
+        for fault, error in faults:
+            failing(pf1, requests.index(target) + 1, fault, error)
+    for offset in (64, 131136):
+        corrupt(pf1, offset, 'pack page checksum mismatch')
+
+
+def check_cold_direct(server, run, dump, store, config):
+    # A fresh reader prefetches the short pack. Reuse suppresses subsequent warm checks.
+    info = config + ';prefetch_bytes=131072;validation=reuse'
+
+    def subset(error=None):
+        server.requests.clear()
+        out, err = run(dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info,
+                       '-d', '/DS_chunked_layout_4', '-s', '99,198', '-c', '1,2', store, error=error)
+        if error:
+            assert 'H5Fopen' in err and 'DATASET' not in out, (out, err)
+        else:
+            assert not err and '(99,198): 100, 100' in out, (out, err)
+        return server.requests.copy()
+
+    trace = subset()
+    assert [(method, path.split('/')[-2], interval) for method, path, interval in trace] == [
+        ('GET', 'commits', None), ('GET', 'nodes', None), ('GET', 'packs', 'bytes=0-131143')], trace
+    for i, (_, path, _) in enumerate(trace[:2]):
+        # Reject Content-Range on a 200 and oversized metadata without a HEAD retry.
+        server.bad_range_path = path
+        try:
+            assert subset('unexpected S3 response type') == trace[:i + 1]
+        finally:
+            server.bad_range_path = None
+        original = server.objects[path]
+        try:
+            server.objects[path] = original + bytes(65536)
+            assert subset('S3 object exceeds size limit') == trace[:i + 1]
+        finally:
+            server.objects[path] = original
 
 
 def check_complete_pack(server, run, dump, store, config):
@@ -531,6 +606,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_validation(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_prefetch(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        check_cold_direct(server, run, tools[0], store, config.replace(tip, chunk_tip))
         check_complete_pack(server, run, tools[0], store, config.replace(tip, padded_tip))
         check_stats(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         helper = Path(cli).with_name('test_readonly_vfd' + Path(cli).suffix)
@@ -619,8 +695,9 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         pack.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
         before = snapshot(tmp)
         bad(store, config, 'pack page checksum mismatch')
-        # A failed prefetch read fails the open with the read's own error.
-        bad(store, config + ';prefetch_bytes=65536', 'pack page checksum mismatch')
+        # The one-page fixture is a whole snapshot, so prefetch reads its complete pack and the full digest
+        # rejects the flipped byte first. Ineligible partial prefetch and its CRC check run in loopback mode.
+        bad(store, config + ';prefetch_bytes=65536', 'immutable object digest mismatch')
     assert snapshot(tmp) == before, 'reader created a path or changed existing files'
 
 
@@ -631,6 +708,7 @@ def main(cli, plugins, fixture, mode, *tools):
             exercise(tmp, cli, plugins, fixture, mode, tools)
             return
         with ThreadingHTTPServer(('127.0.0.1', 0), ReadS3) as http:
+            http.requests, http.bad_range_path = [], None
             http.pair = None
             http.lock = threading.Lock()
             http.range_faults = {}
