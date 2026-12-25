@@ -93,7 +93,7 @@ def compare_tools(run, tools, fixture, store, config):
 def check_pack_reads(server, dump, store, config, tmp, env):
     # The first and last 50x50 chunks lie wholly in different 64 KiB import pages.
     head = ('HEAD', None)
-    first = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
+    first = [('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
     second = [('GET', 'bytes=65600-131135'), ('GET', 'bytes=131140-131143')]
 
     def subset(start, prefix=None, fault=None, error=None):
@@ -116,11 +116,11 @@ def check_pack_reads(server, dump, store, config, tmp, env):
         return requests
 
     warm = subset('0,0')
-    assert warm[:4] == first and warm[4:] and set(warm[4:]) == {head}, warm
+    assert warm[:3] == first and warm[3:] and set(warm[3:]) == {head}, warm
     # The same metadata reads, but replace one warm chunk HEAD with payload and CRC GETs.
     cold = subset('99,198')
-    assert cold[:4] == first and cold.count(head) == warm.count(head) - 1, (warm, cold)
-    assert [r for r in cold[4:] if r != head] == second, cold
+    assert cold[:3] == first and cold.count(head) == warm.count(head) - 1, (warm, cold)
+    assert [r for r in cold[3:] if r != head] == second, cold
     # Target the chunk's fresh HEAD, not an earlier metadata read of the same page.
     chunk = cold.index(second[0])
     assert warm[:chunk] == cold[:chunk] and warm[chunk] == head, (warm, cold)
@@ -135,7 +135,7 @@ def check_pack_reads(server, dump, store, config, tmp, env):
 
 
 def check_validation(server, dump, store, config, tmp, env):
-    # validation=reuse removes only the HEAD of a verified warm hit. Cold reads, and every GET, stay as is.
+    # Reuse reads the small CRC table once, but still checks each fresh payload.
     head = ('HEAD', None)
     reuse = config + ';validation=reuse'
 
@@ -158,18 +158,27 @@ def check_validation(server, dump, store, config, tmp, env):
         strict = trace(config, start)
         assert trace(config + ';validation=strict', start) == strict, start
         reused = trace(reuse, start)
-        assert [r for r in reused if r != head] == [r for r in strict if r != head], (strict, reused)
-        assert reused.count(head) < strict.count(head), (strict, reused)
-        # One HEAD stats the cold first page. A cold second page in the same pack checks the size from the
-        # Content-Range of its GETs, so it adds no HEAD.
-        assert reused.count(head) == 1, reused
-    first = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
-    second = [('GET', 'bytes=65600-131135'), ('GET', 'bytes=131140-131143')]
+        assert head not in reused and head in strict, (strict, reused)
+    first = [('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131143')]
+    second = [('GET', 'bytes=65600-131135')]
     assert trace(reuse, '0,0') == first
     cold = trace(reuse, '99,198')
     assert cold == first + second, cold
-    # The cold second page is validated only by its GET responses, so corrupt each Content-Range.
-    for request in second:
+    for fault, error in ((1, 'object longer than expected'), (-1, 'object shorter than expected'),
+                         (404, 'S3 object not found'), (416, 'S3 range no longer available')):
+        assert trace(reuse, '99,198', first[:1], fault, error) == first[:1]
+    # Neither a damaged cached entry nor a damaged second payload can pass verification.
+    path = server.pack_trace[0][0]
+    pack = server.objects[path]
+    for offset in (65600, 131140):
+        damaged = bytearray(pack)
+        damaged[offset] ^= 1
+        server.objects[path] = bytes(damaged)
+        try:
+            trace(reuse, '99,198', cold, None, 'pack page checksum mismatch')
+        finally:
+            server.objects[path] = pack
+    for request in first[1:] + second:
         prefix = cold[:cold.index(request) + 1]
         for fault, error in ((1, 'S3 Content-Range mismatch'), (-1, 'S3 Content-Range mismatch'),
                              (404, 'S3 object not found'), (416, 'S3 range no longer available')):
@@ -322,13 +331,13 @@ def check_complete_pack(server, run, dump, store, config):
 
     partial_path, requests = subset(65536)
     table = 64 + 8388608
-    slices = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', f'bytes={table}-{table + 3}')]
-    assert partial_path == path and requests[:4] == slices and set(requests[4:]) == {head}, requests
+    slices = [('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', f'bytes={table}-{table + 3}')]
+    assert partial_path == path and requests[:3] == slices and set(requests[3:]) == {head}, requests
 
     # Put concurrency last so truncation at 192 bytes cannot pass unnoticed.
     extra = ';validation=reuse;concurrency=2'
     assert len(info + '65536' + extra) > 192
-    payload, crc = slices[2:]
+    payload, crc = slices[1], ('GET', f'bytes={table}-{table + 511}')
     for faults, error in (({}, None), ({payload: 404}, 'S3 object not found'),
                           ({crc: 416}, 'S3 range no longer available'),
                           # The payload error takes precedence regardless of arrival order.
@@ -339,8 +348,8 @@ def check_complete_pack(server, run, dump, store, config):
             server.range_faults = faults.copy()
         try:
             actual_path, actual = subset(65536, error, extra)
-            assert actual_path == path and actual[:2] == slices[:2], actual
-            assert sorted(actual[2:]) == sorted(slices[2:]), actual
+            assert actual_path == path and actual[:1] == slices[:1], actual
+            assert sorted(actual[1:]) == sorted((payload, crc)), actual
             assert not barrier.broken, (faults, actual)
         finally:
             with server.lock:
@@ -355,8 +364,8 @@ def check_complete_pack(server, run, dump, store, config):
         server.objects[path] = bytes(damaged)
         try:
             failed_path, failed = subset(65536, 'pack page checksum mismatch', ';concurrency=2')
-            assert failed_path == path and failed[:2] == slices[:2], failed
-            assert sorted(failed[2:]) == sorted(slices[2:]), failed
+            assert failed_path == path and failed[:1] == slices[:1], failed
+            assert sorted(failed[1:]) == sorted(slices[1:]), failed
         finally:
             server.objects[path] = pack
 
@@ -367,11 +376,40 @@ STATS = ('read_calls', 'read_bytes', 'page_hits', 'page_misses', 'admissions', '
          'coalesced_pages', 'http_head', 'http_get', 'http_body_bytes', 'http_peak')
 
 
+def check_probe(server, run, helper, store, config):
+    info = config + ';cache_bytes=8388608;locality=probe;prefetch_bytes=8388608'
+
+    def trace(which, validation='reuse', error=None):
+        with server.lock:
+            server.pack_trace.clear()
+        run(helper, which, store, info + ';validation=' + validation, error=error)
+        with server.lock:
+            return [request for _, request in server.pack_trace]
+
+    initial = [('GET', 'bytes=0-1048639'), ('GET', 'bytes=8388672-8389183')]
+    rest = ('GET', 'bytes=1048640-8388671')
+    assert trace('--near') == initial + [rest]
+    # First byte outside the ceiling cancels growth. Returning to page 16 of the first
+    # pack needs its payload but no second CRC GET, even after reading another pack.
+    assert trace('--far') == initial + [('GET', 'bytes=0-65599'), ('GET', 'bytes=131136-131143'),
+                                       ('GET', 'bytes=1048640-1114175')]
+    assert trace('--near', 'strict') == [initial[0], ('GET', 'bytes=8388672-8388735'), rest,
+                                         ('GET', 'bytes=8388736-8389183'), ('HEAD', None)]
+    # The final checksum is not used until growth. Never silently fall back on a bad table.
+    path = server.pack_trace[0][0]
+    pack = server.objects[path]
+    try:
+        server.objects[path] = pack[:-1] + bytes([pack[-1] ^ 1])
+        assert trace('--near', error='pack page checksum mismatch') == initial + [rest]
+    finally:
+        server.objects[path] = pack
+
+
 def check_pack_wave(server, helper, store, config, tmp, env):
     # Last page of a full pack and first page of a two-page pack. Neither is a whole-pack read.
     left = [('GET', 'bytes=8323136-8388671'), ('GET', 'bytes=8389180-8389183')]
     right = [('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
-    prefix = [('HEAD', None), ('GET', 'bytes=0-63')]
+    prefix = [('GET', 'bytes=0-63')]
     ranges = left + right
 
     def wave(limit, stats, fault=False):
@@ -402,7 +440,7 @@ def check_pack_wave(server, helper, store, config, tmp, env):
         for pack in (left, right):
             path, = {path for path, request in trace if request in pack}
             requests = [request for key, request in trace if key == path]
-            assert requests[:2] == prefix and sorted(requests[2:]) == sorted(pack), trace
+            assert requests[:1] == prefix and sorted(requests[1:]) == sorted(pack), trace
         if fault:
             # The helper exits at the failed read, before H5FDclose can print statistics.
             assert p.returncode == 1 and 'H5FDread' in p.stderr, p
@@ -416,7 +454,7 @@ def check_pack_wave(server, helper, store, config, tmp, env):
         assert set(total) == set(STATS) and total['http_peak'] == limit, total
         assert total['read_calls'] == 1 and total['read_bytes'] == 131072, total
         assert total['page_misses'] == 2 and total['page_hits'] == 0, total
-        assert total['http_head'] == ledger['HEAD'] and total['http_get'] == ledger['GET'], total
+        assert total['http_head'] == ledger.get('HEAD', 0) == 0 and total['http_get'] == ledger['GET'], total
         assert total['http_body_bytes'] == ledger['body'], total
 
     for stats in (False, True):
@@ -460,8 +498,8 @@ def check_stats(server, dump, store, config, tmp, env):
         return p.stdout, total
 
     # Reuse isolates one cold fill. Test overlap by request arrival, not elapsed time.
-    prefix = [('HEAD', None), ('GET', 'bytes=0-63')]
-    ranges = [('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131139')]
+    prefix = [('GET', 'bytes=0-63')]
+    ranges = [('GET', 'bytes=64-65599'), ('GET', 'bytes=131136-131143')]
 
     def cold_fill(option, stats):
         parallel = option not in ('', ';concurrency=1')
@@ -477,7 +515,7 @@ def check_stats(server, dump, store, config, tmp, env):
                 records = server.pack_trace.copy()
         trace = [request for _, request in records]
         assert len({path for path, _ in records}) == 1, records
-        assert trace[:2] == prefix and sorted(trace[2:]) == sorted(ranges), trace
+        assert trace[:1] == prefix and sorted(trace[1:]) == sorted(ranges), trace
         assert barrier.broken == (not parallel), (option, trace)
         if not parallel:
             assert trace == prefix + ranges, trace
@@ -590,6 +628,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         run(tools[0], '--policies', store, config, config + ';validation=reuse')
         run(tools[0], '--policies', store, config, config + ';locality=prefix')
         run(tools[0], '--policies', store, config, config + ';locality=adaptive')
+        run(tools[0], '--policies', store, config + ';locality=adaptive', config + ';locality=probe')
         run(tools[0], '--policies', store, config + ';locality=prefix', config + ';locality=adaptive')
         run(tools[0], '--policies', store, config, config + ';cache_bytes=65536')
         run(tools[0], '--policies', store, config + ';cache_bytes=1048576', config + ';cache_bytes=0')
@@ -610,6 +649,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_complete_pack(server, run, tools[0], store, config.replace(tip, padded_tip))
         check_stats(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         helper = Path(cli).with_name('test_readonly_vfd' + Path(cli).suffix)
+        check_probe(server, run, helper, store, config.replace(tip, wave_tip))
         check_pack_wave(server, helper, store, config.replace(tip, wave_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
@@ -650,7 +690,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         for value in ('', '-65536', '+65536', '65536 ', ' 65536', '0x10000', '065536', '00', '1', '65535', '65537',
                       '134283264', '18446744073709551616', '99999999999999999999999', '1e6', '1MiB', '١٢٣'):
             bad(store, config + ';cache_bytes=' + value, size)
-        place = 'expected locality=normal, locality=prefix or locality=adaptive'
+        place = 'expected locality=normal, locality=prefix, locality=adaptive or locality=probe'
         for value in ('', 'Prefix', 'NORMAL', 'Adaptive', 'adaptive ', 'prefix ', 'low', '1'):
             bad(store, config + ';locality=' + value, place)
         for info in (config + ';cache_bytes=65536;cache_bytes=65536', config + ';cache_bytes=0;cache_bytes=65536',

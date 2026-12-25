@@ -359,7 +359,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             suspect_packs.insert(slot.object_id);
         else if (cacheable) {
             drop_pack(slot.object_id);
-            headers.by_pack_id.erase(id);
+            headers.forget_pack(id);
         }
         return std::unexpected(store_error(std::move(error)));
     };
@@ -420,7 +420,7 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const loca
 // Pages are coalesced only inside this one read and only among the pages it touches. A run is
 // consecutive logical pages that are also consecutive in one pack, share one mapping (one extent, or
 // plain page slots) and are either all warm or all cold. A warm run costs one fresh size and extent
-// check. A cold run checks the size by stat or on both exact range GETs with a known header.
+// check. A cold run checks the size by stat or on each exact range GET.
 // Every CRC is validated before any page is admitted. Isolated pages take the established path.
 // Cached readers never have dirty or staged pages, so the radix result is the whole mapping.
 eresult_t<void>
@@ -428,9 +428,13 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 {
     const std::size_t psize       = geometry.size();
     const std::size_t cache_slots = config.page_cache_max;
-    const std::size_t max_run     = std::max<std::size_t>(1, k_run_cap_bytes / psize);
+    const bool        probe       = config.page_locality == page_locality_t::probe;
+    const auto        cap         = probe && prefetching ? k_prefetch_payload_bytes : k_run_cap_bytes;
+    const std::size_t max_run     = std::max<std::size_t>(1, cap / psize);
     constexpr auto    u64_max     = std::numeric_limits<std::uint64_t>::max();
     headers.reuse_page_stat       = true;
+    headers.reuse_crc             = config.page_validation == page_validation_t::reuse;
+    headers.join_prefix           = probe;
 
     // Holds the lookup that ended a run, so no page is looked up twice (the node cache may be off).
     std::optional<std::pair<std::uint64_t, eresult_t<located_t>>> stash;
@@ -465,7 +469,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     };
     auto evict_pack = [&](const sha256_t &pack, const std::string &id) {
         drop_pack(pack);
-        headers.by_pack_id.erase(id);
+        headers.forget_pack(id);
     };
     auto admit = [&](std::uint64_t first, const sha256_t &pack, std::uint64_t offset,
                      std::span<const std::byte> all) {
@@ -613,6 +617,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         for (auto &run : wave) {
             headers.by_pack_id.merge(run.cache.by_pack_id);
+            if (!run.cache.crc_tables.empty())
+                headers.save_crc(run.id, std::move(run.cache.crc_tables.front().second));
             count_pages(false, run.pages.size() / psize);
             count_run(run.pages.size() / psize);
             admit(run.first, run.pack, run.offset, run.pages);
@@ -713,6 +719,10 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 auto &run                 = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
                                                               bytes_t(count * psize), pack_header_cache_t{});
                 run.cache.reuse_page_stat = true;
+                run.cache.reuse_crc       = headers.reuse_crc;
+                run.cache.join_prefix     = headers.join_prefix;
+                if (auto table = headers.find_crc(run.id); !table.empty())
+                    run.cache.save_crc(run.id, bytes_t(table.begin(), table.end()));
                 if (auto it = headers.by_pack_id.find(run.id); it != headers.by_pack_id.end())
                     run.cache.by_pack_id.insert(*it);
                 if (!more) {

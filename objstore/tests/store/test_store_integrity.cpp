@@ -489,12 +489,29 @@ test_refs()
     }
 }
 
+void
+test_crc_budget()
+{
+    pack_header_cache_t cache;
+    for (int i = 0; i < 16; ++i)
+        cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
+    CHECK(cache.find_crc("0").size() == 4096);
+    cache.save_crc("large", std::vector<std::byte>(4097));
+    CHECK(cache.find_crc("large").empty() && cache.find_crc("2").size() == 4096);
+    cache.save_crc("16", std::vector<std::byte>(4));
+    CHECK(cache.crc_tables.size() == 16 && cache.find_crc("1").empty());
+    CHECK(cache.find_crc("0").size() == 4096);
+    cache.forget_pack("0");
+    CHECK(cache.find_crc("0").empty() && cache.find_crc("16").size() == 4);
+}
+
 } // namespace
 
 int
 main()
 {
     return objstore_test::run_test_main([] {
+        test_crc_budget();
         test_immutables();
         test_v2_objects();
         test_refs();

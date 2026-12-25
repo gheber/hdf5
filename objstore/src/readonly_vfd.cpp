@@ -34,6 +34,7 @@ constexpr std::uint64_t cache_unit     = 64 * 1024;
 constexpr std::uint64_t cache_limit    = 128 * 1024 * 1024;
 constexpr std::size_t   cache_pages    = 16; // Omitted cache_bytes: the historical 16 native pages.
 constexpr std::uint64_t prefetch_chunk = k_prefetch_payload_bytes;
+constexpr std::uint64_t probe_bytes    = 1024 * 1024;
 
 struct options_t {
     sha256_t          commit{};
@@ -127,8 +128,11 @@ parse_options(std::string_view text)
                 options.locality = page_locality_t::prefix;
             else if (value == "adaptive")
                 options.locality = page_locality_t::adaptive;
+            else if (value == "probe")
+                options.locality = page_locality_t::probe;
             else
-                throw std::invalid_argument("expected locality=normal, locality=prefix or locality=adaptive");
+                throw std::invalid_argument(
+                    "expected locality=normal, locality=prefix, locality=adaptive or locality=probe");
             have_locality = true;
         }
         else
@@ -221,6 +225,7 @@ struct file_t : H5FD_t {
     bool                        have_cache_bytes;
     std::uint64_t               cache_bytes;
     std::uint64_t               prefetch_bytes;
+    std::uint64_t               probe_end  = 0; // Pending decision only; not part of file identity.
     bool                        emit_stats = false;
     std::uint64_t               read_calls = 0;
     std::uint64_t               read_bytes = 0;
@@ -303,11 +308,9 @@ require(std::expected<T, E> result)
     return std::move(*result);
 }
 
-// Warms the logical prefix through the ordinary verified read path, in chunks of at most 8 MiB, clipped to
-// EOF. The EOA is always restored first. A read or EOA error is not best effort: it is rethrown after the
-// restore, so the open fails.
+// Restore EOA before returning to HDF5, including on deferred prefetch failure.
 void
-prefetch_prefix(session_t &session, std::uint64_t bytes)
+prefetch_range(session_t &session, std::uint64_t begin, std::uint64_t end)
 {
     struct prefetch_scope_t {
         session_t &session;
@@ -321,15 +324,15 @@ prefetch_prefix(session_t &session, std::uint64_t bytes)
         }
     } scope(session);
     const auto  old_eoa = session.eoa();
-    const auto  n       = std::min<std::uint64_t>(bytes, session.eof());
+    const auto  n       = std::min(end, session.eof());
     std::string failure;
     try {
-        if (n) {
+        if (begin < n) {
             if (auto set = session.set_eoa(n); !set)
                 failure = set.error().message;
             else {
-                std::vector<std::byte> buf(static_cast<std::size_t>(std::min(prefetch_chunk, n)));
-                for (std::uint64_t a = 0; a < n && failure.empty(); a += buf.size()) {
+                std::vector<std::byte> buf(static_cast<std::size_t>(std::min(prefetch_chunk, n - begin)));
+                for (auto a = begin; a < n && failure.empty(); a += buf.size()) {
                     const auto len = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), n - a));
                     if (auto read = session.read(a, std::span(buf.data(), len)); !read)
                         failure = read.error().message;
@@ -433,7 +436,17 @@ try {
             options.have_cache_bytes ? options.cache_bytes / page * page : cache_pages * page;
         if (options.prefetch_bytes > capacity)
             throw std::invalid_argument("prefetch_bytes exceeds the page cache payload capacity");
-        prefetch_prefix(*file->session, options.prefetch_bytes);
+        auto end = options.prefetch_bytes;
+        if (options.locality == page_locality_t::probe) {
+            end = std::min(end, prefetch_chunk);
+            // Keep whole-snapshot verification for small files. Never split a native page.
+            const auto initial = std::max(probe_bytes, page);
+            if (end > initial && file->session->eof() > end) {
+                file->probe_end = end;
+                end             = initial;
+            }
+        }
+        prefetch_range(*file->session, 0, end);
     }
     return file.release();
 }
@@ -501,6 +514,17 @@ try {
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency);
 #endif
+    // Only the first valid demand leaving the probe gets a vote. Never chase a distant jump
+    // or use the temporary prefetch EOA to authorize a demand.
+    if (f.probe_end && size && addr <= f.session->eoa() && size <= f.session->eoa() - addr) {
+        const auto initial = std::max(probe_bytes, f.session->page_size());
+        if (addr + size > initial) {
+            const auto end = f.probe_end;
+            f.probe_end    = 0;
+            if (addr + size <= end)
+                prefetch_range(*f.session, initial, end);
+        }
+    }
     const auto result =
         f.session->read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
     if (!result)
@@ -508,6 +532,9 @@ try {
     ++f.read_calls;
     f.read_bytes += size;
     return 0;
+}
+catch (const std::exception &e) {
+    return report(__func__, H5E_READERROR, e.what());
 }
 catch (...) {
     return report(__func__, H5E_READERROR, "unexpected objstore read failure");

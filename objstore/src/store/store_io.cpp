@@ -151,7 +151,7 @@ read_pack_ranges(object_store_t &store, std::string_view id, std::optional<std::
 
 result_t<pack_header_t>
 read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cache,
-            std::optional<std::uint64_t> checked_size)
+            std::optional<std::uint64_t> checked_size, [[maybe_unused]] std::span<std::byte> &prefix)
 {
     std::string key;
     if (cache) {
@@ -160,9 +160,34 @@ read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cac
             return it->second;
     }
     std::array<std::byte, k_pack_header_bytes> bytes;
+    std::optional<std::uint64_t> observed;
+#ifdef OBJSTORE_WITH_S3
+    auto *s3 = dynamic_cast<s3_store_t *>(&store);
+    if (!checked_size && cache && cache->reuse_page_stat && s3 && s3->checks_pack_size_on_get()) {
+        // For a run starting at page zero, include its payload with the cold header. The
+        // caller still checks the decoded geometry, range total and every CRC before admission.
+        std::vector<std::byte> joined;
+        if (!prefix.empty())
+            joined.resize(k_pack_header_bytes + prefix.size());
+        auto total = s3->get_pack_prefix(id, joined.empty() ? std::span<std::byte>(bytes) : std::span(joined));
+        if (!total)
+            return std::unexpected(std::move(total.error()));
+        if (!joined.empty()) {
+            std::ranges::copy_n(joined.begin(), bytes.size(), bytes.begin());
+            std::ranges::copy(std::span(joined).subspan(bytes.size()), prefix.begin());
+            prefix = {}; // No further payload GET needed.
+        }
+        observed = *total;
+    }
+    else
+#endif
     if (auto read = pack_range(store, id, checked_size, 0, bytes); !read)
         return std::unexpected(std::move(read.error()));
     auto header = decode_pack_header(bytes);
+    if (header && observed) {
+        if (auto checked = check_size(*observed, pack_size(*header)); !checked)
+            return std::unexpected(std::move(checked.error()));
+    }
     if (header && cache)
         cache->by_pack_id.emplace(std::move(key), *header);
     return header;
@@ -336,11 +361,11 @@ check_header_range(const pack_header_t &header, std::uint64_t byte_offset, std::
     return {};
 }
 
-// Only page readers request a range total: they must pass it to both nonempty GETs.
+// Only page readers request a range total: they must pass it to every nonempty GET.
 result_t<pack_header_t>
 prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                    std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache,
-                   std::optional<std::uint64_t> *range_total)
+                   std::optional<std::uint64_t> *range_total, std::span<std::byte> &prefix)
 {
     if (auto valid = validate_object_id(pack_id_hex); !valid)
         return std::unexpected(std::move(valid.error()));
@@ -354,8 +379,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
     // The generic checked-range fallback does not verify Content-Range. Require direct S3.
     if (range_total && reuse) {
         const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-        check_on_get =
-            s3 && s3->checks_pack_size_on_get() && hdr_cache->by_pack_id.contains(std::string(pack_id_hex));
+        check_on_get = s3 && s3->checks_pack_size_on_get();
     }
 #endif
     // Share this access's stat even with a cold header GET. Keep header-first
@@ -367,7 +391,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
             return std::unexpected(std::move(meta.error()));
         size = meta->size;
     }
-    auto header = read_header(store, pack_id_hex, hdr_cache, size);
+    auto header = read_header(store, pack_id_hex, hdr_cache, size, prefix);
     if (!header)
         return std::unexpected(std::move(header.error()));
     if (!reuse) {
@@ -397,7 +421,9 @@ result_t<pack_header_t>
 check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                  std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache)
 {
-    return prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache, nullptr);
+    std::span<std::byte> prefix;
+    return prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache, nullptr,
+                              prefix);
 }
 
 result_t<pack_header_t>
@@ -427,26 +453,45 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
                std::size_t page_size, std::span<std::byte> out, pack_header_cache_t *hdr_cache,
                std::size_t required_pages)
 {
-    if (out.size() != page_size)
+    if (out.size() != page_size || page_size > (1ULL << k_max_page_log2))
         return fail(errc_t::invalid_argument, "invalid output size");
-    std::optional<std::uint64_t> checked_size;
-    auto header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, hdr_cache,
-                                     &checked_size);
-    if (!header)
-        return std::unexpected(std::move(header.error()));
-
-    const auto index = (byte_offset - k_pack_header_bytes) / page_size;
-
-    std::vector<std::byte>   page(page_size);
-    std::array<std::byte, 4> crc;
-    const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
-    if (auto read = read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, page, crc_offset, crc);
-        !read)
+    std::vector<std::byte> page(page_size);
+    if (auto read = read_pack_pages(store, pack_id_hex, byte_offset, page_size, 1, page, hdr_cache,
+                                    required_pages); !read)
         return read;
-    if (crc32c(page) != read_le<std::uint32_t>(crc))
-        return fail(errc_t::corrupt, "pack page checksum mismatch");
     std::ranges::copy(page, out.begin());
     return {};
+}
+
+std::span<const std::byte>
+pack_header_cache_t::find_crc(std::string_view id)
+{
+    auto it = std::ranges::find_if(crc_tables, [&](const auto &entry) { return entry.first == id; });
+    if (it == crc_tables.end())
+        return {};
+    crc_tables.splice(crc_tables.begin(), crc_tables, it);
+    return it->second;
+}
+
+void
+pack_header_cache_t::save_crc(std::string_view id, std::vector<std::byte> table)
+{
+    if (table.empty() || table.size() > max_crc_table)
+        return;
+    if (!find_crc(id).empty()) {
+        crc_tables.front().second = std::move(table);
+        return;
+    }
+    if (crc_tables.size() == max_crc_packs)
+        crc_tables.pop_back();
+    crc_tables.emplace_front(id, std::move(table));
+}
+
+void
+pack_header_cache_t::forget_pack(const std::string &id)
+{
+    by_pack_id.erase(id);
+    crc_tables.remove_if([&](const auto &entry) { return entry.first == id; });
 }
 
 result_t<void>
@@ -458,22 +503,56 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
         count > std::numeric_limits<std::size_t>::max() / page_size || out.size() != count * page_size)
         return fail(errc_t::invalid_argument, "invalid output size or page count");
     std::optional<std::uint64_t> checked_size;
-    auto                         header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
-                                                             std::max(required_pages, count), hdr_cache, &checked_size);
+    auto prefix = hdr_cache && hdr_cache->join_prefix && byte_offset == k_pack_header_bytes &&
+                          out.size() <= k_prefetch_payload_bytes
+                      ? out
+                      : std::span<std::byte>{};
+    const bool joining = !prefix.empty();
+    auto header = prepare_pack_range(store, pack_id_hex, byte_offset, page_size, std::max(required_pages, count),
+                                     hdr_cache, &checked_size, prefix);
+    const bool joined = joining && prefix.empty();
     if (!header)
         return std::unexpected(std::move(header.error()));
 
     const auto index = (byte_offset - k_pack_header_bytes) / page_size;
 
-    std::vector<std::byte> crcs(4 * count);
-    const auto crc_offset = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size + 4 * index;
-    if (auto read = read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, out, crc_offset, crcs);
-        !read)
-        return read;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (crc32c(out.subspan(i * page_size, page_size)) != read_le<std::uint32_t>(crcs, 4 * i))
-            return fail(errc_t::corrupt, "pack page checksum mismatch");
+    const auto table = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size;
+    bool reuse = false;
+#ifdef OBJSTORE_WITH_S3
+    const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
+    reuse = checked_size && hdr_cache && hdr_cache->reuse_crc && s3 && s3->checks_pack_size_on_get() &&
+            header->page_count <= pack_header_cache_t::max_crc_table / 4;
+#endif
+    const auto cached = reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
+    const bool hit    = cached.size() == 4 * header->page_count;
+    std::vector<std::byte> fetched;
+    bytes_t crcs;
+    if (hit) {
+        if (!joined) {
+            if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, out); !read)
+                return read;
+        }
+        crcs = cached.subspan(4 * index);
     }
+    else {
+        fetched.resize(4 * (reuse ? header->page_count : count));
+        const auto crc_offset = reuse ? table : table + 4 * index;
+        auto read = joined ? pack_range(store, pack_id_hex, checked_size, crc_offset, fetched)
+                           : read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, out, crc_offset,
+                                              fetched);
+        if (!read)
+            return read;
+        crcs = bytes_t(fetched).subspan(reuse ? 4 * index : 0);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (crc32c(out.subspan(i * page_size, page_size)) != read_le<std::uint32_t>(crcs, 4 * i)) {
+            if (hit)
+                hdr_cache->forget_pack(std::string(pack_id_hex));
+            return fail(errc_t::corrupt, "pack page checksum mismatch");
+        }
+    }
+    if (reuse && !hit)
+        hdr_cache->save_crc(pack_id_hex, std::move(fetched));
     return {};
 }
 

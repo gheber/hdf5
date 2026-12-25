@@ -38,6 +38,29 @@ main(int argc, char **argv)
     hid_t original, copy, second, files[2], space;
     char  config[80];
 
+    if (argc == 4 && (strcmp(argv[1], "--near") == 0 || strcmp(argv[1], "--far") == 0)) {
+        const haddr_t boundary = 8388608;
+        const int     far      = strcmp(argv[1], "--far") == 0;
+        unsigned char data     = 0xff;
+        H5FD_t       *file;
+
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, boundary + 1) >= 0);
+        if (far) {
+            CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, boundary, 1, &data) >= 0);
+            CHECK(data == 0xca);
+        }
+        CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 1048576, 1, &data) >= 0);
+        CHECK(data == 0);
+        CHECK(H5FDget_eoa(file, H5FD_MEM_DRAW) == boundary + 1);
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
     if (argc == 4 && strcmp(argv[1], "--read-boundary") == 0) {
         /* H5Fopen would warm the first pack by reading the superblock. */
         const haddr_t boundary = 8388608;
