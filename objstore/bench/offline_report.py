@@ -371,7 +371,25 @@ def run_sweep(traffic, measured, warmup, execute):
 # M7.9b.3: dataset size and mapping policy. Geometry is recomputed here from the row's own offset.
 SCALING_SIZES = (262144, 524288, 1048576, 4194304, 16777216, 33554432)
 SCALING_WORKLOADS = ("tail_4k", "full_rewrite", "demote_4k")
+# Only the full leaves eliminated by extent promotion have a fixed size.
 NODE_BYTES = 12320
+
+
+def node_total(count, size):
+    # The CSV aggregates dense and bitmap nodes. Check for a possible split.
+    if not 64 * count <= size <= NODE_BYTES * count:
+        return False
+    # Each dense node adds 16 bytes over a maximal bitmap node. The residue
+    # modulo 48 repeats after three candidates; the slot count only decreases.
+    first = max(0, (size - count * (64 + 255 * 48) + 15) // 16)
+    for dense in range(first, min(count + 1, first + 3)):
+        sparse = count - dense
+        slots, remainder = divmod(size - dense * NODE_BYTES - sparse * 64, 48)
+        if not remainder and 0 <= slots <= sparse * 255:
+            return True
+    return False
+
+
 MAX_TREE_HEIGHT = 8
 SCALING_HEADER = (
     "policy dataset_bytes workload dataset_offset start_element file_address logical_calls logical_bytes "
@@ -425,7 +443,7 @@ def validate_scaling(text, policy, size, workload):
          and r["update_put_bytes"] == sum(r[p + "_bytes"] for p in ("pack", "node", "commit", "ref")),
          case + ": PUT breakdown")
     need(r["pack_calls"] >= 1 and r["pack_bytes"] > 0 and r["node_calls"] >= 1
-         and r["node_bytes"] == r["node_calls"] * NODE_BYTES, case + ": pack or node PUTs")
+         and node_total(r["node_calls"], r["node_bytes"]), case + ": pack or node PUTs")
     need(r["commit_calls"] == 1 and r["commit_bytes"] > 0 and r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE,
          case + ": publication")
     need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], case + ": storage")
@@ -561,7 +579,7 @@ def validate_layout(text, policy, layout, workload):
     need(r["update_put_calls"] == sum(r[p + "_calls"] for p in parts)
          and r["update_put_bytes"] == sum(r[p + "_bytes"] for p in parts), case + ": PUT breakdown")
     need(r["pack_calls"] >= 1 and r["pack_bytes"] > 0 and r["node_calls"] >= 1
-         and r["node_bytes"] == r["node_calls"] * NODE_BYTES, case + ": pack or node PUTs")
+         and node_total(r["node_calls"], r["node_bytes"]), case + ": pack or node PUTs")
     need(r["commit_calls"] == 1 and r["commit_bytes"] > 0 and r["ref_calls"] == 1 and r["ref_bytes"] == REF_SIZE,
          case + ": publication")
     need(0 < r["created_immutable_bytes"] <= r["update_put_bytes"] - r["ref_bytes"], case + ": storage")
@@ -703,7 +721,7 @@ def validate_reads(text, policy, layout, cache, pattern):
          case + ": cold read traffic")
     need(1 <= r["cold_node_get_calls"] <= r["tree_nodes"], case + ": cold node GETs above tree nodes")
     need(r["cold_node_get_calls"] <= r["cold_get_calls"], case + ": cold node GETs above cold GETs")
-    need(r["cold_node_get_bytes"] == r["cold_node_get_calls"] * NODE_BYTES, case + ": cold node GET bytes")
+    need(node_total(r["cold_node_get_calls"], r["cold_node_get_bytes"]), case + ": cold node GET bytes")
     need(r["cold_node_get_bytes"] < r["cold_get_bytes"], case + ": node bytes not below total GET bytes")
     if pattern == "seq_full":
         need(r["cold_get_bytes"] >= storage, case + ": full read smaller than the storage")
@@ -1096,7 +1114,7 @@ def validate_history(text, policy, depth, workload):
     need(r["last_get_calls"] > 0 and r["last_get_bytes"] > 0, case + ": last update GET traffic")
     need(r["last_put_calls"] >= 4, case + ": last update PUT calls")
     need(r["last_put_bytes"] > r["last_node_bytes"] + REF_SIZE, case + ": last update PUT bytes")
-    need(r["last_node_bytes"] >= NODE_BYTES and r["last_node_bytes"] % NODE_BYTES == 0, case + ": last node bytes")
+    need(any(node_total(n, r["last_node_bytes"]) for n in range(1, 4)), case + ": last node bytes")
     need(0 < r["last_created_immutable_bytes"] <= r["last_put_bytes"] - REF_SIZE, case + ": last created bytes")
     if depth == 1:
         need(r["first_get_bytes"] == r["last_get_bytes"] and r["first_put_bytes"] == r["last_put_bytes"],
@@ -1119,7 +1137,7 @@ def validate_history(text, policy, depth, workload):
     need(r["stored_commit_bytes"] > 0, case + ": stored commit bytes")
     need(r["stored_packs"] >= 2 and r["stored_pack_bytes"] >= HISTORY_DATASET_BYTES, case + ": stored packs")
     need(r["stored_nodes"] >= r["tip_tree_nodes"], case + ": stored nodes below tip tree nodes")
-    need(r["stored_node_bytes"] == r["stored_nodes"] * NODE_BYTES, case + ": stored node bytes")
+    need(node_total(r["stored_nodes"], r["stored_node_bytes"]), case + ": stored node bytes")
     need(r["stored_immutable_bytes"] == r["stored_pack_bytes"] + r["stored_node_bytes"] + r["stored_commit_bytes"],
          case + ": stored immutable bytes differ from the parts")
     # Cold reads.

@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "objstore/publication_journal.hpp"
 #include "radix.hpp"
 #include "store_test_common.hpp"
 
@@ -18,14 +19,16 @@ namespace {
 // Count attempts, not just newly created objects. A redundant PUT is still a write.
 struct nodes_t final : object_store_t {
     std::map<std::string, std::vector<std::byte>> objects;
-    std::vector<std::string>                      reads, writes;
+    std::vector<std::string>                      reads, writes, node_stats;
     errc_t                                        fail_put = errc_t::ok;
+    bool                                          allow_node_stats = false;
 
     void
     reset_counts()
     {
         reads.clear();
         writes.clear();
+        node_stats.clear();
     }
 
     result_t<put_receipt_t>
@@ -63,6 +66,11 @@ struct nodes_t final : object_store_t {
     result_t<object_meta_t>
     stat_immutable(immutable_kind_t kind, std::string_view id) override
     {
+        if (kind == immutable_kind_t::node) {
+            CHECK(allow_node_stats);
+            node_stats.emplace_back(id);
+            return object_meta_t{objects.at(std::string(id)).size(), {}};
+        }
         CHECK(kind == immutable_kind_t::pack && !pack.empty() && id == format_hex64(sha256_t{1}));
         ++stats;
         return object_meta_t{pack.size(), {}};
@@ -313,6 +321,114 @@ test_sharing()
     CHECK(store.reads.empty() && store.writes.empty());
 }
 
+// The dense header has no occupancy fields or body checksum. Clear records in a
+// full encoding to reproduce a partial legacy object the current writer never emits.
+sha256_t
+legacy_node(nodes_t &store, const node_t &node)
+{
+    CHECK(node.slots[0].kind != slot_kind_t::empty);
+    auto full = node;
+    for (auto &slot : full.slots)
+        if (slot.kind == slot_kind_t::empty)
+            slot = node.slots[0];
+    auto bytes = encode_node(full).value();
+    CHECK(bytes.size() == 12320 && bytes[11] == std::byte{1});
+    for (std::size_t i = 0; i < node.slots.size(); ++i)
+        if (node.slots[i].kind == slot_kind_t::empty)
+            std::fill_n(bytes.begin() + 32 + 48 * i, 48, std::byte{});
+    const auto id = sha256(bytes).value();
+    CHECK(store.put_immutable(immutable_kind_t::node, format_hex64(id), bytes));
+    CHECK(sha256(encode_node(node).value()).value() != id);
+    return id;
+}
+
+void
+test_mixed_sharing()
+{
+    nodes_t    store;
+    const auto g = page_geometry_t::make(12).value();
+    radix_t    tree(store, g, 3);
+    node_t     leaf;
+    leaf.slots[0] = page(1);
+    const auto legacy = legacy_node(store, leaf);
+    leaf.slots[255] = page(2);
+    const auto bitmap = write_node(store, leaf).value();
+    CHECK(bitmap.encoded_size == 160);
+    node_t parent;
+    parent.level    = 1;
+    parent.slots[0] = {slot_kind_t::child, legacy, 0};
+    parent.slots[1] = {slot_kind_t::child, bitmap.id, 0};
+    const radix_root_t old{legacy_node(store, parent), 2};
+    const model_t      model{{0, {{1}, 64}}, {256, {{1}, 64}}, {511, {{2}, 64}}};
+    const std::vector<std::uint64_t> probes{0, 1, 255, 256, 257, 510, 511};
+    check_map(store, g, old, model, probes);
+
+    // Exercise actual reuse verification on both wire formats, not the untouched fast path.
+    const radix_edit_t same[] = {{0, page(1)}, {511, page(2)}};
+    staged_ledger_t    ledger;
+    store.allow_node_stats = true;
+    store.reset_counts();
+    CHECK(tree.rebuild(old, g.page_limit(), same, &ledger).value() == old);
+    CHECK(store.writes.empty());
+    for (const auto &id : {legacy, bitmap.id, old.root_node_id})
+        CHECK(std::ranges::count(store.node_stats, format_hex64(id)) == 2);
+
+    // Copy just the right path. The new bitmap root must still refer to the legacy leaf.
+    store.reset_counts();
+    const auto updated = apply(tree, old, g.page_limit(), {{511, page(3)}});
+    CHECK((store.reads == std::vector<std::string>{format_hex64(old.root_node_id), bitmap.id_hex}));
+    CHECK(store.writes.size() == 2 && store.writes.back() == format_hex64(updated.root_node_id));
+    for (const auto &key : store.writes)
+        CHECK(store.objects.at(key).size() == 160 && store.objects.at(key)[11] == std::byte{2});
+    const auto root = read_node(store, store.writes.back()).value();
+    CHECK(root.slots[0].object_id == legacy && format_hex64(root.slots[1].object_id) == store.writes[0]);
+    auto next = model;
+    next.at(511).first = {3};
+    check_map(store, g, updated, next, probes);
+    check_map(store, g, old, model, probes);
+}
+
+void
+test_shared_cache_length()
+{
+    nodes_t      store;
+    const auto   g = page_geometry_t::make(12).value();
+    node_cache_t cache(store, 2);
+    store.allow_node_stats = true;
+    node_t leaf;
+    leaf.slots[0]   = page(1);
+    leaf.slots[255] = page(2);
+    const auto dense  = legacy_node(store, leaf);
+    const auto bitmap = write_node(store, leaf).value();
+    CHECK(bitmap.encoded_size == 160);
+    auto check = [&](sha256_t id, std::size_t wrong_size, errc_t error) {
+        const auto key   = format_hex64(id);
+        auto      &bytes = store.objects.at(key);
+        const auto saved = bytes;
+        CHECK(valid_node_size(wrong_size)); // Plausible for a different node.
+        auto lookup = [&] {
+            radix_t reader(store, g, 1); // No private hits across attempts.
+            return reader.lookup({id, 1}, 255, &cache);
+        };
+        CHECK(lookup().value().value().object_id == page(2).object_id);
+        store.reset_counts();
+        CHECK(lookup().value().value().object_id == page(2).object_id);
+        CHECK(store.reads.empty() && store.node_stats == std::vector<std::string>{key});
+        bytes.resize(wrong_size);
+        store.reset_counts();
+        const auto bad = lookup();
+        CHECK(!bad && bad.error().code == error);
+        CHECK(store.reads.empty() && store.node_stats == std::vector<std::string>{key});
+        bytes = saved;
+        store.reset_counts();
+        CHECK(lookup().value().value().object_id == page(2).object_id);
+        CHECK(store.reads == std::vector<std::string>{key} && store.node_stats.empty()); // Evicted.
+    };
+    check(dense, 160, errc_t::short_object); // Same length as the re-encoded legacy leaf.
+    check(bitmap.id, 112, errc_t::short_object);
+    check(bitmap.id, 208, errc_t::corrupt);
+}
+
 void
 test_masked_replacement()
 {
@@ -402,6 +518,27 @@ test_pruning()
     CHECK(!missing && missing.error().code == errc_t::not_found && missing.error().reason == reason_t::none);
     auto boundary = tree.rebuild(old, 513, {});
     CHECK(!boundary && boundary.error().code == errc_t::not_found);
+}
+
+void
+test_empty_committed_node()
+{
+    nodes_t    store;
+    radix_t    tree(store, page_geometry_t::make(12).value(), 2);
+    const auto leaf = write_node(store, node_t{}).value();
+    CHECK(read_node(store, leaf.id_hex)); // Valid wire encoding, not a valid subtree.
+    CHECK(!tree.lookup({}, 0).value());
+    node_t parent;
+    parent.level    = 1;
+    parent.slots[1] = {slot_kind_t::child, leaf.id, 0};
+    const radix_root_t root{write_node(store, parent).value().id, 2};
+    CHECK(!tree.lookup(root, 0).value());
+    store.reset_counts();
+    const auto lookup = tree.lookup(root, 256);
+    CHECK(!lookup && lookup.error().code == errc_t::corrupt);
+    const auto trim = tree.rebuild(root, 257, {});
+    CHECK(!trim && trim.error().code == errc_t::corrupt);
+    CHECK(store.writes.empty());
 }
 
 void
@@ -503,7 +640,10 @@ main()
         test_promotion(false);
         test_promotion(true);
         test_sharing();
+        test_mixed_sharing();
+        test_shared_cache_length();
         test_pruning();
+        test_empty_committed_node();
         test_cache_and_errors();
     });
 }

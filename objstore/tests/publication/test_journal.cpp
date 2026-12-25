@@ -70,17 +70,25 @@ stage(const fs::path &root)
     node_t node;
     node.slots[0] = {slot_kind_t::page, pack->id, k_pack_header_bytes};
     auto leaf     = write_node(*store, node);
-    CHECK(leaf && ledger.record(*store, kind_t::node, leaf->id, k_node_total_bytes_m1, leaf->receipt));
+    CHECK(leaf && leaf->encoded_size == 112);
+    CHECK(ledger.record(*store, kind_t::node, leaf->id, leaf->encoded_size, leaf->receipt));
+    // Share the pack page across a dense sibling and the one-entry bitmap leaf.
+    node.slots.fill(node.slots[0]);
+    auto dense = write_node(*store, node);
+    CHECK(dense && dense->encoded_size == k_node_total_bytes_m1);
+    CHECK(ledger.record(*store, kind_t::node, dense->id, dense->encoded_size, dense->receipt));
     node_t parent;
     parent.level    = 1;
     parent.slots[0] = {slot_kind_t::child, leaf->id, 0};
+    parent.slots[1] = {slot_kind_t::child, dense->id, 0};
     auto top        = write_node(*store, parent);
-    CHECK(top && ledger.record(*store, kind_t::node, top->id, k_node_total_bytes_m1, top->receipt));
+    CHECK(top && top->encoded_size == 160);
+    CHECK(ledger.record(*store, kind_t::node, top->id, top->encoded_size, top->receipt));
     commit_t commit;
     commit.branch       = "main";
     commit.op_id        = op;
     commit.parent_id    = prior.head.tip_commit_id;
-    commit.eof          = 4096;
+    commit.eof          = 512 * 4096;
     commit.root_node_id = top->id;
     commit.height       = 2;
     auto written        = write_commit(*store, commit);
@@ -116,12 +124,16 @@ check_graph(object_store_t &store, const journal_intent_t &intent)
     CHECK(commit && commit->op_id == intent.op && commit->branch == intent.request.branch() &&
           commit->parent_id == prior.head.tip_commit_id);
     walk(walk, commit->root_node_id);
+    std::set<std::uint64_t> node_sizes;
     for (const auto &object : intent.staged) {
+        if (object.kind == kind_t::node)
+            node_sizes.insert(object.size);
         CHECK(actual.emplace(object.kind, object.id).second);
         auto meta = store.stat_immutable(object.kind, format_hex64(object.id));
         CHECK(meta && meta->size == object.size && meta->version == object.version);
     }
-    CHECK(expected.size() == 4 && expected == actual);
+    CHECK(expected.size() == 5 && expected == actual);
+    CHECK((node_sizes == std::set<std::uint64_t>{112, 160, k_node_total_bytes_m1}));
 }
 
 void
@@ -139,6 +151,7 @@ recover(const fs::path &root, std::string_view expected_head)
             CHECK(intent.request.prior() && intent.request.prior()->head == prior.head);
             CHECK(intent.request.prior()->version_token == prior.version_token);
             CHECK(std::get<if_match_t>(intent.request.condition()).expected_token == prior.version_token);
+            CHECK(journal->load(op).value().staged == intent.staged);
             check_graph(*store, intent);
         }
         else {
@@ -296,6 +309,26 @@ corruption()
     fs::rename(file, dir / "intent-bad-name");
     CHECK(!journal->scan().complete());
     fs::rename(dir / "intent-bad-name", file);
+    // A valid outer checksum must not admit a length between two possible bitmap sizes.
+    CHECK(fs::remove(file));
+    const auto staged = stage(root);
+    CHECK(journal->persist(op, publication_kind_t::advance, staged.request, staged.ledger));
+    const auto intent = journal->load(op).value();
+    const auto leaf = std::ranges::find_if(intent.staged, [](const auto &object) {
+        return object.kind == kind_t::node && object.size == 112;
+    });
+    CHECK(leaf != intent.staged.end());
+    original = read_file(file);
+    bytes    = original;
+    const auto id = std::as_bytes(std::span(leaf->id));
+    const auto match = std::ranges::search(std::as_bytes(std::span(bytes)), id);
+    CHECK(!match.empty());
+    const auto size_offset = match.end() - std::as_bytes(std::span(bytes)).begin();
+    CHECK(bytes.at(size_offset) == 112); // Little-endian size immediately follows the object ID.
+    bytes[size_offset] = 113;
+    resign(bytes);
+    reject(bytes);
+    write_file(file, original);
     fs::create_symlink(file.filename(), dir / final_name({5}));
     CHECK(!journal->scan().complete());
     CHECK(fs::is_symlink(dir / final_name({5})));

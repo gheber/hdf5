@@ -214,10 +214,15 @@ test_storage_faults(immutable_kind_t kind, auto read, const bytes_t &bytes, std:
         auto      extra = bytes;
         extra.push_back(std::byte{});
         const auto key = object_id(extra);
-        // A node already occupies the entire class limit, so even the raw read must reject it.
+        // Only a dense node already occupies the entire class limit.
         CHECK(f.store->put_immutable(kind, key, extra).value().created);
-        if (kind == immutable_kind_t::node)
-            CHECK(fails(f.store->get_immutable(kind, key, UINT64_MAX), errc_t::corrupt));
+        if (kind == immutable_kind_t::node) {
+            const auto raw = f.store->get_immutable(kind, key, UINT64_MAX);
+            if (bytes.size() == k_max_node_bytes)
+                CHECK(fails(raw, errc_t::corrupt));
+            else
+                CHECK(raw == extra);
+        }
         CHECK(fails(read(*f.store, key), errc_t::corrupt));
     }
     {
@@ -318,9 +323,15 @@ test_immutables()
     node_t         node;
     node.slots[0]   = {slot_kind_t::page, sha256(encoded).value(), k_pack_header_bytes};
     const auto leaf = encode_node(node).value();
-    // The slot ID remains structurally valid. Nodes have a CRC only on the header.
-    test_storage_faults(node_kind, read_node, leaf, k_node_header_bytes, k_node_header_bytes + 8);
+    // Flip an ID byte outside both CRCs. Only the object digest detects it.
+    test_storage_faults(node_kind, read_node, leaf, k_node_header_bytes, 72);
     test_checksums(node_kind, read_node, leaf, k_node_header_bytes - 4);
+    test_checksums(node_kind, read_node, leaf, k_node_header_bytes); // Bitmap under a matching digest.
+    node.slots.fill(node.slots[0]);
+    const auto dense = encode_node(node).value();
+    CHECK(dense.size() == k_max_node_bytes);
+    test_storage_faults(node_kind, read_node, dense, k_node_header_bytes, 40);
+    test_checksums(node_kind, read_node, dense, k_node_header_bytes - 4);
     test_ceilings(node_kind, read_node, 12'321, 1ULL << 30);
 
     commit_t commit;
@@ -359,7 +370,7 @@ test_v2_objects()
     leaf.slots[0]         = {slot_kind_t::external_page, binding, 61};
     leaf.slots[1]         = {slot_kind_t::page, sha256_t{3}, 64};
     const auto leaf_bytes = encode_node(leaf).value();
-    test_storage_faults(immutable_kind_t::node, read_node, leaf_bytes, k_node_header_bytes, 40);
+    test_storage_faults(immutable_kind_t::node, read_node, leaf_bytes, k_node_header_bytes, 72);
     test_checksums(immutable_kind_t::node, read_node, leaf_bytes, 28);
     const auto child = write_node(*f.store, leaf).value();
     node_t     root;

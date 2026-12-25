@@ -54,8 +54,8 @@ invalid(const char *message)
 
 template <class Key>
 void
-admit(std::map<Key, std::shared_ptr<const node_t>> &cache, std::deque<Key> &fifo, std::size_t capacity,
-      const Key &key, const std::shared_ptr<const node_t> &node)
+admit(std::map<Key, std::shared_ptr<const node_object_t>> &cache, std::deque<Key> &fifo,
+      std::size_t capacity, const Key &key, const std::shared_ptr<const node_object_t> &node)
 {
     if (!capacity)
         return;
@@ -84,10 +84,10 @@ struct node_cache_t::impl_t {
     {
     }
 
-    const std::size_t                              capacity;
-    std::mutex                                     mutex;
-    std::map<key_t, std::shared_ptr<const node_t>> nodes;
-    std::deque<key_t>                              fifo;
+    const std::size_t                                     capacity;
+    std::mutex                                            mutex;
+    std::map<key_t, std::shared_ptr<const node_object_t>> nodes;
+    std::deque<key_t>                                     fifo;
 };
 
 node_cache_t::node_cache_t(object_store_t &store, std::size_t max_nodes)
@@ -119,10 +119,12 @@ radix_t::validate(const node_t &node, std::uint8_t level) const
 
     // The domain is a power of two. Ancestors have checked all higher digits, so this check is
     // independent of the path and remains valid in the cache for this geometry.
+    bool occupied = false;
     for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
         const auto &slot = node.slots[i];
         if (slot.kind == slot_kind_t::empty)
             continue;
+        occupied = true;
         if ((i << (8 * level)) >= geometry_.page_limit())
             return corrupt("radix prefix outside page domain");
         if (level == 0 && !valid_page(slot))
@@ -133,6 +135,9 @@ radix_t::validate(const node_t &node, std::uint8_t level) const
             return corrupt("invalid radix extent binding or offset");
     }
 
+    // An empty subtree has no node object in a committed tree.
+    if (!occupied)
+        return corrupt("empty committed radix node");
     return {};
 }
 
@@ -140,7 +145,7 @@ eresult_t<radix_t::node_ptr_t>
 radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
 {
     if (auto found = cache_.find(id); found != cache_.end()) {
-        if (found->second->level != level)
+        if (found->second->node.level != level)
             return corrupt("unexpected radix node level");
         return found->second;
     }
@@ -165,29 +170,30 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
             }
         };
         auto meta = store_.stat_immutable(immutable_kind_t::node, format_hex64(id));
-        if (!meta || meta->size != k_node_total_bytes_m1) {
+        if (!meta || meta->size != ptr->encoded_size) {
             evict();
             if (!meta)
                 return std::unexpected(
                     engine_error_t{meta.error().code, reason_t::none, meta.error().message});
-            if (meta->size < k_node_total_bytes_m1)
+            if (meta->size < ptr->encoded_size)
                 return std::unexpected(engine_error_t{
                     errc_t::short_object, reason_t::none,
                     meta->size < k_node_header_bytes ? "short node header" : "object shorter than expected"});
             return corrupt("object longer than expected");
         }
-        if (auto checked = validate(*ptr, level); !checked) {
+        if (auto checked = validate(ptr->node, level); !checked) {
             evict();
             return std::unexpected(checked.error());
         }
     }
     else {
-        auto node = read_node_with_extents(store_, format_hex64(id), geometry_.log2());
-        if (!node)
-            return std::unexpected(engine_error_t{node.error().code, reason_t::none, node.error().message});
-        if (auto checked = validate(*node, level); !checked)
+        auto object = read_node_object(store_, format_hex64(id), geometry_.log2());
+        if (!object)
+            return std::unexpected(
+                engine_error_t{object.error().code, reason_t::none, object.error().message});
+        if (auto checked = validate(object->node, level); !checked)
             return std::unexpected(checked.error());
-        ptr = std::make_shared<const node_t>(std::move(*node));
+        ptr = std::make_shared<const node_object_t>(std::move(*object));
         if (pool) {
             std::lock_guard lock(pool->mutex);
             admit(pool->nodes, pool->fifo, pool->capacity, key, ptr);
@@ -213,10 +219,10 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
     auto level = root.height;
     for (;;) {
         --level;
-        auto node = load(id, level, shared);
-        if (!node)
-            return std::unexpected(node.error());
-        const auto &slot = (*node)->slots[(page >> (8 * level)) & 255];
+        auto object = load(id, level, shared);
+        if (!object)
+            return std::unexpected(object.error());
+        const auto &slot = (*object)->node.slots[(page >> (8 * level)) & 255];
         if (slot.kind == slot_kind_t::empty)
             return std::nullopt;
         if (slot.kind != slot_kind_t::child)
@@ -283,14 +289,16 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         mask_from - base >= (1ULL << (8 * height)))
         return old;
 
-    node_t node;
-    node.level           = height - 1;
-    const bool inherited = old.height == height;
+    node_t        node;
+    std::uint64_t inherited_size = 0;
+    node.level                   = height - 1;
+    const bool inherited         = old.height == height;
     if (inherited) {
         auto loaded = load(old.root_node_id, node.level, nullptr);
         if (!loaded)
             return std::unexpected(loaded.error());
-        node = **loaded;
+        node           = (*loaded)->node;
+        inherited_size = (*loaded)->encoded_size;
     }
 
     // Visit high digits first. When zero is the only surviving root digit, its child becomes
@@ -362,9 +370,9 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     if (!occupied)
         return radix_root_t{};
     // The early full-keep return above inherits a subtree without staging it.
-    auto reuse = [&](const sha256_t &id) -> eresult_t<radix_root_t> {
+    auto reuse = [&](const sha256_t &id, std::uint64_t size) -> eresult_t<radix_root_t> {
         if (ledger) {
-            auto recorded = ledger->record_reuse(store_, immutable_kind_t::node, id, k_node_total_bytes_m1);
+            auto recorded = ledger->record_reuse(store_, immutable_kind_t::node, id, size);
             if (!recorded)
                 return std::unexpected(engine_error_t{recorded.error().code, reason_t::none,
                                                       std::move(recorded.error().message)});
@@ -372,7 +380,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         return radix_root_t{id, height};
     };
     if (!changed)
-        return reuse(old.root_node_id);
+        return reuse(old.root_node_id, inherited_size);
 
     if (replacing) {
         auto bytes = encode_node(node);
@@ -382,9 +390,9 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (!id)
             return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
         // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
-        auto existing = read_node_with_extents(store_, format_hex64(*id), geometry_.log2());
+        auto existing = read_node_object(store_, format_hex64(*id), geometry_.log2());
         if (existing)
-            return reuse(*id);
+            return reuse(*id, existing->encoded_size);
         const auto &error = existing.error();
         if (error.code != errc_t::not_found)
             return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});

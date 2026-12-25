@@ -54,7 +54,7 @@ class radix_t {
 
   private:
     bool valid_page(const node_slot_t &slot) const;
-    using node_ptr_t = std::shared_ptr<const node_t>;
+    using node_ptr_t = std::shared_ptr<const node_object_t>;
     eresult_t<void>         validate(const node_t &node, std::uint8_t level) const;
     eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level, node_cache_t *shared);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,

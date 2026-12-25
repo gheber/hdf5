@@ -1811,6 +1811,60 @@ Total pack size: $64 + 3 \times 4096 + 3 \times 4 = 64 + 12288 + 12 = \mathbf{12
 
 ### 4.2 Node
 
+#### M8.9 adaptive serialization (current format)
+
+This section supersedes the M1 dense-only rules and examples below, including
+fixed-length assumptions in the M1 I/O and test tables. A decoded node still
+has 256 slots. Only serialization changes. Writers choose the encoding from
+the number `n` of nonempty slots, not from the number of edits. Readers accept
+both encodings in the same tree without rewriting existing objects.
+
+| Header offset | Width (bytes) | Field | Encoding 1 (dense) | Encoding 2 (bitmap) |
+| --- | --- | --- | --- | --- |
+| 0 | 8 | Magic | `H5OSNOD1` | Same |
+| 8 | 2 | Version | 1 or 2, as determined by slots | Same |
+| 10 | 1 | Level | 0 to 7 | Same |
+| 11 | 1 | Slot encoding | 1 | 2 |
+| 12 | 2 | Fanout | 256 | 256 |
+| 14 | 2 | Count | Zero | `n` from 0 to 255 |
+| 16 | 4 | Bitmap CRC-32C | Zero | CRC-32C of bytes 32 through 63 |
+| 20 | 8 | Reserved | All zero | All zero |
+| 28 | 4 | Header CRC-32C | CRC-32C of bytes 0 through 27 | Same |
+
+All integers are little-endian. Both encodings use the same 48-byte records.
+
+- **Dense:** Emit only for `n = 256`. Store all slots at `32 + 48*i` for a
+  total of 12,320 bytes. Legacy dense nodes with empty slots remain valid
+  under the original rules, including rejection of all-empty dense nodes.
+- **Bitmap:** For `n < 256`, store a 32-byte occupancy bitmap at offset 32.
+  Index `i` uses bit `i % 8` of byte `32 + i / 8` (integer division, least
+  significant bit first). A clear bit supplies an all-zero decoded slot and
+  consumes no record. Store one **nonempty** record per set bit, in ascending
+  index order, starting at offset 64. Total length is `64 + 48*n` bytes.
+  Thus the three-page example below now has bitmap byte `07` followed by
+  31 zero bytes and three records at 64, 112 and 160, for 208 bytes total.
+  Zero entries encode as a version 1 header and an all-zero bitmap (64 bytes).
+  The empty committed map still uses height zero and no root node.
+
+Version is independent of encoding. Native pages and child pointers alone use
+version 1. Version 2 requires an external page (tag 4 at level 0) or an extent
+(native tag 4 or external tag 5 at level 1). Tag 3 remains reserved. Only
+`decode_node_with_extents` with `page_log2 = 12` accepts extents. All existing
+level, padding, nonzero ID, offset, alignment and range checks still apply.
+Even omitted empty slots must have zero ID and offset on input.
+
+`valid_node_size` tests only whether a length is possible. Require a complete
+32-byte header (`short_object` otherwise). Validate the header CRC and all
+header fields before using the encoding and count to derive the exact length.
+A shorter body is `short_object` even if its size fits another count. Trailing
+bytes, malformed headers, bitmap CRC or population mismatches, and invalid
+records are `corrupt`. Validate the bitmap before consuming any records.
+The whole-object digest and receipt size use the actual serialized bytes, not
+an expanded node or a re-encoding. Re-encoding a partial legacy dense node
+changes its ID; reading it does not.
+
+#### Original M1 dense specification and worked example
+
 A radix-tree node (`nodes/<id>`, `sections/design.tex:136`) comprises a **32-byte
 fixed header** followed by `fanout` (`256` in M1; `poc/CHARTER.md:159-162`)
 fixed-width **48-byte slot records**.

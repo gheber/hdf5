@@ -27,6 +27,7 @@ inline constexpr std::uint64_t k_max_pack_payload_bytes = 256ULL << 20;
 inline constexpr std::size_t k_pack_header_bytes = 64;
 inline constexpr std::size_t k_node_header_bytes = 32;
 inline constexpr std::size_t k_node_slot_bytes   = 48;
+inline constexpr std::size_t k_node_bitmap_bytes = k_node_fanout_m1 / 8;
 inline constexpr std::size_t k_node_total_bytes_m1 =
     k_node_header_bytes + k_node_fanout_m1 * k_node_slot_bytes;
 inline constexpr std::size_t k_commit_header_bytes = 176;
@@ -44,6 +45,15 @@ inline constexpr std::size_t k_max_node_bytes = k_node_total_bytes_m1;
 inline constexpr std::size_t k_max_commit_bytes =
     k_commit_header_bytes + k_max_commit_var_bytes_v2 + k_commit_crc_bytes;
 inline constexpr std::size_t k_max_ref_bytes = k_ref_encoded_size;
+
+// Size filter only. The protected header determines the exact length on decode.
+constexpr bool
+valid_node_size(std::uint64_t size) noexcept
+{
+    constexpr auto prefix = k_node_header_bytes + k_node_bitmap_bytes;
+    return size == k_node_total_bytes_m1 ||
+           (size >= prefix && size < k_node_total_bytes_m1 && (size - prefix) % k_node_slot_bytes == 0);
+}
 
 struct pack_header_t {
     std::uint8_t  page_log2  = 12;

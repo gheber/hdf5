@@ -110,9 +110,19 @@ def check_build(cache, build, live):
         raise ValueError("incomplete build")
 
 
-def samples(raw, sweep=False):
+def phase_counts(sweep, live):
+    table = SWEEP_PHASES if sweep else PHASES
+    if live:
+        return table
+    # The retained live commit has a dense leaf. The loopback seed now
+    # writes a bitmap and nine page slots instead, fetched once at open.
+    *counts, body = table["open"]
+    return {**table, "open": (*counts, body - 12320 + 64 + 9 * 48)}
+
+
+def samples(raw, sweep=False, live=False):
     # Only the collector's canonical ASCII representation can reach the output file.
-    phase_table = SWEEP_PHASES if sweep else PHASES
+    phase_table = phase_counts(sweep, live)
     count = SWEEP_TRIALS + 1 if sweep else 4
     lines = raw.decode("ascii").split("\n")
     if len(lines) != count * len(phase_table) + 2 or lines[0] != (SWEEP_HEADER if sweep else HEADER) or lines[-1]:
@@ -154,8 +164,8 @@ def cost(count):
     return format(RATE * count, "f")
 
 
-def summary(trials, sweep=False):
-    phase_table = SWEEP_PHASES if sweep else PHASES
+def summary(trials, sweep=False, live=False):
+    phase_table = phase_counts(sweep, live)
     text = io.StringIO()
     writer = csv.writer(text, lineterminator="\n")
     writer.writerow(["phase", "logical_bytes", "s3_head_200_calls", "s3_get_200_calls", "s3_get_206_calls",
@@ -220,7 +230,7 @@ def run(args):
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     manifest["end_utc"] = utc()
     raw = result.stdout
-    report, calls = summary(samples(raw, args.sweep), args.sweep)
+    report, calls = summary(samples(raw, args.sweep, live), args.sweep, live)
     manifest["pricing"] = {
         "scope": "Request-only estimate; no transfer costs or invoice amounts",
         "basis": "live reads" if live else "modeled loopback reads",

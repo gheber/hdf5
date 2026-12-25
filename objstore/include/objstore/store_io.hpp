@@ -22,6 +22,11 @@ struct write_object_result_t {
     std::uint64_t encoded_size = 0;  // From the encoder, not the backend.
 };
 
+struct node_object_t {
+    node_t        node;
+    std::uint64_t encoded_size; // Verified wire length. Re-encoding a legacy node can change it.
+};
+
 struct pack_object_t {
     pack_header_t          header = {};
     std::vector<std::byte> pages; // Contiguous payload without the CRC table.
@@ -103,6 +108,8 @@ result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_h
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);
 // Only readers with the commit geometry may interpret extent slots.
+result_t<node_object_t> read_node_object(object_store_t &store, std::string_view node_id_hex,
+                                         std::uint8_t page_log2);
 result_t<node_t> read_node_with_extents(object_store_t &store, std::string_view node_id_hex,
                                         std::uint8_t page_log2);
 

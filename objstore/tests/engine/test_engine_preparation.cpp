@@ -162,13 +162,13 @@ reuse(bool replace, bool drift)
         return;
     }
     auto expected = store.uploads;
-    auto add_node = [&](sha256_t id) {
-        expected.push_back({kind_t::node, id, k_node_total_bytes_m1, store.version(format_hex64(id))});
+    auto add_node = [&](sha256_t id, std::uint64_t size) {
+        expected.push_back({kind_t::node, id, size, store.version(format_hex64(id))});
     };
-    add_node(root);
-    add_node(node.slots[0].object_id);
+    add_node(root, 160); // Two children, each with one page.
+    add_node(node.slots[0].object_id, 112);
     if (replace)
-        add_node(node.slots[1].object_id);
+        add_node(node.slots[1].object_id, 112);
     store.check(publication_kind_t::advance, result, expected);
 }
 
