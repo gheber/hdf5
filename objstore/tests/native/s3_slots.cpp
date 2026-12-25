@@ -9,6 +9,7 @@
 #include "s3_slot_store.hpp"
 #ifndef OBJSTORE_LIVE_S3_SLOTS
 #include "s3_ref_emulator.hpp"
+#include "s3_slot_restart.hpp"
 #endif
 
 namespace {
@@ -308,6 +309,8 @@ offline(std::string_view which)
     server.start();
     if (which == "guards")
         guards(server, run);
+    else if (which.starts_with("restart_"))
+        slot_restart::exercise(server, run, which);
     else if (which == "protocol")
         protocol(server, run);
     else {
@@ -346,6 +349,13 @@ main(int argc, char **argv)
         }
         exercise({argv[2], argv[3], new_prefix(), true});
 #else
+        if (argc == 7 && std::string_view(argv[1]) == "--restart") {
+            const auto port = std::stoul(argv[3]);
+            CHECK(port > 0 && port <= 65535);
+            slot_restart::child({"bucket", "us-east-1", argv[2], true, unsigned(port)}, argv[4], argv[5],
+                                argv[6]);
+            return;
+        }
         CHECK(argc == 2);
         offline(argv[1]);
 #endif

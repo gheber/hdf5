@@ -148,13 +148,15 @@ struct s3_ref_emulator_t {
     }
 
     void
-    fault_next(fault_t fault)
+    fault_next(fault_t fault, std::string key = {})
     {
         std::lock_guard g(mu);
         next_fault = fault;
+        fault_key  = std::move(key);
     }
 
   private:
+    std::string               fault_key;
     fault_t                   next_fault = fault_t::none;
     std::optional<observed_t> delayed;
 
@@ -318,13 +320,14 @@ struct s3_ref_emulator_t {
                     out.resize(out.find("\r\n\r\n") + 4);
             }
             else {
-                auto fault = std::exchange(next_fault, fault_t::none);
+                auto fault = fault_key.empty() || fault_key == key ? std::exchange(next_fault, fault_t::none)
+                                                                  : fault_t::none;
                 if (fault == fault_t::delay_until_retry) {
                     // Disconnect, but retain the parsed PUT. Let the retry's GET see the old head.
                     delayed = obs;
                     return;
                 }
-                if (delayed) {
+                if (delayed && delayed->key == key) {
                     // Linearize the original immediately before the retry under the same lock.
                     auto retry = obs;
                     obs        = std::move(*delayed);

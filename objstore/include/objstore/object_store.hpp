@@ -72,8 +72,18 @@ result_t<void> validate_branch_name(std::string_view branch) noexcept;
 // with neither NUL nor backslash.
 result_t<void> validate_external_key(std::string_view key) noexcept;
 
+struct journal_binding_t;
+struct journal_intent_t;
+
 class object_store_t {
   public:
+    // Independently provisioned stores can veto recovery against their retained evidence.
+    virtual bool
+    accepts_recovery(const journal_binding_t &, const journal_intent_t &)
+    {
+        return true;
+    }
+
     virtual ~object_store_t() = default;
 
     virtual store_capabilities_t capabilities() const noexcept = 0;
