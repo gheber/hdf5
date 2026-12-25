@@ -198,12 +198,11 @@ damaged_recovery(server_t &server, os_store_t &store, const std::string &slot)
     os_info_t info{};
     CHECK(os_info(txn, &info) == OS_OK && info.state == OS_UNRESOLVED);
     const auto intent = store.journal->load(parse_hex32(info.operation).value()).value();
-    const auto pack   = std::ranges::find_if(intent.staged, [](const auto &obj) {
-        return obj.kind == immutable_kind_t::pack;
-    });
+    const auto pack   = std::ranges::find_if(
+        intent.staged, [](const auto &obj) { return obj.kind == immutable_kind_t::pack; });
     CHECK(pack != intent.staged.end());
-    const auto key = server.run_prefix + "lineage/packs/" + format_hex64(pack->id);
-    auto flip_byte = [&] {
+    const auto key       = server.run_prefix + "lineage/packs/" + format_hex64(pack->id);
+    auto       flip_byte = [&] {
         std::lock_guard lock(server.mu);
         auto           &body = server.objects.at(key).body;
         CHECK(!body.empty());
@@ -214,8 +213,7 @@ damaged_recovery(server_t &server, os_store_t &store, const std::string &slot)
     os_recovery_t proof{};
     CHECK(os_reconcile(txn, 8, &proof) == OS_UNKNOWN && proof.outcome == OS_PROOF_UNKNOWN &&
           !proof.retryable && !proof.attempted);
-    CHECK(os_retry_exact(txn, &proof) == OS_UNKNOWN && proof.outcome == OS_PROOF_UNKNOWN &&
-          !proof.attempted);
+    CHECK(os_retry_exact(txn, &proof) == OS_UNKNOWN && proof.outcome == OS_PROOF_UNKNOWN && !proof.attempted);
     CHECK(os_info(txn, &info) == OS_OK && info.state == OS_UNRESOLVED);
     const auto refused = slice_log(server, recovery_mark);
     CHECK(count_puts(refused) == 0 && !has_object(server, slot));
@@ -288,10 +286,10 @@ exercise(server_t &server, const run_t &run)
             bad_prefix.prefix = bad_str;
             CHECK(os_store_open_s3_slots(&bad_prefix, &out) != OS_OK && !out);
 
-            auto bad_id       = make_config(run, bad_str, refusal_jdir.c_str());
+            auto bad_id = make_config(run, bad_str, refusal_jdir.c_str());
             CHECK(os_store_open_s3_slots(&bad_id, &out) != OS_OK && !out);
 
-            auto bad_jdir     = make_config(run, identity.c_str(), bad_str);
+            auto bad_jdir = make_config(run, identity.c_str(), bad_str);
             CHECK(os_store_open_s3_slots(&bad_jdir, &out) != OS_OK && !out);
         }
 
@@ -300,9 +298,9 @@ exercise(server_t &server, const run_t &run)
 
     // 2. Attach-only enforcement: an unprovisioned prefix must be refused without creating _reserved.
     {
-        os_store_t *out     = nullptr;
-        const auto  mark    = log_cursor(server);
-        auto        unprov  = make_config(run, identity.c_str(), refusal_jdir.c_str());
+        os_store_t *out    = nullptr;
+        const auto  mark   = log_cursor(server);
+        auto        unprov = make_config(run, identity.c_str(), refusal_jdir.c_str());
         CHECK(os_store_open_s3_slots(&unprov, &out) != OS_OK && !out);
         const auto tr = slice_log(server, mark);
         CHECK(count_puts(tr) == 0 && !has_object(server, root + "_reserved"));
@@ -349,8 +347,7 @@ exercise(server_t &server, const run_t &run)
                 server.slot_contract = valid_contract;
             }
             const auto tr_c = slice_log(server, mark_c);
-            CHECK(tr_c.size() == 1 && tr_c.front().method == "GET" &&
-                  tr_c.front().key == root + "_contract");
+            CHECK(tr_c.size() == 1 && tr_c.front().method == "GET" && tr_c.front().key == root + "_contract");
         }
 
         auto wrong_region   = make_config(run, identity.c_str(), refusal_jdir.c_str());
@@ -465,11 +462,11 @@ exercise(server_t &server, const run_t &run)
 
     // 6. Native update, pinned old readers, explicit os_publish, server.log dependency verification,
     //    and fresh reader visibility.
-    constexpr int                  replacement = -86;
-    constexpr std::array<int, 4>   tag_values{8, 6, 2026, -1};
-    const auto                     pinned_jdir = slot_restart::journal_dir();
-    const auto                     writer_jdir = slot_restart::journal_dir();
-    const auto                     fresh_jdir  = slot_restart::journal_dir();
+    constexpr int                replacement = -86;
+    constexpr std::array<int, 4> tag_values{8, 6, 2026, -1};
+    const auto                   pinned_jdir = slot_restart::journal_dir();
+    const auto                   writer_jdir = slot_restart::journal_dir();
+    const auto                   fresh_jdir  = slot_restart::journal_dir();
 
     os_store_t *pinned_store = nullptr;
     auto        pinned_cfg   = make_config(run, identity.c_str(), pinned_jdir.c_str());
@@ -506,8 +503,7 @@ exercise(server_t &server, const run_t &run)
     CHECK(H5Fflush(writer_file, H5F_SCOPE_GLOBAL) >= 0);
     const auto after_flush_mark = log_cursor(server);
     const auto flush_tr         = slice_log(server, update_mark);
-    CHECK(count_puts(flush_tr, slots_prefix) == 0 &&
-          count_puts(flush_tr, root + "lineage/commits/") == 0 &&
+    CHECK(count_puts(flush_tr, slots_prefix) == 0 && count_puts(flush_tr, root + "lineage/commits/") == 0 &&
           count_puts(flush_tr, root + "lineage/nodes/") == 0 && !has_object(server, slots_main + "3"));
 
     // Checked close must never publish a slot either.
@@ -516,8 +512,7 @@ exercise(server_t &server, const run_t &run)
     CHECK(os_info(writer, &writer_info) == OS_OK && writer_info.state == OS_CLOSED && !writer_info.veto &&
           !writer_info.first_failure && !writer_info.attachments && !writer_info.owns_file &&
           writer_info.eoa == writer_info.eof);
-    CHECK(count_puts(close_tr, slots_prefix) == 0 &&
-          count_puts(close_tr, root + "lineage/commits/") == 0 &&
+    CHECK(count_puts(close_tr, slots_prefix) == 0 && count_puts(close_tr, root + "lineage/commits/") == 0 &&
           count_puts(close_tr, root + "lineage/nodes/") == 0 && !has_object(server, slots_main + "3"));
     CHECK(os_publish(writer) == OS_REFUSED);
     CHECK(os_info(writer, &writer_info) == OS_OK && writer_info.state == OS_CLOSED);
@@ -551,19 +546,19 @@ exercise(server_t &server, const run_t &run)
     // Inspect server.log across the entire update + publish window:
     // every pack, node, and commit PUT must complete and be verified before the single conditional slot PUT.
     {
-        const auto all_tr        = slice_log(server, update_mark);
-        const auto publish_offset = before_publish_mark - update_mark;
-        const auto packs_prefix   = root + "lineage/packs/";
-        const auto nodes_prefix   = root + "lineage/nodes/";
-        const auto commits_prefix = root + "lineage/commits/";
+        const auto all_tr              = slice_log(server, update_mark);
+        const auto publish_offset      = before_publish_mark - update_mark;
+        const auto packs_prefix        = root + "lineage/packs/";
+        const auto nodes_prefix        = root + "lineage/nodes/";
+        const auto commits_prefix      = root + "lineage/commits/";
         const auto expected_commit_key = commits_prefix + published_commit;
         const auto expected_slot_key   = slots_main + "3";
 
-        std::size_t                           slot_puts    = 0;
-        std::size_t                           slot_put_idx = all_tr.size();
-        std::map<std::string, std::size_t>    immutable_put_idx;
-        std::map<std::string, std::size_t>    immutable_put_bytes;
-        std::size_t                           pack_puts = 0, node_puts = 0, commit_puts = 0;
+        std::size_t                        slot_puts    = 0;
+        std::size_t                        slot_put_idx = all_tr.size();
+        std::map<std::string, std::size_t> immutable_put_idx;
+        std::map<std::string, std::size_t> immutable_put_bytes;
+        std::size_t                        pack_puts = 0, node_puts = 0, commit_puts = 0;
 
         for (std::size_t i = 0; i < all_tr.size(); ++i) {
             const auto &r = all_tr[i];

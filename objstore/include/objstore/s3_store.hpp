@@ -54,7 +54,7 @@ class s3_store_t final : public object_store_t {
   private:
     friend class m7_s3::s3_slot_store_t;
     static result_t<std::unique_ptr<s3_store_t>> open_impl(const s3_store_config_t &cfg,
-                                                           m7_s3::transport_t *slot_client);
+                                                           m7_s3::transport_t      *slot_client);
     struct impl_t;
     explicit s3_store_t(std::unique_ptr<impl_t> impl) noexcept;
     std::unique_ptr<impl_t> impl_;

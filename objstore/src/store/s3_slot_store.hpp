@@ -29,20 +29,18 @@ class s3_slot_store_t final : public objstore::object_store_t {
     bool accepts_recovery(const objstore::journal_binding_t &binding,
                           const objstore::journal_intent_t  &intent) override;
 
-    objstore::store_capabilities_t               capabilities() const noexcept override;
-    objstore::result_t<objstore::put_receipt_t>  put_immutable(objstore::immutable_kind_t k,
-                                                               std::string_view           id,
-                                                               std::span<const std::byte> d) override;
-    objstore::result_t<objstore::object_meta_t>  stat_immutable(objstore::immutable_kind_t k,
-                                                                std::string_view           id) override;
-    objstore::result_t<std::vector<std::byte>>   get_immutable(objstore::immutable_kind_t k,
-                                                               std::string_view id, std::uint64_t max) override;
+    objstore::store_capabilities_t capabilities() const noexcept override;
+    objstore::result_t<objstore::put_receipt_t>
+    put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override;
+    objstore::result_t<objstore::object_meta_t> stat_immutable(objstore::immutable_kind_t k,
+                                                               std::string_view           id) override;
+    objstore::result_t<std::vector<std::byte>>  get_immutable(objstore::immutable_kind_t k,
+                                                              std::string_view id, std::uint64_t max) override;
     objstore::result_t<void> get_immutable_range(objstore::immutable_kind_t k, std::string_view id,
                                                  std::uint64_t off, std::span<std::byte> out) override;
     objstore::result_t<objstore::object_meta_t> stat_external(const objstore::external_ref_t &e) override;
-    objstore::result_t<void>                    get_external_range(const objstore::external_ref_t &e,
-                                                                   std::uint64_t                   off,
-                                                                   std::span<std::byte> out) override;
+    objstore::result_t<void> get_external_range(const objstore::external_ref_t &e, std::uint64_t off,
+                                                std::span<std::byte> out) override;
 
     objstore::result_t<objstore::ref_object_t> get_ref(std::string_view branch) override;
     objstore::result_t<objstore::ref_object_t> get_ref_fast(std::string_view branch, std::uint64_t hint = 0);
@@ -54,9 +52,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
                                        const objstore::ref_condition_t &condition) override;
 
   private:
-    static std::unique_ptr<s3_slot_store_t> make(const live_write_config_t  &run,
-                                                 std::unique_ptr<transport_t> client,
-                                                 const std::string           &identity);
+    static std::unique_ptr<s3_slot_store_t>
+    make(const live_write_config_t &run, std::unique_ptr<transport_t> client, const std::string &identity);
 
     s3_slot_store_t(const live_write_config_t &run, std::unique_ptr<transport_t> client,
                     std::unique_ptr<objstore::s3_store_t> reader, const std::string &identity);
@@ -69,8 +66,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
         objstore::ref_object_t head;
         std::uint64_t          last = 0, successor = 1;
     };
-    objstore::result_t<chain_t> scan(const std::string                   &dir,
-                                     const objstore::if_match_t          *match   = nullptr,
+    objstore::result_t<chain_t> scan(const std::string &dir, const objstore::if_match_t *match = nullptr,
                                      const objstore::frozen_ref_request_t *request = nullptr);
 
     std::unique_ptr<transport_t>          client_;

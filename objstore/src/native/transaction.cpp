@@ -223,14 +223,15 @@ try {
     if (!out)
         return OS_INVALID;
     *out = nullptr;
-    if (!s3 || !s3->bucket || !*s3->bucket || !s3->region || !*s3->region || !s3->prefix ||
-        !*s3->prefix || !s3->lineage_id || !*s3->lineage_id || !s3->journal_dir || !*s3->journal_dir ||
-        !s3->loopback_port || s3->loopback_port > 65535 || !s3->max_requests || !s3->timeout_ms)
+    if (!s3 || !s3->bucket || !*s3->bucket || !s3->region || !*s3->region || !s3->prefix || !*s3->prefix ||
+        !s3->lineage_id || !*s3->lineage_id || !s3->journal_dir || !*s3->journal_dir || !s3->loopback_port ||
+        s3->loopback_port > 65535 || !s3->max_requests || !s3->timeout_ms)
         return OS_INVALID;
 #ifdef OBJSTORE_LIVE_S3_SLOTS
-    const m7_s3::live_write_config_t run{s3->bucket, s3->region, s3->prefix, true, s3->loopback_port,
-                                         s3->max_requests, s3->max_retries, s3->timeout_ms};
-    auto store = std::make_unique<os_store>();
+    const m7_s3::live_write_config_t run{
+        s3->bucket,        s3->region,       s3->prefix,      true,
+        s3->loopback_port, s3->max_requests, s3->max_retries, s3->timeout_ms};
+    auto store     = std::make_unique<os_store>();
     store->backend = m7_s3::s3_slot_store_t::loopback(run, m7_s3::slot_access_t::attach, s3->lineage_id);
     if (!store->backend)
         return OS_REFUSED;
