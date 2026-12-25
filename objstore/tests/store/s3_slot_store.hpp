@@ -2,8 +2,12 @@
 
 // M7.8d and M8.1 fixtures. The reservation, strong consistency, exclusive conditional creation
 // and permanent retention of every slot are prerequisites, not measured properties.
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <utility>
 
 #include "objstore/publication_journal.hpp"
 #include "s3_ref_store.hpp"
@@ -123,6 +127,180 @@ class s3_slot_store_t final : public objstore::object_store_t {
         if (!chain->last)
             return std::unexpected(objstore::error_t{errc_t::not_found, "no first slot"});
         return std::move(chain->head);
+    }
+
+    objstore::result_t<objstore::ref_object_t>
+    get_ref_fast(std::string_view branch, std::uint64_t hint = 0)
+    {
+        using namespace objstore;
+        if (auto valid = validate_branch_name(branch); !valid)
+            return std::unexpected(valid.error());
+
+        const auto    dir = directory(branch);
+        std::uint64_t floor;
+        {
+            std::lock_guard lock(mu_);
+            floor = seen_[dir];
+        }
+
+        struct observed_t {
+            ref_object_t  obj;
+            ref_head_t    head;
+            std::uint64_t seq = 0;
+        };
+
+        constexpr auto                         max_slot     = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto                         half_max     = max_slot >> 1;
+        std::uint64_t                          max_occupied = floor;
+        std::uint64_t                          seq          = 0;
+        std::map<std::uint64_t, observed_t>    occupied;
+        std::map<std::uint64_t, std::uint64_t> missing_seq;
+
+        auto probe = [&](std::uint64_t n) -> result_t<bool> {
+            if (!n)
+                return std::unexpected(objstore::error_t{errc_t::invalid_argument, "zero slot probe"});
+            if (occupied.contains(n))
+                return true;
+
+            const auto key = dir + std::to_string(n);
+            const auto r   = client_->ref_request("GET", key, {}, {}, {}, 4096);
+            if (!r.ok || !r.range.empty())
+                return std::unexpected(objstore::error_t{errc_t::io_error, "incomplete slot GET"});
+            if (r.status == 404) {
+                if (!missing(r))
+                    return std::unexpected(objstore::error_t{errc_t::io_error, "ambiguous slot absence"});
+                if (n <= max_occupied)
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
+                missing_seq[n] = ++seq;
+                return false;
+            }
+            if (r.status != 200)
+                return std::unexpected(objstore::error_t{errc_t::io_error, "unexpected slot GET status"});
+
+            const auto bytes = std::as_bytes(std::span(r.body));
+            const auto head  = decode_ref(bytes);
+            if (!head)
+                return std::unexpected(objstore::error_t{errc_t::corrupt, "invalid slot body"});
+            if (!occupied.empty() && occupied.begin()->second.head.incarnation != head->incarnation)
+                return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
+            if (n > 1) {
+                if (const auto prev = occupied.find(n - 1);
+                    prev != occupied.end() &&
+                    (prev->second.head.incarnation != head->incarnation ||
+                     prev->second.head.generation == head->generation))
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
+            }
+            if (n < max_slot) {
+                if (const auto next = occupied.find(n + 1);
+                    next != occupied.end() &&
+                    (next->second.head.incarnation != head->incarnation ||
+                     next->second.head.generation == head->generation))
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
+            }
+            if (n == max_slot)
+                return std::unexpected(objstore::error_t{errc_t::corrupt, "slot counter exhausted"});
+
+            remember(dir, n);
+            max_occupied = std::max(max_occupied, n);
+            missing_seq.erase(n);
+            ref_object_t obj;
+            obj.body.assign(bytes.begin(), bytes.end());
+            obj.version_token = namespace_ + "/" + key;
+            occupied.emplace(n, observed_t{std::move(obj), *head, ++seq});
+            return true;
+        };
+
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+
+        const std::uint64_t initial = std::max<std::uint64_t>(1, std::max(floor, hint));
+        auto                first   = probe(initial);
+        if (!first)
+            return std::unexpected(first.error());
+
+        if (*first) {
+            lo = initial;
+        }
+        else {
+            hi = initial;
+            for (std::uint64_t step = 1; hi > 1;) {
+                const std::uint64_t candidate = hi > step ? hi - step : 1;
+                auto                present   = probe(candidate);
+                if (!present)
+                    return std::unexpected(present.error());
+                if (*present) {
+                    lo = candidate;
+                    break;
+                }
+                hi   = candidate;
+                step = step <= half_max ? (step << 1) : max_slot;
+            }
+            if (!lo) {
+                if (max_occupied || !missing_seq.contains(1))
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
+                return std::unexpected(objstore::error_t{errc_t::not_found, "no first slot"});
+            }
+        }
+
+        for (;;) {
+            for (std::uint64_t step = 1; hi <= lo;) {
+                if (lo == max_slot)
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "slot counter exhausted"});
+                const std::uint64_t candidate = step >= max_slot - lo ? max_slot : lo + step;
+                auto                present   = probe(candidate);
+                if (!present)
+                    return std::unexpected(present.error());
+                if (*present) {
+                    lo   = candidate;
+                    step = step <= half_max ? (step << 1) : max_slot;
+                }
+                else {
+                    hi = candidate;
+                }
+            }
+
+            while (hi - lo > 1) {
+                const std::uint64_t mid     = lo + (hi - lo) / 2;
+                auto                present = probe(mid);
+                if (!present)
+                    return std::unexpected(present.error());
+                if (*present)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+
+            if (lo > 1 && !occupied.contains(lo - 1)) {
+                auto prev = probe(lo - 1);
+                if (!prev)
+                    return std::unexpected(prev.error());
+                if (!*prev)
+                    return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
+            }
+
+            if (lo == max_slot)
+                return std::unexpected(objstore::error_t{errc_t::corrupt, "slot counter exhausted"});
+            const std::uint64_t cand_seq = occupied.at(lo).seq;
+            const std::uint64_t succ     = lo + 1;
+            const auto          miss_it  = missing_seq.find(succ);
+            if (miss_it == missing_seq.end() || miss_it->second <= cand_seq) {
+                auto succ_present = probe(succ);
+                if (!succ_present)
+                    return std::unexpected(succ_present.error());
+                if (*succ_present) {
+                    lo = succ;
+                    hi = 0;
+                    continue;
+                }
+            }
+
+            if (lo < floor || (lo > 1 && !occupied.contains(lo - 1)))
+                return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
+            const auto confirmed = missing_seq.find(succ);
+            if (confirmed == missing_seq.end() || confirmed->second <= cand_seq)
+                return std::unexpected(objstore::error_t{errc_t::io_error, "unconfirmed slot absence"});
+            return std::move(occupied.at(lo).obj);
+        }
     }
 
     // Serialized fixture hook. Never turn a genuine error or a 412 into a simulated success.
