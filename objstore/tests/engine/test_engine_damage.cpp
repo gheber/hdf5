@@ -1146,6 +1146,200 @@ page_locality()
     }
 }
 
+// locality=adaptive: demanded pages are always admitted, unused prefetched pages (highest first) are evicted
+// before any demand page, a validated demand hit promotes, and LRU decides once no unused prefetch remains.
+// Cacheable logical pages of the fixture are 0 (pack A) and 1, 2 (pack B, consecutive).
+void
+page_adaptive()
+{
+    c1_fixture_t    f;
+    const auto      expected = reference_snapshots().front();
+    const auto      b_path   = pack_b(f);
+    counted_store_t calls(*f.store);
+    using counts_t = std::pair<unsigned, unsigned>;
+    using stats_t  = std::vector<std::uint64_t>;
+
+    auto open = [&](std::size_t slots, page_validation_t v) {
+        engine_config_t cfg;
+        cfg.page_cache_max  = slots;
+        cfg.page_locality   = page_locality_t::adaptive;
+        cfg.page_validation = v;
+        auto reader         = session_t::open_commit(calls, f.c1, cfg).value();
+        CHECK(reader->set_eoa(16384));
+        return reader;
+    };
+    auto touch = [&](session_t &r, std::size_t pg) {
+        const auto reads = calls.reads, stats = calls.pack_stats;
+        check_bytes(r, pg * 4096, std::span(expected).subspan(pg * 4096, 64));
+        return counts_t{calls.reads - reads, calls.pack_stats - stats};
+    };
+    // Whole pages [first, first + n) in one read, marked as prefetched or demanded.
+    auto pages = [&](session_t &r, std::size_t first, std::size_t n, bool prefetch) {
+        r.set_prefetching(prefetch);
+        check_bytes(r, first * 4096, std::span(expected).subspan(first * 4096, n * 4096));
+        r.set_prefetching(false);
+    };
+    auto snap = [](const session_t &r) {
+        const auto s = r.read_stats();
+        return stats_t{s.page_hits,      s.page_misses,     s.admissions,      s.evictions,
+                       s.rejections,     s.invalidations,   s.prefetch_pages,  s.prefetch_admitted,
+                       s.prefetch_used,  s.prefetch_unused, s.coalesced_runs,  s.coalesced_pages};
+    };
+    auto resident = [](const session_t &r) {
+        const auto s = r.read_stats();
+        return s.admissions - s.evictions - s.invalidations;
+    };
+
+    // Everything except the warm check counters must be identical under strict and reuse.
+    auto script = [&](page_validation_t mode) {
+        const counts_t warm = mode == page_validation_t::reuse ? counts_t{0, 0} : counts_t{1, 1};
+        auto is_warm        = [&](session_t &r, std::size_t pg) { return touch(r, pg) == warm; };
+        std::vector<stats_t> out;
+
+        { // Unused prefetched pages go first, whatever their age. Page 2 is admitted above every cached page.
+            auto r = open(2, mode);
+            pages(*r, 0, 1, true);
+            pages(*r, 1, 1, true);
+            auto s = r->read_stats();
+            CHECK(s.prefetch_pages == 2 && s.prefetch_admitted == 2 && s.prefetch_used == 0);
+            CHECK(s.admissions == 2 && s.evictions == 0 && s.page_hits == 0 && s.page_misses == 0);
+            CHECK(is_warm(*r, 0)); // The validated demand hit promotes page 0.
+            s = r->read_stats();
+            CHECK(s.prefetch_used == 1 && s.prefetch_unused == 1 && s.page_hits == 1);
+            CHECK(!is_warm(*r, 2)); // Cold. Evicts the unused page 1, not the promoted page 0.
+            s = r->read_stats();
+            CHECK(s.admissions == 3 && s.evictions == 1 && s.rejections == 0 && s.page_misses == 1);
+            CHECK(is_warm(*r, 0) && is_warm(*r, 2));
+            CHECK(!is_warm(*r, 1));
+            CHECK(r->read_stats().rejections == 0 && resident(*r) == 2);
+            out.push_back(snap(*r));
+        }
+        { // No unused prefetch: LRU. A hit on page 0 spares it, so page 1 is the victim.
+            auto r = open(2, mode);
+            touch(*r, 0);
+            touch(*r, 1);
+            CHECK(is_warm(*r, 0));
+            CHECK(!is_warm(*r, 2));
+            const auto s = r->read_stats();
+            CHECK(s.admissions == 3 && s.evictions == 1 && s.rejections == 0);
+            CHECK(is_warm(*r, 0) && is_warm(*r, 2));
+            CHECK(!is_warm(*r, 1));
+            out.push_back(snap(*r));
+        }
+        { // Without the hit, page 0 is the least recently used one.
+            auto r = open(2, mode);
+            touch(*r, 0);
+            touch(*r, 1);
+            touch(*r, 2);
+            CHECK(is_warm(*r, 1) && is_warm(*r, 2));
+            CHECK(!is_warm(*r, 0));
+            out.push_back(snap(*r));
+        }
+        { // An unused prefetched page is a victim before an older demand page.
+            auto r = open(2, mode);
+            touch(*r, 1);
+            pages(*r, 0, 1, true);
+            touch(*r, 2);
+            CHECK(r->read_stats().evictions == 1 && r->read_stats().prefetch_used == 0);
+            CHECK(is_warm(*r, 1) && is_warm(*r, 2));
+            CHECK(!is_warm(*r, 0));
+            out.push_back(snap(*r));
+        }
+        { // A coalesced prefetch run: the highest unused page is evicted first.
+            auto r = open(2, mode);
+            pages(*r, 1, 2, true);
+            auto s = r->read_stats();
+            CHECK(s.prefetch_pages == 2 && s.prefetch_admitted == 2 && s.coalesced_runs == 1 &&
+                  s.coalesced_pages == 2);
+            touch(*r, 0);
+            CHECK(r->read_stats().evictions == 1);
+            CHECK(is_warm(*r, 0) && is_warm(*r, 1));
+            CHECK(r->read_stats().prefetch_used == 1);
+            CHECK(!is_warm(*r, 2));
+            out.push_back(snap(*r));
+        }
+        { // A coalesced warm demand run promotes its pages in order, so page 1 becomes the LRU one.
+            auto r = open(2, mode);
+            pages(*r, 1, 2, true);
+            pages(*r, 1, 2, false);
+            const auto s = r->read_stats();
+            CHECK(s.prefetch_used == 2 && s.prefetch_unused == 0 && s.page_hits == 2 && s.page_misses == 0);
+            CHECK(s.coalesced_runs == 2 && s.coalesced_pages == 4);
+            touch(*r, 0);
+            CHECK(is_warm(*r, 2) && is_warm(*r, 0));
+            CHECK(!is_warm(*r, 1));
+            out.push_back(snap(*r));
+        }
+        { // A cold demand run longer than the cache admits every page; the later page displaces the earlier.
+            auto r = open(1, mode);
+            pages(*r, 1, 2, false);
+            const auto s = r->read_stats();
+            CHECK(s.admissions == 2 && s.evictions == 1 && s.rejections == 0 && s.coalesced_runs == 1);
+            CHECK(is_warm(*r, 2));
+            CHECK(!is_warm(*r, 1));
+            out.push_back(snap(*r));
+        }
+        for (std::size_t slots : {1, 2}) { // Retained pages never exceed the capacity.
+            auto r = open(slots, mode);
+            for (std::size_t pg : {2, 0, 1, 2, 1, 0, 0, 2}) {
+                touch(*r, pg);
+                CHECK(resident(*r) <= slots && r->read_stats().rejections == 0);
+            }
+            check_bytes(*r, 0, std::span(expected).first(3 * 4096));
+            CHECK(resident(*r) <= slots);
+            out.push_back(snap(*r));
+        }
+        { // A failed fill of pack B drops its unused prefetched page; the lists stay consistent afterwards.
+            auto r = open(2, mode);
+            pages(*r, 1, 1, true);
+            touch(*r, 0);
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+            failed_read(*r, 8192, errc_t::corrupt);
+            CHECK(r->read_stats().invalidations == 1 && resident(*r) == 1);
+            CHECK(is_warm(*r, 0));
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7); // Undo the flip.
+            touch(*r, 2);
+            CHECK(!is_warm(*r, 1)); // Full cache, no unused page left: the LRU page 0 goes.
+            const auto s = r->read_stats();
+            CHECK(s.invalidations == 1 && s.evictions == 1 && resident(*r) == 2 && s.rejections == 0);
+            check_bytes(*r, 0, std::span(expected).first(3 * 4096));
+            out.push_back(snap(*r));
+        }
+        { // The same for a demand page that was invalidated.
+            auto r = open(2, mode);
+            touch(*r, 1);
+            touch(*r, 0);
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+            failed_read(*r, 8192, errc_t::corrupt);
+            CHECK(r->read_stats().invalidations == 1 && resident(*r) == 1);
+            damage(b_path, errc_t::corrupt, 64 + 4096 + 7);
+            touch(*r, 1);
+            touch(*r, 2);
+            check_bytes(*r, 0, std::span(expected).first(3 * 4096));
+            CHECK(resident(*r) == 2);
+            out.push_back(snap(*r));
+        }
+        return out;
+    };
+    CHECK(script(page_validation_t::strict) == script(page_validation_t::reuse));
+
+    // Normal and prefix are unchanged by the existence of adaptive: they keep their own eviction.
+    for (auto loc : {page_locality_t::normal, page_locality_t::prefix}) {
+        engine_config_t cfg;
+        cfg.page_cache_max = 2;
+        cfg.page_locality  = loc;
+        auto r             = session_t::open_commit(calls, f.c1, cfg).value();
+        CHECK(r->set_eoa(16384));
+        check_bytes(*r, 0, std::span(expected).first(64));
+        check_bytes(*r, 4096, std::span(expected).subspan(4096, 64));
+        check_bytes(*r, 8192, std::span(expected).subspan(8192, 64));
+        const auto s = r->read_stats();
+        CHECK(s.admissions == (loc == page_locality_t::normal ? 3u : 2u) &&
+              s.evictions == (loc == page_locality_t::normal ? 1u : 0u) &&
+              s.rejections == (loc == page_locality_t::normal ? 0u : 1u));
+    }
+}
+
 } // namespace
 
 int
@@ -1185,5 +1379,6 @@ main()
         page_cache();
         page_validation();
         page_locality();
+        page_adaptive();
     });
 }

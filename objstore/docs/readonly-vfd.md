@@ -81,11 +81,15 @@ reader (as with `validation`). Each key may appear at most once, in any position
   `cache_bytes=0` disables the page cache. The reader keeps `N / page size` pages, so the
   retained payload never exceeds `N`. A budget below one page keeps nothing. Anything else, including a number
   that overflows 64 bits, is an open error.
-- `locality=normal` (default) or `locality=prefix`. `normal` keeps the direct-mapped eviction: a page replaces
+- `locality=normal` (default), `locality=prefix` or `locality=adaptive`. `normal` keeps the direct-mapped eviction: a page replaces
   whatever shares its slot. `prefix` favors the lowest logical offsets: a full cache never admits a page above all
   cached pages, and a lower page evicts the highest cached one. A hot prefix such as the superblock and root
   metadata therefore survives a scan of the rest of the file. Pages are still filled only by the read that needs
-  them: neither mode reads ahead or speculates.
+  them: neither mode reads ahead or speculates. `adaptive` (opt in) keeps recently used pages and treats
+  prefetched pages as disposable until they are used. It always admits a demanded page. A full cache evicts
+  the unused prefetched page with the highest logical offset first. Once no unused prefetched page remains it
+  evicts the least recently used page. A validated demand hit makes a page most recently used and counts a
+  prefetched page as used, so it is no longer a first victim. Only `prefetch_bytes` reads ahead, as before.
 
 ```sh
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=4194304;locality=prefix" -H "$store"

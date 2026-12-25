@@ -85,6 +85,13 @@ budget divided by the page size when it is nonzero. The plug-in sets `page_cache
 omitted and to zero for an explicit `cache_bytes=0`. `engine_config_t::page_locality` selects the eviction.
 `page_locality_t::prefix` keys the cache by logical page and holds the lowest pages read on demand. It never reads
 more than `normal` does, and it only changes which verified pages stay.
+`page_locality_t::adaptive` also keys by logical page and always admits a demanded page, so it never records a
+rejection. A full cache evicts an unused prefetched page first (the highest logical page), then the least
+recently used page. A warm demand hit, single page or coalesced run, that passed its pack check promotes the
+page to most recently used and, for a prefetched page, counts it as used. A failed check drops the pages of the
+pack from both orderings before any promotion. The extra state is one list and one set of keys, each at most
+`page_cache_max` entries, and every operation is logarithmic or constant time. The pack check, the CRC checks and
+`validation=strict` or `validation=reuse` are not affected. Statistics are counted whether or not they are printed.
 
 ### Prefetch at open
 

@@ -287,7 +287,7 @@ session_t::abort()
     s.staged.clear();
     s.ledger = {};
     s.suspect_packs.clear();
-    s.clean.clear();
+    s.clear_clean();
     s.eof        = s.snapshot.eof;
     s.base_limit = s.snapshot.base_limit;
     s.mask_from  = s.geometry.ceil_page(s.eof);
@@ -470,8 +470,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                      std::span<const std::byte> all) {
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
-        const bool prefix = config.page_locality == page_locality_t::prefix;
-        const std::size_t clipped = count > cache_slots && !prefix ? count - cache_slots : 0;
+        const bool direct = config.page_locality == page_locality_t::normal;
+        const std::size_t clipped = count > cache_slots && direct ? count - cache_slots : 0;
         counters.rejections += clipped;
         for (std::size_t k = clipped; k < count; ++k) {
             const auto page = all.subspan(k * psize, psize);

@@ -115,8 +115,10 @@ parse_options(std::string_view text)
                 options.locality = page_locality_t::normal;
             else if (value == "prefix")
                 options.locality = page_locality_t::prefix;
+            else if (value == "adaptive")
+                options.locality = page_locality_t::adaptive;
             else
-                throw std::invalid_argument("expected locality=normal or locality=prefix");
+                throw std::invalid_argument("expected locality=normal, locality=prefix or locality=adaptive");
             have_locality = true;
         }
         else

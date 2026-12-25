@@ -254,6 +254,18 @@ def check_stats(server, dump, store, config, tmp, env):
         _, rejected = run(limited, '99,198', True)
         assert rejected['rejections'] == 1 and rejected['admissions'] == 1, rejected
         assert rejected['evictions'] == 0, rejected
+        # The same one-page cache with adaptive always admits and evicts. Output and counters do not depend on
+        # whether statistics are printed.
+        for extra in ('', ';prefetch_bytes=65536'):
+            adaptive = info + ';cache_bytes=65536;locality=adaptive' + extra
+            for start in ('0,0', '99,198'):
+                out, total = run(adaptive, start, True)
+                assert out == run(info, start, False)[0] == run(adaptive, start, False)[0], (adaptive, start)
+                assert total['rejections'] == 0 and total['admissions'] - total['evictions'] <= 1, total
+                assert total['admissions'] == total['page_misses'] + total['prefetch_pages'], total
+                assert total['prefetch_admitted'] == total['prefetch_pages'] == (1 if extra else 0), total
+                if start == '99,198':
+                    assert total['evictions'] >= 1, total
 
 
 def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
@@ -306,6 +318,8 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         assert 'objstore requires a name, read-only access without SWMR' in err, err
         run(tools[0], '--policies', store, config, config + ';validation=reuse')
         run(tools[0], '--policies', store, config, config + ';locality=prefix')
+        run(tools[0], '--policies', store, config, config + ';locality=adaptive')
+        run(tools[0], '--policies', store, config + ';locality=prefix', config + ';locality=adaptive')
         run(tools[0], '--policies', store, config, config + ';cache_bytes=65536')
         run(tools[0], '--policies', store, config + ';cache_bytes=1048576', config + ';cache_bytes=0')
         # Omitted means 16 native pages, so it is a different policy from any explicit budget.
@@ -356,16 +370,18 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         for value in ('', '-65536', '+65536', '65536 ', ' 65536', '0x10000', '065536', '00', '1', '65535', '65537',
                       '134283264', '18446744073709551616', '99999999999999999999999', '1e6', '1MiB', '١٢٣'):
             bad(store, config + ';cache_bytes=' + value, size)
-        place = 'expected locality=normal or locality=prefix'
-        for value in ('', 'Prefix', 'NORMAL', 'prefix ', 'low', '1'):
+        place = 'expected locality=normal, locality=prefix or locality=adaptive'
+        for value in ('', 'Prefix', 'NORMAL', 'Adaptive', 'adaptive ', 'prefix ', 'low', '1'):
             bad(store, config + ';locality=' + value, place)
         for info in (config + ';cache_bytes=65536;cache_bytes=65536', config + ';cache_bytes=0;cache_bytes=65536',
                      config + ';locality=prefix;locality=prefix', config + ';locality=normal;locality=prefix',
+                     config + ';locality=adaptive;locality=adaptive', config + ';locality=adaptive;locality=prefix',
                      config + ';cache_bytes', config + ';locality', config + ';Cache_bytes=0'):
             bad(store, info, ambiguous)
         for info in (config + ';cache_bytes=0', config + ';cache_bytes=65536;locality=prefix',
                      config + ';cache_bytes=134217728', 'locality=prefix;' + config + ';cache_bytes=131072;validation=reuse',
-                     config + ';locality=normal'):
+                     config + ';locality=normal', config + ';locality=adaptive',
+                     config + ';cache_bytes=65536;locality=adaptive;prefetch_bytes=65536;validation=reuse'):
             run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
         for info in (config + ';validation=strict', config + ';validation=reuse', 'validation=reuse;' + config):
             run(tools[0], '--vfd-name=objstore', '--vfd-info=' + info, '-H', store)
