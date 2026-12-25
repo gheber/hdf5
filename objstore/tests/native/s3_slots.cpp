@@ -12,6 +12,7 @@
 #include "s3_slot_restart.hpp"
 #include "s3_slot_protected.hpp"
 #include "s3_slot_budget.hpp"
+#include "s3_slot_discovery.hpp"
 #endif
 
 namespace {
@@ -309,7 +310,7 @@ offline(std::string_view which)
     server.slots = server.mixed = true;
     server.tokens               = server_t::tokens_t::content;
     if (which.starts_with("restart_") || which.starts_with("race") || which == "protected" ||
-        which == "budget")
+        which == "budget" || which == "discovery")
         server.slot_contract =
             "M8.3/create-only/retained/no-lifecycle/loopback:" + std::to_string(server.port) +
             "/us-east-1/bucket/" + run.prefix;
@@ -322,6 +323,8 @@ offline(std::string_view which)
         guards(server, run);
     else if (which == "budget")
         slot_budget::exercise(server, run);
+    else if (which == "discovery")
+        slot_discovery::exercise(server, run);
     else if (which.starts_with("restart_"))
         slot_restart::exercise(server, run, which);
     else if (which.starts_with("race"))
