@@ -314,9 +314,9 @@ struct s3_ref_emulator_t {
             const bool immutable = relative.starts_with("lineage/packs/") ||
                                    relative.starts_with("lineage/nodes/") ||
                                    relative.starts_with("lineage/commits/");
-            const bool create = method == "PUT" && conditions == 1 && if_none_match == "*";
+            const bool create   = method == "PUT" && conditions == 1 && if_none_match == "*";
             const bool contract = slots && !run_prefix.empty() && relative == "_contract" && method == "GET";
-            const bool slot   = slots && !run_prefix.empty() && relative.starts_with("lineage/slots/");
+            const bool slot     = slots && !run_prefix.empty() && relative.starts_with("lineage/slots/");
             const bool allowed =
                 (marker && (create || (slots && method == "GET"))) || (slot && (create || method == "GET")) ||
                 ((immutable_only || mixed) && immutable && (method == "HEAD" || method == "GET" || create)) ||
@@ -324,7 +324,7 @@ struct s3_ref_emulator_t {
                  (method == "GET" || method == "PUT"));
             if (contract && !signed_req) {
                 obs.status = slot_contract.empty() ? 404 : 200;
-                out = reply(obs.status, slot_contract.empty() ? "Not Found" : "OK", {}, slot_contract);
+                out        = reply(obs.status, slot_contract.empty() ? "Not Found" : "OK", {}, slot_contract);
             }
             else if (!allowed || signed_req) {
                 ++violations;

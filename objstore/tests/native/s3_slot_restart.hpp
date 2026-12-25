@@ -383,10 +383,10 @@ exercise(server_t &server, run_t run, std::string_view which)
         CHECK(!s3_slot_store_t::loopback(foreign, access_t::attach, identity));
         auto              backend = s3_slot_store_t::loopback(run, access_t::attach, identity);
         journal_binding_t binding{slot_namespace(run), parse_hex32(identity).value()};
-        auto              log = local_journal_t::open(journal, binding).value();
-        const auto        scan = log->scan();
+        auto              log    = local_journal_t::open(journal, binding).value();
+        const auto        scan   = log->scan();
         const auto       &intent = scan.intents.at(0);
-        binding.store_namespace = slot_namespace(foreign);
+        binding.store_namespace  = slot_namespace(foreign);
         CHECK(backend && !backend->accepts_recovery(binding, intent));
         CHECK(!retry_exact(*backend, binding, *log, intent.op).attempted);
         CHECK(retire(*backend, binding, *log, intent.op, 8).cleanup == cleanup_t::refused);

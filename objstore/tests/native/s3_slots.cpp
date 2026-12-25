@@ -308,8 +308,9 @@ offline(std::string_view which)
     server.slots = server.mixed = true;
     server.tokens               = server_t::tokens_t::content;
     if (which.starts_with("restart_") || which.starts_with("race") || which == "protected")
-        server.slot_contract = "M8.3/create-only/retained/no-lifecycle/loopback:" +
-                               std::to_string(server.port) + "/us-east-1/bucket/" + run.prefix;
+        server.slot_contract =
+            "M8.3/create-only/retained/no-lifecycle/loopback:" + std::to_string(server.port) +
+            "/us-east-1/bucket/" + run.prefix;
     server.start();
     if (which == "protected") {
         slot_protected::exercise(server, run);

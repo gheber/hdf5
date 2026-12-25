@@ -11,13 +11,13 @@ probe(server_t &server, const std::string &key, const std::string &method, const
       int expected)
 {
     server_t::socket_t socket{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
-    sockaddr_in addr{};
+    sockaddr_in        addr{};
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons(server.port);
     CHECK(socket.fd >= 0 && ::connect(socket.fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
-    const std::string body = method == "PUT" ? "replacement" : "";
-    const auto request = method + " /bucket/" + key + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers +
+    const std::string body    = method == "PUT" ? "replacement" : "";
+    const auto        request = method + " /bucket/" + key + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers +
                          "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     std::string_view remaining(request);
     while (!remaining.empty()) {
@@ -27,7 +27,7 @@ probe(server_t &server, const std::string &key, const std::string &method, const
     }
     std::string response;
     for (;;) {
-        char buf[512];
+        char       buf[512];
         const auto n = ::recv(socket.fd, buf, sizeof(buf), 0);
         CHECK(n >= 0 && response.size() + n <= 4096);
         if (!n)
@@ -36,17 +36,17 @@ probe(server_t &server, const std::string &key, const std::string &method, const
     }
     CHECK(response.starts_with("HTTP/1.1 " + std::to_string(expected) + " "));
     std::lock_guard lock(server.mu);
-    const auto &r = server.log.back();
+    const auto     &r = server.log.back();
     CHECK(r.method == method && r.key == key && r.body == body && !r.applied && r.status == expected);
 }
 
 inline void
 exercise(server_t &server, const m7_s3::live_write_config_t &run)
 {
-    using access_t = m7_s3::slot_access_t;
+    using access_t      = m7_s3::slot_access_t;
     const auto identity = format_hex32(mint_id128().value());
     const auto valid    = server.slot_contract;
-    auto refuse = [&](access_t access) {
+    auto       refuse   = [&](access_t access) {
         // Same-length mutations must fail on content, not just HTTP framing.
         for (const auto &bad : {std::string{}, std::string("unknown"),
                                 std::string(valid).replace(valid.find("retained"), 8, "erasable"),
@@ -56,18 +56,18 @@ exercise(server_t &server, const m7_s3::live_write_config_t &run)
             {
                 std::lock_guard lock(server.mu);
                 server.slot_contract = bad;
-                before = server.log.size();
+                before               = server.log.size();
             }
             CHECK(!s3_slot_store_t::loopback(run, access, identity));
             std::lock_guard lock(server.mu);
             CHECK(server.log.size() == before + 1 && server.log.back().method == "GET" &&
-                  server.log.back().key == server.run_prefix + "_contract");
+                          server.log.back().key == server.run_prefix + "_contract");
             server.slot_contract = valid;
         }
     };
     refuse(access_t::provision);
-    const auto root = server.run_prefix;
-    const auto hash = std::string(64, 'a');
+    const auto                     root = server.run_prefix;
+    const auto                     hash = std::string(64, 'a');
     const std::vector<std::string> classes{"_reserved", "lineage/packs/", "lineage/nodes/",
                                            "lineage/commits/", "lineage/slots/main/"};
     for (const auto &kind : classes) {

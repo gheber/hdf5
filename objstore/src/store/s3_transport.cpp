@@ -694,15 +694,15 @@ loopback_slots(const live_write_config_t &config, slot_access_t access, const st
     if (!client)
         return nullptr;
     // Synthetic control-plane GET on loopback only, before even attempting a marker PUT.
-    const auto expected = "M8.3/create-only/retained/no-lifecycle/loopback:" +
-                          std::to_string(config.loopback_port) + "/" + config.region + "/" + config.bucket +
-                          "/" + config.prefix;
+    const auto expected =
+        "M8.3/create-only/retained/no-lifecycle/loopback:" + std::to_string(config.loopback_port) + "/" +
+        config.region + "/" + config.bucket + "/" + config.prefix;
     const auto profile = client->request(false, config.prefix + "/_contract", {}, {}, expected.size());
     if (!profile.ok || profile.status != 200 || !profile.range.empty() || !profile.version.empty() ||
         std::string(profile.body.begin(), profile.body.end()) != expected)
         return nullptr;
     if (!static_cast<s3_transport_t &>(*client).init_slots(config, "M8.1/" + identity,
-                                                         access == slot_access_t::attach))
+                                                           access == slot_access_t::attach))
         return nullptr;
     return client;
 }
