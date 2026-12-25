@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <concepts>
 #include <cstring>
 #include <new>
@@ -106,11 +107,25 @@ valid_page_log2(std::uint8_t log2) noexcept
     return log2 >= k_min_page_log2 && log2 <= k_max_page_log2;
 }
 
-std::optional<std::uint16_t>
-node_version(const node_t &node) noexcept
+constexpr std::byte dense_encoding{1};
+constexpr std::byte bitmap_encoding{2};
+
+constexpr std::size_t
+bitmap_node_size(std::uint16_t count) noexcept
 {
-    constexpr auto               min_page = 1ULL << k_min_page_log2;
-    std::optional<std::uint16_t> version;
+    return k_node_header_bytes + k_node_bitmap_bytes + count * k_node_slot_bytes;
+}
+
+struct node_layout_t {
+    std::uint16_t version = k_format_version_v1;
+    std::uint16_t count   = 0;
+};
+
+std::optional<node_layout_t>
+node_layout(const node_t &node) noexcept
+{
+    constexpr auto min_page = 1ULL << k_min_page_log2;
+    node_layout_t  layout;
     for (const auto &slot : node.slots) {
         const bool zero = is_all_zero(slot.object_id);
         switch (slot.kind) {
@@ -133,27 +148,26 @@ node_version(const node_t &node) noexcept
                     slot.byte_offset > k_pack_header_bytes + k_max_pack_payload_bytes - k_extent_bytes ||
                     (slot.byte_offset - k_pack_header_bytes) % (1ULL << k_extent_page_log2) != 0)
                     return std::nullopt;
-                version = k_format_version_v2;
+                layout.version = k_format_version_v2;
                 break;
             case slot_kind_t::external_extent:
                 if (node.level != 1 || zero || slot.byte_offset < 40 ||
                     slot.byte_offset > UINT64_MAX - k_extent_bytes)
                     return std::nullopt;
-                version = k_format_version_v2;
+                layout.version = k_format_version_v2;
                 break;
             case slot_kind_t::external_page:
                 if (node.level != 0 || zero || slot.byte_offset < 40 ||
                     slot.byte_offset > UINT64_MAX - min_page)
                     return std::nullopt;
-                version = k_format_version_v2;
+                layout.version = k_format_version_v2;
                 break;
             default:
                 return std::nullopt;
         }
-        if (!version)
-            version = k_format_version_v1;
+        ++layout.count;
     }
-    return version;
+    return layout;
 }
 
 // Versions and provenance permit arbitrary non-NUL UTF-8, not just key syntax.
@@ -361,23 +375,33 @@ decode_pack_header(bytes_t hdr64) noexcept
 result_t<std::vector<std::byte>>
 encode_node(const node_t &node)
 {
-    const auto version = node_version(node);
-    if (node.level >= k_max_tree_height || node.fanout != k_node_fanout_m1 || !version)
+    const auto layout = node_layout(node);
+    if (node.level >= k_max_tree_height || node.fanout != k_node_fanout_m1 || !layout)
         return codec_error(errc_t::invalid_argument, "invalid node");
-    std::vector<std::byte> bytes(k_node_total_bytes_m1);
-    write_prefix(bytes, node_magic, *version);
+    const bool             sparse = layout->count < k_node_fanout_m1;
+    std::vector<std::byte> bytes(sparse ? bitmap_node_size(layout->count) : k_node_total_bytes_m1);
+    write_prefix(bytes, node_magic, layout->version);
     bytes[10] = std::byte{node.level};
-    bytes[11] = std::byte{1};
+    bytes[11] = sparse ? bitmap_encoding : dense_encoding;
     write_le(bytes, 12, node.fanout);
-    write_crc(buffer_t(bytes).first(k_node_header_bytes));
-    std::size_t offset = k_node_header_bytes;
-    for (const auto &slot : node.slots) {
+    std::size_t offset = sparse ? k_node_header_bytes + k_node_bitmap_bytes : k_node_header_bytes;
+    for (std::size_t i = 0; i < node.slots.size(); ++i) {
+        const auto &slot = node.slots[i];
+        if (slot.kind == slot_kind_t::empty)
+            continue;
+        if (sparse)
+            bytes[k_node_header_bytes + i / 8] |= std::byte{1} << (i % 8);
         bytes[offset] =
             slot.kind == slot_kind_t::native_extent ? std::byte{4} : static_cast<std::byte>(slot.kind);
         write_id(bytes, offset + 8, slot.object_id);
         write_le(bytes, offset + 40, slot.byte_offset);
         offset += k_node_slot_bytes;
     }
+    if (sparse) {
+        write_le(bytes, 14, layout->count);
+        write_le(bytes, 16, crc32c(bytes_t(bytes).subspan(k_node_header_bytes, k_node_bitmap_bytes)));
+    }
+    write_crc(buffer_t(bytes).first(k_node_header_bytes));
     return bytes;
 }
 
@@ -388,10 +412,15 @@ format_detail::node_size(bytes_t bytes) noexcept
         return codec_error(errc_t::short_object, "short node header");
     if (!valid_header(bytes.first(k_node_header_bytes), node_magic, k_format_version_v2) ||
         (read_le<std::uint16_t>(bytes, 8) == k_format_version_v2 && bytes[10] > std::byte{1}) ||
-        read_le<std::uint8_t>(bytes, 10) >= k_max_tree_height || bytes[11] != std::byte{1} ||
-        read_le<std::uint16_t>(bytes, 12) != k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
+        read_le<std::uint8_t>(bytes, 10) >= k_max_tree_height ||
+        read_le<std::uint16_t>(bytes, 12) != k_node_fanout_m1 || !reserved_zero(bytes.subspan(20, 8)))
         return codec_error(errc_t::corrupt, "invalid node header");
-    return k_node_total_bytes_m1;
+    if (bytes[11] == dense_encoding && reserved_zero(bytes.subspan(14, 6)))
+        return k_node_total_bytes_m1;
+    const auto count = read_le<std::uint16_t>(bytes, 14);
+    if (bytes[11] == bitmap_encoding && count < k_node_fanout_m1)
+        return bitmap_node_size(count);
+    return codec_error(errc_t::corrupt, "invalid node encoding or count");
 }
 
 result_t<node_t>
@@ -414,10 +443,31 @@ decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
     if (bytes.size() < *expected)
         return codec_error(errc_t::short_object, "short node body");
 
-    node_t node;
-    node.level         = read_le<std::uint8_t>(bytes, 10);
+    bytes_t     bitmap;
     std::size_t offset = k_node_header_bytes;
-    for (auto &slot : node.slots) {
+    if (bytes[11] == bitmap_encoding) {
+        bitmap = bytes.subspan(offset, k_node_bitmap_bytes);
+        if (crc32c(bitmap) != read_le<std::uint32_t>(bytes, 16))
+            return codec_error(errc_t::corrupt, "invalid node bitmap checksum");
+        // Bound the slot walk before using any set bit to consume a record.
+        unsigned count = 0;
+        for (auto b : bitmap)
+            count += std::popcount(std::to_integer<unsigned>(b));
+        if (count != read_le<std::uint16_t>(bytes, 14))
+            return codec_error(errc_t::corrupt, "invalid node bitmap population");
+        offset += bitmap.size();
+    }
+
+    node_t node;
+    node.level = read_le<std::uint8_t>(bytes, 10);
+    for (std::size_t i = 0; i < node.slots.size(); ++i) {
+        if (!bitmap.empty()) {
+            if ((bitmap[i / 8] & (std::byte{1} << (i % 8))) == std::byte{})
+                continue;
+            if (bytes[offset] == std::byte{})
+                return codec_error(errc_t::corrupt, "empty slot in bitmap node");
+        }
+        auto &slot = node.slots[i];
         if (!reserved_zero(bytes.subspan(offset + 1, 7)))
             return codec_error(errc_t::corrupt, "nonzero slot padding");
         if (bytes[offset] > std::byte{5})
@@ -429,7 +479,8 @@ decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
         slot.byte_offset = read_le<std::uint64_t>(bytes, offset + 40);
         offset += k_node_slot_bytes;
     }
-    if (node_version(node) != version)
+    const auto layout = node_layout(node);
+    if (!layout || layout->version != version || (bitmap.empty() && layout->count == 0))
         return codec_error(errc_t::corrupt, "invalid node slots");
     return node;
 }

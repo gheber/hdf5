@@ -547,7 +547,10 @@ shared_nodes()
                     labels[p], t.node_heads.size(), t.node_gets.size(), t.node_bytes, t.heads, t.gets,
                     t.bytes);
         CHECK(t.node_heads == (control == off_a ? na : nb));
-        CHECK(t.node_gets == gets && t.node_bytes == gets.size() * k_node_total_bytes_m1);
+        std::size_t expected_bytes = 0;
+        for (const auto &path : gets)
+            expected_bytes += path == na[0] || path == nb[0] ? 160 : 112; // Two children or one page.
+        CHECK(t.node_gets == gets && t.node_bytes == expected_bytes);
         CHECK(t.heads == base.heads && t.gets - gets.size() == base.gets - base.node_gets.size());
         CHECK(t.bytes - t.node_bytes == base.bytes - base.node_bytes);
     };

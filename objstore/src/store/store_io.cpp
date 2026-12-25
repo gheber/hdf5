@@ -471,11 +471,23 @@ read_node(object_store_t &store, std::string_view node_id_hex)
 result_t<node_t>
 read_node_with_extents(object_store_t &store, std::string_view node_id_hex, std::uint8_t page_log2)
 {
+    auto object = read_node_object(store, node_id_hex, page_log2);
+    if (!object)
+        return std::unexpected(std::move(object.error()));
+    return std::move(object->node);
+}
+
+result_t<node_object_t>
+read_node_object(object_store_t &store, std::string_view node_id_hex, std::uint8_t page_log2)
+{
     auto bytes =
         read_object(store, immutable_kind_t::node, node_id_hex, k_max_node_bytes, format_detail::node_size);
     if (!bytes)
         return std::unexpected(std::move(bytes.error()));
-    return decode_node_with_extents(*bytes, page_log2);
+    auto node = decode_node_with_extents(*bytes, page_log2);
+    if (!node)
+        return std::unexpected(std::move(node.error()));
+    return node_object_t{std::move(*node), bytes->size()};
 }
 
 result_t<write_object_result_t>

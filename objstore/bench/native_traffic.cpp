@@ -14,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -375,6 +376,8 @@ aggregate(run_t &run)
         if (r.kind)
             name += std::string("_") + std::string(kind_label(*r.kind));
         const bool put = r.op.starts_with("put_");
+        if (name == "put_immutable_node" || name == "get_immutable_node")
+            CHECK(valid_node_size(put ? r.length : r.bytes.size()));
         run.add(r.phase, store, name, put ? r.length : r.bytes.size(),
                 put && r.receipt && r.receipt->created ? r.length : 0);
     }
@@ -1016,10 +1019,16 @@ struct tree_t {
 };
 
 void
-walk_tree(object_store_t &store, const std::string &node_id, unsigned level, unsigned page_log2, tree_t &t)
+walk_tree(object_store_t &store, const std::string &node_id, unsigned level, unsigned page_log2, tree_t &t,
+          std::map<std::string, uint64_t> *sizes = nullptr)
 {
     auto node = read_node_with_extents(store, node_id, uint8_t(page_log2)).value();
     CHECK(node.level == level);
+    if (sizes && !sizes->contains(node_id)) {
+        const auto size = store.stat_immutable(immutable_kind_t::node, node_id).value().size;
+        CHECK(valid_node_size(size));
+        sizes->emplace(node_id, size);
+    }
     ++t.tree_nodes;
     if (level == 0) {
         ++t.leaf_nodes;
@@ -1034,7 +1043,7 @@ walk_tree(object_store_t &store, const std::string &node_id, unsigned level, uns
             ++t.native_extents;
         }
         else if (slot.kind == slot_kind_t::child)
-            walk_tree(store, format_hex64(slot.object_id), level - 1, page_log2, t);
+            walk_tree(store, format_hex64(slot.object_id), level - 1, page_log2, t, sizes);
         else
             CHECK(slot.kind == slot_kind_t::empty ||
                   (slot.kind == slot_kind_t::external_extent && level == 1));
@@ -1042,14 +1051,15 @@ walk_tree(object_store_t &store, const std::string &node_id, unsigned level, uns
 }
 
 tree_t
-inspect_tree(object_store_t &store, const std::string &commit_id)
+inspect_tree(object_store_t &store, const std::string &commit_id,
+             std::map<std::string, uint64_t> *sizes = nullptr)
 {
     const auto commit = read_commit(store, commit_id).value();
     CHECK(commit.page_log2 == k_extent_page_log2 && commit.height <= k_max_tree_height);
     tree_t t;
     t.height = commit.height;
     if (commit.height)
-        walk_tree(store, format_hex64(commit.root_node_id), commit.height - 1u, commit.page_log2, t);
+        walk_tree(store, format_hex64(commit.root_node_id), commit.height - 1u, commit.page_log2, t, sizes);
     return t;
 }
 
@@ -2386,7 +2396,7 @@ reads_csv(const reads_args_t &a)
     CHECK(policy == "hybrid" || r.tree.native_extents == 0);
     CHECK(open_s.get_calls >= 1 && open_s.get_bytes > 0);
     CHECK(cold.get_calls > open_s.get_calls && cold.get_bytes > open_s.get_bytes);
-    CHECK(cold.node_calls >= 1 && cold.node_bytes == cold.node_calls * 12320);
+    CHECK(cold.node_calls >= 1 && cold.node_bytes > 0);
     CHECK(warm.node_calls == 0 && warm.node_bytes == 0);
     CHECK(warm.get_bytes <= cold.get_bytes - open_s.get_bytes);
     const bool chunked = l.chunk_rows != 0;
@@ -2599,9 +2609,93 @@ count_files(const fs::path &dir, uint64_t &files, uint64_t &bytes)
 {
     for (const auto &e : fs::recursive_directory_iterator(dir))
         if (e.is_regular_file()) {
+            const auto size = e.file_size();
+            if (dir.filename() == "nodes")
+                CHECK(valid_node_size(size));
             ++files;
-            bytes += e.file_size();
+            bytes += size;
         }
+}
+
+// M8.9e: publish two native snapshots per fresh store. Only the second write
+// replaces data, so the historical union includes both shared and retired nodes.
+void
+adaptive_csv()
+{
+    constexpr size_t page = 1u << k_extent_page_log2, regions = 10, pages = regions * k_node_fanout_m1;
+    std::cout << "case,mapped_pages,native_extents,reachable_nodes,reachable_bytes,reachable_dense_bytes,"
+                 "history_nodes,history_bytes,history_dense_bytes\n";
+    for (std::string_view name : {"random20", "dense", "hybrid"}) {
+        char tmpl[] = "adaptive-XXXXXX";
+        CHECK(mkdtemp(tmpl));
+        struct cleanup_t {
+            fs::path dir;
+            ~cleanup_t()
+            {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        } cleanup{fs::absolute(tmpl)};
+        const auto &dir = cleanup.dir;
+        fs::create_directory(dir / "external");
+        auto local   = local_store_t::open({dir / "lineage", dir / "external", true}).value();
+        auto journal = objstore_test::native_journal(dir);
+        genesis_spec_t spec;
+        spec.branch = "main";
+        CHECK(create_genesis(*local, *journal, spec).status == publish_status_t::published);
+        engine_config_t config;
+        const bool sparse = name == "random20", hybrid = name == "hybrid";
+        config.map_policy = hybrid ? map_policy_t::hybrid : map_policy_t::fixed;
+        std::vector<std::byte> image(pages * page), actual(image.size());
+        std::set<size_t> selected;
+        if (sparse) {
+            std::mt19937 rng(89);
+            while (selected.size() < pages / 5)
+                selected.insert(rng() % pages);
+        }
+        std::map<std::string, uint64_t> history;
+        for (unsigned step = 0; step < 2; ++step) {
+            auto writer = session_t::open_branch_write(*local, *journal, "main", config).value();
+            CHECK(writer->set_eoa(image.size()));
+            auto write = [&](size_t first, size_t count) {
+                auto data = std::span(image).subspan(first * page, count * page);
+                for (size_t i = 0; i < count; ++i)
+                    std::fill_n(data.begin() + i * page, page, std::byte(1 + (first + i + step) % 251));
+                CHECK(writer->write(first * page, data));
+            };
+            if (step)
+                write(sparse ? *selected.begin() : 0, 1);
+            else if (sparse) {
+                for (auto p : selected)
+                    write(p, 1);
+            }
+            else
+                write(0, pages);
+            CHECK(writer->truncate());
+            const auto result = writer->publish();
+            CHECK(result.status == publish_status_t::published);
+            auto reader = session_t::open_commit(*local, result.commit_id, config).value();
+            CHECK(reader->eof() == image.size() && reader->set_eoa(image.size()));
+            CHECK(reader->read(0, actual) && actual == image);
+            std::map<std::string, uint64_t> reachable;
+            const auto tree = inspect_tree(*local, format_hex64(result.commit_id), &reachable);
+            CHECK(tree.native_extents == (hybrid ? regions - step : 0));
+            CHECK(tree.height == 2 && tree.leaf_nodes + tree.native_extents == regions);
+            history.insert(reachable.begin(), reachable.end());
+            if (!step)
+                continue;
+            uint64_t files = 0, bytes = 0, tip = 0, total = 0;
+            count_files(dir / "lineage" / "nodes", files, bytes);
+            for (const auto &[id, size] : reachable)
+                tip += size;
+            for (const auto &[id, size] : history)
+                total += size;
+            CHECK(files == history.size() && bytes == total && total > tip);
+            std::cout << name << ',' << (sparse ? selected.size() : pages) << ',' << tree.native_extents
+                      << ',' << reachable.size() << ',' << tip << ',' << reachable.size() * k_node_total_bytes_m1
+                      << ',' << files << ',' << total << ',' << files * k_node_total_bytes_m1 << '\n';
+        }
+    }
 }
 
 // Cold read of the whole dataset. The timer covers begin, open and the read, not the verification.
@@ -2836,7 +2930,7 @@ history_csv(const history_args_t &a)
                   run.sum_any(vfd, p, "write_") == 0);
     }
     CHECK(run.phases.size() >= depth);
-    CHECK(r.commits == depth + 2 && r.node_bytes == r.nodes * 12320);
+    CHECK(r.commits == depth + 2 && r.node_bytes > 0);
     const uint64_t immutable = r.pack_bytes + r.node_bytes + r.commit_bytes;
 
     auto       scope  = [&](const std::vector<std::string> &phases) { return scope_stats(run, phases); };
@@ -3070,6 +3164,10 @@ main(int argc, char **argv)
 try {
     const std::string              mode = argc > 1 ? argv[1] : "csv";
     const std::vector<std::string> rest(argv + std::min(argc, 2), argv + argc);
+    if (mode == "adaptive" && rest.empty()) {
+        adaptive_csv();
+        return 0;
+    }
     if (mode == "sweep") {
         std::cout << sweep_csv(parse_sweep(rest));
         return 0;
@@ -3112,7 +3210,7 @@ try {
     if (mode != "check")
         throw std::invalid_argument("unknown mode " + mode +
                                     " (csv, amplification, trials, sweep, locality, scaling, layout, reads, "
-                                    "history, check)");
+                                    "history, adaptive, check)");
     check_amplification();
     check_trials();
     check_sweep();
@@ -3132,7 +3230,7 @@ try {
 }
 catch (const std::invalid_argument &e) {
     std::fprintf(stderr,
-                 "bench_native_traffic: %s\nusage: bench_native_traffic [csv|amplification|check]\n"
+                 "bench_native_traffic: %s\nusage: bench_native_traffic [csv|amplification|adaptive|check]\n"
                  "       bench_native_traffic sweep BYTES aligned|shifted\n"
                  "       bench_native_traffic locality CASE\n"
                  "       bench_native_traffic scaling BYTES tail_4k|full_rewrite|demote_4k\n"

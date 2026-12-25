@@ -89,7 +89,9 @@ seed(s3_ref_emulator_t &server)
     node_t     leaf;
     for (size_t i = 0; i < bytes.size() / page; ++i)
         leaf.slots[i] = {slot_kind_t::page, pack, k_pack_header_bytes + i * page};
-    commit.root_node_id = add(immutable_kind_t::node, encode_node(leaf).value(), 12320);
+    // The loopback writer uses the current codec, unlike the retained dense live fixture.
+    constexpr auto leaf_bytes = k_node_header_bytes + k_node_bitmap_bytes + pages * k_node_slot_bytes;
+    commit.root_node_id = add(immutable_kind_t::node, encode_node(leaf).value(), leaf_bytes);
     return format_hex64(add(immutable_kind_t::commit, encode_commit(commit).value(), 195));
 }
 

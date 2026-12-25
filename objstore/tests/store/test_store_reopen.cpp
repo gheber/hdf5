@@ -28,8 +28,8 @@ ranges(immutable_kind_t kind, std::size_t size)
         return {{0, 64}, {64, page_size}, {4160, page_size}, {8256, page_size}, {12352, 12}};
     }
     if (kind == immutable_kind_t::node) {
-        CHECK(size == 12320);
-        return {{0, 32}, {32, 48}, {80, 48}, {128, 48}, {32 + 48 * 255, 48}};
+        CHECK(size == 256); // Header, bitmap and records for slots 0, 1, 2 and 255.
+        return {{0, 32}, {32, 32}, {64, 48}, {112, 48}, {160, 48}, {208, 48}};
     }
     CHECK(size >= 180 + k_min_commit_var_bytes && size <= k_max_commit_bytes);
     return {{0, 176}, {176, size - 176}};

@@ -96,7 +96,8 @@ struct traffic_t : counted_store_t {
 // Walk the published tree, not the upload log. Count each physical node once,
 // but visit every logical path even if content addressing shares a subtree.
 struct index_t {
-    std::set<std::string>                nodes, packs;
+    std::set<std::string>                packs;
+    std::map<std::string, std::size_t>   nodes;
     std::map<std::uint64_t, node_slot_t> pages;
     std::set<std::uint64_t>              extents;
     std::uint64_t                        bytes = 0;
@@ -107,8 +108,15 @@ struct index_t {
         const auto key  = format_hex64(id);
         const auto node = read_node_with_extents(store, key, 12).value();
         CHECK(height > 0 && node.level == height - 1);
-        if (nodes.insert(key).second)
-            bytes += store.stat_immutable(kind_t::node, key).value().size;
+        if (!nodes.contains(key)) {
+            const auto count = std::ranges::count_if(node.slots, [](const auto &slot) {
+                return slot.kind != slot_kind_t::empty;
+            });
+            const auto size = count == 256 ? k_node_total_bytes_m1 : 64 + 48 * std::size_t(count);
+            CHECK(store.stat_immutable(kind_t::node, key).value().size == size);
+            nodes.emplace(key, size);
+            bytes += size;
+        }
         for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
             auto slot = node.slots[i];
             if (slot.kind == slot_kind_t::empty)
@@ -160,16 +168,20 @@ report_uploads(const traffic_t &calls, const index_t &index, const index_t &prio
             created += put.size;
         else
             dedup += put.size;
-        const auto &live = put.kind == kind_t::node ? index.nodes : index.packs;
-        if (!live.contains(put.id))
+        const bool live =
+            put.kind == kind_t::node ? index.nodes.contains(put.id) : index.packs.contains(put.id);
+        if (!live)
             discarded += put.size;
         else if (put.kind == kind_t::node && put.created)
             new_nodes += put.size;
     }
-    std::size_t added = 0;
-    for (const auto &key : index.nodes)
-        added += !prior.nodes.contains(key);
-    CHECK(new_nodes == added * k_node_total_bytes_m1);
+    std::size_t added = 0, added_bytes = 0;
+    for (const auto &[key, size] : index.nodes)
+        if (!prior.nodes.contains(key)) {
+            ++added;
+            added_bytes += size;
+        }
+    CHECK(new_nodes == added_bytes);
     CHECK(calls.nodes == added && dedup == 0 && discarded == 0);
     CHECK(calls.commits == 1 && calls.refs == 1);
     std::cout << " node_puts=" << calls.nodes << " new_node_B=" << new_nodes << " pack_puts=" << calls.packs

@@ -95,7 +95,7 @@ valid_staged(const staged_object_t &object)
             return object.size >= k_pack_header_bytes + (1u << k_min_page_log2) + 4 &&
                    object.size <= k_max_pack_bytes;
         case immutable_kind_t::node:
-            return object.size == k_node_total_bytes_m1;
+            return valid_node_size(object.size);
         case immutable_kind_t::commit:
             return object.size >= k_commit_header_bytes + k_min_commit_var_bytes + k_commit_crc_bytes &&
                    object.size <= k_max_commit_bytes;

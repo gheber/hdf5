@@ -42,8 +42,8 @@ prepare(string_view object, const fixture_t &s, nt::bytes_t &image)
     auto slot = leaf.slots.at(s.address / page);
     CHECK(slot.kind == slot_kind_t::page);
     if (object == "node")
-        return {id, fs::path("lineage/nodes") / node,
-                k_node_header_bytes + s.address / page * k_node_slot_bytes};
+        // The only populated slot is the first record, regardless of its logical page.
+        return {id, fs::path("lineage/nodes") / node, k_node_header_bytes + k_node_bitmap_bytes};
     CHECK(object == "pack");
     return {id, fs::path("lineage/packs") / format_hex64(slot.object_id),
             slot.byte_offset + s.address % page};
