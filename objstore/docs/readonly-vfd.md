@@ -55,7 +55,7 @@ checks on fill in this reader, and the decoded pack header is still cached. The
 reader still checks the pack geometry, page size, offset alignment and the whole
 remaining extent against the cached header, locally. A cold page, a page that
 was evicted, an external base page, a missing header and every writer path use
-the ordinary checks, including the stat.
+the ordinary checks for that path.
 
 **Risk.** Under `reuse`, a pack that is deleted, truncated or enlarged after a
 page was warmed is not noticed for that page: the reader returns the bytes it
@@ -112,17 +112,35 @@ The value must not exceed the page payload the cache can keep: 16 native pages w
 larger value is an open error. `prefetch_bytes` is part of the file comparison, so opens that differ in it never
 share a reader.
 
-For a page-aligned 8 MiB chunk of cold native pages that map in order to one complete pack, the reader
-checks the object size first. On S3 this takes one pack HEAD. If the size matches, one ranged GET reads
-byte zero through the last byte, including the header and checksum table. The reader checks the header,
-geometry, SHA-256 object ID and every page's CRC32C before caching any page. A failed transfer or verification
-fails the open without retrying as smaller reads. Later warm hits still follow `validation` (including HEAD
-under `strict`). Partial chunks, other mappings and a size that does not match the complete pack use the
-ordinary verified range path. Demand reads do not trigger whole-pack prefetch.
+### M8.10: bounded metadata GET and complete packs
+
+The direct S3 reader fetches each commit or node with one GET and no preliminary HEAD,
+even without prefetch. It enforces the object type and caller size limits and checks
+that the body length matches `Content-Length`.
+
+Complete pack prefetch requires cold native pages mapped consecutively from the start of
+one pack's payload. Each remaining extent must fit. A page-aligned 8 MiB chunk of whole
+pages qualifies. A shorter request qualifies only if it covers the entire nonempty snapshot
+from byte zero through EOF and all pages fit in cache, including the padded last page.
+
+- **Padded payload below 8 MiB:** S3 uses one ranged GET without HEAD. If `Content-Range`
+  reports a larger pack, the reader falls back to verified ranges only if the pack header
+  confirms that size.
+- **Payload of 8 MiB, even after rounding up:** S3 uses HEAD first, then one ranged GET
+  if the size matches. A HEAD size mismatch or an ineligible mapping uses verified ranges.
+
+The reader checks the header, geometry, SHA-256 object ID and every page's CRC32C before
+caching a complete pack. Transfer or verification errors fail the open without a smaller
+retry. Demand reads never trigger complete pack prefetch. Warm hits still use HEAD under `strict`.
+
+For example, the UConn snapshot (80 × 64 KiB pages) takes **3 GETs and 0 HEADs**: one GET
+for the commit, one for the node and one for the pack, with
+`validation=reuse;prefetch_bytes=8388608;cache_bytes=8388608;locality=adaptive`.
 
 `cache_bytes` limits retained payload, not temporary memory. The driver uses up to 8 MiB of scratch space
-for the current chunk. A complete pack needs a second buffer of 8 MiB plus a 64-byte header and four bytes
-per page (576 bytes of overhead for 64 KiB pages). The reader sizes this buffer from the expected geometry,
+for the current chunk. A partial final page can require another buffer for the entire padded payload.
+The pack buffer holds up to 8 MiB plus a 64-byte header and four bytes
+per page (576 bytes of overhead for 128 pages). The reader sizes this buffer from the expected geometry,
 not the reported object size. These limits exclude transport buffers and cache metadata.
 
 The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
@@ -141,7 +159,7 @@ With `concurrency=2` or higher, a direct S3 range read can issue both GETs at on
 after the reader has checked the pack header and geometry. The reader checks both
 responses and verifies the page checksums before it returns or caches the data.
 A failure in either range fails the read. This option does not change warm page
-validation or local reads. Complete pack prefetch still uses one HEAD and one ranged GET.
+validation or local reads. Concurrency does not change complete pack prefetch.
 
 ```sh
 HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore \

@@ -158,6 +158,7 @@ struct request_t {
     size_t       limit;
     int          expected_status;
     bool         head;
+    bool         bounded_get   = false;
     bool         live_exchange = false;
     bool         ref_exchange  = false; // Test-only ref exchange: report every status, bounded body.
 
@@ -236,8 +237,10 @@ struct request_t {
             const auto end = out.length.data() + out.length.size();
             auto [ptr, ec] = std::from_chars(out.length.data(), end, length);
             if (ec != std::errc{} || ptr != end ||
-                (state.ref_exchange ? length > state.limit : length != state.limit))
+                ((state.ref_exchange || state.bounded_get) ? length > state.limit : length != state.limit))
                 return aws_raise_error(AWS_ERROR_HTTP_INVALID_HEADER_VALUE);
+            if (state.bounded_get)
+                state.limit = length; // Tighten the streaming cap to the accepted Content-Length.
         }
         return AWS_OP_SUCCESS;
     }
@@ -395,6 +398,7 @@ class s3_transport_t final : public transport_t {
             next.limit           = state.limit;
             next.head            = state.head;
             next.expected_status = state.expected_status;
+            next.bounded_get     = state.bounded_get;
             next.live_exchange   = state.live_exchange;
             next.ref_exchange    = state.ref_exchange;
 #ifdef OBJSTORE_WITH_S3
@@ -630,10 +634,18 @@ class s3_transport_t final : public transport_t {
         return read_object(head, key, version, range, limit);
     }
 
+    response_t
+    bounded_get(const std::string &key, size_t limit) override
+    {
+        if (scoped)
+            return {};
+        return read_object(false, key, {}, {}, limit, true);
+    }
+
   private:
     response_t
     read_object(bool head, const std::string &key, const std::string &version, const std::string &range,
-                size_t limit)
+                size_t limit, bool bounded = false)
     {
         std::string path = prefix + encode(key, true);
         if (!version.empty())
@@ -660,6 +672,7 @@ class s3_transport_t final : public transport_t {
         request_t state{};
         state.head            = head;
         state.limit           = head ? 0 : limit;
+        state.bounded_get     = bounded;
         state.expected_status = range.empty() ? 200 : 206;
 #ifdef OBJSTORE_WITH_S3
         state.event.method = head ? http_method_t::head : http_method_t::get;

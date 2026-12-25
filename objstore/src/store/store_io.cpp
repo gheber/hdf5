@@ -234,26 +234,47 @@ result_t<bool>
 prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t page_size,
                        std::span<std::byte> out, pack_header_cache_t &headers)
 {
-    if (out.size() != k_prefetch_payload_bytes || !std::has_single_bit(page_size) ||
+    // A page multiple of at most one prefetch chunk: the whole padded payload of one complete pack.
+    if (out.empty() || out.size() > k_prefetch_payload_bytes || !std::has_single_bit(page_size) ||
         page_size < (1ULL << k_min_page_log2) || page_size > (1ULL << k_max_page_log2) ||
         out.size() % page_size != 0)
         return fail(errc_t::invalid_argument, "invalid prefetch geometry");
     const auto count = out.size() / page_size;
     const auto total = k_pack_header_bytes + out.size() + 4 * count;
     const auto id    = format_hex64(pack);
-    auto       meta  = store.stat_immutable(immutable_kind_t::pack, id);
-    if (!meta)
-        return std::unexpected(std::move(meta.error()));
-    if (meta->size != total)
-        return false;
-
-    // Allocate from the bounded request, never from an untrusted object length.
-    std::vector<std::byte> bytes(total);
-    if (auto read = store.get_checked_pack_range(id, total, 0, bytes); !read)
-        return std::unexpected(std::move(read.error()));
+    std::vector<std::byte> bytes;
+    std::uint64_t          observed = total;
+#ifdef OBJSTORE_WITH_S3
+    auto *s3 = dynamic_cast<s3_store_t *>(&store);
+    if (out.size() < k_prefetch_payload_bytes && s3 && s3->checks_pack_size_on_get()) {
+        bytes.resize(total);
+        auto size = s3->get_pack_prefix(id, bytes);
+        if (!size)
+            return std::unexpected(std::move(size.error()));
+        observed = *size;
+    }
+    else
+#endif
+    {
+        auto meta = store.stat_immutable(immutable_kind_t::pack, id);
+        if (!meta)
+            return std::unexpected(std::move(meta.error()));
+        if (meta->size != total)
+            return false;
+        bytes.resize(total);
+        if (auto read = store.get_checked_pack_range(id, total, 0, bytes); !read)
+            return std::unexpected(std::move(read.error()));
+    }
     auto header = decode_pack_header(bytes);
     if (!header)
         return std::unexpected(std::move(header.error()));
+    // A prefix is not a complete object. Only independently confirmed larger geometry
+    // can fall back to ordinary slice reads; a false range total is a hard error.
+    if (observed > total) {
+        if (observed != pack_size(*header))
+            return fail(errc_t::corrupt, "S3 Content-Range mismatch");
+        return false;
+    }
     if (auto checked = check_size(total, pack_size(*header)); !checked)
         return std::unexpected(std::move(checked.error()));
     if ((1ULL << header->page_log2) != page_size || header->page_count != count)

@@ -43,6 +43,8 @@ class transport_t {
     virtual response_t request(bool head, const std::string &key, const std::string &version,
                                const std::string &range, size_t limit) = 0;
 
+    virtual response_t bounded_get(const std::string &key, size_t limit) = 0;
+
     // Bucket-relative object reads on an admitted, bounded loopback slot client only.
     virtual response_t
     slot_read(bool, const std::string &, const std::string &, const std::string &, size_t)
