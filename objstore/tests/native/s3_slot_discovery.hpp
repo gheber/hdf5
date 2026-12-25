@@ -42,10 +42,10 @@ slot_body(std::uint64_t slot)
 inline void
 seed_slots(server_t &server, std::string_view branch, std::uint64_t count)
 {
-    const auto prefix = server.run_prefix + "lineage/slots/" + std::string(branch) + "/";
+    const auto      prefix = server.run_prefix + "lineage/slots/" + std::string(branch) + "/";
     std::lock_guard lock(server.mu);
     for (std::uint64_t i = 1; i <= count; ++i) {
-        const auto bytes = slot_body(i);
+        const auto bytes                           = slot_body(i);
         server.objects[prefix + std::to_string(i)] = {
             std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()),
             "\"seed-" + std::string(branch) + "-" + std::to_string(i) + "\""};
@@ -89,10 +89,10 @@ measure_fresh(server_t &server, const run_t &cfg, const std::string &identity, s
     // Attach before taking the log cursor so setup and admission traffic are excluded.
     auto reader = s3_slot_store_t::loopback(cfg, access_t::attach, identity);
     CHECK(reader);
-    const auto mark   = log_cursor(server);
-    auto       res    = fn(*reader);
-    const auto prefix = check_prefix ? (server.run_prefix + "lineage/slots/" + std::string(branch) + "/")
-                                     : std::string{};
+    const auto mark = log_cursor(server);
+    auto       res  = fn(*reader);
+    const auto prefix =
+        check_prefix ? (server.run_prefix + "lineage/slots/" + std::string(branch) + "/") : std::string{};
     return {std::move(res), count_slot_gets(server, mark, prefix)};
 }
 
@@ -139,14 +139,14 @@ exercise(server_t &server, const run_t &run)
     for (const auto &h : histories)
         seed_slots(server, h.branch, h.slots);
 
-    measured_t ref_h0{}, ref_h1{}, ref_h16{}, ref_h64{}, ref_h65{}, ref_h199{}, ref_h512{};
+    measured_t  ref_h0{}, ref_h1{}, ref_h16{}, ref_h64{}, ref_h65{}, ref_h199{}, ref_h512{};
     std::size_t fast_64 = 0, fast_65 = 0, fast_199 = 0, fast_512 = 0;
 
     for (const auto &h : histories) {
-        const auto linear = measure_fresh(server, run, identity, h.branch,
-                                          [&](auto &s) { return s.get_ref(h.branch); });
-        const auto fast   = measure_fresh(server, run, identity, h.branch,
-                                          [&](auto &s) { return s.get_ref_fast(h.branch); });
+        const auto linear =
+            measure_fresh(server, run, identity, h.branch, [&](auto &s) { return s.get_ref(h.branch); });
+        const auto fast =
+            measure_fresh(server, run, identity, h.branch, [&](auto &s) { return s.get_ref_fast(h.branch); });
 
         CHECK(linear.gets == h.slots + 1);
         if (h.slots == 0) {
@@ -205,12 +205,12 @@ exercise(server_t &server, const run_t &run)
 
     // 2. Stale, current, and ahead hints across empty, short, medium, and long histories.
     struct hint_case_t {
-        const char          *branch;
-        std::uint64_t        slots;
-        const char          *kind;
-        std::uint64_t        hint;
-        const measured_t    *baseline;
-        std::size_t          max_gets;
+        const char       *branch;
+        std::uint64_t     slots;
+        const char       *kind;
+        std::uint64_t     hint;
+        const measured_t *baseline;
+        std::size_t       max_gets;
     };
     const std::array<hint_case_t, 16> hints{{
         {"h0", 0, "ahead", 1, &ref_h0, 4},
@@ -259,24 +259,24 @@ exercise(server_t &server, const run_t &run)
         auto mark       = log_cursor(server);
         auto fast_empty = live_reader->get_ref_fast("grow");
         auto gets_empty = count_slot_gets(server, mark, prefix);
-        auto ref_empty  = measure_fresh(server, run, identity, "grow",
-                                        [](auto &s) { return s.get_ref("grow"); });
+        auto ref_empty =
+            measure_fresh(server, run, identity, "grow", [](auto &s) { return s.get_ref("grow"); });
         check_same_outcome(ref_empty.res, fast_empty);
 
         seed_slots(server, "grow", 1);
         mark          = log_cursor(server);
         auto fast_one = live_reader->get_ref_fast("grow", 0);
         auto gets_one = count_slot_gets(server, mark, prefix);
-        auto ref_one  = measure_fresh(server, run, identity, "grow",
-                                      [](auto &s) { return s.get_ref("grow"); });
+        auto ref_one =
+            measure_fresh(server, run, identity, "grow", [](auto &s) { return s.get_ref("grow"); });
         check_same_outcome(ref_one.res, fast_one);
 
         seed_slots(server, "grow", 80);
         mark           = log_cursor(server);
         auto fast_grow = live_reader->get_ref_fast("grow", 1);
         auto gets_grow = count_slot_gets(server, mark, prefix);
-        auto ref_grow  = measure_fresh(server, run, identity, "grow",
-                                       [](auto &s) { return s.get_ref("grow"); });
+        auto ref_grow =
+            measure_fresh(server, run, identity, "grow", [](auto &s) { return s.get_ref("grow"); });
         check_same_outcome(ref_grow.res, fast_grow);
         CHECK(gets_grow < 32 && gets_grow * 2 < ref_grow.gets);
 
@@ -303,7 +303,8 @@ exercise(server_t &server, const run_t &run)
         }
         auto gap_ref = live_reader->get_ref("grow");
         CHECK(!gap_ref && gap_ref.error().code == errc_t::corrupt);
-        for (std::uint64_t hint : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{80}, std::uint64_t{128}}) {
+        for (std::uint64_t hint :
+             {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{80}, std::uint64_t{128}}) {
             auto gap_fast = live_reader->get_ref_fast("grow", hint);
             check_same_outcome(gap_ref, gap_fast);
         }
@@ -314,7 +315,8 @@ exercise(server_t &server, const run_t &run)
         }
         auto regressed_ref = live_reader->get_ref("grow");
         CHECK(!regressed_ref && regressed_ref.error().code == errc_t::corrupt);
-        for (std::uint64_t hint : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{80}, std::uint64_t{128}}) {
+        for (std::uint64_t hint :
+             {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{80}, std::uint64_t{128}}) {
             mark          = log_cursor(server);
             auto reg_fast = live_reader->get_ref_fast("grow", hint);
             auto reg_gets = count_slot_gets(server, mark, prefix);
@@ -341,25 +343,25 @@ exercise(server_t &server, const run_t &run)
          }}) {
         set_missing(mc.mode);
 
-        const auto empty_ref  = measure_fresh(server, run, identity, "h0",
-                                              [](auto &s) { return s.get_ref("h0"); });
-        const auto empty_fast = measure_fresh(server, run, identity, "h0",
-                                              [](auto &s) { return s.get_ref_fast("h0", 0); });
-        const auto empty_ahd  = measure_fresh(server, run, identity, "h0",
-                                              [](auto &s) { return s.get_ref_fast("h0", 8); });
+        const auto empty_ref =
+            measure_fresh(server, run, identity, "h0", [](auto &s) { return s.get_ref("h0"); });
+        const auto empty_fast =
+            measure_fresh(server, run, identity, "h0", [](auto &s) { return s.get_ref_fast("h0", 0); });
+        const auto empty_ahd =
+            measure_fresh(server, run, identity, "h0", [](auto &s) { return s.get_ref_fast("h0", 8); });
         CHECK(!empty_ref.res && empty_ref.res.error().code == errc_t::io_error);
         check_same_outcome(empty_ref.res, empty_fast.res);
         check_same_outcome(empty_ref.res, empty_ahd.res);
         CHECK(empty_ref.gets >= 1 && empty_fast.gets >= 1 && empty_ahd.gets >= 1);
 
-        const auto pop_ref   = measure_fresh(server, run, identity, "m5",
-                                             [](auto &s) { return s.get_ref("m5"); });
-        const auto pop_cold  = measure_fresh(server, run, identity, "m5",
-                                             [](auto &s) { return s.get_ref_fast("m5", 0); });
-        const auto pop_cur   = measure_fresh(server, run, identity, "m5",
-                                             [](auto &s) { return s.get_ref_fast("m5", 5); });
-        const auto pop_ahead = measure_fresh(server, run, identity, "m5",
-                                             [](auto &s) { return s.get_ref_fast("m5", 16); });
+        const auto pop_ref =
+            measure_fresh(server, run, identity, "m5", [](auto &s) { return s.get_ref("m5"); });
+        const auto pop_cold =
+            measure_fresh(server, run, identity, "m5", [](auto &s) { return s.get_ref_fast("m5", 0); });
+        const auto pop_cur =
+            measure_fresh(server, run, identity, "m5", [](auto &s) { return s.get_ref_fast("m5", 5); });
+        const auto pop_ahead =
+            measure_fresh(server, run, identity, "m5", [](auto &s) { return s.get_ref_fast("m5", 16); });
         CHECK(!pop_ref.res && pop_ref.res.error().code == errc_t::io_error);
         check_same_outcome(pop_ref.res, pop_cold.res);
         check_same_outcome(pop_ref.res, pop_cur.res);
@@ -374,12 +376,12 @@ exercise(server_t &server, const run_t &run)
 
     // 4. Invalid probe: bad branch names, corrupt/truncated slot payloads, and persistent 503 probe failures.
     for (std::string_view bad_branch : {"", "../bad", "nested/branch"}) {
-        const auto bad_ref   = measure_fresh(server, run, identity, bad_branch,
-                                             [&](auto &s) { return s.get_ref(bad_branch); }, false);
-        const auto bad_fast0 = measure_fresh(server, run, identity, bad_branch,
-                                             [&](auto &s) { return s.get_ref_fast(bad_branch); }, false);
-        const auto bad_fast4 = measure_fresh(server, run, identity, bad_branch,
-                                             [&](auto &s) { return s.get_ref_fast(bad_branch, 4); }, false);
+        const auto bad_ref = measure_fresh(
+            server, run, identity, bad_branch, [&](auto &s) { return s.get_ref(bad_branch); }, false);
+        const auto bad_fast0 = measure_fresh(
+            server, run, identity, bad_branch, [&](auto &s) { return s.get_ref_fast(bad_branch); }, false);
+        const auto bad_fast4 = measure_fresh(
+            server, run, identity, bad_branch, [&](auto &s) { return s.get_ref_fast(bad_branch, 4); }, false);
         CHECK(!bad_ref.res && bad_ref.res.error().code == errc_t::invalid_argument);
         check_same_outcome(bad_ref.res, bad_fast0.res);
         check_same_outcome(bad_ref.res, bad_fast4.res);
@@ -397,7 +399,8 @@ exercise(server_t &server, const run_t &run)
         server.objects.at(server.run_prefix + "lineage/slots/bad7/7").body.back() ^= 1;
         server.objects.at(server.run_prefix + "lineage/slots/badlen/4").body = "short-ref";
         for (std::uint64_t i = 1; i <= 8; ++i)
-            server.objects.at(server.run_prefix + "lineage/slots/badall/" + std::to_string(i)).body.front() ^= 1;
+            server.objects.at(server.run_prefix + "lineage/slots/badall/" + std::to_string(i)).body.front() ^=
+                1;
         server.objects.at(server.run_prefix + "lineage/slots/badpred/7").body.back() ^= 1;
     }
     for (const auto &[branch, hint_cur, hint_ahead] :
@@ -408,10 +411,10 @@ exercise(server_t &server, const run_t &run)
              {"badall", 4, 16},
              {"badpred", 8, 32},
          }}) {
-        const auto ref_bad  = measure_fresh(server, run, identity, branch,
-                                            [&](auto &s) { return s.get_ref(branch); });
-        const auto fast_0   = measure_fresh(server, run, identity, branch,
-                                            [&](auto &s) { return s.get_ref_fast(branch, 0); });
+        const auto ref_bad =
+            measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref(branch); });
+        const auto fast_0 =
+            measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref_fast(branch, 0); });
         const auto fast_cur = measure_fresh(server, run, identity, branch,
                                             [&](auto &s) { return s.get_ref_fast(branch, hint_cur); });
         const auto fast_ahd = measure_fresh(server, run, identity, branch,
@@ -437,10 +440,10 @@ exercise(server_t &server, const run_t &run)
 
         std::lock_guard lock(server.mu);
         CHECK(server.objects.erase(server.run_prefix + "lineage/slots/badgap/7") == 1);
-        server.objects.at(server.run_prefix + "lineage/slots/badgen/7").body.assign(
-            reinterpret_cast<const char *>(dup_gen.data()), dup_gen.size());
-        server.objects.at(server.run_prefix + "lineage/slots/badinc/7").body.assign(
-            reinterpret_cast<const char *>(wrong_inc.data()), wrong_inc.size());
+        server.objects.at(server.run_prefix + "lineage/slots/badgen/7")
+            .body.assign(reinterpret_cast<const char *>(dup_gen.data()), dup_gen.size());
+        server.objects.at(server.run_prefix + "lineage/slots/badinc/7")
+            .body.assign(reinterpret_cast<const char *>(wrong_inc.data()), wrong_inc.size());
     }
     for (std::uint64_t hint : {std::uint64_t{0}, std::uint64_t{8}, std::uint64_t{9}}) {
         const auto gap_fast = measure_fresh(server, run, identity, "badgap",
@@ -461,14 +464,14 @@ exercise(server_t &server, const run_t &run)
          }}) {
         const auto key = server.run_prefix + "lineage/slots/h7/" + target_slot;
         server.fault_get_503(30, key);
-        const auto ref_503 = measure_fresh(server, run, identity, "h7",
-                                           [](auto &s) { return s.get_ref("h7"); });
+        const auto ref_503 =
+            measure_fresh(server, run, identity, "h7", [](auto &s) { return s.get_ref("h7"); });
         server.fault_get_503(30, key);
-        const auto fast_0  = measure_fresh(server, run, identity, "h7",
-                                           [](auto &s) { return s.get_ref_fast("h7", 0); });
+        const auto fast_0 =
+            measure_fresh(server, run, identity, "h7", [](auto &s) { return s.get_ref_fast("h7", 0); });
         server.fault_get_503(30, key);
-        const auto fast_7  = measure_fresh(server, run, identity, "h7",
-                                           [](auto &s) { return s.get_ref_fast("h7", 7); });
+        const auto fast_7 =
+            measure_fresh(server, run, identity, "h7", [](auto &s) { return s.get_ref_fast("h7", 7); });
         server.fault_get_503(0);
         CHECK(!ref_503.res && ref_503.res.error().code == errc_t::io_error);
         check_same_outcome(ref_503.res, fast_0.res);
@@ -483,31 +486,32 @@ exercise(server_t &server, const run_t &run)
         // Zero slot budget after attach: fails locally with 0 slot GETs and never reports not_found.
         auto cfg_zero         = run;
         cfg_zero.max_requests = 2;
-        const auto z_empty_r  = measure_fresh(server, cfg_zero, identity, "h0",
-                                              [](auto &s) { return s.get_ref("h0"); });
-        const auto z_empty_f  = measure_fresh(server, cfg_zero, identity, "h0",
-                                              [](auto &s) { return s.get_ref_fast("h0", 0); });
-        const auto z_pop_r    = measure_fresh(server, cfg_zero, identity, "h64",
-                                              [](auto &s) { return s.get_ref("h64"); });
-        const auto z_pop_f    = measure_fresh(server, cfg_zero, identity, "h64",
-                                              [](auto &s) { return s.get_ref_fast("h64", 64); });
+        const auto z_empty_r =
+            measure_fresh(server, cfg_zero, identity, "h0", [](auto &s) { return s.get_ref("h0"); });
+        const auto z_empty_f =
+            measure_fresh(server, cfg_zero, identity, "h0", [](auto &s) { return s.get_ref_fast("h0", 0); });
+        const auto z_pop_r =
+            measure_fresh(server, cfg_zero, identity, "h64", [](auto &s) { return s.get_ref("h64"); });
+        const auto z_pop_f = measure_fresh(server, cfg_zero, identity, "h64",
+                                           [](auto &s) { return s.get_ref_fast("h64", 64); });
         CHECK(!z_empty_r.res && z_empty_r.res.error().code == errc_t::io_error);
         check_same_outcome(z_empty_r.res, z_empty_f.res);
         check_same_outcome(z_empty_r.res, z_pop_r.res);
         check_same_outcome(z_empty_r.res, z_pop_f.res);
         CHECK(z_empty_r.gets == 0 && z_empty_f.gets == 0 && z_pop_r.gets == 0 && z_pop_f.gets == 0);
 
-        // One slot GET after attach: cannot confirm terminal absence even with exact current hint, nor not_found on ahead hint.
+        // One slot GET after attach: cannot confirm terminal absence even with exact current hint, nor
+        // not_found on ahead hint.
         auto cfg_one         = run;
         cfg_one.max_requests = 3;
-        const auto o_ref     = measure_fresh(server, cfg_one, identity, "h64",
-                                             [](auto &s) { return s.get_ref("h64"); });
-        const auto o_cold    = measure_fresh(server, cfg_one, identity, "h64",
-                                             [](auto &s) { return s.get_ref_fast("h64", 0); });
-        const auto o_cur     = measure_fresh(server, cfg_one, identity, "h64",
-                                             [](auto &s) { return s.get_ref_fast("h64", 64); });
-        const auto o_ahead   = measure_fresh(server, cfg_one, identity, "h64",
-                                             [](auto &s) { return s.get_ref_fast("h64", 128); });
+        const auto o_ref =
+            measure_fresh(server, cfg_one, identity, "h64", [](auto &s) { return s.get_ref("h64"); });
+        const auto o_cold =
+            measure_fresh(server, cfg_one, identity, "h64", [](auto &s) { return s.get_ref_fast("h64", 0); });
+        const auto o_cur   = measure_fresh(server, cfg_one, identity, "h64",
+                                           [](auto &s) { return s.get_ref_fast("h64", 64); });
+        const auto o_ahead = measure_fresh(server, cfg_one, identity, "h64",
+                                           [](auto &s) { return s.get_ref_fast("h64", 128); });
         CHECK(!o_ref.res && o_ref.res.error().code == errc_t::io_error);
         check_same_outcome(o_ref.res, o_cold.res);
         check_same_outcome(o_ref.res, o_cur.res);
@@ -517,19 +521,20 @@ exercise(server_t &server, const run_t &run)
         // One request short of get_ref_fast("h64", 0): cuts on the final discovery probe.
         auto cfg_short         = run;
         cfg_short.max_requests = static_cast<unsigned>(2 + fast_64 - 1);
-        const auto s_ref       = measure_fresh(server, cfg_short, identity, "h64",
-                                               [](auto &s) { return s.get_ref("h64"); });
-        const auto s_fast      = measure_fresh(server, cfg_short, identity, "h64",
-                                               [](auto &s) { return s.get_ref_fast("h64", 0); });
+        const auto s_ref =
+            measure_fresh(server, cfg_short, identity, "h64", [](auto &s) { return s.get_ref("h64"); });
+        const auto s_fast = measure_fresh(server, cfg_short, identity, "h64",
+                                          [](auto &s) { return s.get_ref_fast("h64", 0); });
         CHECK(!s_ref.res && s_ref.res.error().code == errc_t::io_error);
         check_same_outcome(s_ref.res, s_fast.res);
         CHECK(s_ref.gets == fast_64 - 1 && s_fast.gets == fast_64 - 1);
 
-        // Exact sublinear budget for get_ref_fast("h64", 0): get_ref exhausts budget, get_ref_fast succeeds once.
+        // Exact sublinear budget for get_ref_fast("h64", 0): get_ref exhausts budget, get_ref_fast succeeds
+        // once.
         auto cfg_exact         = run;
         cfg_exact.max_requests = static_cast<unsigned>(2 + fast_64);
-        const auto e_ref       = measure_fresh(server, cfg_exact, identity, "h64",
-                                               [](auto &s) { return s.get_ref("h64"); });
+        const auto e_ref =
+            measure_fresh(server, cfg_exact, identity, "h64", [](auto &s) { return s.get_ref("h64"); });
         CHECK(!e_ref.res && e_ref.res.error().code == errc_t::io_error && e_ref.gets == fast_64);
 
         auto exact_store = s3_slot_store_t::loopback(cfg_exact, access_t::attach, identity);

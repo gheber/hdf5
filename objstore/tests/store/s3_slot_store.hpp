@@ -185,16 +185,14 @@ class s3_slot_store_t final : public objstore::object_store_t {
                 return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
             if (n > 1) {
                 if (const auto prev = occupied.find(n - 1);
-                    prev != occupied.end() &&
-                    (prev->second.head.incarnation != head->incarnation ||
-                     prev->second.head.generation == head->generation))
+                    prev != occupied.end() && (prev->second.head.incarnation != head->incarnation ||
+                                               prev->second.head.generation == head->generation))
                     return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
             }
             if (n < max_slot) {
                 if (const auto next = occupied.find(n + 1);
-                    next != occupied.end() &&
-                    (next->second.head.incarnation != head->incarnation ||
-                     next->second.head.generation == head->generation))
+                    next != occupied.end() && (next->second.head.incarnation != head->incarnation ||
+                                               next->second.head.generation == head->generation))
                     return std::unexpected(objstore::error_t{errc_t::corrupt, "broken slot lineage"});
             }
             if (n == max_slot)
