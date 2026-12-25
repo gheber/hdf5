@@ -26,10 +26,12 @@ publish(os_txn_t *txn)
 }
 
 inline os_txn_t *
-closed_file(os_store_t &store, const char *branch, bool writing, bool forked, int replacement = -42)
+closed_file(os_store_t &store, const char *branch, bool writing, bool forked, int replacement = -42,
+            int visible = -42)
 {
-    os_txn_t *txn = nullptr;
-    CHECK(os_begin(&store, writing ? OS_UPDATE : OS_BRANCH, branch, nullptr, "native.h5", 1, &txn) == OS_OK);
+    os_txn_t       *txn  = nullptr;
+    const os_mode_t mode = writing ? OS_UPDATE : (store.read_only ? OS_COMMIT : OS_BRANCH);
+    CHECK(os_begin(&store, mode, branch, nullptr, "native.h5", 1, &txn) == OS_OK);
     hid_t p = H5Pcreate(H5P_FILE_ACCESS), file = -1;
     CHECK(H5Pset_fapl_objstore(p, txn) >= 0);
     if (writing && !forked) {
@@ -69,7 +71,7 @@ closed_file(os_store_t &store, const char *branch, bool writing, bool forked, in
         else {
             CHECK(H5Dread(d, H5T_NATIVE_INT, space, H5S_ALL, H5P_DEFAULT, values.data()) >= 0);
             for (size_t i = 0; i < count; ++i)
-                CHECK(values[i] == (forked && i >= first && i < first + changed ? -42 : int(i) + 1));
+                CHECK(values[i] == (forked && i >= first && i < first + changed ? visible : int(i) + 1));
             std::printf("%s pin=%s verified %zu values\n", branch, txn->info.pin, values.size());
         }
         CHECK(H5Dclose(d) >= 0);
@@ -79,9 +81,10 @@ closed_file(os_store_t &store, const char *branch, bool writing, bool forked, in
 }
 
 inline std::string
-access_file(os_store_t &store, const char *branch, bool writing, bool forked)
+access_file(os_store_t &store, const char *branch, bool writing, bool forked, int replacement = -42,
+            int visible = -42)
 {
-    auto *txn = closed_file(store, branch, writing, forked);
+    auto *txn = closed_file(store, branch, writing, forked, replacement, visible);
     if (writing)
         return publish(txn);
     std::string pin = txn->info.pin;

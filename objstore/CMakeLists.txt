@@ -474,7 +474,7 @@ if(OBJSTORE_BUILD_PROBE)
       endforeach()
       target_compile_definitions(qualify_s3_slots PRIVATE OBJSTORE_LIVE_S3_SLOTS=1)
       foreach(case guards protocol publication restart_missing restart_delayed restart_lost
-                   restart_compete restart_evidence)
+                   restart_compete restart_evidence race race_lost_reply)
         add_test(NAME native_s3_slots_${case} COMMAND test_native_s3_slots ${case})
         set_tests_properties(native_s3_slots_${case} PROPERTIES TIMEOUT 60)
       endforeach()

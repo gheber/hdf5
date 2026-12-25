@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -155,10 +157,54 @@ struct s3_ref_emulator_t {
         fault_key  = std::move(key);
     }
 
+    // Bounded rendezvous: hold the first `parties` PUTs to `key` after they are parsed and before any is
+    // applied, then release them together. The mutex decides which one applies first. On timeout the
+    // gate opens anyway and records it, so a missing party fails the test instead of hanging it.
+    struct gate_t {
+        std::mutex              mu;
+        std::condition_variable cv;
+        std::string             key;
+        std::chrono::milliseconds limit{0};
+        unsigned                parties = 0, arrived = 0, present = 0; // present: key already stored on arrival.
+        bool                    open = false, timed_out = false;
+    } gate;
+
+    void
+    arm_rendezvous(std::string key, unsigned parties, std::chrono::milliseconds limit)
+    {
+        std::lock_guard g(gate.mu);
+        gate.key     = std::move(key);
+        gate.parties = parties;
+        gate.limit   = limit;
+    }
+
   private:
     std::string               fault_key;
     fault_t                   next_fault = fault_t::none;
     std::optional<observed_t> delayed;
+
+    void
+    hold_at_gate(const std::string &method, const std::string &key)
+    {
+        if (method != "PUT")
+            return;
+        std::unique_lock lock(gate.mu);
+        if (!gate.parties || gate.open || key != gate.key)
+            return;
+        {
+            std::lock_guard g(mu); // Order: gate.mu, then mu. Nothing takes them the other way round.
+            if (objects.contains(key))
+                ++gate.present;
+        }
+        if (++gate.arrived == gate.parties) {
+            gate.open = true;
+            gate.cv.notify_all();
+        }
+        else if (!gate.cv.wait_for(lock, gate.limit, [this] { return gate.open; })) {
+            gate.timed_out = gate.open = true;
+            gate.cv.notify_all();
+        }
+    }
 
     std::string
     fresh_token(const std::string &body)
@@ -247,6 +293,7 @@ struct s3_ref_emulator_t {
         const std::string prefix = "/bucket/";
         std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
         observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
+        hold_at_gate(method, key);
         std::string       out;
         bool              drop = false;
         {
