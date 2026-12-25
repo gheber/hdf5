@@ -20,9 +20,8 @@ bytes_t
 round_trip(const node_t &node, unsigned version = 1)
 {
     const auto bytes = encode_node(node).value();
-    const auto count = std::ranges::count_if(node.slots, [](const auto &slot) {
-        return slot.kind != slot_kind_t::empty;
-    });
+    const auto count =
+        std::ranges::count_if(node.slots, [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
     const bool sparse = count < 256;
     CHECK(bytes.size() == (sparse ? 64 + 48 * std::size_t(count) : 12320));
     CHECK(valid_node_size(bytes.size()));
@@ -96,7 +95,8 @@ test_counts()
         const auto short_read = decode_node(std::span(bytes).first(bytes.size() - 1));
         CHECK(!short_read && short_read.error().code == errc_t::short_object);
         if (count == 256) {
-            CHECK(sha256_hex(bytes).value() == "891d3c51d28a4e86cf3d830e8eed68b0301fcb01ea4c96f1b8d8bbd6d1013dee");
+            CHECK(sha256_hex(bytes).value() ==
+                  "891d3c51d28a4e86cf3d830e8eed68b0301fcb01ea4c96f1b8d8bbd6d1013dee");
             break;
         }
         // Insert in reverse order. Records must still be in ascending logical order.

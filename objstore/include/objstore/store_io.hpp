@@ -110,8 +110,8 @@ result_t<node_t>                read_node(object_store_t &store, std::string_vie
 // Only readers with the commit geometry may interpret extent slots.
 result_t<node_object_t> read_node_object(object_store_t &store, std::string_view node_id_hex,
                                          std::uint8_t page_log2);
-result_t<node_t> read_node_with_extents(object_store_t &store, std::string_view node_id_hex,
-                                        std::uint8_t page_log2);
+result_t<node_t>        read_node_with_extents(object_store_t &store, std::string_view node_id_hex,
+                                               std::uint8_t page_log2);
 
 result_t<write_object_result_t> write_commit(object_store_t &store, const commit_t &commit);
 result_t<commit_t>              read_commit(object_store_t &store, std::string_view commit_id_hex);

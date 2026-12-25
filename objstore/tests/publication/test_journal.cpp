@@ -314,13 +314,12 @@ corruption()
     const auto staged = stage(root);
     CHECK(journal->persist(op, publication_kind_t::advance, staged.request, staged.ledger));
     const auto intent = journal->load(op).value();
-    const auto leaf = std::ranges::find_if(intent.staged, [](const auto &object) {
-        return object.kind == kind_t::node && object.size == 112;
-    });
+    const auto leaf   = std::ranges::find_if(
+        intent.staged, [](const auto &object) { return object.kind == kind_t::node && object.size == 112; });
     CHECK(leaf != intent.staged.end());
-    original = read_file(file);
-    bytes    = original;
-    const auto id = std::as_bytes(std::span(leaf->id));
+    original         = read_file(file);
+    bytes            = original;
+    const auto id    = std::as_bytes(std::span(leaf->id));
     const auto match = std::ranges::search(std::as_bytes(std::span(bytes)), id);
     CHECK(!match.empty());
     const auto size_offset = match.end() - std::as_bytes(std::span(bytes)).begin();

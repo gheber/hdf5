@@ -178,10 +178,9 @@ check_publication(const os_info_t &i, string_view branch, bool fork, bool lost)
                 packs.add(r, r.receipt->created);
             }
             else if (r.kind == kind_t::node) {
-                const auto leaf = decode_node(r.bytes).value();
-                const auto count = std::ranges::count_if(leaf.slots, [](const auto &slot) {
-                    return slot.kind != slot_kind_t::empty;
-                });
+                const auto leaf  = decode_node(r.bytes).value();
+                const auto count = std::ranges::count_if(
+                    leaf.slots, [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
                 CHECK(r.phase == "publish" && leaf.level == 0 && count > 0 && count < 256);
                 CHECK(r.length == 64 + 48 * size_t(count));
                 nodes.add(r, r.receipt->created);

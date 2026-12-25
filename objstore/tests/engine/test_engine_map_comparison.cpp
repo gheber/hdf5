@@ -109,9 +109,8 @@ struct index_t {
         const auto node = read_node_with_extents(store, key, 12).value();
         CHECK(height > 0 && node.level == height - 1);
         if (!nodes.contains(key)) {
-            const auto count = std::ranges::count_if(node.slots, [](const auto &slot) {
-                return slot.kind != slot_kind_t::empty;
-            });
+            const auto count = std::ranges::count_if(
+                node.slots, [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
             const auto size = count == 256 ? k_node_total_bytes_m1 : 64 + 48 * std::size_t(count);
             CHECK(store.stat_immutable(kind_t::node, key).value().size == size);
             nodes.emplace(key, size);

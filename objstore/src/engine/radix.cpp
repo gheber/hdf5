@@ -54,8 +54,8 @@ invalid(const char *message)
 
 template <class Key>
 void
-admit(std::map<Key, std::shared_ptr<const node_object_t>> &cache, std::deque<Key> &fifo,
-      std::size_t capacity, const Key &key, const std::shared_ptr<const node_object_t> &node)
+admit(std::map<Key, std::shared_ptr<const node_object_t>> &cache, std::deque<Key> &fifo, std::size_t capacity,
+      const Key &key, const std::shared_ptr<const node_object_t> &node)
 {
     if (!capacity)
         return;

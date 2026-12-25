@@ -2638,16 +2638,16 @@ adaptive_csv()
         } cleanup{fs::absolute(tmpl)};
         const auto &dir = cleanup.dir;
         fs::create_directory(dir / "external");
-        auto local   = local_store_t::open({dir / "lineage", dir / "external", true}).value();
-        auto journal = objstore_test::native_journal(dir);
+        auto           local   = local_store_t::open({dir / "lineage", dir / "external", true}).value();
+        auto           journal = objstore_test::native_journal(dir);
         genesis_spec_t spec;
         spec.branch = "main";
         CHECK(create_genesis(*local, *journal, spec).status == publish_status_t::published);
         engine_config_t config;
-        const bool sparse = name == "random20", hybrid = name == "hybrid";
+        const bool      sparse = name == "random20", hybrid = name == "hybrid";
         config.map_policy = hybrid ? map_policy_t::hybrid : map_policy_t::fixed;
         std::vector<std::byte> image(pages * page), actual(image.size());
-        std::set<size_t> selected;
+        std::set<size_t>       selected;
         if (sparse) {
             std::mt19937 rng(89);
             while (selected.size() < pages / 5)
@@ -2692,8 +2692,9 @@ adaptive_csv()
                 total += size;
             CHECK(files == history.size() && bytes == total && total > tip);
             std::cout << name << ',' << (sparse ? selected.size() : pages) << ',' << tree.native_extents
-                      << ',' << reachable.size() << ',' << tip << ',' << reachable.size() * k_node_total_bytes_m1
-                      << ',' << files << ',' << total << ',' << files * k_node_total_bytes_m1 << '\n';
+                      << ',' << reachable.size() << ',' << tip << ','
+                      << reachable.size() * k_node_total_bytes_m1 << ',' << files << ',' << total << ','
+                      << files * k_node_total_bytes_m1 << '\n';
         }
     }
 }

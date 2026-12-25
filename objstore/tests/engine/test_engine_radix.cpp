@@ -20,7 +20,7 @@ namespace {
 struct nodes_t final : object_store_t {
     std::map<std::string, std::vector<std::byte>> objects;
     std::vector<std::string>                      reads, writes, node_stats;
-    errc_t                                        fail_put = errc_t::ok;
+    errc_t                                        fail_put         = errc_t::ok;
     bool                                          allow_node_stats = false;
 
     void
@@ -349,17 +349,17 @@ test_mixed_sharing()
     const auto g = page_geometry_t::make(12).value();
     radix_t    tree(store, g, 3);
     node_t     leaf;
-    leaf.slots[0] = page(1);
+    leaf.slots[0]     = page(1);
     const auto legacy = legacy_node(store, leaf);
-    leaf.slots[255] = page(2);
+    leaf.slots[255]   = page(2);
     const auto bitmap = write_node(store, leaf).value();
     CHECK(bitmap.encoded_size == 160);
     node_t parent;
     parent.level    = 1;
     parent.slots[0] = {slot_kind_t::child, legacy, 0};
     parent.slots[1] = {slot_kind_t::child, bitmap.id, 0};
-    const radix_root_t old{legacy_node(store, parent), 2};
-    const model_t      model{{0, {{1}, 64}}, {256, {{1}, 64}}, {511, {{2}, 64}}};
+    const radix_root_t               old{legacy_node(store, parent), 2};
+    const model_t                    model{{0, {{1}, 64}}, {256, {{1}, 64}}, {511, {{2}, 64}}};
     const std::vector<std::uint64_t> probes{0, 1, 255, 256, 257, 510, 511};
     check_map(store, g, old, model, probes);
 
@@ -382,7 +382,7 @@ test_mixed_sharing()
         CHECK(store.objects.at(key).size() == 160 && store.objects.at(key)[11] == std::byte{2});
     const auto root = read_node(store, store.writes.back()).value();
     CHECK(root.slots[0].object_id == legacy && format_hex64(root.slots[1].object_id) == store.writes[0]);
-    auto next = model;
+    auto next          = model;
     next.at(511).first = {3};
     check_map(store, g, updated, next, probes);
     check_map(store, g, old, model, probes);
@@ -396,8 +396,8 @@ test_shared_cache_length()
     node_cache_t cache(store, 2);
     store.allow_node_stats = true;
     node_t leaf;
-    leaf.slots[0]   = page(1);
-    leaf.slots[255] = page(2);
+    leaf.slots[0]     = page(1);
+    leaf.slots[255]   = page(2);
     const auto dense  = legacy_node(store, leaf);
     const auto bitmap = write_node(store, leaf).value();
     CHECK(bitmap.encoded_size == 160);
