@@ -196,6 +196,41 @@ def check_prefetch(server, dump, store, config, tmp, env):
         assert not re.search(r'\(\d+,\s*\d+\):', p.stdout) and 'DATASET' not in p.stdout, (fault, p)
 
 
+def check_complete_pack(server, run, dump, store, config):
+    head = ('HEAD', None)
+    info = config + ';cache_bytes=8388608;locality=adaptive;prefetch_bytes='
+
+    def subset(size, error=None):
+        server.pack_trace.clear()
+        out, err = run(dump, '--enable-error-stack=2', '--vfd-name=objstore', '--vfd-info=' + info + str(size),
+                       '-d', '/g1/g1.1/dset1.1.1', '-s', '2,3', '-c', '2,3', store, error=error)
+        if error:
+            assert 'H5Fopen' in err and 'DATASET' not in out, (out, err)
+        else:
+            assert not err and '(2,3): 6, 8, 10' in out and '(3,3): 9, 12, 15' in out, (out, err)
+        path, = {path for path, _ in server.pack_trace}
+        return path, [request for _, request in server.pack_trace]
+
+    path, requests = subset(8388608)
+    pack = server.objects[path]
+    whole = [head, ('GET', f'bytes=0-{len(pack) - 1}')]
+    # Strict demand hits still HEAD the pack after the single prefetch GET.
+    assert requests[:2] == whole and set(requests[2:]) == {head}, requests
+
+    # Damage the last page's checksum outside the selection. No retry with slices.
+    server.objects[path] = pack[:-1] + bytes([pack[-1] ^ 1])
+    try:
+        failed = subset(8388608, 'immutable object digest mismatch')
+        assert failed == (path, whole), failed
+    finally:
+        server.objects[path] = pack
+
+    partial_path, requests = subset(65536)
+    table = 64 + 8388608
+    slices = [head, ('GET', 'bytes=0-63'), ('GET', 'bytes=64-65599'), ('GET', f'bytes={table}-{table + 3}')]
+    assert partial_path == path and requests[:4] == slices and set(requests[4:]) == {head}, requests
+
+
 STATS = ('read_calls', 'read_bytes', 'page_hits', 'page_misses', 'admissions', 'evictions',
          'rejections', 'invalidations', 'prefetch_pages', 'prefetch_admitted', 'prefetch_used',
          'prefetch_unused', 'warm_check_reused', 'warm_check_fresh', 'coalesced_runs',
@@ -302,6 +337,11 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         assert second_tip != tip, tip
     if server:
         chunk_tip = import_commit(Path(fixture).with_name('bounds_latest_latest.h5'))
+        # Pad beyond HDF5's stored EOF before import so the image fills one native pack.
+        padded = tmp / 'padded.h5'
+        padded.write_bytes(Path(fixture).read_bytes().ljust(8388608, b'\0'))
+        padded_tip = import_commit(padded)
+        padded.unlink()
         config += f';region=us-east-2;loopback-port={server.server_port}'
         assert server.puts and not server.unexpected, (server.puts, server.unexpected)
         objects = server.objects.copy()
@@ -335,6 +375,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_pack_reads(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_validation(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         check_prefetch(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
+        check_complete_pack(server, run, tools[0], store, config.replace(tip, padded_tip))
         check_stats(server, tools[0], store, config.replace(tip, chunk_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)

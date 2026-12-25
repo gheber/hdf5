@@ -169,6 +169,61 @@ write_pack(object_store_t &store, std::uint8_t page_log2, bytes_t contiguous_pag
     return write_object(store, immutable_kind_t::pack, encode_pack(page_log2, contiguous_pages));
 }
 
+namespace {
+result_t<void>
+verify_pack_pages(bytes_t data, const pack_header_t &header)
+{
+    const auto stride = std::size_t{1} << header.page_log2;
+    const auto table  = k_pack_header_bytes + header.page_count * stride;
+    for (std::size_t i = 0; i < header.page_count; ++i) {
+        auto page = data.subspan(k_pack_header_bytes + i * stride, stride);
+        if (crc32c(page) != read_le<std::uint32_t>(data, table + 4 * i))
+            return fail(errc_t::corrupt, "pack page checksum mismatch");
+    }
+    return {};
+}
+} // namespace
+
+result_t<bool>
+prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t page_size,
+                       std::span<std::byte> out, pack_header_cache_t &headers)
+{
+    if (out.size() != k_prefetch_payload_bytes || !std::has_single_bit(page_size) ||
+        page_size < (1ULL << k_min_page_log2) || page_size > (1ULL << k_max_page_log2) ||
+        out.size() % page_size != 0)
+        return fail(errc_t::invalid_argument, "invalid prefetch geometry");
+    const auto count = out.size() / page_size;
+    const auto total = k_pack_header_bytes + out.size() + 4 * count;
+    const auto id    = format_hex64(pack);
+    auto       meta  = store.stat_immutable(immutable_kind_t::pack, id);
+    if (!meta)
+        return std::unexpected(std::move(meta.error()));
+    if (meta->size != total)
+        return false;
+
+    // Allocate from the bounded request, never from an untrusted object length.
+    std::vector<std::byte> bytes(total);
+    if (auto read = store.get_checked_pack_range(id, total, 0, bytes); !read)
+        return std::unexpected(std::move(read.error()));
+    auto header = decode_pack_header(bytes);
+    if (!header)
+        return std::unexpected(std::move(header.error()));
+    if (auto checked = check_size(total, pack_size(*header)); !checked)
+        return std::unexpected(std::move(checked.error()));
+    if ((1ULL << header->page_log2) != page_size || header->page_count != count)
+        return fail(errc_t::corrupt, "prefetch pack geometry mismatch");
+    auto digest = sha256(bytes);
+    if (!digest)
+        return std::unexpected(std::move(digest.error()));
+    if (*digest != pack)
+        return fail(errc_t::corrupt, "immutable object digest mismatch");
+    if (auto verified = verify_pack_pages(bytes, *header); !verified)
+        return std::unexpected(std::move(verified.error()));
+    headers.by_pack_id.insert_or_assign(id, *header);
+    std::ranges::copy(bytes_t(bytes).subspan(k_pack_header_bytes, out.size()), out.begin());
+    return true;
+}
+
 result_t<pack_object_t>
 read_pack(object_store_t &store, std::string_view pack_id_hex)
 {
@@ -185,12 +240,8 @@ read_pack(object_store_t &store, std::string_view pack_id_hex)
         return std::unexpected(std::move(bytes.error()));
     const auto stride = std::size_t{1} << header.page_log2;
     const auto table  = k_pack_header_bytes + header.page_count * stride;
-    const auto data   = bytes_t(*bytes);
-    for (std::size_t i = 0; i < header.page_count; ++i) {
-        auto page = data.subspan(k_pack_header_bytes + i * stride, stride);
-        if (crc32c(page) != read_le<std::uint32_t>(data, table + 4 * i))
-            return fail(errc_t::corrupt, "pack page checksum mismatch");
-    }
+    if (auto verified = verify_pack_pages(*bytes, header); !verified)
+        return std::unexpected(std::move(verified.error()));
     // Reuse the bounded read allocation rather than allocating another full pack.
     bytes->resize(table);
     bytes->erase(bytes->begin(), bytes->begin() + k_pack_header_bytes);

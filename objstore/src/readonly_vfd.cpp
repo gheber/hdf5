@@ -18,6 +18,7 @@
 
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
+#include "objstore/store_io.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
 #include "store/s3_transport.hpp"
@@ -31,7 +32,7 @@ constexpr haddr_t       max_address    = HADDR_MAX;
 constexpr std::uint64_t cache_unit     = 64 * 1024;
 constexpr std::uint64_t cache_limit    = 128 * 1024 * 1024;
 constexpr std::size_t   cache_pages    = 16; // Omitted cache_bytes: the historical 16 native pages.
-constexpr std::uint64_t prefetch_chunk = 1024 * 1024;
+constexpr std::uint64_t prefetch_chunk = k_prefetch_payload_bytes;
 
 struct options_t {
     sha256_t          commit{};
@@ -283,7 +284,7 @@ require(std::expected<T, E> result)
     return std::move(*result);
 }
 
-// Warms the logical prefix through the ordinary verified read path, in chunks of at most 1 MiB, clipped to
+// Warms the logical prefix through the ordinary verified read path, in chunks of at most 8 MiB, clipped to
 // EOF. The EOA is always restored first. A read or EOA error is not best effort: it is rethrown after the
 // restore, so the open fails.
 void

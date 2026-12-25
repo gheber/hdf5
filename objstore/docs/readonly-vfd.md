@@ -103,15 +103,27 @@ budget leaves nothing cached.
 
 ## Experimental: prefetch the logical prefix
 
-`prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. It uses the same verified
-reads as any other access (range and CRC32C checks, and the active `validation` policy), in chunks of at most 1 MiB,
-clipped to the end of the file. The default is `0`: nothing is read at open. The value follows the `cache_bytes`
-syntax: plain decimal digits, a multiple of 65536, at most 134217728, at most once per string.
+`prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. The reader works in
+chunks of at most 8 MiB, clipped to the end of the file. The default is `0`: nothing is prefetched.
+The value follows the `cache_bytes` syntax: plain decimal digits, a multiple of 65536, at most 134217728, at most once per string.
 
 The value must not exceed the page payload the cache can keep: 16 native pages when `cache_bytes` is omitted, or
 `cache_bytes` rounded down to whole pages when it is given. So `cache_bytes=0` allows only `prefetch_bytes=0`. A
 larger value is an open error. `prefetch_bytes` is part of the file comparison, so opens that differ in it never
 share a reader.
+
+For a page-aligned 8 MiB chunk of cold native pages that map in order to one complete pack, the reader
+checks the object size first. On S3 this takes one pack HEAD. If the size matches, one ranged GET reads
+byte zero through the last byte, including the header and checksum table. The reader checks the header,
+geometry, SHA-256 object ID and every page's CRC32C before caching any page. A failed transfer or verification
+fails the open without retrying as smaller reads. Later warm hits still follow `validation` (including HEAD
+under `strict`). Partial chunks, other mappings and a size that does not match the complete pack use the
+ordinary verified range path. Demand reads do not trigger whole-pack prefetch.
+
+`cache_bytes` limits retained payload, not temporary memory. The driver uses up to 8 MiB of scratch space
+for the current chunk. A complete pack needs a second buffer of 8 MiB plus a 64-byte header and four bytes
+per page (576 bytes of overhead for 64 KiB pages). The reader sizes this buffer from the expected geometry,
+not the reported object size. These limits exclude transport buffers and cache metadata.
 
 The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
 ignored: after the EOA is restored, the open fails (`H5Fopen` returns a failure) and reports that error. It
@@ -119,7 +131,7 @@ transfers the prefix even if the caller never reads it, and with `locality=norma
 Writers are unchanged.
 
 ```sh
-h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;prefetch_bytes=8388608" -H "$store"
+h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;locality=adaptive;prefetch_bytes=8388608" -H "$store"
 ```
 
 ## Opt-in reader statistics

@@ -480,6 +480,52 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
     };
 
+    // Only explicit prefetch can cross mapping boundaries. Prove each physical slot and
+    // require the full suffix of every extent to fit before bypassing the slice reader.
+    if (prefetching && out.size() == k_prefetch_payload_bytes && geometry.offset_of(addr) == 0 &&
+        addr < eof && eof - addr >= out.size() && out.size() % psize == 0) {
+        const auto  first = geometry.page_of(addr);
+        const auto  count = out.size() / psize;
+        sha256_t    pack{};
+        std::size_t i = 0;
+        while (i < count) {
+            const auto pg   = first + i;
+            auto       slot = locate(pg);
+            if (!slot)
+                return std::unexpected(std::move(slot.error()));
+            if (!native(*slot))
+                break;
+            const auto &mapping = **slot;
+            if (!i)
+                pack = mapping.object_id;
+            if (mapping.object_id != pack || physical(pg, mapping) != k_pack_header_bytes + i * psize)
+                break;
+            const auto span = mapping.kind == slot_kind_t::native_extent
+                                  ? k_node_fanout_m1 - pg % k_node_fanout_m1
+                                  : 1;
+            if (span > count - i)
+                break;
+            const auto end = i + span;
+            while (i < end && !warm_at(first + i, k_pack_header_bytes + i * psize, pack))
+                ++i;
+            if (i != end)
+                break;
+        }
+        if (i == count) {
+            auto fetched = prefetch_complete_pack(store, pack, psize, out, headers);
+            if (!fetched) {
+                evict_pack(pack, format_hex64(pack));
+                return std::unexpected(store_error(std::move(fetched.error())));
+            }
+            if (*fetched) {
+                count_pages(false, count);
+                count_run(count);
+                admit(first, pack, k_pack_header_bytes, out);
+                return {};
+            }
+        }
+    }
+
 #ifdef OBJSTORE_WITH_S3
     constexpr std::size_t max_width = 4;
     std::size_t           width     = 1;

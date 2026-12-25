@@ -66,6 +66,12 @@ result_t<write_object_result_t> write_pack(object_store_t &store, std::uint8_t p
                                            std::span<const std::byte> contiguous_pages);
 result_t<pack_object_t>         read_pack(object_store_t &store, std::string_view pack_id_hex);
 
+inline constexpr std::size_t k_prefetch_payload_bytes = 8 * 1024 * 1024;
+
+// A size mismatch returns false for ordinary slice validation. Errors are not fallback signals.
+result_t<bool> prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t page_size,
+                                      std::span<std::byte> out, pack_header_cache_t &headers);
+
 // Validate the entire slice against the pack header and object size without reading page data or CRCs.
 result_t<pack_header_t> check_pack_range(object_store_t &store, std::string_view pack_id_hex,
                                          std::uint64_t byte_offset, std::size_t page_size,
