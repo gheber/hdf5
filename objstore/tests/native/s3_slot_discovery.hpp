@@ -331,11 +331,32 @@ exercise(server_t &server, const run_t &run)
         std::lock_guard lock(server.mu);
         server.missing = mode;
     };
+    set_missing(server_t::missing_t::aws);
+    for (const auto *branch : {"h0", "h1"}) {
+        const auto &baseline = std::string_view(branch) == "h0" ? ref_h0 : ref_h1;
+        const auto linear =
+            measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref(branch); });
+        const auto fast =
+            measure_fresh(server, run, identity, branch, [&](auto &s) { return s.get_ref_fast(branch); });
+        check_same_outcome(baseline.res, linear.res);
+        check_same_outcome(baseline.res, fast.res);
+        CHECK(linear.gets == baseline.gets && fast.gets == baseline.gets);
+    }
     struct missing_case_t {
         server_t::missing_t mode;
         const char         *name;
     };
-    for (const auto &mc : std::array<missing_case_t, 4>{{
+    for (const auto &mc : std::array<missing_case_t, 14>{{
+             {server_t::missing_t::wrong_prefix, "wrong_prefix"},
+             {server_t::missing_t::wrong_key, "wrong_key"},
+             {server_t::missing_t::duplicate_code, "duplicate_code"},
+             {server_t::missing_t::duplicate_key, "duplicate_key"},
+             {server_t::missing_t::mismatched, "mismatched_tag"},
+             {server_t::missing_t::bad_text, "invalid_entity"},
+             {server_t::missing_t::trailing, "second_error"},
+             {server_t::missing_t::delete_marker, "delete_marker"},
+             {server_t::missing_t::versioned, "version_id"},
+             {server_t::missing_t::tagged, "etag"},
              {server_t::missing_t::malformed, "malformed"},
              {server_t::missing_t::truncated, "truncated"},
              {server_t::missing_t::other, "other_code"},

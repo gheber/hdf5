@@ -47,7 +47,7 @@ s3_slot_store_t::make(const live_write_config_t &run, std::unique_ptr<transport_
 s3_slot_store_t::s3_slot_store_t(const live_write_config_t &run, std::unique_ptr<transport_t> client,
                                  std::unique_ptr<objstore::s3_store_t> reader, const std::string &identity)
     : client_(std::move(client)), reader_(std::move(reader)), namespace_(slot_namespace(run)),
-      identity_(identity), writer_(run.allow_write)
+      identity_(identity), run_root_(run.prefix + "/"), writer_(run.allow_write)
 {
 }
 
@@ -176,7 +176,7 @@ s3_slot_store_t::get_ref_fast(std::string_view branch, std::uint64_t hint)
         if (!r.ok || !r.range.empty())
             return std::unexpected(objstore::error_t{errc_t::io_error, "incomplete slot GET"});
         if (r.status == 404) {
-            if (!missing(r))
+            if (!missing(r, key))
                 return std::unexpected(objstore::error_t{errc_t::io_error, "ambiguous slot absence"});
             if (n <= max_occupied)
                 return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
@@ -364,20 +364,46 @@ s3_slot_store_t::remember(const std::string &dir, std::uint64_t n)
 // Accept only the expected S3 error envelope, not a generic HTTP 404 or a
 // NoSuchKey string embedded in a different error. Unknown shapes stop the scan.
 bool
-s3_slot_store_t::missing(const response_t &r)
+s3_slot_store_t::missing(const response_t &r, std::string_view key) const
 {
     if (!r.version.empty() || !r.etag.empty())
         return false;
     const std::string          body(r.body.begin(), r.body.end());
     std::string_view           xml(body);
     constexpr std::string_view declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
-    if (xml.starts_with(declaration))
+    const bool declared = xml.starts_with(declaration);
+    if (declared)
         xml.remove_prefix(declaration.size());
     while (!xml.empty() && (xml.front() == '\n' || xml.front() == '\r'))
         xml.remove_prefix(1);
     while (!xml.empty() && (xml.back() == '\n' || xml.back() == '\r'))
         xml.remove_suffix(1);
-    return xml == "<Error><Code>NoSuchKey</Code></Error>";
+    if (xml == "<Error><Code>NoSuchKey</Code></Error>")
+        return true;
+
+    // Match the complete AWS form in wire order. Slot keys and IDs need no XML escapes.
+    auto consume = [&](std::string_view token) {
+        if (!xml.starts_with(token))
+            return false;
+        xml.remove_prefix(token.size());
+        return true;
+    };
+    auto field = [&](std::string_view open, std::string_view close) {
+        if (!consume(open))
+            return false;
+        const auto end = xml.find('<');
+        if (!end || end == std::string_view::npos)
+            return false;
+        for (char c : xml.substr(0, end))
+            if (c < '!' || c > '~' || c == '&' || c == '>')
+                return false;
+        xml.remove_prefix(end);
+        return consume(close);
+    };
+    return declared && consume("<Error><Code>NoSuchKey</Code>"
+                               "<Message>The specified key does not exist.</Message>") &&
+           consume("<Key>") && consume(run_root_) && consume(key) && consume("</Key>") &&
+           field("<RequestId>", "</RequestId>") && field("<HostId>", "</HostId>") && xml == "</Error>";
 }
 
 objstore::result_t<s3_slot_store_t::chain_t>
@@ -400,7 +426,7 @@ s3_slot_store_t::scan(const std::string &dir, const objstore::if_match_t *match,
         if (!r.ok || !r.range.empty())
             return std::unexpected(objstore::error_t{errc_t::io_error, "incomplete slot GET"});
         if (r.status == 404) {
-            if (!missing(r))
+            if (!missing(r, key))
                 return std::unexpected(objstore::error_t{errc_t::io_error, "ambiguous slot absence"});
             if (chain.last < floor || !chain.successor)
                 return std::unexpected(objstore::error_t{errc_t::corrupt, "missing slot history"});
