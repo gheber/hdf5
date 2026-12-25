@@ -378,14 +378,18 @@ exercise(server_t &server, run_t run, std::string_view which)
             for (size_t i = recovery; i < server.log.size(); ++i)
                 CHECK(server.log[i].method != "PUT");
         }
-        auto foreign            = run;
-        foreign.region          = "us-west-2";
-        auto              wrong = s3_slot_store_t::loopback(foreign, access_t::attach, identity);
+        auto foreign   = run;
+        foreign.region = "us-west-2";
+        CHECK(!s3_slot_store_t::loopback(foreign, access_t::attach, identity));
+        auto              backend = s3_slot_store_t::loopback(run, access_t::attach, identity);
         journal_binding_t binding{slot_namespace(run), parse_hex32(identity).value()};
         auto              log = local_journal_t::open(journal, binding).value();
-        const auto        op  = log->scan().intents.at(0).op;
-        CHECK(wrong && !retry_exact(*wrong, binding, *log, op).attempted);
-        CHECK(retire(*wrong, binding, *log, op, 8).cleanup == cleanup_t::refused);
+        const auto        scan = log->scan();
+        const auto       &intent = scan.intents.at(0);
+        binding.store_namespace = slot_namespace(foreign);
+        CHECK(backend && !backend->accepts_recovery(binding, intent));
+        CHECK(!retry_exact(*backend, binding, *log, intent.op).attempted);
+        CHECK(retire(*backend, binding, *log, intent.op, 8).cleanup == cleanup_t::refused);
     }
     if (!lost && !compete)
         spawn(delayed ? "delayed" : "retry", journal, true);

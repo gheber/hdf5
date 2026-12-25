@@ -80,6 +80,8 @@ struct s3_ref_emulator_t {
     defect_t  defect         = defect_t::none;
 
     // Guarded by `mu` while the server runs; read after stop().
+    // Synthetic control plane, not a writable object. Empty means no protection evidence.
+    std::string                    slot_contract;
     std::mutex                     mu;
     std::map<std::string, entry_t> objects, previous;
     std::vector<std::pair<std::string, std::string>>
@@ -259,6 +261,7 @@ struct s3_ref_emulator_t {
         std::string        method, path, line, if_none_match, if_match, range;
         in >> method >> path;
         std::size_t length     = 0;
+        unsigned    conditions = 0;
         bool        signed_req = false;
         std::getline(in, line);
         while (std::getline(in, line)) {
@@ -271,6 +274,8 @@ struct s3_ref_emulator_t {
             for (auto &c : name)
                 c = std::tolower(static_cast<unsigned char>(c));
             value.erase(0, value.find_first_not_of(" \t"));
+            if (name == "if-match" || name == "if-none-match")
+                ++conditions;
             if (name == "content-length")
                 length = std::stoul(value);
             else if (name == "range")
@@ -309,14 +314,19 @@ struct s3_ref_emulator_t {
             const bool immutable = relative.starts_with("lineage/packs/") ||
                                    relative.starts_with("lineage/nodes/") ||
                                    relative.starts_with("lineage/commits/");
-            const bool create = method == "PUT" && if_none_match == "*" && if_match.empty();
+            const bool create = method == "PUT" && conditions == 1 && if_none_match == "*";
+            const bool contract = slots && !run_prefix.empty() && relative == "_contract" && method == "GET";
             const bool slot   = slots && !run_prefix.empty() && relative.starts_with("lineage/slots/");
             const bool allowed =
                 (marker && (create || (slots && method == "GET"))) || (slot && (create || method == "GET")) ||
                 ((immutable_only || mixed) && immutable && (method == "HEAD" || method == "GET" || create)) ||
                 (!slots && !immutable_only && relative.starts_with("lineage/refs/") &&
                  (method == "GET" || method == "PUT"));
-            if (!allowed || signed_req) {
+            if (contract && !signed_req) {
+                obs.status = slot_contract.empty() ? 404 : 200;
+                out = reply(obs.status, slot_contract.empty() ? "Not Found" : "OK", {}, slot_contract);
+            }
+            else if (!allowed || signed_req) {
                 ++violations;
                 out        = reply(403, "Forbidden", {}, "denied");
                 obs.status = 403;

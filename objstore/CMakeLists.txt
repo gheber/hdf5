@@ -473,7 +473,12 @@ if(OBJSTORE_BUILD_PROBE)
         target_compile_options(${target} PRIVATE -Wall -Wextra)
       endforeach()
       target_compile_definitions(qualify_s3_slots PRIVATE OBJSTORE_LIVE_S3_SLOTS=1)
-      foreach(case guards protocol publication restart_missing restart_delayed restart_lost
+      if(Python3_Interpreter_FOUND)
+        add_test(NAME native_s3_slots_contract
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_s3_contract.py)
+        set_tests_properties(native_s3_slots_contract PROPERTIES TIMEOUT 60)
+      endif()
+      foreach(case guards protocol publication protected restart_missing restart_delayed restart_lost
                    restart_compete restart_evidence race race_lost_reply)
         add_test(NAME native_s3_slots_${case} COMMAND test_native_s3_slots ${case})
         set_tests_properties(native_s3_slots_${case} PROPERTIES TIMEOUT 60)
