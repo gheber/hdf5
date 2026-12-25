@@ -126,14 +126,14 @@ exercise(server_t &server, run_t run, std::string_view which)
     }
     if (which == "restart_evidence") {
         for (auto mode : {server_t::missing_t::denied, server_t::missing_t::truncated,
-                          server_t::missing_t::other}) {
+                          server_t::missing_t::malformed, server_t::missing_t::other}) {
             {
                 std::lock_guard lock(server.mu);
                 server.missing = mode;
             }
             spawn("unknown", journal);
         }
-        std::string pack;
+        std::string pack, original;
         {
             std::lock_guard lock(server.mu);
             server.missing = server_t::missing_t::normal;
@@ -147,12 +147,23 @@ exercise(server_t &server, run_t run, std::string_view which)
         {
             std::lock_guard lock(server.mu);
             server.objects.at(pack).body.back() ^= 1;
-            std::swap(server.objects.at(root + "1"), server.objects.at(root + "2"));
+            // Break only the parent link: keep slot 2 (the journal predecessor) intact.
+            auto       &first  = server.objects.at(root + "1").body;
+            const auto &second = server.objects.at(root + "2").body;
+            auto        head   = decode_ref(std::as_bytes(std::span(first))).value();
+            const auto  prior  = decode_ref(std::as_bytes(std::span(second))).value();
+            CHECK(head.tip_commit_id != prior.tip_commit_id);
+            head.tip_commit_id = prior.tip_commit_id;
+            const auto bytes = encode_ref(head).value();
+            original = first;
+            first.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
         }
         spawn("unknown", journal);
         {
             std::lock_guard lock(server.mu);
-            std::swap(server.objects.at(root + "1"), server.objects.at(root + "2"));
+            server.objects.at(root + "1").body = std::move(original);
+            for (size_t i = recovery; i < server.log.size(); ++i)
+                CHECK(server.log[i].method != "PUT");
         }
         auto foreign = run;
         foreign.region = "us-west-2";

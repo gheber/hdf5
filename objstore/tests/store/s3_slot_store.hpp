@@ -200,9 +200,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
             xml.remove_prefix(1);
         while (!xml.empty() && (xml.back() == '\n' || xml.back() == '\r'))
             xml.remove_suffix(1);
-        constexpr std::string_view start = "<Error><Code>NoSuchKey</Code>";
-        return xml.starts_with(start) && xml.ends_with("</Error>") &&
-               !xml.substr(start.size()).contains("<Code>");
+        return xml == "<Error><Code>NoSuchKey</Code></Error>";
     }
     struct chain_t {
         objstore::ref_object_t head;

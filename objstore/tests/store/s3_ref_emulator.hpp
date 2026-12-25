@@ -69,7 +69,7 @@ struct s3_ref_emulator_t {
     };
 
     std::string run_prefix; // Optional M7.8 scope, including the trailing slash.
-    enum class missing_t { normal, truncated, other, denied };
+    enum class missing_t { normal, truncated, malformed, other, denied };
     missing_t missing        = missing_t::normal;
     bool      slots          = false; // No mutable refs; only a scoped marker and create-only objects.
     bool      mixed          = false; // Serve refs and create-only immutables together.
@@ -284,7 +284,9 @@ struct s3_ref_emulator_t {
                     const char *error = missing == missing_t::other
                                             ? "<Error><Code>NoSuchBucket</Code></Error>"
                                             : "<Error><Code>NoSuchKey</Code></Error>";
-                    out               = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
+                    if (missing == missing_t::malformed)
+                        error = "<Error><Code>NoSuchKey</Code><Broken></Error>";
+                    out = reply(404, "Not Found", {}, slot ? error : "NoSuchKey");
                     if (slot && missing == missing_t::truncated)
                         out.pop_back();
                     obs.status = 404;
