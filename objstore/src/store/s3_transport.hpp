@@ -43,6 +43,13 @@ class transport_t {
     virtual response_t request(bool head, const std::string &key, const std::string &version,
                                const std::string &range, size_t limit) = 0;
 
+    // Bucket-relative object reads on an admitted, bounded loopback slot client only.
+    virtual response_t
+    slot_read(bool, const std::string &, const std::string &, const std::string &, size_t)
+    {
+        return {};
+    }
+
     // Test-only conditional exchange. Ordinary AWS connections always refuse it.
     // Check ok before interpreting status: headers can precede a truncated reply.
     virtual response_t
@@ -54,7 +61,7 @@ class transport_t {
     }
 };
 
-// All keys on this test connection are relative to the fresh run directory.
+// request and ref_request use keys relative to the fresh run directory after reservation.
 struct live_write_config_t {
     // Caller supplies experiments/publish/<unique Unix nanoseconds>, at most five minutes old.
     std::string bucket, region, prefix;

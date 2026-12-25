@@ -27,6 +27,7 @@
 
 #include "objstore/object_store.hpp"
 #include "objstore/s3_store.hpp"
+#include "format_internal.hpp"
 
 namespace m7_s3 {
 #ifdef OBJSTORE_WITH_S3
@@ -307,7 +308,8 @@ class s3_transport_t final : public transport_t {
 
     bool scoped = false, reserved = false;
 #ifdef OBJSTORE_LIVE_S3_SLOTS
-    bool slots = false, read_only = false;
+    bool        slots = false, read_only = false;
+    std::string loopback_root;
 #endif
     std::atomic<bool>     created_probe = false;
     deadline_t            deadline      = deadline_t::max();
@@ -568,9 +570,28 @@ class s3_transport_t final : public transport_t {
     void
     limit_slots(const live_write_config_t &config, deadline_t end)
     {
-        deadline    = end;
-        remaining   = config.max_requests;
-        max_retries = config.max_retries;
+        loopback_root = config.prefix + "/";
+        deadline      = end;
+        remaining     = config.max_requests;
+        max_retries   = config.max_retries;
+    }
+
+    response_t
+    slot_read(bool head, const std::string &key, const std::string &version, const std::string &range,
+              size_t limit) override
+    {
+        if (!slots || !scoped || !reserved || loopback_root.empty() || !key.starts_with(loopback_root) ||
+            key.size() > 1024)
+            return {};
+        // init_slots already appended the run root to the transport's wire prefix.
+        const auto                 relative = key.substr(loopback_root.size());
+        constexpr std::string_view external = "external/";
+        if (!relative.starts_with(external))
+            return request(head, relative, version, range, limit);
+        if (!objstore::validate_external_key(std::string_view(relative).substr(external.size())) ||
+            version.empty() || version == "null" || !objstore::format_detail::valid_version_text(version))
+            return {};
+        return read_object(head, relative, version, range, limit);
     }
 
     bool
@@ -606,6 +627,14 @@ class s3_transport_t final : public transport_t {
     {
         if (scoped && (!reserved || !immutable_path(key) || !version.empty()))
             return {};
+        return read_object(head, key, version, range, limit);
+    }
+
+  private:
+    response_t
+    read_object(bool head, const std::string &key, const std::string &version, const std::string &range,
+                size_t limit)
+    {
         std::string path = prefix + encode(key, true);
         if (!version.empty())
             path += "?versionId=" + encode(version, false);
@@ -639,6 +668,7 @@ class s3_transport_t final : public transport_t {
         return exchange(message.get(), state, !head);
     }
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
+  public:
     response_t
     ref_request(const std::string &method, const std::string &key, const std::string &if_none_match,
                 const std::string &if_match, const std::string &body, size_t limit) override

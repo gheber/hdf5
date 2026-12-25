@@ -59,6 +59,15 @@ response_length(const m7_s3::response_t &response, int status, const std::string
 struct s3_store_t::impl_t {
     s3_store_config_t                   cfg;
     std::unique_ptr<m7_s3::transport_t> transport;
+    m7_s3::transport_t                 *slot_client; // Borrowed from the enclosing loopback slot store.
+
+    m7_s3::response_t
+    request(bool head, const external_ref_t &ref, const std::string &range, std::size_t limit) const
+    {
+        if (slot_client)
+            return slot_client->slot_read(head, ref.key, ref.version, range, limit);
+        return transport->request(head, ref.key, ref.version, range, limit);
+    }
 
     result_t<external_ref_t>
     immutable(immutable_kind_t kind, std::string_view id) const
@@ -86,7 +95,7 @@ struct s3_store_t::impl_t {
     {
         if (!ref)
             return std::unexpected(ref.error());
-        const auto response = transport->request(true, ref->key, ref->version, {}, 0);
+        const auto response = request(true, *ref, {}, 0);
         auto       size     = response_length(response, 200, ref->version);
         if (!size)
             return std::unexpected(size.error());
@@ -108,9 +117,8 @@ struct s3_store_t::impl_t {
                 return {};
             interval = std::to_string(offset) + "-" + std::to_string(offset + out.size() - 1);
         }
-        const auto response =
-            transport->request(false, ref.key, ref.version, ranged ? "bytes=" + interval : "", out.size());
-        auto length = response_length(response, ranged ? 206 : 200, ref.version);
+        const auto response = request(false, ref, ranged ? "bytes=" + interval : "", out.size());
+        auto       length   = response_length(response, ranged ? 206 : 200, ref.version);
         if (!length)
             return std::unexpected(length.error());
         if (ranged && response.range != "bytes " + interval + "/" + std::to_string(total))
@@ -151,6 +159,12 @@ s3_store_t::~s3_store_t() = default;
 result_t<std::unique_ptr<s3_store_t>>
 s3_store_t::open(const s3_store_config_t &cfg)
 {
+    return open_impl(cfg, nullptr);
+}
+
+result_t<std::unique_ptr<s3_store_t>>
+s3_store_t::open_impl(const s3_store_config_t &cfg, m7_s3::transport_t *slot_client)
+{
     if (!validate_external_key(cfg.lineage_prefix) || !validate_external_key(cfg.external_prefix) ||
         cfg.lineage_prefix.size() + sizeof("/commits/") - 1 + 64 > 1024 ||
         cfg.external_prefix.size() + 2 > 1024 || cfg.lineage_prefix == cfg.external_prefix ||
@@ -160,10 +174,14 @@ s3_store_t::open(const s3_store_config_t &cfg)
     for (const auto &key : cfg.immutable_external_keys)
         if (!validate_external_key(key) || cfg.external_prefix.size() + 1 + key.size() > 1024)
             return fail(errc_t::invalid_argument, "invalid immutable external key");
-    auto transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port);
-    if (!transport)
-        return fail(errc_t::io_error, "cannot initialize S3 transport");
-    return std::unique_ptr<s3_store_t>(new s3_store_t(std::make_unique<impl_t>(cfg, std::move(transport))));
+    std::unique_ptr<m7_s3::transport_t> transport;
+    if (!slot_client) {
+        transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port);
+        if (!transport)
+            return fail(errc_t::io_error, "cannot initialize S3 transport");
+    }
+    return std::unique_ptr<s3_store_t>(
+        new s3_store_t(std::make_unique<impl_t>(cfg, std::move(transport), slot_client)));
 }
 
 store_capabilities_t

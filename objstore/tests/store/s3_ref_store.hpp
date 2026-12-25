@@ -13,11 +13,7 @@
 
 namespace objstore_test {
 
-inline objstore::s3_store_config_t
-run_reader(const m7_s3::live_write_config_t &run)
-{
-    return {run.bucket, run.region, run.prefix + "/lineage", run.prefix + "/external", {}, run.loopback_port};
-}
+using m7_s3::run_reader;
 
 class s3_ref_store_t final : public objstore::object_store_t {
   public:
