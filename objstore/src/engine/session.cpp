@@ -500,9 +500,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 pack = mapping.object_id;
             if (mapping.object_id != pack || physical(pg, mapping) != k_pack_header_bytes + i * psize)
                 break;
-            const auto span = mapping.kind == slot_kind_t::native_extent
-                                  ? k_node_fanout_m1 - pg % k_node_fanout_m1
-                                  : 1;
+            const auto span =
+                mapping.kind == slot_kind_t::native_extent ? k_node_fanout_m1 - pg % k_node_fanout_m1 : 1;
             if (span > count - i)
                 break;
             const auto end = i + span;
