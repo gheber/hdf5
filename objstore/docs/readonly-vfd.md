@@ -211,16 +211,31 @@ itself would not need, apart from the next page's leaf lookup, which stays insid
 the same leaf.
 
 The reader can combine consecutive cold native page slots in a single demand up to
-the larger of 1 MiB and the cache capacity capped at 8 MiB. It may append **one**
-page to the final run if a demanded page one or two pages behind the start is still
+the larger of 1 MiB and the cache capacity capped at 8 MiB. It may append extra
+pages to the final run if a demanded page one or two pages behind the start is still
 cached at the corresponding offset in the same pack, and the pack is known to hold
-that page. An isolated access does not trigger speculation. The extra page must be
-cold, fit with the demand in the available cache budget, and lie entirely below both
-EOF and EOA. Its radix slot must prove physical adjacency in the same pack and
-leaf. No extension crosses a hole, an extent, an external mapping or a pack
-boundary. Parallel waves do not speculate. The exact range (with the Content-Range
-total check) and **all** page checksums must pass before admission; damage in the
-added page fails the read.
+those pages. An isolated access does not trigger speculation. The reader decides how
+many pages to append, per pack, as follows. The window is synchronous, so the extra pages
+arrive in the same GET as the demand. There is no background read.
+
+* A pack starts at **4** pages. The first extra page of a round that a later demand uses
+  doubles the window, up to a cap of **16** pages.
+* A round where fewer than half of the added pages are used halves the window, down to
+  one page. The round is judged when an unused page leaves the cache or when the next
+  round is added, whichever comes first.
+* A demand that jumps more than two pages behind or ahead of the pages seen so far in
+  that pack resets its window to 4.
+* The reader keeps this state for at most 64 packs and drops the least recently used first.
+  The state uses no clock and no random source.
+
+Every extra page must be cold, fit with the demand in the available cache budget, and lie
+entirely below both EOF and EOA. Its radix slot must prove physical adjacency in the same
+pack and leaf. The window stops at the first page that fails any of these checks. No
+extension crosses a hole, an extent, an external mapping or a pack boundary. Pages of one
+round never evict each other. If the cache has no other victim, the page is not admitted
+and counts as a rejection. Parallel waves do not speculate. The exact range (with the
+Content-Range total check) and **all** page checksums must pass before admission; damage in
+an added page fails the read.
 
 Validated hits in the first cache window (at most 8 MiB) receive eviction
 protection in groups of four cache slots: up to three slots per group. Older
