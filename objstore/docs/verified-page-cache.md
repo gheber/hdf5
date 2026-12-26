@@ -114,7 +114,9 @@ checks and up to 16 checksum tables of 4 KiB each per pinned direct S3 reader.
 
 Coalescing operates strictly inside one `session_t::read` call over the logical pages
 that call touches, clipped to `eof`. There is no speculative read-ahead beyond the
-requested byte span and no coalescing across separate `read` calls. Partial start and
+requested byte span, except the opt-in `readahead=hot` of the read-only plug-in (see
+[readonly-vfd.md](readonly-vfd.md#experimental-read-ahead-on-nearby-demands)), and no coalescing
+across separate `read` calls. Partial start and
 end pages are still verified as full native pages before copying the requested slice.
 
 Within one call, consecutive logical pages form a run when they occupy consecutive

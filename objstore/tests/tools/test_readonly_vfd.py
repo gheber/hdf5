@@ -441,16 +441,26 @@ def check_hot_direct(server, run, helper, store, config, env):
     # Off is byte for byte the default.
     assert read(base + ';readahead=off', '--wide') == read(base, '--wide')
 
-    # Bounded one-page prediction: the header seen on the first read of the pack bounds the page count.
+    # Bounded prediction: the header seen on the first read of the pack bounds the page count. The window
+    # starts at four pages, but the four slot cache holds one protected hit, so only two pages fit with the
+    # demanded one.
     normal = read(base, '--hot')
     ahead = read(hot, '--hot')
     assert ahead != normal and len(ahead) <= len(normal) + 1, (normal, ahead)
     pages = [r for r in ahead if r[0] == 'GET' and r[1] and 'bytes=' in r[1]]
-    assert any(int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1 == 2 * 65536
+    assert any(int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1 == 3 * 65536
                for r in pages), ahead
     got = stats(hot, '--hot')
-    assert got['prefetch_pages'] == got['prefetch_admitted'] == got['prefetch_used'] == 1, got
-    assert not got['prefetch_unused'], got
+    assert got['prefetch_pages'] == got['prefetch_admitted'] == 2 and got['prefetch_used'] == 1, got
+    assert got['prefetch_unused'] == 1, got
+    # A sequential scan with room in the cache grows the window by doubling, from 4 pages to the cap of 16.
+    big = hot.replace('262144', '8388608')
+    scan = [int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1
+            for r in read(big, '--scan') if r[0] == 'GET' and r[1] and 'bytes=' in r[1]]
+    pages_per_get = sorted({n // 65536 for n in scan if n >= 65536})
+    assert max(scan) == (1 + 16) * 65536, scan
+    assert 5 in pages_per_get and 9 in pages_per_get, scan
+    assert read(big.replace(';readahead=hot', ''), '--scan') != read(big, '--scan')
     # Strict validation still checks the size, never fewer GETs than the default.
     assert read(hot.replace('reuse', 'strict'), '--hot').count(('HEAD', None)) >= 1
 

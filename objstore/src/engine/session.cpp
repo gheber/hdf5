@@ -764,30 +764,48 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         // Only extend the final cold run, never a queued wave. Require recent demand in the
         // same neighborhood, not just a pack hit or an unused prefetch. Stay in this leaf and
         // prove the next mapping independently; a pack's physical layout is not a logical map.
-        const auto can_read_ahead = [&] {
+        const auto can_read_ahead = [&]() -> std::size_t {
             const auto pg = first + count;
+            // The tuner sees every demand run, extended or not, so that it notices jumps.
+            if (!head_off || !config.hot_readahead)
+                return 0;
+            tuner.access((**head).object_id, *head_off, std::uint64_t{count} * psize, psize);
             if (!pack_pages || pg != last + 1 || count >= hot_limit || count >= cache_slots - hot.size() ||
                 pg >= geometry.page_of(std::min(eoa, eof)) || pg % k_node_fanout_m1 == 0 ||
                 clean.contains(pg))
-                return false;
+                return 0;
             const auto &slot = **head;
             const auto  end  = k_pack_header_bytes + pack_pages * psize;
             if (*head_off >= end || (end - *head_off) / psize <= count)
-                return false;
-            for (std::size_t gap = 1; gap <= 2 && gap <= first; ++gap) {
+                return 0;
+            bool repeated = false;
+            for (std::size_t gap = 1; gap <= 2 && gap <= first && !repeated; ++gap) {
                 const auto prev = clean.find(first - gap);
-                if (prev == clean.end() || prev->second.unused_prefetch ||
-                    prev->second.pack != slot.object_id || *head_off < gap * psize ||
-                    prev->second.byte_offset != *head_off - gap * psize)
-                    continue;
-                const auto next = locate(pg);
-                return next && *next && (**next).kind == slot_kind_t::page &&
-                       (**next).object_id == slot.object_id &&
-                       (**next).byte_offset == *head_off + count * psize;
+                repeated        = prev != clean.end() && !prev->second.unused_prefetch &&
+                           prev->second.pack == slot.object_id && *head_off >= gap * psize &&
+                           prev->second.byte_offset == *head_off - gap * psize;
             }
-            return false;
+            if (!repeated)
+                return 0;
+            // Prove every extra page independently: same leaf, same pack, contiguous offset, not cached.
+            const std::size_t want = tuner.window(slot.object_id);
+            std::size_t       n    = 0;
+            while (n < want) {
+                const auto q = pg + n;
+                if (count + n >= hot_limit || count + n >= cache_slots - hot.size() ||
+                    q >= geometry.page_of(std::min(eoa, eof)) || (n && q % k_node_fanout_m1 == 0) ||
+                    (n && clean.contains(q)) || (end - *head_off) / psize <= count + n)
+                    break;
+                const auto next = locate(q);
+                if (!(next && *next && (**next).kind == slot_kind_t::page &&
+                      (**next).object_id == slot.object_id &&
+                      (**next).byte_offset == *head_off + (count + n) * psize))
+                    break;
+                ++n;
+            }
+            return n;
         };
-        const bool ahead = can_read_ahead();
+        const std::size_t ahead = can_read_ahead();
         if (count == 1 && !ahead) {
             const auto n = geometry.piece_len(off0, out.size());
             if (auto read = resolve(addr, out.first(n), &*head); !read)
@@ -841,12 +859,16 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             count_run(fetched);
             admit(first, hs.object_id, *head_off, all.first(count * psize));
             if (ahead) {
-                ++counters.prefetch_pages;
-                const auto page = all.last(psize);
-                admit_adaptive(
-                    first + count,
-                    cached_page_t{hs.object_id, *head_off + count * psize, bytes_t(page.begin(), page.end())},
-                    true);
+                const std::uint64_t lo = first + count;
+                tuner.issued(hs.object_id, *head_off + count * std::uint64_t{psize}, ahead, psize);
+                for (std::size_t k = 0; k < ahead; ++k) {
+                    const auto page = all.subspan((count + k) * psize, psize);
+                    ++counters.prefetch_pages;
+                    admit_adaptive(lo + k,
+                                   cached_page_t{hs.object_id, *head_off + (count + k) * std::uint64_t{psize},
+                                                 bytes_t(page.begin(), page.end())},
+                                   true, lo, lo + ahead);
+                }
             }
         }
         addr += delivered;

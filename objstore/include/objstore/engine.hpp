@@ -109,7 +109,8 @@ struct engine_config_t {
     // The cache must belong to the same store and stay alive from open through reader destruction.
     // After cache destruction, clear this pointer in each config copy before reusing it for a reader.
     node_cache_t *shared_node_cache = nullptr;
-    // Opt-in for direct S3 probe readers: protect hot prefix hits and extend nearby cold reads.
+    // Opt-in for direct S3 probe readers: protect hot prefix hits and extend nearby cold reads by a per-pack
+    // window of 4 pages that doubles on use up to 16 and halves on waste.
     bool hot_readahead = false;
 };
 

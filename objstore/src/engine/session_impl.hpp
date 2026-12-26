@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <list>
 #include <map>
 #include <set>
@@ -22,6 +23,103 @@ store_error(error_t error)
 {
     return {error.code, reason_t::none, std::move(error.message)};
 }
+
+// Window policy for hot read-ahead: how many extra pages follow a repeated cold pack access. A pack
+// starts at k_start pages. The first page consumed from each round doubles the window up to k_cap. A round
+// that is mostly wasted halves it, down to k_floor. A jump of more than two pages forgets the pattern.
+// State is keyed by physical pack and bounded. Every input is an offset inside the pack, so the policy
+// needs no clock and no random source. It only decides how much to ask for; every page it asks for is
+// still proven and CRC checked by read_cached.
+struct spec_tuner_t {
+    static constexpr std::size_t k_start = 4, k_cap = 16, k_floor = 1, k_max_packs = 64;
+    struct state_t {
+        std::size_t   window = k_start;
+        bool          seen = false, grown = false;
+        std::uint64_t last_off = 0, frontier = 0, spec_lo = 0, spec_hi = 0, tick = 0;
+        std::size_t   issued = 0, consumed = 0;
+    };
+    std::map<sha256_t, state_t> packs;
+    std::uint64_t               clock = 0;
+
+    std::size_t
+    window(const sha256_t &pack) const
+    {
+        const auto it = packs.find(pack);
+        return it == packs.end() ? k_start : it->second.window;
+    }
+    // A demand access of [off, off+len) in pack.
+    void
+    access(const sha256_t &pack, std::uint64_t off, std::uint64_t len, std::uint64_t psize)
+    {
+        auto &s = at(pack);
+        if (s.seen && (off + 2 * psize < s.last_off || off > s.frontier + 2 * psize))
+            s = state_t{.tick = s.tick};
+        if (!s.seen) {
+            s.seen     = true;
+            s.frontier = off + len;
+        }
+        else
+            s.frontier = std::max(s.frontier, off + len);
+        s.last_off = off;
+    }
+    // n speculative pages were admitted at off. The previous round is judged now.
+    void
+    issued(const sha256_t &pack, std::uint64_t off, std::size_t n, std::uint64_t psize)
+    {
+        auto &s = at(pack);
+        if (s.issued && s.consumed * 2 < s.issued)
+            s.window = std::max(k_floor, s.window / 2);
+        s.spec_lo  = off;
+        s.spec_hi  = off + n * psize;
+        s.issued   = n;
+        s.consumed = 0;
+        s.grown    = false;
+        s.frontier = std::max(s.frontier, s.spec_hi);
+    }
+    void
+    consumed(const sha256_t &pack, std::uint64_t off)
+    {
+        const auto it = packs.find(pack);
+        if (it == packs.end())
+            return;
+        auto &s = it->second;
+        if (off < s.spec_lo || off >= s.spec_hi)
+            return;
+        ++s.consumed;
+        if (!s.grown) {
+            s.grown  = true;
+            s.window = std::min(k_cap, s.window * 2);
+        }
+    }
+    // An unused speculative page left the cache. The round is judged wasted once.
+    void
+    wasted(const sha256_t &pack, std::uint64_t off)
+    {
+        const auto it = packs.find(pack);
+        if (it == packs.end())
+            return;
+        auto &s = it->second;
+        if (off < s.spec_lo || off >= s.spec_hi || !s.issued)
+            return;
+        if (s.consumed * 2 < s.issued)
+            s.window = std::max(k_floor, s.window / 2);
+        s.issued = 0;
+    }
+
+private:
+    state_t &
+    at(const sha256_t &pack)
+    {
+        auto it = packs.find(pack);
+        if (it == packs.end()) {
+            if (packs.size() >= k_max_packs)
+                packs.erase(std::ranges::min_element(packs, {}, [](const auto &e) { return e.second.tick; }));
+            it = packs.emplace(pack, state_t{}).first;
+        }
+        it->second.tick = ++clock;
+        return it->second;
+    }
+};
 
 struct session_impl_t {
     using bytes_t = std::vector<std::byte>;
@@ -81,12 +179,16 @@ struct session_impl_t {
         return config.page_locality == page_locality_t::adaptive ||
                config.page_locality == page_locality_t::probe;
     }
+    spec_tuner_t tuner;
     clean_t::iterator
     erase_clean(clean_t::iterator it)
     {
         if (adaptive()) {
-            if (it->second.unused_prefetch)
+            if (it->second.unused_prefetch) {
+                if (config.hot_readahead)
+                    tuner.wasted(it->second.pack, it->second.byte_offset);
                 unused.erase(it->first);
+            }
             else
                 (it->second.protected_hit ? hot : lru).erase(it->second.recency);
         }
@@ -147,6 +249,8 @@ struct session_impl_t {
         if (it == clean.end())
             return;
         if (it->second.unused_prefetch) {
+            if (config.hot_readahead)
+                tuner.consumed(it->second.pack, it->second.byte_offset);
             if (adaptive()) {
                 lru.push_front(it->first);
                 unused.erase(it->first);
@@ -181,10 +285,13 @@ struct session_impl_t {
     {
         return config.page_locality == page_locality_t::normal ? page % config.page_cache_max : page;
     }
-    // Always admits. A replaced entry, or the victim of a full cache, counts as one eviction. The victim is
-    // the unused prefetched page with the highest key, else the least recently used unprotected page.
-    void
-    admit_adaptive(std::uint64_t key, cached_page_t entry, bool speculative)
+    // A replaced entry, or the victim of a full cache, counts as one eviction. The victim is the unused
+    // prefetched page with the highest key outside [keep_lo, keep_hi) (the speculative run being admitted, so
+    // a run cannot evict its own earlier pages), else the least recently used unprotected page. Returns false
+    // and counts a rejection, admitting nothing, when no victim exists.
+    bool
+    admit_adaptive(std::uint64_t key, cached_page_t entry, bool speculative, std::uint64_t keep_lo = 0,
+                   std::uint64_t keep_hi = 0)
     {
         entry.unused_prefetch = speculative;
         if (const auto existing = clean.find(key); existing != clean.end()) {
@@ -192,7 +299,17 @@ struct session_impl_t {
             ++counters.evictions;
         }
         else if (clean.size() >= config.page_cache_max) {
-            erase_clean(clean.find(!unused.empty() ? *std::prev(unused.end()) : lru.back()));
+            auto victim = unused.rbegin();
+            while (victim != unused.rend() && *victim >= keep_lo && *victim < keep_hi)
+                ++victim;
+            if (victim != unused.rend())
+                erase_clean(clean.find(*victim));
+            else if (!lru.empty())
+                erase_clean(clean.find(lru.back()));
+            else {
+                ++counters.rejections;
+                return false;
+            }
             ++counters.evictions;
         }
         const auto it = clean.emplace(key, std::move(entry)).first;
@@ -210,14 +327,17 @@ struct session_impl_t {
         }
         ++counters.admissions;
         counters.prefetch_admitted += speculative;
+        return true;
     }
     // Never exceeds page_cache_max entries. Prefix keeps the lowest keys: a key above every cached key is
     // dropped from a full cache, a lower one evicts the highest.
     void
     admit_page(std::uint64_t key, cached_page_t entry)
     {
-        if (adaptive())
-            return admit_adaptive(key, std::move(entry), prefetching);
+        if (adaptive()) {
+            admit_adaptive(key, std::move(entry), prefetching);
+            return;
+        }
         entry.unused_prefetch = prefetching;
         const auto existing   = clean.find(key);
         if (config.page_locality == page_locality_t::normal || existing != clean.end() ||
