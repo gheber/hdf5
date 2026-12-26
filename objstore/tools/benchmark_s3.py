@@ -20,6 +20,12 @@ PAIRS = {
                '5ddf704b1178a0ab6a0299ac32200b9351ec23c0913225c8efd271f86f5b18d5'),
     'page8mib': ('PAGE8MiB_ATL03_20190928165055_00270510_004_01',
                  'ef3289c92ac6e9112a003ab42967e81b54924a3eff07d3ee918a504da2e7d7a7'),
+    'raw_ir': ('03_Raw_IR_Data_001',
+               'b280fd2125a136b42b38d25c35dd73f989494bc4aedecf83d04ac757f6d5a7f4'),
+    'icjada_7219': ('ICJADA_RF01App_DANSTREAMER0_FastAnalogDAN_float32_111_1787728644048147219',
+                    'd310f27bf4af08643789069c3d7a443adda1a49904f97aad71ba3813f4d1678d'),
+    'icjada_2784': ('ICJADA_RF01App_DANSTREAMER0_FastAnalogDAN_float32_111_1787733537580862784',
+                    '86a34f95f421eee494c70749f1e2d4e6ed27b8c7920aa5871cc63589709e0dae'),
 }
 OBJ_OPTS = ('region=us-east-2;validation=reuse;locality=probe;cache_bytes=8388608;'
             'prefetch_bytes=8388608;concurrency=2')
@@ -93,7 +99,7 @@ def run(cmd, env, out, timeout):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--pair', action='append', help='banana|ATL03|sensor|page8mib (substring, repeatable); default all')
+    ap.add_argument('--pair', action='append', help='|'.join(PAIRS) + ' (substring, repeatable); default all')
     ap.add_argument('--workload', choices=['structure', 'first100', 'all'], default='all')
     ap.add_argument('--build', type=pl.Path, default=pl.Path(__file__).resolve().parents[4] /
                     'build/objstore/release/feature/object-store-vfd')
