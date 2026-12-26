@@ -81,14 +81,14 @@ create(aws_s3_client *client, const aws_uri &endpoint, const std::string &path,
         const bool complete =
             r->error_code == AWS_ERROR_SUCCESS ||
             (r->error_code == AWS_ERROR_S3_INVALID_RESPONSE_STATUS && r->response_status == 412);
-        auto &s = *static_cast<state_t *>(data);
+        auto           &s = *static_cast<state_t *>(data);
         std::lock_guard lock(s.mutex);
         s.status   = complete ? r->response_status : 0;
         s.finished = true;
         s.cv.notify_all();
     };
     options.shutdown_callback = [](void *data) {
-        auto &s = *static_cast<state_t *>(data);
+        auto           &s = *static_cast<state_t *>(data);
         std::lock_guard lock(s.mutex);
         s.released = true;
         s.cv.notify_all();

@@ -361,8 +361,8 @@ encode_pack(std::uint8_t page_log2, bytes_t contiguous_pages)
             write_le(bytes, table + 4 * i, crc32c(contiguous_pages.subspan(i * stride, stride)));
     };
     constexpr std::size_t min_pages_per_task = 32;
-    const std::size_t     tasks =
-        std::min<std::size_t>({std::max(1u, std::thread::hardware_concurrency()), 8, count / min_pages_per_task});
+    const std::size_t     tasks              = std::min<std::size_t>(
+        {std::max(1u, std::thread::hardware_concurrency()), 8, count / min_pages_per_task});
     if (tasks <= 1) {
         fill(0, count);
         return bytes;

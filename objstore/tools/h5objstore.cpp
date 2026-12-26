@@ -150,8 +150,8 @@ stage(image_t &in, local_store_t &store, const fs::path &root)
     // only calls pread into the other buffer. Pieces and flush boundaries are the same as before.
     // `pending` is declared after the buffers: its destructor joins the helper first, also when
     // an exception leaves this scope, so `in.fd` and the buffers outlive the helper.
-    std::array<std::vector<std::byte>, 2> buffers{std::vector<std::byte>(flush_bytes),
-                                                  std::vector<std::byte>(size > flush_bytes ? flush_bytes : 0)};
+    std::array<std::vector<std::byte>, 2> buffers{
+        std::vector<std::byte>(flush_bytes), std::vector<std::byte>(size > flush_bytes ? flush_bytes : 0)};
     auto piece = [&](std::uint64_t offset, std::size_t slot) {
         return std::span(buffers[slot]).first(std::min<std::uint64_t>(flush_bytes, size - offset));
     };

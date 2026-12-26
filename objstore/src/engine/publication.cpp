@@ -349,11 +349,11 @@ export_commit_parallel(object_store_t &store, const sha256_t &commit, const engi
     auto &first = **opened;
     if (auto set = first.set_eoa(first.eof()); !set)
         return set;
-    const std::uint64_t eof = first.eof(), page = first.page_size();
+    const std::uint64_t     eof = first.eof(), page = first.page_size();
     constexpr std::uint64_t chunk_size = 1ULL << 20;
     if (segment_bytes == 0)
         segment_bytes = 8ULL << 20;
-    segment_bytes = (segment_bytes + page - 1) / page * page;
+    segment_bytes                = (segment_bytes + page - 1) / page * page;
     const std::uint64_t segments = (eof + segment_bytes - 1) / segment_bytes;
     bool                serial   = width <= 1 || segments <= 1;
 #ifdef OBJSTORE_WITH_S3
@@ -362,11 +362,11 @@ export_commit_parallel(object_store_t &store, const sha256_t &commit, const engi
         serial = true;
 #endif
     // One segment is read by one reader, in chunks. The first reader is reused by worker 0.
-    std::atomic<std::uint64_t> next{0};
-    std::atomic<bool>          stop{false};
-    std::mutex                 failure_lock;
+    std::atomic<std::uint64_t>    next{0};
+    std::atomic<bool>             stop{false};
+    std::mutex                    failure_lock;
     std::optional<engine_error_t> failure;
-    auto fail = [&](engine_error_t error) {
+    auto                          fail = [&](engine_error_t error) {
         std::lock_guard lock(failure_lock);
         if (!failure)
             failure = std::move(error);
