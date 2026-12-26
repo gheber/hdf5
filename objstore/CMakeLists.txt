@@ -400,6 +400,11 @@ if(OBJSTORE_BUILD_PROBE)
       VISIBILITY_INLINES_HIDDEN YES)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       target_link_options(objstore_vfd_plugin PRIVATE "LINKER:--exclude-libs,ALL")
+      if(OBJSTORE_WITH_S3)
+        # The AWS cleanup thread can still be returning from its shutdown callback
+        # when HDF5 calls dlclose(). Keep the statically linked CRT code mapped.
+        target_link_options(objstore_vfd_plugin PRIVATE "LINKER:-z,nodelete")
+      endif()
     endif()
 
     if(Python3_Interpreter_FOUND)
