@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include <openssl/opensslv.h>
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -55,6 +56,29 @@ test_hashes()
               "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     CHECK(crc32c({}) == 0);
     CHECK(crc32c(bytes("123456789")) == 0xE3069283u);
+    // RFC 3720 B.4 vectors, then every alignment and tail length against a bitwise reference, so the
+    // hardware path (8-byte words plus a byte tail) and the table path must agree exactly.
+    CHECK(crc32c(std::vector<std::byte>(32, std::byte{0})) == 0x8A9136AAu);
+    CHECK(crc32c(std::vector<std::byte>(32, std::byte{0xff})) == 0x62A8AB43u);
+    {
+        auto reference = [](std::span<const std::byte> data) {
+            std::uint32_t crc = 0xFFFFFFFFu;
+            for (auto b : data) {
+                crc ^= std::to_integer<std::uint32_t>(b);
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1) ^ ((crc & 1) ? 0x82F63B78u : 0u);
+            }
+            return crc ^ 0xFFFFFFFFu;
+        };
+        std::vector<std::byte> data(200);
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = std::byte(static_cast<unsigned char>(i * 131 + 7));
+        for (std::size_t offset = 0; offset < 9; ++offset)
+            for (std::size_t size = 0; offset + size <= data.size(); ++size) {
+                const auto part = std::span<const std::byte>(data).subspan(offset, size);
+                CHECK(crc32c(part) == reference(part));
+            }
+    }
 
     const auto first  = mint_id128();
     const auto second = mint_id128();

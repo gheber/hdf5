@@ -24,8 +24,9 @@ namespace {
 using namespace objstore;
 using std::runtime_error;
 
-// Objects in flight (PUT plus read-back), and so also the number of staged buffers held at once.
-constexpr std::size_t k_inflight = 8;
+// Objects in flight (PUT plus read-back), and so also the number of staged buffers held at once:
+// at most 32 packs of about 8 MiB each. Live S3 export throughput rose from 8 to 32 readers.
+constexpr std::size_t k_inflight = 32;
 
 template <class T, class D>
 auto
@@ -111,7 +112,10 @@ upload(const s3_store_config_t &cfg, const std::vector<import_job_t> &bulk, cons
        const load_t &load)
 {
     // Validate the destination and initialize CRT through the production reader first.
-    auto reader = s3_store_t::open(cfg);
+    // Every in-flight object reads itself back, so the reader needs one connection per worker.
+    auto reader_cfg            = cfg;
+    reader_cfg.max_connections = static_cast<unsigned>(k_inflight);
+    auto reader                = s3_store_t::open(reader_cfg);
     if (!reader)
         throw runtime_error(reader.error().message);
     auto *a = aws_default_allocator();

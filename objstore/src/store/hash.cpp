@@ -1,7 +1,13 @@
 #include "objstore/hash.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <nmmintrin.h>
+#define OBJSTORE_CRC32C_SSE42 1
+#endif
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -19,6 +25,35 @@ constexpr auto crc32c_table = [] {
     }
     return table;
 }();
+
+std::uint32_t
+crc32c_table_update(std::uint32_t crc, const std::byte *data, std::size_t size) noexcept
+{
+    for (std::size_t i = 0; i < size; ++i)
+        crc = crc32c_table[(crc ^ std::to_integer<unsigned>(data[i])) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+#ifdef OBJSTORE_CRC32C_SSE42
+// The SSE4.2 crc32 instruction computes the same Castagnoli polynomial as the table, so both paths
+// give identical results. Only this function is compiled for SSE4.2; callers check the CPU first.
+__attribute__((target("sse4.2"))) std::uint32_t
+crc32c_sse42_update(std::uint32_t crc, const std::byte *data, std::size_t size) noexcept
+{
+    std::uint64_t wide = crc;
+    for (; size >= 8; data += 8, size -= 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data, sizeof word);
+        wide = _mm_crc32_u64(wide, word);
+    }
+    crc = static_cast<std::uint32_t>(wide);
+    for (; size; ++data, --size)
+        crc = _mm_crc32_u8(crc, std::to_integer<std::uint8_t>(*data));
+    return crc;
+}
+
+const bool has_sse42 = __builtin_cpu_supports("sse4.2");
+#endif
 
 // A diagnostic allocation must not turn a noexcept failure into termination.
 std::unexpected<error_t>
@@ -144,10 +179,12 @@ mint_id128() noexcept
 std::uint32_t
 crc32c(std::span<const std::byte> data) noexcept
 {
-    std::uint32_t crc = 0xFFFFFFFFu;
-    for (auto byte : data)
-        crc = crc32c_table[(crc ^ std::to_integer<unsigned>(byte)) & 0xff] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
+    constexpr std::uint32_t init = 0xFFFFFFFFu;
+#ifdef OBJSTORE_CRC32C_SSE42
+    if (has_sse42)
+        return crc32c_sse42_update(init, data.data(), data.size()) ^ 0xFFFFFFFFu;
+#endif
+    return crc32c_table_update(init, data.data(), data.size()) ^ 0xFFFFFFFFu;
 }
 
 } // namespace objstore

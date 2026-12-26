@@ -296,7 +296,8 @@ try {
     const std::string_view   op = argc > 1 ? argv[1] : "";
     std::vector<std::string> args;
     s3_store_config_t        cfg;
-    std::size_t              width = 8; // Eight readers; see the timing table in the commit notes.
+    // Live S3, 3.05 GB file: width 8 about 94 s, 16 about 73 s, 32 about 55 s, at about 210 MiB RSS.
+    std::size_t width = 32;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--region" && i + 1 < argc && cfg.region.empty())
