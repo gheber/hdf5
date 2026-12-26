@@ -2,7 +2,9 @@
 #include <bit>
 #include <concepts>
 #include <cstring>
+#include <future>
 #include <new>
+#include <thread>
 #include <string_view>
 #include <utility>
 
@@ -352,8 +354,37 @@ encode_pack(std::uint8_t page_log2, bytes_t contiguous_pages)
     write_le(bytes, 12, count);
     write_crc(buffer_t(bytes).first(k_pack_header_bytes));
     std::ranges::copy(contiguous_pages, bytes.begin() + k_pack_header_bytes);
-    for (std::size_t i = 0; i < count; ++i)
-        write_le(bytes, table + 4 * i, crc32c(contiguous_pages.subspan(i * stride, stride)));
+    // Each page checksum is independent and lands in its own table slot, so the bytes do not
+    // depend on how the range is split. Small packs stay on this thread.
+    auto fill = [&](std::size_t first, std::size_t last) {
+        for (std::size_t i = first; i < last; ++i)
+            write_le(bytes, table + 4 * i, crc32c(contiguous_pages.subspan(i * stride, stride)));
+    };
+    constexpr std::size_t min_pages_per_task = 32;
+    const std::size_t     tasks =
+        std::min<std::size_t>({std::max(1u, std::thread::hardware_concurrency()), 8, count / min_pages_per_task});
+    if (tasks <= 1) {
+        fill(0, count);
+        return bytes;
+    }
+    std::vector<std::future<void>> helpers;
+    helpers.reserve(tasks - 1);
+    const std::size_t per = (count + tasks - 1) / tasks;
+    try {
+        for (std::size_t t = 1; t < tasks && t * per < count; ++t)
+            helpers.push_back(
+                std::async(std::launch::async, fill, t * per, std::min<std::size_t>(count, (t + 1) * per)));
+    }
+    catch (...) {
+        // Cannot start a thread: finish the remaining ranges here.
+        for (auto &h : helpers)
+            h.wait();
+        fill(0, count);
+        return bytes;
+    }
+    fill(0, std::min<std::size_t>(count, per));
+    for (auto &h : helpers)
+        h.get();
     return bytes;
 }
 

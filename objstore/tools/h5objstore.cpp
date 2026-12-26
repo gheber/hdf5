@@ -1,9 +1,14 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -31,6 +36,15 @@ checked(std::expected<T, E> result)
         throw runtime_error(result.error().message);
     return std::move(result).value();
 }
+
+struct fd_t {
+    int fd;
+    ~fd_t()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
+};
 
 struct scratch_t {
     fs::path path;
@@ -132,20 +146,40 @@ stage(image_t &in, local_store_t &store, const fs::path &root)
         throw runtime_error(genesis.error.message);
     auto writer = checked(session_t::open_branch_write(store, *journal, spec.branch, {}));
     checked(writer->set_eoa(size));
-    std::vector<std::byte> buffer(flush_bytes);
+    // Read piece k+1 on a helper thread while this thread writes and flushes piece k. The helper
+    // only calls pread into the other buffer. Pieces and flush boundaries are the same as before.
+    // `pending` is declared after the buffers: its destructor joins the helper first, also when
+    // an exception leaves this scope, so `in.fd` and the buffers outlive the helper.
+    std::array<std::vector<std::byte>, 2> buffers{std::vector<std::byte>(flush_bytes),
+                                                  std::vector<std::byte>(size > flush_bytes ? flush_bytes : 0)};
+    auto piece = [&](std::uint64_t offset, std::size_t slot) {
+        return std::span(buffers[slot]).first(std::min<std::uint64_t>(flush_bytes, size - offset));
+    };
+    auto read_ahead = [&](std::uint64_t offset, std::size_t slot) {
+        return std::async(std::launch::async, [fd = in.fd, offset, part = piece(offset, slot)] {
+            for (std::size_t done = 0; done < part.size();) {
+                auto n = pread(fd, part.data() + done, part.size() - done, offset + done);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    throw runtime_error("cannot read HDF5 file");
+                done += n;
+            }
+        });
+    };
+    std::future<void> pending;
+    if (size)
+        pending = read_ahead(0, 0);
+    std::size_t slot = 0;
     for (std::uint64_t offset = 0; offset < size;) {
-        auto part = std::span(buffer).first(std::min<std::uint64_t>(buffer.size(), size - offset));
-        for (std::size_t done = 0; done < part.size();) {
-            auto n = pread(in.fd, part.data() + done, part.size() - done, offset + done);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                throw runtime_error("cannot read HDF5 file");
-            done += n;
-        }
-        checked(writer->write(offset, part));
-        checked(writer->flush());
+        pending.get();
+        const auto part = piece(offset, slot);
         offset += part.size();
+        if (offset < size)
+            pending = read_ahead(offset, slot ^ 1);
+        checked(writer->write(offset - part.size(), part));
+        checked(writer->flush());
+        slot ^= 1;
     }
     checked(writer->truncate());
     in.close();
@@ -168,38 +202,40 @@ import_file(const fs::path &file, const fs::path &dest, const s3_store_config_t 
     fs::create_directory(external);
     auto       store = checked(local_store_t::open({root, external}));
     const auto tip   = stage(in, *store, tmp.path);
-    auto       copy  = [&](const put_t &put) {
-        using kind = immutable_kind_t;
-        auto send  = [&](kind k, const std::string &id) {
-            auto bytes = checked(store->get_immutable(k, id, k_default_pack_target));
-            if (checked(sha256_hex(bytes)) != id)
-                throw runtime_error("staged digest mismatch");
-            put(k, id, bytes);
-        };
-        for (auto k : {kind::pack, kind::node, kind::commit})
-            for (const auto &entry : fs::directory_iterator(root / kind_prefix(k))) {
-                auto id = entry.path().filename().string();
-                if (k != kind::commit || id != tip)
-                    send(k, id);
-            }
-        send(kind::commit, tip);
+    auto       load  = [&](const import_job_t &job) {
+        auto bytes = checked(store->get_immutable(job.kind, job.id, k_default_pack_target));
+        if (checked(sha256_hex(bytes)) != job.id)
+            throw runtime_error("staged digest mismatch");
+        return bytes;
     };
+    using kind = immutable_kind_t;
+    std::vector<import_job_t> jobs;
+    for (auto k : {kind::pack, kind::node, kind::commit})
+        for (const auto &entry : fs::directory_iterator(root / kind_prefix(k))) {
+            auto id = entry.path().filename().string();
+            if (k != kind::commit || id != tip)
+                jobs.push_back({k, std::move(id)});
+        }
+    const import_job_t last{kind::commit, tip};
 #ifdef OBJSTORE_WITH_S3
     if (!cfg.bucket.empty())
-        upload(cfg, copy);
+        upload(cfg, jobs, last, load);
     else
 #else
     (void)cfg;
 #endif
     {
         auto local = checked(local_store_t::open({dest, external}));
-        copy([&](auto k, const auto &id, auto bytes) { checked(local->put_immutable(k, id, bytes)); });
+        jobs.push_back(last);
+        for (const auto &job : jobs)
+            checked(local->put_immutable(job.kind, job.id, load(job)));
     }
     std::cout << tip << '\n';
 }
 
 void
-export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &id, const fs::path &output)
+export_file(const fs::path &src, s3_store_config_t cfg, const sha256_t &id, const fs::path &output,
+            std::size_t width)
 {
     if (fs::exists(fs::symlink_status(output)))
         throw runtime_error("output exists");
@@ -207,8 +243,10 @@ export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &i
     const auto                      image = tmp.path / "image";
     std::unique_ptr<object_store_t> store;
 #ifdef OBJSTORE_WITH_S3
-    if (!cfg.bucket.empty())
-        store = checked(s3_store_t::open(cfg));
+    if (!cfg.bucket.empty()) {
+        cfg.max_connections = static_cast<unsigned>(std::max<std::size_t>(width, 4)); // One per reader.
+        store               = checked(s3_store_t::open(cfg));
+    }
     else
 #else
     (void)cfg;
@@ -220,13 +258,30 @@ export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &i
         throw runtime_error("export requires a self-contained commit");
     engine_config_t config;
     config.page_cache_max = 16; // Coalesce one 1 MiB export chunk at 64 KiB per page.
-    std::ofstream out(image, std::ios::binary);
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    checked(export_commit(*store, id, config, [&](auto bytes) -> result_t<void> {
-        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-        return {};
-    }));
-    out.close();
+    // The local store is only exercised serially: its reads are not audited for concurrent use.
+    if (cfg.bucket.empty())
+        width = 1;
+    fd_t out{::open(image.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
+    if (out.fd < 0)
+        throw runtime_error("cannot create staging image");
+    if (ftruncate(out.fd, static_cast<off_t>(commit.eof)) != 0)
+        throw runtime_error("cannot size staging image");
+    checked(export_commit_parallel(
+        *store, id, config, width,
+        [&](std::uint64_t offset, std::span<const std::byte> bytes) -> result_t<void> {
+            while (!bytes.empty()) {
+                const auto n = ::pwrite(out.fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    return std::unexpected(objstore::error_t{errc_t::io_error, "cannot write staging image"});
+                bytes = bytes.subspan(static_cast<std::size_t>(n));
+                offset += static_cast<std::uint64_t>(n);
+            }
+            return {};
+        }));
+    if (::close(std::exchange(out.fd, -1)) != 0)
+        throw runtime_error("cannot close staging image");
     image_t staged(image);
     staged.open();
     staged.close();
@@ -241,6 +296,8 @@ try {
     const std::string_view   op = argc > 1 ? argv[1] : "";
     std::vector<std::string> args;
     s3_store_config_t        cfg;
+    // Live S3, 3.05 GB file: width 8 about 94 s, 16 about 73 s, 32 about 55 s, at about 210 MiB RSS.
+    std::size_t width = 32;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--region" && i + 1 < argc && cfg.region.empty())
@@ -252,14 +309,20 @@ try {
                 cfg.loopback_port > 65535)
                 throw runtime_error("invalid loopback port");
         }
+        else if (arg == "--width" && i + 1 < argc) {
+            std::string_view n = argv[++i];
+            auto [end, ec]     = std::from_chars(n.data(), n.data() + n.size(), width);
+            if (ec != std::errc{} || end != n.data() + n.size() || !width || width > 64)
+                throw runtime_error("invalid width");
+        }
         else if (arg.starts_with("--") || arg.empty())
             throw runtime_error("invalid argument");
         else
             args.emplace_back(arg);
     }
     if (!((op == "import" && args.size() == 2) || (op == "export" && args.size() == 3)))
-        throw runtime_error("usage: h5objstore import FILE STORE | export STORE COMMIT OUTPUT [--region "
-                            "REGION [--loopback-port PORT]]");
+        throw runtime_error("usage: h5objstore import FILE STORE | export STORE COMMIT OUTPUT [--width N] "
+                            "[--region REGION [--loopback-port PORT]]");
     const auto &name = args[op == "import"];
     if (name.starts_with("s3://")) {
 #ifndef OBJSTORE_WITH_S3
@@ -283,7 +346,7 @@ try {
     if (op == "import")
         import_file(args[0], name, cfg);
     else
-        export_file(name, cfg, checked(parse_hex64(args[1])), args[2]);
+        export_file(name, cfg, checked(parse_hex64(args[1])), args[2], width);
     return 0;
 }
 catch (const std::exception &e) {

@@ -2,7 +2,7 @@
 
 import fcntl
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import re
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 class S3(BaseHTTPRequestHandler):
@@ -27,18 +28,32 @@ class S3(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def do_PUT(self):
-        body = self.rfile.read(int(self.headers['Content-Length']))
-        self.server.puts.append(self.path)
-        if self.headers.get('If-None-Match') != '*':
-            return self.reply(400)
-        if self.path in self.server.objects:
-            return self.reply(412)
-        self.server.objects[self.path] = body
-        self.reply(200)
+        server = self.server
+        with server.lock:
+            server.active += 1
+            server.peak = max(server.peak, server.active)
+        try:
+            body = self.rfile.read(int(self.headers['Content-Length']))
+            # Hold the handler open so that overlapping requests are really observed.
+            time.sleep(0.05)
+            with server.lock:
+                server.puts.append(self.path)
+                if self.headers.get('If-None-Match') != '*':
+                    status = 400
+                elif self.path in server.objects:
+                    status = 412
+                else:
+                    server.objects[self.path] = body
+                    status = 200
+        finally:
+            with server.lock:
+                server.active -= 1
+        self.reply(status)
 
     def do_GET(self):
-        self.server.reads.append(self.path)
-        data = self.server.objects.get(self.path)
+        with self.server.lock:
+            self.server.reads.append(self.path)
+            data = self.server.objects.get(self.path)
         if data is None:
             return self.reply(404)
         if 'Range' not in self.headers:
@@ -53,7 +68,8 @@ class S3(BaseHTTPRequestHandler):
     def log_request(self, *args):
         if ('Authorization' in self.headers or 'X-Amz-Security-Token' in self.headers or
                 not re.fullmatch(r'/test-bucket/images/(packs|nodes|commits)/[0-9a-f]{64}', self.path)):
-            self.server.unexpected.append(self.command)
+            with self.server.lock:
+                self.server.unexpected.append(self.command)
 
 
 def commit_variant(original, case):
@@ -115,6 +131,9 @@ def exercise(tmp, server=None):
         f.truncate((16 << 30) + 1)
     run('import', extended, store, error='exceeds 16 GiB import limit')
     extended.write_bytes(compressed.read_bytes() + bytes(range(256)) * 32768)
+    # About 40 MiB: several packs, so that several uploads are really in flight together.
+    large = tmp / 'large.h5'
+    large.write_bytes(compressed.read_bytes() + bytes(range(256)) * (40 << 12))
     with extended.open('rb') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         env['HDF5_USE_FILE_LOCKING'] = 'FALSE'
@@ -124,11 +143,18 @@ def exercise(tmp, server=None):
         assert not server.puts and not server.reads
     else:
         assert not store.exists()
-    for source in (fixtures / 'twithub.h5', compressed, extended):
+    for source in (fixtures / 'twithub.h5', compressed, large, extended):
+        if server:
+            server.peak = 0
         tip = run('import', source, store)
         assert re.fullmatch('[0-9a-f]{64}', tip), tip
         if server:
             assert server.puts[-1] == '/test-bucket/images/commits/' + tip, server.puts
+            # The tip commit is sent alone, after every other object.
+            assert [p for p in server.puts if '/commits/' in p].count(server.puts[-1]) == 1
+            if source == large:
+                packs = [p for p in server.puts if '/packs/' in p]
+                assert len(packs) >= 3 and server.peak > 1, (len(packs), server.peak)
             for key, data in server.objects.items():
                 assert key.endswith('/' + hashlib.sha256(data).hexdigest()), key
             server.puts.clear()
@@ -138,6 +164,16 @@ def exercise(tmp, server=None):
         run('export', store, tip, output)
         assert output.read_bytes() == source.read_bytes(), source
         output.unlink()
+        if source == large:
+            # Several 8 MiB segments and an eof that is not a page multiple.
+            assert len(source.read_bytes()) > 4 * (8 << 20) and len(source.read_bytes()) % (1 << 16)
+            kept = list(server.reads) if server else None
+            for width in ('1', '2', '3', '8'):
+                run('export', store, tip, output, '--width', width)
+                assert output.read_bytes() == source.read_bytes(), (source, width)
+                output.unlink()
+            if server:
+                server.reads[:] = kept  # The coalescing check below counts the serial export only.
         if server:
             assert not server.puts, 'export wrote to S3'
 
@@ -170,8 +206,12 @@ def exercise(tmp, server=None):
         for key, data in server.objects.items():
             if '/packs/' in key:
                 server.objects[key] = bytes(len(data))
+        server.puts.clear()
         run('import', source, store, error='S3 verification failed')
-        assert len(server.puts) == 1 and '/packs/' in server.puts[0], server.puts
+        # Several objects may be sent before the first failure is seen. The genesis commit is an
+        # ordinary object and may be among them, but the tip commit (a second commit) never is.
+        commits = [path for path in server.puts if '/commits/' in path]
+        assert server.puts and len(commits) <= 1, server.puts
         assert not server.unexpected, server.unexpected
 
 
@@ -180,8 +220,11 @@ if __name__ == '__main__':
         if sys.argv[3] == 'local':
             exercise(Path(directory))
         else:
-            with HTTPServer(('127.0.0.1', 0), S3) as http:
+            with ThreadingHTTPServer(('127.0.0.1', 0), S3) as http:
+                http.daemon_threads = True
+                http.lock = threading.Lock()
                 http.objects, http.puts, http.reads, http.unexpected = {}, [], [], []
+                http.active = http.peak = 0
                 thread = threading.Thread(target=http.serve_forever)
                 thread.start()
                 try:

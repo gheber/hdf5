@@ -1,8 +1,15 @@
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <set>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#ifdef OBJSTORE_WITH_S3
+#include "objstore/s3_store.hpp"
+#endif
 #include "session_impl.hpp"
 
 namespace objstore {
@@ -324,6 +331,104 @@ export_commit(object_store_t &store, const sha256_t &commit, const engine_config
             return std::unexpected(store_error(std::move(sent.error())));
         pos += chunk.size();
     }
+    return {};
+}
+
+eresult_t<void>
+export_commit_parallel(object_store_t &store, const sha256_t &commit, const engine_config_t &config,
+                       std::size_t width, const positional_sink_t &sink, std::uint64_t segment_bytes)
+{
+    if (!sink)
+        return std::unexpected(
+            engine_error_t{errc_t::invalid_argument, reason_t::none, "missing export sink"});
+    auto export_config              = config;
+    export_config.shared_node_cache = nullptr;
+    auto opened                     = session_t::open_commit(store, commit, export_config);
+    if (!opened)
+        return std::unexpected(std::move(opened.error()));
+    auto &first = **opened;
+    if (auto set = first.set_eoa(first.eof()); !set)
+        return set;
+    const std::uint64_t eof = first.eof(), page = first.page_size();
+    constexpr std::uint64_t chunk_size = 1ULL << 20;
+    if (segment_bytes == 0)
+        segment_bytes = 8ULL << 20;
+    segment_bytes = (segment_bytes + page - 1) / page * page;
+    const std::uint64_t segments = (eof + segment_bytes - 1) / segment_bytes;
+    bool                serial   = width <= 1 || segments <= 1;
+#ifdef OBJSTORE_WITH_S3
+    // Worker threads do not inherit the caller's thread-local HTTP test sink.
+    if (const auto *s3 = dynamic_cast<const s3_store_t *>(&store); s3 && !s3->allows_parallel_pack_reads())
+        serial = true;
+#endif
+    // One segment is read by one reader, in chunks. The first reader is reused by worker 0.
+    std::atomic<std::uint64_t> next{0};
+    std::atomic<bool>          stop{false};
+    std::mutex                 failure_lock;
+    std::optional<engine_error_t> failure;
+    auto fail = [&](engine_error_t error) {
+        std::lock_guard lock(failure_lock);
+        if (!failure)
+            failure = std::move(error);
+        stop.store(true, std::memory_order_release);
+    };
+    auto work = [&](session_t &reader) {
+        std::vector<std::byte> buffer;
+        try {
+            buffer.resize(std::min(chunk_size, eof));
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= segments)
+                    return;
+                const auto end = std::min(eof, (index + 1) * segment_bytes);
+                for (auto pos = index * segment_bytes; pos < end;) {
+                    if (stop.load(std::memory_order_acquire))
+                        return;
+                    auto chunk = std::span(buffer).first(std::min(chunk_size, end - pos));
+                    if (auto read = reader.read(pos, chunk); !read)
+                        return fail(std::move(read.error()));
+                    if (auto sent = sink(pos, chunk); !sent)
+                        return fail(store_error(std::move(sent.error())));
+                    pos += chunk.size();
+                }
+            }
+        }
+        catch (const std::exception &e) {
+            fail({errc_t::io_error, reason_t::none, e.what()});
+        }
+    };
+    if (serial) {
+        work(first);
+        if (failure)
+            return std::unexpected(std::move(*failure));
+        return {};
+    }
+    const std::size_t workers = static_cast<std::size_t>(std::min<std::uint64_t>(width, segments));
+    // Open every extra reader before starting any thread, so a failure here leaves nothing to join.
+    std::vector<std::unique_ptr<session_t>> readers;
+    for (std::size_t i = 1; i < workers; ++i) {
+        auto extra = session_t::open_commit(store, commit, export_config);
+        if (!extra)
+            return std::unexpected(std::move(extra.error()));
+        if (auto set = (*extra)->set_eoa(eof); !set)
+            return set;
+        readers.push_back(std::move(*extra));
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(readers.size());
+    try {
+        for (auto &reader : readers)
+            threads.emplace_back(work, std::ref(*reader));
+    }
+    catch (const std::system_error &) {
+        // Thread launch failed: the launched threads and this one finish the remaining segments.
+        // Nothing is lost, because every segment is taken from the shared counter.
+    }
+    work(first);
+    for (auto &t : threads)
+        t.join();
+    if (failure)
+        return std::unexpected(std::move(*failure));
     return {};
 }
 

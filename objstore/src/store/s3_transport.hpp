@@ -86,5 +86,5 @@ std::unique_ptr<transport_t> loopback_slots(const live_write_config_t &config, s
                                             const std::string &identity);
 
 std::unique_ptr<transport_t> connect(const std::string &bucket, const std::string &region,
-                                     unsigned loopback_port);
+                                     unsigned loopback_port, unsigned max_connections = 4);
 } // namespace m7_s3
