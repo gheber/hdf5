@@ -4,9 +4,11 @@
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -34,6 +36,15 @@ checked(std::expected<T, E> result)
         throw runtime_error(result.error().message);
     return std::move(result).value();
 }
+
+struct fd_t {
+    int fd;
+    ~fd_t()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
+};
 
 struct scratch_t {
     fs::path path;
@@ -223,7 +234,8 @@ import_file(const fs::path &file, const fs::path &dest, const s3_store_config_t 
 }
 
 void
-export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &id, const fs::path &output)
+export_file(const fs::path &src, s3_store_config_t cfg, const sha256_t &id, const fs::path &output,
+            std::size_t width)
 {
     if (fs::exists(fs::symlink_status(output)))
         throw runtime_error("output exists");
@@ -231,8 +243,10 @@ export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &i
     const auto                      image = tmp.path / "image";
     std::unique_ptr<object_store_t> store;
 #ifdef OBJSTORE_WITH_S3
-    if (!cfg.bucket.empty())
-        store = checked(s3_store_t::open(cfg));
+    if (!cfg.bucket.empty()) {
+        cfg.max_connections = static_cast<unsigned>(std::max<std::size_t>(width, 4)); // One per reader.
+        store               = checked(s3_store_t::open(cfg));
+    }
     else
 #else
     (void)cfg;
@@ -244,13 +258,30 @@ export_file(const fs::path &src, const s3_store_config_t &cfg, const sha256_t &i
         throw runtime_error("export requires a self-contained commit");
     engine_config_t config;
     config.page_cache_max = 16; // Coalesce one 1 MiB export chunk at 64 KiB per page.
-    std::ofstream out(image, std::ios::binary);
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    checked(export_commit(*store, id, config, [&](auto bytes) -> result_t<void> {
-        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-        return {};
-    }));
-    out.close();
+    // The local store is only exercised serially: its reads are not audited for concurrent use.
+    if (cfg.bucket.empty())
+        width = 1;
+    fd_t out{::open(image.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
+    if (out.fd < 0)
+        throw runtime_error("cannot create staging image");
+    if (ftruncate(out.fd, static_cast<off_t>(commit.eof)) != 0)
+        throw runtime_error("cannot size staging image");
+    checked(export_commit_parallel(
+        *store, id, config, width,
+        [&](std::uint64_t offset, std::span<const std::byte> bytes) -> result_t<void> {
+            while (!bytes.empty()) {
+                const auto n = ::pwrite(out.fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    return std::unexpected(objstore::error_t{errc_t::io_error, "cannot write staging image"});
+                bytes = bytes.subspan(static_cast<std::size_t>(n));
+                offset += static_cast<std::uint64_t>(n);
+            }
+            return {};
+        }));
+    if (::close(std::exchange(out.fd, -1)) != 0)
+        throw runtime_error("cannot close staging image");
     image_t staged(image);
     staged.open();
     staged.close();
@@ -265,6 +296,7 @@ try {
     const std::string_view   op = argc > 1 ? argv[1] : "";
     std::vector<std::string> args;
     s3_store_config_t        cfg;
+    std::size_t              width = 8; // Eight readers; see the timing table in the commit notes.
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--region" && i + 1 < argc && cfg.region.empty())
@@ -276,14 +308,20 @@ try {
                 cfg.loopback_port > 65535)
                 throw runtime_error("invalid loopback port");
         }
+        else if (arg == "--width" && i + 1 < argc) {
+            std::string_view n = argv[++i];
+            auto [end, ec]     = std::from_chars(n.data(), n.data() + n.size(), width);
+            if (ec != std::errc{} || end != n.data() + n.size() || !width || width > 64)
+                throw runtime_error("invalid width");
+        }
         else if (arg.starts_with("--") || arg.empty())
             throw runtime_error("invalid argument");
         else
             args.emplace_back(arg);
     }
     if (!((op == "import" && args.size() == 2) || (op == "export" && args.size() == 3)))
-        throw runtime_error("usage: h5objstore import FILE STORE | export STORE COMMIT OUTPUT [--region "
-                            "REGION [--loopback-port PORT]]");
+        throw runtime_error("usage: h5objstore import FILE STORE | export STORE COMMIT OUTPUT [--width N] "
+                            "[--region REGION [--loopback-port PORT]]");
     const auto &name = args[op == "import"];
     if (name.starts_with("s3://")) {
 #ifndef OBJSTORE_WITH_S3
@@ -307,7 +345,7 @@ try {
     if (op == "import")
         import_file(args[0], name, cfg);
     else
-        export_file(name, cfg, checked(parse_hex64(args[1])), args[2]);
+        export_file(name, cfg, checked(parse_hex64(args[1])), args[2], width);
     return 0;
 }
 catch (const std::exception &e) {

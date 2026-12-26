@@ -23,6 +23,8 @@ struct s3_store_config_t {
     // Validate pack sizes on GET for short prefetch and page misses with decoded headers.
     // Direct readers also fetch bounded commits and nodes without a preliminary HEAD.
     bool check_pack_size_on_get = false;
+    // HTTP connections the transport may lease at once (1..256). Concurrent readers need one each.
+    unsigned max_connections = 4;
 };
 
 class s3_store_t final : public object_store_t {

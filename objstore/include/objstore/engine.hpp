@@ -145,6 +145,19 @@ publish_result_t fork_branch(object_store_t &store, local_journal_t &journal, co
 eresult_t<void>  export_commit(object_store_t &store, const sha256_t &commit, const engine_config_t &config,
                                const sink_t &sink);
 
+using positional_sink_t = std::function<result_t<void>(std::uint64_t offset, std::span<const std::byte>)>;
+
+// Same bytes as export_commit, delivered as (offset, bytes) pieces. With width > 1 the image is cut into
+// fixed segments (segment_bytes rounded up to the page size; 0 selects 8 MiB), and `width` threads each
+// open a private reader and call the sink concurrently, in any order, each byte range exactly once.
+// The sink must be thread-safe. The store must tolerate concurrent immutable reads (s3_store_t does).
+// On the first error no further segment starts, every thread is joined and that error is returned;
+// the bytes already delivered are then incomplete. Width 1, a one-segment image, or an S3 store under a
+// thread-local HTTP test sink run serially on the calling thread, in offset order.
+eresult_t<void> export_commit_parallel(object_store_t &store, const sha256_t &commit,
+                                       const engine_config_t &config, std::size_t width,
+                                       const positional_sink_t &sink, std::uint64_t segment_bytes = 0);
+
 // All mutable state lives in session_impl_t, defined privately in src/engine/.
 struct session_impl_t;
 

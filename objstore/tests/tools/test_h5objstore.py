@@ -164,6 +164,16 @@ def exercise(tmp, server=None):
         run('export', store, tip, output)
         assert output.read_bytes() == source.read_bytes(), source
         output.unlink()
+        if source == large:
+            # Several 8 MiB segments and an eof that is not a page multiple.
+            assert len(source.read_bytes()) > 4 * (8 << 20) and len(source.read_bytes()) % (1 << 16)
+            kept = list(server.reads) if server else None
+            for width in ('1', '2', '3', '8'):
+                run('export', store, tip, output, '--width', width)
+                assert output.read_bytes() == source.read_bytes(), (source, width)
+                output.unlink()
+            if server:
+                server.reads[:] = kept  # The coalescing check below counts the serial export only.
         if server:
             assert not server.puts, 'export wrote to S3'
 

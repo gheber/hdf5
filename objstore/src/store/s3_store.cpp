@@ -176,7 +176,7 @@ s3_store_t::open_impl(const s3_store_config_t &cfg, m7_s3::transport_t *slot_cli
             return fail(errc_t::invalid_argument, "invalid immutable external key");
     std::unique_ptr<m7_s3::transport_t> transport;
     if (!slot_client) {
-        transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port);
+        transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port, cfg.max_connections);
         if (!transport)
             return fail(errc_t::io_error, "cannot initialize S3 transport");
     }

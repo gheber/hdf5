@@ -510,7 +510,8 @@ class s3_transport_t final : public transport_t {
 
   public:
     bool
-    init(const std::string &bucket, const std::string &aws_region, unsigned port, unsigned connect_ms)
+    init(const std::string &bucket, const std::string &aws_region, unsigned port, unsigned connect_ms,
+         unsigned max_connections)
     {
         if (!init_io())
             return false;
@@ -523,7 +524,7 @@ class s3_transport_t final : public transport_t {
         aws_http_connection_manager_options options{};
         options.bootstrap                   = bootstrap.handle.get();
         options.socket_options              = &socket;
-        options.max_connections             = 4;
+        options.max_connections             = max_connections;
         options.port                        = port ? port : 443;
         options.shutdown_complete_callback  = completion_t::notify;
         options.shutdown_complete_user_data = &pool.shutdown;
@@ -774,9 +775,10 @@ class s3_transport_t final : public transport_t {
 };
 
 std::unique_ptr<s3_transport_t>
-connect_impl(const std::string &bucket, const std::string &region, unsigned port, unsigned connect_ms)
+connect_impl(const std::string &bucket, const std::string &region, unsigned port, unsigned connect_ms,
+             unsigned max_connections = 4)
 {
-    if (port > 65535 || bucket.empty() || region.empty() ||
+    if (port > 65535 || max_connections == 0 || max_connections > 256 || bucket.empty() || region.empty() ||
         bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
         region.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos)
         return nullptr;
@@ -785,7 +787,7 @@ connect_impl(const std::string &bucket, const std::string &region, unsigned port
     static std::once_flag initialized;
     std::call_once(initialized, [] { aws_s3_library_init(aws_default_allocator()); });
     auto transport = std::make_unique<s3_transport_t>();
-    if (!transport->init(bucket, region, port, connect_ms))
+    if (!transport->init(bucket, region, port, connect_ms, max_connections))
         return nullptr;
     return transport;
 }
@@ -793,9 +795,9 @@ connect_impl(const std::string &bucket, const std::string &region, unsigned port
 } // namespace
 
 std::unique_ptr<transport_t>
-connect(const std::string &bucket, const std::string &region, unsigned port)
+connect(const std::string &bucket, const std::string &region, unsigned port, unsigned max_connections)
 {
-    return connect_impl(bucket, region, port, 10000);
+    return connect_impl(bucket, region, port, 10000, max_connections);
 }
 
 bool
@@ -885,7 +887,7 @@ connect_slots(const live_write_config_t &config)
 bool
 objstore::s3_store_t::allows_parallel_pack_reads() const noexcept
 {
-    // Request, signing and lease state are per exchange. The CRT manager pools four connections.
+    // Request, signing and lease state are per exchange. The CRT manager pools cfg.max_connections.
     // Workers cannot inherit the caller's admission and recording hooks.
 #ifdef OBJSTORE_WITH_S3
     const auto &sink = m7_s3::http_sink;
