@@ -106,7 +106,7 @@ struct spec_tuner_t {
         s.issued = 0;
     }
 
-private:
+  private:
     state_t &
     at(const sha256_t &pack)
     {

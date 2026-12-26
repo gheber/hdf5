@@ -47,8 +47,8 @@ test_start_grow_cap()
 void
 test_backoff()
 {
-    spec_tuner_t t;
-    const auto   a = pk(1);
+    spec_tuner_t  t;
+    const auto    a = pk(1);
     std::uint64_t i = 0;
     round_all_used(t, a, i); // window 8
     CHECK(t.window(a) == 8);
@@ -89,8 +89,8 @@ test_backoff()
 void
 test_jump_reset()
 {
-    spec_tuner_t t;
-    const auto   a = pk(1);
+    spec_tuner_t  t;
+    const auto    a = pk(1);
     std::uint64_t i = 0;
     round_all_used(t, a, i);
     round_all_used(t, a, i);
@@ -112,8 +112,8 @@ test_jump_reset()
 void
 test_isolation()
 {
-    spec_tuner_t t;
-    const auto   a = pk(1), b = pk(2);
+    spec_tuner_t  t;
+    const auto    a = pk(1), b = pk(2);
     std::uint64_t i = 0, j = 0;
     round_all_used(t, a, i);
     round_all_used(t, a, i);
@@ -141,9 +141,9 @@ test_bounded_state()
         CHECK(t.packs.size() <= spec_tuner_t::k_max_packs);
     }
     // Least recently used goes first: a recently touched pack survives.
-    spec_tuner_t u;
-    const auto   keep = pk(250);
-    std::uint64_t i = 0;
+    spec_tuner_t  u;
+    const auto    keep = pk(250);
+    std::uint64_t i    = 0;
     round_all_used(u, keep, i);
     for (int n = 0; n < 63; ++n)
         u.access(pk(std::uint8_t(n)), H, P, P);
