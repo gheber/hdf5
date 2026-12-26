@@ -70,7 +70,9 @@ Failed imports can leave objects behind.
 
 Allow temporary space (`TMPDIR`) for the entire staged store plus journal and
 metadata, in addition to the destination. Allow time for full-file I/O and
-sequential S3 uploads and verification reads. There is
+S3 uploads and verification reads. Import reads the next piece of the file while it stages the
+current one. For S3 it keeps up to 8 objects in flight, each with its verification read, and
+sends the requested commit only after all other objects are verified. There is
 no CLI deadline or resume option. Export needs space for the whole image in
 an existing writable output directory with hard link support. It never replaces
 an existing path.

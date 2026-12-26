@@ -755,6 +755,7 @@ def main(cli, plugins, fixture, mode, *tools):
             http.objects = {}
             http.pack_trace, http.fault, http.ledger = [], None, {}
             http.puts, http.reads, http.unexpected, http.methods = [], [], [], []
+            http.active = http.peak = 0
             thread = threading.Thread(target=http.serve_forever)
             thread.start()
             try:

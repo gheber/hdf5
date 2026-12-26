@@ -1,8 +1,11 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -132,20 +135,40 @@ stage(image_t &in, local_store_t &store, const fs::path &root)
         throw runtime_error(genesis.error.message);
     auto writer = checked(session_t::open_branch_write(store, *journal, spec.branch, {}));
     checked(writer->set_eoa(size));
-    std::vector<std::byte> buffer(flush_bytes);
+    // Read piece k+1 on a helper thread while this thread writes and flushes piece k. The helper
+    // only calls pread into the other buffer. Pieces and flush boundaries are the same as before.
+    // `pending` is declared after the buffers: its destructor joins the helper first, also when
+    // an exception leaves this scope, so `in.fd` and the buffers outlive the helper.
+    std::array<std::vector<std::byte>, 2> buffers{std::vector<std::byte>(flush_bytes),
+                                                  std::vector<std::byte>(size > flush_bytes ? flush_bytes : 0)};
+    auto piece = [&](std::uint64_t offset, std::size_t slot) {
+        return std::span(buffers[slot]).first(std::min<std::uint64_t>(flush_bytes, size - offset));
+    };
+    auto read_ahead = [&](std::uint64_t offset, std::size_t slot) {
+        return std::async(std::launch::async, [fd = in.fd, offset, part = piece(offset, slot)] {
+            for (std::size_t done = 0; done < part.size();) {
+                auto n = pread(fd, part.data() + done, part.size() - done, offset + done);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    throw runtime_error("cannot read HDF5 file");
+                done += n;
+            }
+        });
+    };
+    std::future<void> pending;
+    if (size)
+        pending = read_ahead(0, 0);
+    std::size_t slot = 0;
     for (std::uint64_t offset = 0; offset < size;) {
-        auto part = std::span(buffer).first(std::min<std::uint64_t>(buffer.size(), size - offset));
-        for (std::size_t done = 0; done < part.size();) {
-            auto n = pread(in.fd, part.data() + done, part.size() - done, offset + done);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                throw runtime_error("cannot read HDF5 file");
-            done += n;
-        }
-        checked(writer->write(offset, part));
-        checked(writer->flush());
+        pending.get();
+        const auto part = piece(offset, slot);
         offset += part.size();
+        if (offset < size)
+            pending = read_ahead(offset, slot ^ 1);
+        checked(writer->write(offset - part.size(), part));
+        checked(writer->flush());
+        slot ^= 1;
     }
     checked(writer->truncate());
     in.close();
@@ -168,32 +191,33 @@ import_file(const fs::path &file, const fs::path &dest, const s3_store_config_t 
     fs::create_directory(external);
     auto       store = checked(local_store_t::open({root, external}));
     const auto tip   = stage(in, *store, tmp.path);
-    auto       copy  = [&](const put_t &put) {
-        using kind = immutable_kind_t;
-        auto send  = [&](kind k, const std::string &id) {
-            auto bytes = checked(store->get_immutable(k, id, k_default_pack_target));
-            if (checked(sha256_hex(bytes)) != id)
-                throw runtime_error("staged digest mismatch");
-            put(k, id, bytes);
-        };
-        for (auto k : {kind::pack, kind::node, kind::commit})
-            for (const auto &entry : fs::directory_iterator(root / kind_prefix(k))) {
-                auto id = entry.path().filename().string();
-                if (k != kind::commit || id != tip)
-                    send(k, id);
-            }
-        send(kind::commit, tip);
+    auto       load  = [&](const import_job_t &job) {
+        auto bytes = checked(store->get_immutable(job.kind, job.id, k_default_pack_target));
+        if (checked(sha256_hex(bytes)) != job.id)
+            throw runtime_error("staged digest mismatch");
+        return bytes;
     };
+    using kind = immutable_kind_t;
+    std::vector<import_job_t> jobs;
+    for (auto k : {kind::pack, kind::node, kind::commit})
+        for (const auto &entry : fs::directory_iterator(root / kind_prefix(k))) {
+            auto id = entry.path().filename().string();
+            if (k != kind::commit || id != tip)
+                jobs.push_back({k, std::move(id)});
+        }
+    const import_job_t last{kind::commit, tip};
 #ifdef OBJSTORE_WITH_S3
     if (!cfg.bucket.empty())
-        upload(cfg, copy);
+        upload(cfg, jobs, last, load);
     else
 #else
     (void)cfg;
 #endif
     {
         auto local = checked(local_store_t::open({dest, external}));
-        copy([&](auto k, const auto &id, auto bytes) { checked(local->put_immutable(k, id, bytes)); });
+        jobs.push_back(last);
+        for (const auto &job : jobs)
+            checked(local->put_immutable(job.kind, job.id, load(job)));
     }
     std::cout << tip << '\n';
 }
