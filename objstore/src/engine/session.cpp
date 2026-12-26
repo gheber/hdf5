@@ -31,6 +31,18 @@ session_t::~session_t() = default;
 session_t::opened_t
 session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_config_t &config)
 {
+    if (config.hot_readahead && config.page_locality != page_locality_t::probe)
+        return std::unexpected(argument_error(reason_t::bad_config));
+    if (config.hot_readahead) {
+        // Ranges must be checked against the object size on every GET; only direct S3 does that.
+#ifdef OBJSTORE_WITH_S3
+        const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
+        if (!s3 || !s3->checks_pack_size_on_get())
+            return std::unexpected(argument_error(reason_t::bad_config));
+#else
+        return std::unexpected(argument_error(reason_t::bad_config));
+#endif
+    }
     if (config.shared_node_cache && &config.shared_node_cache->store_ != &store)
         return std::unexpected(argument_error(reason_t::bad_config));
     auto commit = read_commit(store, format_hex64(id));
@@ -417,7 +429,10 @@ session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const loca
     return {};
 }
 
-// Pages are coalesced only inside this one read and only among the pages it touches. A run is
+// Demand runs normally stop at the request. Hot read-ahead (direct S3 probe) may enlarge a cold demand run
+// and add one verified page. The mapping always comes from the radix tree; a header already verified by
+// this reader only bounds the page count.
+// A run is
 // consecutive logical pages that are also consecutive in one pack, share one mapping (one extent, or
 // plain page slots) and are either all warm or all cold. A warm run costs one fresh size and extent
 // check. A cold run checks the size by stat or on each exact range GET.
@@ -431,6 +446,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     const bool        probe       = config.page_locality == page_locality_t::probe;
     const auto        cap         = probe && prefetching ? k_prefetch_payload_bytes : k_run_cap_bytes;
     const std::size_t max_run     = std::max<std::size_t>(1, cap / psize);
+    const std::size_t hot_limit   = std::min<std::size_t>(cache_slots, k_prefetch_payload_bytes / psize);
     constexpr auto    u64_max     = std::numeric_limits<std::uint64_t>::max();
     headers.reuse_page_stat       = true;
     headers.reuse_crc             = config.page_validation == page_validation_t::reuse;
@@ -651,6 +667,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         std::size_t                  count = 1;
         bool                         warm  = false;
         std::optional<std::uint64_t> head_off;
+        bool                         hot_run = false;
+        std::uint64_t                pack_pages = 0; // Known payload pages of the head pack, else zero.
         std::vector<const bytes_t *> hits; // Cached bytes of each page of a warm run. Unused for a cold run.
         if (native(*head))
             head_off = physical(first, **head);
@@ -661,6 +679,13 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             warm               = hit != nullptr;
             if (hit)
                 hits.push_back(hit);
+            if (config.hot_readahead && !prefetching && !warm && !extent) {
+                hot_run         = true;
+                const auto name = format_hex64(hs.object_id);
+                if (const auto known = headers.by_pack_id.find(name); known != headers.by_pack_id.end())
+                    pack_pages = known->second.page_count;
+            }
+            const auto run_limit = hot_run ? std::max(max_run, hot_limit) : max_run;
             // All pages of one extent slot map through that slot, so scan only to its end and
             // reuse the resolved slot instead of looking each page up again.
             auto scan_last = last;
@@ -668,7 +693,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 scan_last =
                     std::min<std::uint64_t>(last, (first / k_node_fanout_m1 + 1) * k_node_fanout_m1 - 1);
             auto previous = *head_off;
-            while (first + count <= scan_last && count < max_run) {
+            while (first + count <= scan_last && count < run_limit) {
                 const auto                   pg   = first + count;
                 auto                         next = extent ? eresult_t<located_t>(located_t(hs)) : locate(pg);
                 std::optional<std::uint64_t> next_off;
@@ -706,7 +731,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 // Pending admissions could evict a warm page and lengthen the next cold run.
                 // Check its possible contiguous suffix without extra radix lookups.
                 auto offset = next.byte_offset;
-                for (std::size_t i = 1; i < max_run && i <= last - stash->first; ++i) {
+                const auto limit = config.hot_readahead ? std::max(max_run, hot_limit) : max_run;
+                for (std::size_t i = 1; i < limit && i <= last - stash->first; ++i) {
                     if (offset > u64_max - psize)
                         break;
                     offset += psize;
@@ -735,7 +761,31 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
 #endif
 
-        if (count == 1) {
+        // Only extend the final cold run, never a queued wave. Require recent demand in the
+        // same neighborhood, not just a pack hit or an unused prefetch. Stay in this leaf and
+        // prove the next mapping independently; a pack's physical layout is not a logical map.
+        const auto can_read_ahead = [&] {
+            const auto pg = first + count;
+            if (!pack_pages || pg != last + 1 || count >= hot_limit || count >= cache_slots - hot.size() ||
+                pg >= geometry.page_of(std::min(eoa, eof)) || pg % k_node_fanout_m1 == 0 || clean.contains(pg))
+                return false;
+            const auto &slot = **head;
+            const auto end   = k_pack_header_bytes + pack_pages * psize;
+            if (*head_off >= end || (end - *head_off) / psize <= count)
+                return false;
+            for (std::size_t gap = 1; gap <= 2 && gap <= first; ++gap) {
+                const auto prev = clean.find(first - gap);
+                if (prev == clean.end() || prev->second.unused_prefetch || prev->second.pack != slot.object_id ||
+                    *head_off < gap * psize || prev->second.byte_offset != *head_off - gap * psize)
+                    continue;
+                const auto next = locate(pg);
+                return next && *next && (**next).kind == slot_kind_t::page &&
+                       (**next).object_id == slot.object_id && (**next).byte_offset == *head_off + count * psize;
+            }
+            return false;
+        };
+        const bool ahead = can_read_ahead();
+        if (count == 1 && !ahead) {
             const auto n = geometry.piece_len(off0, out.size());
             if (auto read = resolve(addr, out.first(n), &*head); !read)
                 return read;
@@ -774,8 +824,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             count_run(count);
         }
         else {
-            bytes_t buffer(count * psize);
-            auto    read = read_pack_pages(store, id, *head_off, psize, count, buffer, &headers, required);
+            const auto fetched = count + ahead;
+            bytes_t    buffer(fetched * psize);
+            auto       read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required);
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));
@@ -784,8 +835,14 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             for (std::size_t k = 0; k < count; ++k)
                 emit(k, all.subspan(k * psize, psize));
             count_pages(false, count);
-            count_run(count);
-            admit(first, hs.object_id, *head_off, all);
+            count_run(fetched);
+            admit(first, hs.object_id, *head_off, all.first(count * psize));
+            if (ahead) {
+                ++counters.prefetch_pages;
+                const auto page = all.last(psize);
+                admit_adaptive(first + count, cached_page_t{hs.object_id, *head_off + count * psize,
+                                                            bytes_t(page.begin(), page.end())}, true);
+            }
         }
         addr += delivered;
         out = out.subspan(delivered);

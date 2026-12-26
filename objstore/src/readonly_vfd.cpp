@@ -46,6 +46,7 @@ struct options_t {
     bool              have_cache_bytes = false;
     std::uint64_t     cache_bytes      = 0;
     std::uint64_t     prefetch_bytes   = 0;
+    bool              hot_readahead    = false;
 };
 
 // Canonical decimal digits only: no sign, space, hex or leading zero. Reject overflow before use.
@@ -67,7 +68,7 @@ parse_options(std::string_view text)
 {
     options_t options;
     bool      have_commit = false, have_validation = false, have_bytes = false, have_locality = false,
-         have_prefetch = false, have_concurrency = false;
+         have_prefetch = false, have_concurrency = false, have_readahead = false;
     for (;;) {
         const auto separator = text.find(';');
         auto       field     = text.substr(0, separator);
@@ -120,6 +121,13 @@ parse_options(std::string_view text)
             options.prefetch_bytes = parse_size(field.substr(15), "prefetch_bytes");
             have_prefetch          = true;
         }
+        else if (field.starts_with("readahead=") && !have_readahead) {
+            const auto value = field.substr(10);
+            if (value != "off" && value != "hot")
+                throw std::invalid_argument("expected readahead=off or readahead=hot");
+            options.hot_readahead = value == "hot";
+            have_readahead        = true;
+        }
         else if (field.starts_with("locality=") && !have_locality) {
             const auto value = field.substr(9);
             if (value == "normal")
@@ -143,6 +151,8 @@ parse_options(std::string_view text)
     }
     if (!have_commit)
         throw std::invalid_argument("commit is required");
+    if (options.hot_readahead && options.locality != page_locality_t::probe)
+        throw std::invalid_argument("readahead=hot requires locality=probe");
     return options;
 }
 
@@ -225,6 +235,7 @@ struct file_t : H5FD_t {
     bool                        have_cache_bytes;
     std::uint64_t               cache_bytes;
     std::uint64_t               prefetch_bytes;
+    bool                        hot_readahead;
     std::uint64_t               probe_end  = 0; // Pending decision only; not part of file identity.
     bool                        emit_stats = false;
     std::uint64_t               read_calls = 0;
@@ -375,6 +386,7 @@ try {
     file->have_cache_bytes      = options.have_cache_bytes;
     file->cache_bytes           = options.cache_bytes;
     file->prefetch_bytes        = options.prefetch_bytes;
+    file->hot_readahead         = options.hot_readahead;
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
                                                                               : nullptr,
@@ -410,6 +422,8 @@ try {
 #endif
     }
     else {
+        if (options.hot_readahead)
+            throw std::invalid_argument("readahead=hot requires direct S3");
         if (location.contains("://") || !options.region.empty() || options.loopback_port)
             throw std::invalid_argument("invalid local store name or S3 options for local storage");
         const auto path = std::filesystem::absolute(name);
@@ -424,6 +438,7 @@ try {
     config.page_cache_bytes = static_cast<std::size_t>(options.cache_bytes);
     config.page_validation  = options.validation;
     config.page_locality    = options.locality;
+    config.hot_readahead    = options.hot_readahead;
     if (options.concurrency >= 3 && location.starts_with("s3://"))
         config.pack_read_concurrency = 2;
     file->session = require(session_t::open_commit(*file->store, options.commit, config));
@@ -475,7 +490,8 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
         return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes,
-                        f.cache_bytes, f.prefetch_bytes, f.concurrency, f.session->pinned_commit());
+                        f.cache_bytes, f.prefetch_bytes, f.concurrency, f.hot_readahead,
+                        f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
     return order < 0 ? -1 : order > 0 ? 1 : 0;
