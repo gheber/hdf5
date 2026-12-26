@@ -667,7 +667,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         std::size_t                  count = 1;
         bool                         warm  = false;
         std::optional<std::uint64_t> head_off;
-        bool                         hot_run = false;
+        bool                         hot_run    = false;
         std::uint64_t                pack_pages = 0; // Known payload pages of the head pack, else zero.
         std::vector<const bytes_t *> hits; // Cached bytes of each page of a warm run. Unused for a cold run.
         if (native(*head))
@@ -730,8 +730,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                     return false;
                 // Pending admissions could evict a warm page and lengthen the next cold run.
                 // Check its possible contiguous suffix without extra radix lookups.
-                auto offset = next.byte_offset;
-                const auto limit = config.hot_readahead ? std::max(max_run, hot_limit) : max_run;
+                auto       offset = next.byte_offset;
+                const auto limit  = config.hot_readahead ? std::max(max_run, hot_limit) : max_run;
                 for (std::size_t i = 1; i < limit && i <= last - stash->first; ++i) {
                     if (offset > u64_max - psize)
                         break;
@@ -767,20 +767,23 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         const auto can_read_ahead = [&] {
             const auto pg = first + count;
             if (!pack_pages || pg != last + 1 || count >= hot_limit || count >= cache_slots - hot.size() ||
-                pg >= geometry.page_of(std::min(eoa, eof)) || pg % k_node_fanout_m1 == 0 || clean.contains(pg))
+                pg >= geometry.page_of(std::min(eoa, eof)) || pg % k_node_fanout_m1 == 0 ||
+                clean.contains(pg))
                 return false;
             const auto &slot = **head;
-            const auto end   = k_pack_header_bytes + pack_pages * psize;
+            const auto  end  = k_pack_header_bytes + pack_pages * psize;
             if (*head_off >= end || (end - *head_off) / psize <= count)
                 return false;
             for (std::size_t gap = 1; gap <= 2 && gap <= first; ++gap) {
                 const auto prev = clean.find(first - gap);
-                if (prev == clean.end() || prev->second.unused_prefetch || prev->second.pack != slot.object_id ||
-                    *head_off < gap * psize || prev->second.byte_offset != *head_off - gap * psize)
+                if (prev == clean.end() || prev->second.unused_prefetch ||
+                    prev->second.pack != slot.object_id || *head_off < gap * psize ||
+                    prev->second.byte_offset != *head_off - gap * psize)
                     continue;
                 const auto next = locate(pg);
                 return next && *next && (**next).kind == slot_kind_t::page &&
-                       (**next).object_id == slot.object_id && (**next).byte_offset == *head_off + count * psize;
+                       (**next).object_id == slot.object_id &&
+                       (**next).byte_offset == *head_off + count * psize;
             }
             return false;
         };
@@ -826,7 +829,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         else {
             const auto fetched = count + ahead;
             bytes_t    buffer(fetched * psize);
-            auto       read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required);
+            auto read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required);
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));
@@ -840,8 +843,10 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             if (ahead) {
                 ++counters.prefetch_pages;
                 const auto page = all.last(psize);
-                admit_adaptive(first + count, cached_page_t{hs.object_id, *head_off + count * psize,
-                                                            bytes_t(page.begin(), page.end())}, true);
+                admit_adaptive(
+                    first + count,
+                    cached_page_t{hs.object_id, *head_off + count * psize, bytes_t(page.begin(), page.end())},
+                    true);
             }
         }
         addr += delivered;
