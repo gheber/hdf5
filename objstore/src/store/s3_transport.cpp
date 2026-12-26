@@ -320,11 +320,11 @@ class s3_transport_t final : public transport_t {
     unsigned              max_retries = 0;
 
     bool
-    init_io()
+    init_io(unsigned threads)
     {
         auto                         *allocator = aws_default_allocator();
         aws_shutdown_callback_options shutdown{completion_t::notify, &loops.shutdown};
-        loops.handle.reset(aws_event_loop_group_new_default(allocator, 1, &shutdown));
+        loops.handle.reset(aws_event_loop_group_new_default(allocator, threads, &shutdown));
         if (!loops.handle)
             return false;
         shutdown.shutdown_callback_user_data = &resolver.shutdown;
@@ -513,7 +513,10 @@ class s3_transport_t final : public transport_t {
     init(const std::string &bucket, const std::string &aws_region, unsigned port, unsigned connect_ms,
          unsigned max_connections)
     {
-        if (!init_io())
+        // The CRT spreads connections over the loops and copies each response body on the loop that
+        // owns its connection, so one loop per connection (up to the core count) removes the bottleneck.
+        const auto cores = std::max(1u, std::thread::hardware_concurrency());
+        if (!init_io(static_cast<uint16_t>(std::clamp(max_connections, 1u, cores))))
             return false;
         auto *allocator = aws_default_allocator();
         region          = aws_region;
