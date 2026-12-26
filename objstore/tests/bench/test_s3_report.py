@@ -51,6 +51,35 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# The loopback seed writes a bitmap leaf with nine pages. The pinned live leaf is dense.
+LOOPBACK_LEAF = 32 + 32 + 9 * 48
+LIVE_LEAF = 32 + 256 * 48
+# Open fetches the commit, leaf, pack header and page zero with its CRC (four times without cache).
+PAGE_BYTES = 4096 + 4
+CACHED_OPEN = 195 + LOOPBACK_LEAF + 64 + PAGE_BYTES
+LOOPBACK_OPEN = CACHED_OPEN + 3 * PAGE_BYTES
+BASELINE_BYTES = LOOPBACK_OPEN + (1 + 1 + 9) * PAGE_BYTES
+SWEEP_BYTES = LOOPBACK_OPEN + (1 + 2 + 1 + 2 + 16 + 1 + 9) * PAGE_BYTES
+
+
+def live_samples(test, raw, sweep=False):
+    # Only the open body size differs. Neither mode may accept the other fixture.
+    rows = list(csv.reader(io.StringIO(raw.decode())))
+    body = rows[0].index("response_2xx_bytes")
+    for row in rows[1:]:
+        if row[1] == "open":
+            test.assertEqual(int(row[body]), LOOPBACK_OPEN)
+            row[body] = str(LOOPBACK_OPEN - LOOPBACK_LEAF + LIVE_LEAF)
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(rows)
+    dense = out.getvalue().encode()
+    with test.assertRaises(ValueError):
+        report.samples(raw, sweep, live=True)
+    with test.assertRaises(ValueError):
+        report.samples(dense, sweep)
+    return dense
+
+
 def check_cached(test, raw, *flags):
     run = subprocess.run([BUILD / "bench_s3_loopback", *flags, "--cache"], env=ENV,
                          capture_output=True, check=True, timeout=180)
@@ -63,7 +92,7 @@ def check_cached(test, raw, *flags):
     one_page = (1, 3, 4100)
     two_pages = (1, 3, 8200)
     warm_run = (1, 1, 0)
-    expected = {"open": (6, 11, 16679), "full": (4, 8, 28700),
+    expected = {"open": (6, 11, CACHED_OPEN), "full": (4, 8, 28700),
                 "slab_cold": one_page, "slab_repeat": warm_run,
                 "within64": one_page, "straddle64": two_pages,
                 "aligned4k": one_page, "shifted4k": two_pages,
@@ -123,7 +152,7 @@ class Report(unittest.TestCase):
         self.assertEqual(pricing["full_run_including_warmup"], {"requests": 324, "usd": "0.0001296000"})
         rows = list(csv.DictReader(io.StringIO(self.raw.decode())))
         self.assertEqual(len(rows), 20)
-        for key, total in (("s3_read_total_calls", 324), ("response_2xx_bytes", 296316), ("s3_put_total_calls", 0)):
+        for key, total in (("s3_read_total_calls", 324), ("response_2xx_bytes", 4 * BASELINE_BYTES), ("s3_put_total_calls", 0)):
             self.assertEqual(sum(int(r[key]) for r in rows), total)
         summary = list(csv.DictReader((self.out / "summary.csv").read_text().splitlines()))
         self.assertEqual([r["phase"] for r in summary], ["open", "slab_cold", "slab_repeat", "full", "close", "session"])
@@ -138,7 +167,7 @@ class Report(unittest.TestCase):
                         for t in ("1", "2", "3")]
                 self.assertEqual(list(map(int, values)), sorted(sums))
         self.assertEqual(summary[-1]["request_usd"], "0.0000324000")
-        self.assertEqual(summary[-1]["response_2xx_bytes"], "74079")
+        self.assertEqual(summary[-1]["response_2xx_bytes"], str(BASELINE_BYTES))
 
     def test_session_median_is_not_sum_of_medians(self):
         trials = report.samples(self.raw)
@@ -220,7 +249,8 @@ sys.exit(int(Path('status').read_text()))
         child.chmod(0o700)
         self.assertEqual(invoke(build, self.root / "wrong-mode").returncode, 1)
         self.assertFalse((build / "attempts").exists())
-        for i, (payload, status) in enumerate(((self.raw, 1), (self.raw[:300], 0), (b"private-stdout", 0), (self.raw, 0))):
+        dense = live_samples(self, self.raw)
+        for i, (payload, status) in enumerate(((dense, 1), (dense[:300], 0), (b"private-stdout", 0), (dense, 0))):
             (build / "reply").write_bytes(payload)
             (build / "status").write_text(str(status))
             out = self.root / str(i)
@@ -293,7 +323,7 @@ class Sweep(unittest.TestCase):
         # below one cent at the modeled request price.
         self.assertLess(2048 * report.RATE, Decimal("0.001"))
         self.assertEqual(len(self.rows), 8 * 9)
-        for key, total in (("s3_read_total_calls", 1488), ("response_2xx_bytes", 1281432), ("s3_put_total_calls", 0),
+        for key, total in (("s3_read_total_calls", 1488), ("response_2xx_bytes", 8 * SWEEP_BYTES), ("s3_put_total_calls", 0),
                            ("request_body_bytes", 0), ("s3_get_404_calls", 0), ("s3_read_other_calls", 0)):
             self.assertEqual(sum(int(r[key]) for r in self.rows), total)
         summary = list(csv.DictReader((self.out / "summary.csv").read_text().splitlines()))
@@ -309,6 +339,7 @@ class Sweep(unittest.TestCase):
                               for t in range(1, 8))
                 self.assertEqual(list(map(int, values)), [sums[0], sums[3], sums[-1]])  # min, median of 7, max
         self.assertEqual(summary[-1]["request_usd"], "0.0000744000")
+        self.assertEqual(summary[-1]["response_2xx_bytes"], str(SWEEP_BYTES))
 
     def test_cached(self):
         check_cached(self, self.raw, "--sweep")
@@ -385,9 +416,10 @@ assert sys.argv[1:] == ['--allow-live-s3-read', 'private-bucket', 'us-east-2', '
 sys.stdout.buffer.write(Path('reply').read_bytes())
 ''')
         child.chmod(0o700)
-        (build / "reply").write_bytes(self.raw[:300])
+        dense = live_samples(self, self.raw, sweep=True)
+        (build / "reply").write_bytes(dense[:300])
         self.assertEqual(invoke(build, self.root / "short", "--sweep", *LIVE).returncode, 1)
-        (build / "reply").write_bytes(self.raw)
+        (build / "reply").write_bytes(dense)
         out = self.root / "live"
         self.assertEqual(invoke(build, out, "--sweep", *LIVE).returncode, 0)
         self.assertEqual((build / "attempts").read_text(), "xx")
