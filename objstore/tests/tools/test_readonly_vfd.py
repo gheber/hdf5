@@ -405,6 +405,68 @@ def check_probe(server, run, helper, store, config):
         server.objects[path] = pack
 
 
+def check_hot_direct(server, run, helper, store, config, env):
+    # Direct S3 probe with readahead=hot and no metadata index. The radix tree supplies the mapping.
+    base = config + ';validation=reuse;locality=probe;cache_bytes=262144'
+    hot = base + ';readahead=hot'
+
+    def read(options, mode, error=None):
+        with server.lock:
+            server.pack_trace.clear()
+        run(helper, mode, store, options, error=error)
+        with server.lock:
+            return [request for _, request in server.pack_trace]
+
+    def stats(options, mode):
+        env['HDF5_OBJSTORE_STATS'] = '1'
+        try:
+            return json.loads(run(helper, mode, store, options)[1])
+        finally:
+            del env['HDF5_OBJSTORE_STATS']
+
+    run(helper, '--policies', store, base, hot)
+    assert not read(config + ';readahead=hot', '--hot', 'requires locality=probe')
+    assert not read(config + ';locality=adaptive;readahead=hot', '--hot', 'requires locality=probe')
+    assert not read(hot + ';readahead=off', '--hot', 'unknown, duplicate')
+
+    # Enlarged demand run: 20 pages in one payload GET instead of the 16 page ordinary cap.
+    plain = read(base.replace('262144', '8388608'), '--wide')
+    wide = read(hot.replace('262144', '8388608'), '--wide')
+    sizes = lambda trace: sorted(int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1
+                                 for r in trace if r[0] == 'GET' and r[1])
+    assert max(sizes(plain)) == 16 * 65536 and max(sizes(wide)) >= 20 * 65536, (plain, wide)
+    # A four page cache never lowers the ordinary 1 MiB demand run, and never raises it.
+    small = read(hot, '--wide')
+    assert max(sizes(small)) <= 16 * 65536, small
+    # Off is byte for byte the default.
+    assert read(base + ';readahead=off', '--wide') == read(base, '--wide')
+
+    # Bounded one-page prediction: the header seen on the first read of the pack bounds the page count.
+    normal = read(base, '--hot')
+    ahead = read(hot, '--hot')
+    assert ahead != normal and len(ahead) <= len(normal) + 1, (normal, ahead)
+    pages = [r for r in ahead if r[0] == 'GET' and r[1] and 'bytes=' in r[1]]
+    assert any(int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1 == 2 * 65536
+               for r in pages), ahead
+    got = stats(hot, '--hot')
+    assert got['prefetch_pages'] == got['prefetch_admitted'] == got['prefetch_used'] == 1, got
+    assert not got['prefetch_unused'], got
+    # Strict validation still checks the size, never fewer GETs than the default.
+    assert read(hot.replace('reuse', 'strict'), '--hot').count(('HEAD', None)) >= 1
+
+    # Damage in the speculative page fails the read; nothing corrupt is admitted.
+    key = server.pack_trace[0][0]
+    original = server.objects[key]
+    damaged = bytearray(original)
+    damaged[64 + 3 * 65536] ^= 1
+    server.objects[key] = bytes(damaged)
+    try:
+        read(hot, '--hot', 'pack page checksum mismatch')
+    finally:
+        server.objects[key] = original
+    assert read(hot, '--hot')
+
+
 def check_pack_wave(server, helper, store, config, tmp, env):
     # Last page of a full pack and first page of a two-page pack. Neither is a whole-pack read.
     left = [('GET', 'bytes=8323136-8388671'), ('GET', 'bytes=8389180-8389183')]
@@ -651,6 +713,7 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         helper = Path(cli).with_name('test_readonly_vfd' + Path(cli).suffix)
         check_probe(server, run, helper, store, config.replace(tip, wave_tip))
         check_pack_wave(server, helper, store, config.replace(tip, wave_tip), tmp, env)
+        check_hot_direct(server, run, helper, store, config.replace(tip, wave_tip), env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'

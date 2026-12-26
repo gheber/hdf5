@@ -61,6 +61,44 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
 
+    if (argc == 4 && strcmp(argv[1], "--hot") == 0) {
+        /* A sparse jump, a nearby miss followed by demand for the speculative page,
+         * and a scan that would normally evict the reused prefix from four slots. */
+        const unsigned pages[] = {1, 1, 2, 3, 60, 80, 100, 120, 1, 126, 127, 128};
+        H5FD_t        *file;
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, 130 * 65536) >= 0);
+        for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+            unsigned char data = 0xff;
+            CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, pages[i] * 65536, 1, &data) >= 0);
+            CHECK(data == (pages[i] == 127 ? 0x35 : pages[i] == 128 ? 0xca : 0));
+        }
+        CHECK(H5FDget_eoa(file, H5FD_MEM_DRAW) == 130 * 65536);
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
+    if (argc == 4 && strcmp(argv[1], "--wide") == 0) {
+        /* One 20 page demand, longer than the 16 page ordinary run cap. */
+        static unsigned char data[20 * 65536];
+        H5FD_t              *file;
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, 130 * 65536) >= 0);
+        CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 65536, sizeof(data), data) >= 0);
+        for (size_t i = 0; i < sizeof(data); i++)
+            CHECK(data[i] == 0);
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
     if (argc == 4 && strcmp(argv[1], "--read-boundary") == 0) {
         /* H5Fopen would warm the first pack by reading the superblock. */
         const haddr_t boundary = 8388608;

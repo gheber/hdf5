@@ -65,14 +65,15 @@ struct session_impl_t {
         std::uint64_t byte_offset;
         bytes_t       bytes;
         bool          unused_prefetch = false;
-        // adaptive only: position in lru while the page is not an unused prefetch.
+        bool          protected_hit   = false;
+        // Adaptive only: position in lru or hot while the page is not an unused prefetch.
         std::list<std::uint64_t>::iterator recency{};
     };
     using clean_t = std::map<std::uint64_t, cached_page_t>;
     clean_t clean;
-    // adaptive only. Every cached key is in exactly one of them: unused (prefetched, not yet demanded) or lru
-    // (front is the most recent). Both stay within page_cache_max entries. Other policies never touch them.
-    std::list<std::uint64_t> lru;
+    // Adaptive only. Every cached key is in exactly one list or the unused prefetch set.
+    // A protected segment for prefix hits leaves at least a quarter of the slots for scans.
+    std::list<std::uint64_t> lru, hot;
     std::set<std::uint64_t>  unused;
     bool
     adaptive() const noexcept
@@ -87,7 +88,7 @@ struct session_impl_t {
             if (it->second.unused_prefetch)
                 unused.erase(it->first);
             else
-                lru.erase(it->second.recency);
+                (it->second.protected_hit ? hot : lru).erase(it->second.recency);
         }
         return clean.erase(it);
     }
@@ -96,6 +97,7 @@ struct session_impl_t {
     {
         clean.clear();
         lru.clear();
+        hot.clear();
         unused.clear();
     }
 
@@ -153,8 +155,19 @@ struct session_impl_t {
             it->second.unused_prefetch = false;
             ++counters.prefetch_used;
         }
-        else if (adaptive())
-            lru.splice(lru.begin(), lru, it->second.recency);
+        else if (adaptive()) {
+            auto &queue = it->second.protected_hit ? hot : lru;
+            queue.splice(queue.begin(), queue, it->second.recency);
+        }
+        if (config.hot_readahead && !it->second.protected_hit && page < config.page_cache_max &&
+            page < k_prefetch_payload_bytes / geometry.size()) {
+            hot.splice(hot.begin(), lru, it->second.recency);
+            it->second.protected_hit = true;
+            if (hot.size() > config.page_cache_max / 4 * 3) {
+                clean.find(hot.back())->second.protected_hit = false;
+                lru.splice(lru.begin(), hot, std::prev(hot.end()));
+            }
+        }
     }
     // Whether the next warm check is answered from the cached header. Mirrors check_warm_pack_range.
     bool
@@ -169,11 +182,11 @@ struct session_impl_t {
         return config.page_locality == page_locality_t::normal ? page % config.page_cache_max : page;
     }
     // Always admits. A replaced entry, or the victim of a full cache, counts as one eviction. The victim is
-    // the unused prefetched page with the highest key, else the least recently used page.
+    // the unused prefetched page with the highest key, else the least recently used unprotected page.
     void
-    admit_adaptive(std::uint64_t key, cached_page_t entry)
+    admit_adaptive(std::uint64_t key, cached_page_t entry, bool speculative)
     {
-        entry.unused_prefetch = prefetching;
+        entry.unused_prefetch = speculative;
         if (const auto existing = clean.find(key); existing != clean.end()) {
             erase_clean(existing);
             ++counters.evictions;
@@ -184,7 +197,7 @@ struct session_impl_t {
         }
         const auto it = clean.emplace(key, std::move(entry)).first;
         try {
-            if (prefetching)
+            if (speculative)
                 unused.insert(key);
             else {
                 lru.push_front(key);
@@ -196,7 +209,7 @@ struct session_impl_t {
             throw;
         }
         ++counters.admissions;
-        counters.prefetch_admitted += prefetching;
+        counters.prefetch_admitted += speculative;
     }
     // Never exceeds page_cache_max entries. Prefix keeps the lowest keys: a key above every cached key is
     // dropped from a full cache, a lower one evicts the highest.
@@ -204,7 +217,7 @@ struct session_impl_t {
     admit_page(std::uint64_t key, cached_page_t entry)
     {
         if (adaptive())
-            return admit_adaptive(key, std::move(entry));
+            return admit_adaptive(key, std::move(entry), prefetching);
         entry.unused_prefetch = prefetching;
         const auto existing   = clean.find(key);
         if (config.page_locality == page_locality_t::normal || existing != clean.end() ||

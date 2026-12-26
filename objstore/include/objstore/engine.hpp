@@ -109,6 +109,8 @@ struct engine_config_t {
     // The cache must belong to the same store and stay alive from open through reader destruction.
     // After cache destruction, clear this pointer in each config copy before reusing it for a reader.
     node_cache_t *shared_node_cache = nullptr;
+    // Opt-in for direct S3 probe readers: protect hot prefix hits and extend nearby cold reads.
+    bool hot_readahead = false;
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };

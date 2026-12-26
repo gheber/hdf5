@@ -184,7 +184,7 @@ reader warms at most the first 1 MiB (at least one native page for larger pages)
 limited by the ceiling. The first valid nonempty read extending past that initial
 range decides once: if the read ends within the ceiling, warm the remaining prefix
 before serving it. Otherwise cancel growth, even if later reads return to the prefix.
-There is no moving window or further speculation. The reader restores the end of
+There is no further speculation by default. The reader restores the end of
 allocation after each stage. A deferred transfer or checksum error fails the triggering
 read, not the earlier open. Bytes never fetched are not verified. A split prefix uses
 page checksums, not the complete pack digest. Use eager `adaptive` when open-time
@@ -192,9 +192,43 @@ verification matters. A single nearby read can still cause overfetch, and an ear
 jump can suppress useful prefetch. Compare `prefetch_used` and `prefetch_unused`.
 
 In this mode a cold direct S3 slice starting at the first pack page can include the
-header in the payload GET, even with prefetch disabled. Only explicit prefetch can
+header in the payload GET, even with prefetch disabled. By default only explicit prefetch can
 coalesce up to 8 MiB per run; ordinary demand keeps its 1 MiB limit. The joined
 response can require an extra temporary buffer of one run plus the header.
+
+## Experimental: read ahead on nearby demands
+
+Add `;readahead=hot` to `locality=probe` on direct S3. The default is
+`readahead=off`. The field is part of file identity. It requires direct
+S3 and `locality=probe`; any other store or locality is an open error. It does not
+enable a cache, change the prefix probe or relax either validation policy.
+
+The mapping always comes from the ordinary radix tree and the pack geometry. A
+pack header this reader already verified only supplies the page count of a pack.
+Without one, an unseen pack gets no prediction and costs no
+extra node or header I/O; the read-ahead check never loads a node that the demand
+itself would not need, apart from the next page's leaf lookup, which stays inside
+the same leaf.
+
+The reader can combine consecutive cold native page slots in a single demand up to
+the larger of 1 MiB and the cache capacity capped at 8 MiB. It may append **one**
+page to the final run if a demanded page one or two pages behind the start is still
+cached at the corresponding offset in the same pack, and the pack is known to hold
+that page. An isolated access does not trigger speculation. The extra page must be
+cold, fit with the demand in the available cache budget, and lie entirely below both
+EOF and EOA. Its radix slot must prove physical adjacency in the same pack and
+leaf. No extension crosses a hole, an extent, an external mapping or a pack
+boundary. Parallel waves do not speculate. The exact range (with the Content-Range
+total check) and **all** page checksums must pass before admission; damage in the
+added page fails the read.
+
+Validated hits in the first cache window (at most 8 MiB) receive eviction
+protection in groups of four cache slots: up to three slots per group. Older
+protected hits return to normal replacement when that limit is reached. This
+reduces repeated prefix GETs during scans but leaves less space for other data.
+The added pages count as prefetch, not demand misses. A later demand still
+validates a hit and counts first use. Compare `http_get`, `http_body_bytes` and
+`prefetch_unused`: even a nearby read can fetch a page that is never used.
 
 ## Experimental: overlap S3 requests
 
