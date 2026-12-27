@@ -403,7 +403,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
         size = meta->size;
     }
     result_t<pack_header_t> header = leaf_pack ? result_t<pack_header_t>{leaf_pack->header}
-                                              : read_header(store, pack_id_hex, hdr_cache, size, prefix);
+                                               : read_header(store, pack_id_hex, hdr_cache, size, prefix);
     if (!header)
         return std::unexpected(std::move(header.error()));
     if (!reuse) {
@@ -473,9 +473,8 @@ read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_
     if (out.size() != page_size || page_size > (1ULL << k_max_page_log2))
         return fail(errc_t::invalid_argument, "invalid output size");
     std::vector<std::byte> page(page_size);
-    if (auto read =
-            read_pack_pages(store, pack_id_hex, byte_offset, page_size, 1, page, hdr_cache, required_pages,
-                            leaf_pack);
+    if (auto read = read_pack_pages(store, pack_id_hex, byte_offset, page_size, 1, page, hdr_cache,
+                                    required_pages, leaf_pack);
         !read)
         return read;
     std::ranges::copy(page, out.begin());
@@ -504,7 +503,8 @@ pack_header_cache_t::save_crc(std::string_view id, std::vector<std::byte> table)
     std::size_t total = 0;
     for (const auto &entry : crc_tables)
         total += entry.second.size();
-    while (!crc_tables.empty() && (crc_tables.size() >= max_crc_packs || total + table.size() > max_crc_bytes)) {
+    while (!crc_tables.empty() &&
+           (crc_tables.size() >= max_crc_packs || total + table.size() > max_crc_bytes)) {
         total -= crc_tables.back().second.size();
         crc_tables.pop_back();
     }
@@ -532,10 +532,10 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
                              ? out
                              : std::span<std::byte>{};
     const bool joining = !prefix.empty();
-    auto       header  = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
-                                            std::max(required_pages, count), hdr_cache, &checked_size, prefix,
-                                            leaf_pack);
-    const bool joined  = joining && prefix.empty();
+    auto       header =
+        prepare_pack_range(store, pack_id_hex, byte_offset, page_size, std::max(required_pages, count),
+                           hdr_cache, &checked_size, prefix, leaf_pack);
+    const bool joined = joining && prefix.empty();
     if (!header)
         return std::unexpected(std::move(header.error()));
 
@@ -543,14 +543,16 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
 
     const auto table = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size;
     bool       reuse = false;
-    bool       merge = false; // Range totals are confirmed by every GET, so one GET may span payload and table.
+    bool merge = false; // Range totals are confirmed by every GET, so one GET may span payload and table.
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
     merge          = checked_size && s3 && s3->checks_pack_size_on_get();
-    reuse = merge && hdr_cache && hdr_cache->reuse_crc &&
+    reuse          = merge && hdr_cache && hdr_cache->reuse_crc &&
             header->page_count <= pack_header_cache_t::max_crc_table / 4;
 #endif
-    const auto cached = leaf_pack ? bytes_t(leaf_pack->crcs) : reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
+    const auto             cached = leaf_pack ? bytes_t(leaf_pack->crcs)
+                                    : reuse   ? hdr_cache->find_crc(pack_id_hex)
+                                              : bytes_t{};
     const bool             hit    = cached.size() == 4 * header->page_count;
     std::vector<std::byte> fetched;
     bytes_t                crcs;

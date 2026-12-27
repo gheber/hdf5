@@ -345,7 +345,7 @@ dense(map_policy_t policy, bool conventional = false)
     root.packs.clear();
     c.root_node_id = write_node(*store, root).value().id;
     c.op_id        = mint_id128().value();
-    auto s = stage(dir, *store, write_commit(*store, c).value().id, std::move(expected));
+    auto s         = stage(dir, *store, write_commit(*store, c).value().id, std::move(expected));
     CHECK(s.objects.erase("/bucket/lineage/nodes/" + compact) == 1); // Only reachable objects in matrix.
     return s;
 }

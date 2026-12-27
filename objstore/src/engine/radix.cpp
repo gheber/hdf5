@@ -53,7 +53,8 @@ verify_downgrade(object_store_t &store, const leaf_pack_t &pack)
 {
     auto physical = read_pack(store, format_hex64(pack.id));
     if (!physical)
-        return std::unexpected(engine_error_t{physical.error().code, reason_t::none, physical.error().message});
+        return std::unexpected(
+            engine_error_t{physical.error().code, reason_t::none, physical.error().message});
     if (physical->header.page_log2 != pack.header.page_log2 ||
         physical->header.page_count != pack.header.page_count)
         return corrupt("inherited pack geometry mismatch");
@@ -417,7 +418,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     // Visit high digits first. When zero is the only surviving root digit, its child becomes
     // the root directly, before either a new wrapper or a soon-to-collapse node can be written.
     const auto leaf_edits = edits;
-    const auto shift   = 8 * node.level;
+    const auto shift      = 8 * node.level;
     bool       changed = !inherited, occupied = false;
     bool       check_native = extent && extent->kind == slot_kind_t::native_extent;
     for (std::size_t i = node.slots.size(); i-- > 0;) {
@@ -500,8 +501,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         std::erase_if(node.packs, [&](const leaf_pack_t &pack) {
             return std::ranges::find(node.slots, pack.id, &node_slot_t::object_id) == node.slots.end();
         });
-        const auto inherited_count = node.packs.size();
-        std::size_t size = k_node_header_bytes + 4;
+        const auto  inherited_count = node.packs.size();
+        std::size_t size            = k_node_header_bytes + 4;
         for (const auto &slot : node.slots)
             if (slot.kind != slot_kind_t::empty)
                 size += 8;

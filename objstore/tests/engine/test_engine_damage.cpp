@@ -91,7 +91,8 @@ mapping_damage(errc_t code, bool pack)
         damage(pack_b(f), code, 64 + 7, 4);
     else {
         const auto commit = read_commit(*f.store, format_hex64(f.c1)).value();
-        damage(f.dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes + 4);
+        damage(f.dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code,
+               k_node_header_bytes + 4);
     }
     counted_store_t calls(*f.store);
     auto            cold = [&] {
@@ -148,7 +149,8 @@ identical_leaf(errc_t code, bool warm, std::size_t cutoff)
     if (warm)
         check_bytes(*writer, 4096, page);
     if (code != errc_t::ok)
-        damage(dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes + 4);
+        damage(dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code,
+               k_node_header_bytes + 4);
     if (cutoff < 8192)
         CHECK(writer->set_eoa(cutoff) && writer->truncate());
     CHECK(writer->set_eoa(8192) && writer->write(4096, page));
@@ -592,12 +594,12 @@ struct conventional_fixture_t : c1_fixture_t {
     conventional_fixture_t()
     {
         auto commit = read_commit(*store, format_hex64(c1)).value();
-        auto leaf = read_node(*store, format_hex64(commit.root_node_id)).value();
+        auto leaf   = read_node(*store, format_hex64(commit.root_node_id)).value();
         leaf.packs.clear();
         commit.root_node_id = write_node(*store, leaf).value().id;
-        commit.op_id = mint_id128().value();
-        c1 = write_commit(*store, commit).value().id;
-        const auto prior = read_ref(*store, "main").value();
+        commit.op_id        = mint_id128().value();
+        c1                  = write_commit(*store, commit).value().id;
+        const auto prior    = read_ref(*store, "main").value();
         CHECK(advance_ref(*store, "main", prior, c1).outcome == cas_outcome_t::ok);
     }
 };
@@ -613,10 +615,10 @@ page_cache()
     };
 
     conventional_fixture_t f;
-    const auto      expected = reference_snapshots().front();
-    const auto      b_path   = pack_b(f);
-    counted_store_t calls(*f.store);
-    auto            step = [&](unsigned expected_reads, unsigned expected_stats, auto &&fn) {
+    const auto             expected = reference_snapshots().front();
+    const auto             b_path   = pack_b(f);
+    counted_store_t        calls(*f.store);
+    auto                   step = [&](unsigned expected_reads, unsigned expected_stats, auto &&fn) {
         const auto before_reads = calls.reads;
         const auto before_stats = calls.pack_stats;
         fn();
@@ -920,10 +922,10 @@ page_validation()
 {
     CHECK(engine_config_t{}.page_validation == page_validation_t::strict);
     conventional_fixture_t f;
-    const auto      expected = reference_snapshots().front();
-    const auto      b_path   = pack_b(f);
-    counted_store_t calls(*f.store);
-    const auto      saved = f.dir.external_root() / "saved_pack_b_reuse";
+    const auto             expected = reference_snapshots().front();
+    const auto             b_path   = pack_b(f);
+    counted_store_t        calls(*f.store);
+    const auto             saved = f.dir.external_root() / "saved_pack_b_reuse";
     CHECK(fs::copy_file(b_path, saved));
     auto restore = [&] {
         (void)fs::remove(b_path);

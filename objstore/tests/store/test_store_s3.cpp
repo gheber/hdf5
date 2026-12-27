@@ -39,7 +39,7 @@ struct responder_t {
 
         const bool fault = path.starts_with("/bucket/external/fault/") && path.ends_with("?versionId=id");
         CHECK(fault || path == encoded || objects.contains(path));
-        std::string bytes  = fault || path == encoded ? "abcdef" : objects.at(path);
+        std::string bytes = fault || path == encoded ? "abcdef" : objects.at(path);
         if (method == "GET" && !late.empty() && !gets.empty() && path.contains("/packs/"))
             bytes = late;
         std::string pin    = path == encoded ? version : "id";
@@ -243,11 +243,11 @@ crc_scenario(auto mutate, body_t body, std::function<void(std::vector<std::byte>
     s3_loopback_t server;
     server.start(std::cref(respond));
     s3_store_config_t config;
-    config.bucket                = "bucket";
-    config.region                = "us-east-1";
-    config.loopback_port         = server.port;
+    config.bucket                 = "bucket";
+    config.region                 = "us-east-1";
+    config.loopback_port          = server.port;
     config.check_pack_size_on_get = true;
-    auto opened                  = s3_store_t::open(config);
+    auto opened                   = s3_store_t::open(config);
     CHECK(opened);
     body(**opened, run);
     opened->reset();
@@ -270,7 +270,8 @@ crc_read(object_store_t &store, const crc_run_t &run, pack_header_cache_t &cache
          std::size_t count, std::vector<std::byte> &out)
 {
     out.assign(count * crc_page, std::byte{0});
-    return read_pack_pages(store, run.id, k_pack_header_bytes + first * crc_page, crc_page, count, out, &cache);
+    return read_pack_pages(store, run.id, k_pack_header_bytes + first * crc_page, crc_page, count, out,
+                           &cache);
 }
 
 pack_header_cache_t
@@ -317,10 +318,11 @@ exercise_crc(std::string_view test)
             CHECK(std::ranges::equal(out, crc_expected(r, 0, crc_pages)));
             CHECK(exact.find_crc(r.id).empty());
         });
-        check_all_gets(run, {span_range(0, 64), span_range(k_pack_header_bytes + 4 * crc_page, 4 * crc_page + 32),
-                             page_range(0, 2), span_range(0, 64),
-                             span_range(k_pack_header_bytes, crc_pages * crc_page + 32), span_range(0, 64),
-                             span_range(k_pack_header_bytes, crc_pages * crc_page + 32)});
+        check_all_gets(run,
+                       {span_range(0, 64), span_range(k_pack_header_bytes + 4 * crc_page, 4 * crc_page + 32),
+                        page_range(0, 2), span_range(0, 64),
+                        span_range(k_pack_header_bytes, crc_pages * crc_page + 32), span_range(0, 64),
+                        span_range(k_pack_header_bytes, crc_pages * crc_page + 32)});
     }
     else if (test == "crc_unmerged") {
         auto run = crc_scenario(nop, [&](object_store_t &store, crc_run_t &r) {
@@ -344,22 +346,21 @@ exercise_crc(std::string_view test)
     else {
         CHECK(test == "crc_integrity");
         // A bad table entry in a merged read: reject, and do not admit the table.
-        auto run = crc_scenario(
-            [](auto &bytes) { bytes[crc_table + 4 * 5] ^= std::byte{1}; },
-            [&](object_store_t &store, crc_run_t &r) {
-                auto cache = crc_cache();
-                auto bad   = crc_read(store, r, cache, 4, 4, out);
-                CHECK(!bad && bad.error().code == errc_t::corrupt);
-                CHECK(cache.find_crc(r.id).empty());
-                // Pages whose entries are intact still read, and then admit the table.
-                CHECK(crc_read(store, r, cache, 0, 2, out));
-                CHECK(std::ranges::equal(out, crc_expected(r, 0, 2)));
-                CHECK(cache.find_crc(r.id).size() == 4 * crc_pages);
-                // A hit that fails the check evicts the table and the header.
-                bad = crc_read(store, r, cache, 4, 4, out);
-                CHECK(!bad && bad.error().code == errc_t::corrupt);
-                CHECK(cache.find_crc(r.id).empty() && !cache.by_pack_id.contains(r.id));
-            });
+        auto run = crc_scenario([](auto &bytes) { bytes[crc_table + 4 * 5] ^= std::byte{1}; },
+                                [&](object_store_t &store, crc_run_t &r) {
+                                    auto cache = crc_cache();
+                                    auto bad   = crc_read(store, r, cache, 4, 4, out);
+                                    CHECK(!bad && bad.error().code == errc_t::corrupt);
+                                    CHECK(cache.find_crc(r.id).empty());
+                                    // Pages whose entries are intact still read, and then admit the table.
+                                    CHECK(crc_read(store, r, cache, 0, 2, out));
+                                    CHECK(std::ranges::equal(out, crc_expected(r, 0, 2)));
+                                    CHECK(cache.find_crc(r.id).size() == 4 * crc_pages);
+                                    // A hit that fails the check evicts the table and the header.
+                                    bad = crc_read(store, r, cache, 4, 4, out);
+                                    CHECK(!bad && bad.error().code == errc_t::corrupt);
+                                    CHECK(cache.find_crc(r.id).empty() && !cache.by_pack_id.contains(r.id));
+                                });
         CHECK(run.gets.size() >= 4);
 
         // A bad payload byte in a merged read.
@@ -378,19 +379,23 @@ exercise_crc(std::string_view test)
                          CHECK(!bad && bad.error().code == errc_t::corrupt);
                          CHECK(cache.find_crc(r.id).empty() && !cache.by_pack_id.contains(r.id));
                      });
-        crc_scenario([](auto &bytes) { bytes.pop_back(); }, [&](object_store_t &store, crc_run_t &r) {
-            auto cache = crc_cache();
-            auto bad   = crc_read(store, r, cache, 4, 4, out);
-            CHECK(!bad && bad.error().code == errc_t::short_object);
-            CHECK(cache.find_crc(r.id).empty() && !cache.by_pack_id.contains(r.id));
-        });
+        crc_scenario([](auto &bytes) { bytes.pop_back(); },
+                     [&](object_store_t &store, crc_run_t &r) {
+                         auto cache = crc_cache();
+                         auto bad   = crc_read(store, r, cache, 4, 4, out);
+                         CHECK(!bad && bad.error().code == errc_t::short_object);
+                         CHECK(cache.find_crc(r.id).empty() && !cache.by_pack_id.contains(r.id));
+                     });
         // The object grows after the header was read. The merged GET's Content-Range total no longer matches.
-        crc_scenario(nop, [&](object_store_t &store, crc_run_t &r) {
-            auto cache = crc_cache();
-            auto bad   = crc_read(store, r, cache, 4, 4, out);
-            CHECK(!bad && bad.error().code == errc_t::corrupt);
-            CHECK(cache.find_crc(r.id).empty());
-        }, [](auto &bytes) { bytes.push_back(std::byte{0}); });
+        crc_scenario(
+            nop,
+            [&](object_store_t &store, crc_run_t &r) {
+                auto cache = crc_cache();
+                auto bad   = crc_read(store, r, cache, 4, 4, out);
+                CHECK(!bad && bad.error().code == errc_t::corrupt);
+                CHECK(cache.find_crc(r.id).empty());
+            },
+            [](auto &bytes) { bytes.push_back(std::byte{0}); });
     }
 }
 
