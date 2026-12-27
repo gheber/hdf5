@@ -236,11 +236,11 @@ struct file_t : H5FD_t {
     std::uint64_t               cache_bytes;
     std::uint64_t               prefetch_bytes;
     bool                        hot_readahead;
-    std::uint64_t               probe_end  = 0; // Pending decision only; not part of file identity.
+    std::uint64_t               probe_end    = 0; // Pending decision only; not part of file identity.
     std::uint64_t               prefetch_end = 0; // Initial prefetch deferred to the first valid read.
-    bool                        emit_stats = false;
-    std::uint64_t               read_calls = 0;
-    std::uint64_t               read_bytes = 0;
+    bool                        emit_stats   = false;
+    std::uint64_t               read_calls   = 0;
+    std::uint64_t               read_bytes   = 0;
     std::optional<http_stats_t> http;
     // The session borrows the store; reverse declaration order destroys it first.
     std::unique_ptr<object_store_t> store;
@@ -534,8 +534,9 @@ try {
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency);
 #endif
-    // The first valid nonempty demand pays for the deferred initial prefetch. On failure the work stays pending
-    // (EOA is already restored by prefetch_range), so a retry cannot skip whole-snapshot verification.
+    // The first valid nonempty demand pays for the deferred initial prefetch. On failure the work stays
+    // pending (EOA is already restored by prefetch_range), so a retry cannot skip whole-snapshot
+    // verification.
     if (f.prefetch_end && size && addr <= f.session->eoa() && size <= f.session->eoa() - addr) {
         prefetch_range(*f.session, 0, f.prefetch_end);
         f.prefetch_end = 0;

@@ -139,7 +139,8 @@ main(int argc, char **argv)
     if (argc == 6 && strcmp(argv[1], "--tuner-wave") == 0) {
         /* Pack A is pages 0..127, pack B pages 128..129. Scan A page by page to grow the window, make one
          * demand read that spans A to B (a parallel batch), then return to the old frontier of A. */
-        const unsigned scan_end = (unsigned)strtoul(argv[4], NULL, 10), front = (unsigned)strtoul(argv[5], NULL, 10);
+        const unsigned scan_end = (unsigned)strtoul(argv[4], NULL, 10),
+                       front    = (unsigned)strtoul(argv[5], NULL, 10);
         static unsigned char data[2 * 65536];
         H5FD_t              *file;
 
