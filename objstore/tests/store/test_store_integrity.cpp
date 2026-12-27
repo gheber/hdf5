@@ -505,6 +505,82 @@ test_crc_budget()
     CHECK(cache.find_crc("0").empty() && cache.find_crc("16").size() == 4);
 }
 
+// 64 KiB of raw table bytes, 128 tables and 4096 bytes per table: the first limit hit wins.
+void
+test_crc_limits()
+{
+    static_assert(pack_header_cache_t::max_crc_bytes == 64 * 1024 && pack_header_cache_t::max_crc_packs == 128 &&
+                  pack_header_cache_t::max_crc_table == 4096);
+    auto total = [](const pack_header_cache_t &c) {
+        std::size_t n = 0;
+        for (const auto &entry : c.crc_tables)
+            n += entry.second.size();
+        return n;
+    };
+    {
+        // The entry limit: 128 small tables fit, the 129th evicts the coldest.
+        pack_header_cache_t cache;
+        for (int i = 0; i < 128; ++i)
+            cache.save_crc(std::to_string(i), std::vector<std::byte>(4));
+        CHECK(cache.crc_tables.size() == 128 && total(cache) == 512);
+        CHECK(cache.find_crc("0").size() == 4); // Touch it, so 1 is now the coldest.
+        cache.save_crc("128", std::vector<std::byte>(4));
+        CHECK(cache.crc_tables.size() == 128 && cache.find_crc("1").empty());
+        CHECK(cache.find_crc("0").size() == 4 && cache.find_crc("128").size() == 4);
+    }
+    {
+        // The byte limit: one large table evicts as many cold small ones as needed, and no more.
+        pack_header_cache_t cache;
+        for (int i = 0; i < 32; ++i)
+            cache.save_crc("s" + std::to_string(i), std::vector<std::byte>(1024));
+        for (int i = 0; i < 16; ++i)
+            cache.save_crc("t" + std::to_string(i), std::vector<std::byte>(2048));
+        // 32 KiB of 1 KiB tables plus 32 KiB of 2 KiB tables is exactly the limit: nothing is evicted.
+        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 48 && cache.find_crc("s0").size() == 1024);
+        // s0 is now hot. The 4 KiB table evicts exactly the four coldest, s1 to s4.
+        cache.save_crc("big", std::vector<std::byte>(4096));
+        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 45 && cache.find_crc("big").size() == 4096);
+        CHECK(cache.find_crc("s1").empty() && cache.find_crc("s4").empty() && cache.find_crc("s5").size() == 1024);
+        CHECK(cache.find_crc("s0").size() == 1024 && cache.find_crc("t15").size() == 2048);
+    }
+    {
+        // An exactly full cache holds; one more byte evicts exactly the coldest table.
+        pack_header_cache_t cache;
+        for (int i = 0; i < 16; ++i)
+            cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
+        CHECK(cache.crc_tables.size() == 16 && total(cache) == 64 * 1024);
+        cache.save_crc("x", std::vector<std::byte>(1));
+        CHECK(cache.crc_tables.size() == 16 && cache.find_crc("0").empty() && cache.find_crc("x").size() == 1);
+        CHECK(total(cache) == 15 * 4096 + 1);
+    }
+    {
+        // Replacing a table accounts for the old size, not both, and moves it to the front.
+        pack_header_cache_t cache;
+        for (int i = 0; i < 16; ++i)
+            cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
+        cache.save_crc("7", std::vector<std::byte>(4096));
+        CHECK(cache.crc_tables.size() == 16 && total(cache) == 64 * 1024 && cache.crc_tables.front().first == "7");
+        CHECK(cache.find_crc("0").size() == 4096);
+        cache.save_crc("7", std::vector<std::byte>(8));
+        CHECK(cache.crc_tables.size() == 16 && total(cache) == 15 * 4096 + 8 && cache.find_crc("7").size() == 8);
+    }
+    {
+        // An empty or oversized table is never admitted and leaves the cache, even an old copy, alone.
+        pack_header_cache_t cache;
+        cache.save_crc("a", std::vector<std::byte>(4096));
+        cache.save_crc("a", std::vector<std::byte>(4097));
+        cache.save_crc("a", {});
+        cache.save_crc("b", std::vector<std::byte>(4097));
+        CHECK(cache.crc_tables.size() == 1 && cache.find_crc("a").size() == 4096 && cache.find_crc("b").empty());
+        // A key that views an entry the save evicts stays valid.
+        for (int i = 0; i < 15; ++i)
+            cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
+        const std::string_view cold = cache.crc_tables.back().first;
+        cache.save_crc(cold, std::vector<std::byte>(4096));
+        CHECK(cache.crc_tables.front().first == "a" && cache.crc_tables.size() == 16 && total(cache) == 64 * 1024);
+    }
+}
+
 } // namespace
 
 int
@@ -512,6 +588,7 @@ main()
 {
     return objstore_test::run_test_main([] {
         test_crc_budget();
+        test_crc_limits();
         test_immutables();
         test_v2_objects();
         test_refs();

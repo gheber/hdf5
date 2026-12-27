@@ -480,13 +480,18 @@ pack_header_cache_t::save_crc(std::string_view id, std::vector<std::byte> table)
 {
     if (table.empty() || table.size() > max_crc_table)
         return;
-    if (!find_crc(id).empty()) {
-        crc_tables.front().second = std::move(table);
-        return;
-    }
-    if (crc_tables.size() == max_crc_packs)
+    // The key may view an entry that this call drops, so own it first. Drop any older copy of the same
+    // pack, then evict from the cold end until both budgets hold.
+    std::string key(id);
+    crc_tables.remove_if([&](const auto &entry) { return entry.first == key; });
+    std::size_t total = 0;
+    for (const auto &entry : crc_tables)
+        total += entry.second.size();
+    while (!crc_tables.empty() && (crc_tables.size() >= max_crc_packs || total + table.size() > max_crc_bytes)) {
+        total -= crc_tables.back().second.size();
         crc_tables.pop_back();
-    crc_tables.emplace_front(id, std::move(table));
+    }
+    crc_tables.emplace_front(std::move(key), std::move(table));
 }
 
 void
@@ -520,9 +525,11 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
 
     const auto table = k_pack_header_bytes + std::uint64_t{header->page_count} * page_size;
     bool       reuse = false;
+    bool       merge = false; // Range totals are confirmed by every GET, so one GET may span payload and table.
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-    reuse = checked_size && hdr_cache && hdr_cache->reuse_crc && s3 && s3->checks_pack_size_on_get() &&
+    merge          = checked_size && s3 && s3->checks_pack_size_on_get();
+    reuse = merge && hdr_cache && hdr_cache->reuse_crc &&
             header->page_count <= pack_header_cache_t::max_crc_table / 4;
 #endif
     const auto             cached = reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
@@ -539,11 +546,22 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     else {
         fetched.resize(4 * (reuse ? header->page_count : count));
         const auto crc_offset = reuse ? table : table + 4 * index;
-        auto       read       = joined ? pack_range(store, pack_id_hex, checked_size, crc_offset, fetched)
-                                       : read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, out, crc_offset,
-                                                          fetched);
-        if (!read)
-            return read;
+        // A payload that ends exactly where the needed table bytes begin is one contiguous range. Never
+        // bridge a gap: that would fetch bytes nobody asked for.
+        if (merge && !joined && crc_offset == byte_offset + out.size()) {
+            std::vector<std::byte> run(out.size() + fetched.size());
+            if (auto read = pack_range(store, pack_id_hex, checked_size, byte_offset, run); !read)
+                return read;
+            std::ranges::copy(bytes_t(run).first(out.size()), out.begin());
+            std::ranges::copy(bytes_t(run).subspan(out.size()), fetched.begin());
+        }
+        else {
+            auto read = joined ? pack_range(store, pack_id_hex, checked_size, crc_offset, fetched)
+                               : read_pack_ranges(store, pack_id_hex, checked_size, byte_offset, out,
+                                                  crc_offset, fetched);
+            if (!read)
+                return read;
+        }
         crcs = bytes_t(fetched).subspan(reuse ? 4 * index : 0);
     }
     for (std::size_t i = 0; i < count; ++i) {
