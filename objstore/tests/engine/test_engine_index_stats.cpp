@@ -46,20 +46,20 @@ check_index()
     base_fixture_t f;
     auto           g = page_geometry_t::make(12).value();
     node_t         leaf, root;
-    leaf.slots[0] = {slot_kind_t::page, {1}, 64};
-    leaf.slots[7] = {slot_kind_t::page, {2}, 64};
-    const auto child = write_node(*f.store, leaf).value();
-    root.level       = 1;
-    root.slots[0]    = {slot_kind_t::child, child.id, 0};
-    root.slots[1]    = root.slots[0]; // Same node, different logical region.
-    root.slots[3]    = {slot_kind_t::native_extent, {3}, 64};
-    root.slots[4]    = {slot_kind_t::external_extent, {4}, 40};
-    const auto parent = write_node(*f.store, root).value();
-    const radix_root_t pin{parent.id, 2};
+    leaf.slots[0]                = {slot_kind_t::page, {1}, 64};
+    leaf.slots[7]                = {slot_kind_t::page, {2}, 64};
+    const auto child             = write_node(*f.store, leaf).value();
+    root.level                   = 1;
+    root.slots[0]                = {slot_kind_t::child, child.id, 0};
+    root.slots[1]                = root.slots[0]; // Same node, different logical region.
+    root.slots[3]                = {slot_kind_t::native_extent, {3}, 64};
+    root.slots[4]                = {slot_kind_t::external_extent, {4}, 40};
+    const auto            parent = write_node(*f.store, root).value();
+    const radix_root_t    pin{parent.id, 2};
     const radix_binding_t binding{{4}, 40 + k_extent_bytes};
-    meter_t store(*f.store);
-    node_cache_t shared(store, 2);
-    radix_t tree(store, g, 2, binding, true);
+    meter_t               store(*f.store);
+    node_cache_t          shared(store, 2);
+    radix_t               tree(store, g, 2, binding, true);
     CHECK(!tree.lookup(pin, 1, &shared).value()); // Hole in a nonempty leaf.
     CHECK(tree.lookup(pin, 0).value());
     CHECK(tree.lookup(pin, 256).value());
@@ -91,8 +91,8 @@ check_index()
     CHECK(b.regions_truncated && b.distinct_regions == b.region_limit && b.mapped_pages[0] == b.region_limit);
     CHECK(b.fetch_depth[0] == b.region_limit + 1 && !sum(b.store_reads));
 
-    meter_t writes(*f.store);
-    radix_t writer(writes, g, 0, binding, true);
+    meter_t          writes(*f.store);
+    radix_t          writer(writes, g, 0, binding, true);
     const std::array edits{radix_edit_t{0, {slot_kind_t::page, {5}, 64}}};
     CHECK(writer.rebuild(pin, g.page_limit(), edits));
     const auto &w = *writer.index_stats();

@@ -202,9 +202,8 @@ radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t
     // ancestor proves zero occupancy without descending or probing any sibling.
     std::size_t mapped = 0;
     if (terminal && !terminal->level)
-        mapped = std::ranges::count_if(terminal->slots, [](const auto &slot) {
-            return slot.kind != slot_kind_t::empty;
-        });
+        mapped = std::ranges::count_if(terminal->slots,
+                                       [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
     else if (terminal && terminal->level == 1 && is_extent(terminal->slots[region % k_node_fanout_m1].kind)) {
         mapped = k_node_fanout_m1;
         ++stats.extent_regions;
@@ -218,7 +217,7 @@ radix_t::fetch(const sha256_t &id, std::uint8_t level, unsigned *depth)
 {
     auto object = read_node_object(store_, format_hex64(id), geometry_.log2());
     if (observations_) {
-        auto &stats = observations_->stats;
+        auto      &stats = observations_->stats;
         const auto bytes = object ? object->encoded_size : 0;
         ++stats.store_reads[level];
         stats.store_bytes[level] += bytes;

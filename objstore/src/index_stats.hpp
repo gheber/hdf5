@@ -21,8 +21,8 @@ index_stats_enabled() noexcept
 // Space for the existing fields and >360 counters at 20 digits each, punctuation and keys.
 class stats_line_t {
     std::array<char, 12288> buffer_;
-    char                  *out_ = buffer_.data();
-    bool                   ok_  = true;
+    char                   *out_ = buffer_.data();
+    bool                    ok_  = true;
 
     void
     number(std::uint64_t value) noexcept

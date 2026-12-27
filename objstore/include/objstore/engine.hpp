@@ -124,10 +124,10 @@ struct index_stats_t {
     levels_t store_reads{}, store_bytes{}, rebuild_reads{}, rebuild_bytes{};
     levels_t cache_nodes{}, cache_bytes{}, rewritten_nodes{}, serialized_bytes{};
     std::array<std::uint64_t, k_max_tree_height + 1> fetch_depth{};
-    static constexpr std::size_t region_limit = 65536;
-    std::uint64_t distinct_regions = 0, extent_regions = 0;
-    bool          regions_truncated = false;
-    std::array<std::uint64_t, k_node_fanout_m1 + 1> mapped_pages{};
+    static constexpr std::size_t                     region_limit     = 65536;
+    std::uint64_t                                    distinct_regions = 0, extent_regions = 0;
+    bool                                             regions_truncated = false;
+    std::array<std::uint64_t, k_node_fanout_m1 + 1>  mapped_pages{};
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };
