@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -112,6 +113,21 @@ struct engine_config_t {
     // Opt-in for direct S3 probe readers: protect hot prefix hits and extend nearby cold reads by a per-pack
     // window of 4 pages that doubles on use up to 16 and halves on waste.
     bool hot_readahead = false;
+    // Experiment A: bounded radix observations, private to this session.
+    bool index_stats = false;
+};
+
+struct index_stats_t {
+    using levels_t = std::array<std::uint64_t, k_max_tree_height>;
+    // Level zero is the leaf. A private miss may still hit the shared decoded cache.
+    levels_t lookups{}, misses{}, shared_hits{}, shared_bytes{};
+    levels_t store_reads{}, store_bytes{}, rebuild_reads{}, rebuild_bytes{};
+    levels_t cache_nodes{}, cache_bytes{}, rewritten_nodes{}, serialized_bytes{};
+    std::array<std::uint64_t, k_max_tree_height + 1> fetch_depth{};
+    static constexpr std::size_t region_limit = 65536;
+    std::uint64_t distinct_regions = 0, extent_regions = 0;
+    bool          regions_truncated = false;
+    std::array<std::uint64_t, k_node_fanout_m1 + 1> mapped_pages{};
 };
 
 enum class session_state_t : std::uint8_t { open, refused, published, lost, unknown, aborted, detached };
@@ -230,6 +246,8 @@ class session_t {
         std::uint64_t coalesced_runs = 0, coalesced_pages = 0;
     };
     read_stats_t read_stats() const noexcept;
+    // Borrowed until the next session operation. Null unless enabled at open.
+    const index_stats_t *index_stats() const noexcept;
     // Marks pages admitted while set as prefetched. Not thread safe, like every session call.
     void set_prefetching(bool on) noexcept;
 

@@ -118,7 +118,7 @@ add_library(objstore_engine STATIC
 target_link_libraries(objstore_engine PUBLIC objstore_store)
 target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
 
-foreach(t engine_address engine_radix engine_session engine_extents engine_map_comparison
+foreach(t engine_address engine_radix engine_index_stats engine_session engine_extents engine_map_comparison
           engine_model_t1 engine_replay
           engine_differential engine_restart engine_isolation engine_publication engine_damage
           engine_boundaries engine_preparation engine_qualification engine_short_pack engine_spec_tuner)
@@ -135,6 +135,8 @@ endforeach()
 target_link_libraries(test_engine_address PRIVATE objstore_engine)
 target_include_directories(test_engine_radix PRIVATE src/engine)
 target_link_libraries(test_engine_radix PRIVATE objstore_engine)
+target_link_libraries(test_engine_index_stats PRIVATE objstore_engine)
+target_include_directories(test_engine_index_stats PRIVATE src/engine)
 target_link_libraries(test_engine_session PRIVATE objstore_engine)
 target_link_libraries(test_engine_extents PRIVATE objstore_engine)
 target_link_libraries(test_engine_short_pack PRIVATE objstore_engine)
@@ -360,7 +362,8 @@ if(OBJSTORE_BUILD_PROBE)
   target_compile_options(h5objstore PRIVATE -Wall -Wextra)
   if(OBJSTORE_WITH_S3)
     target_sources(h5objstore PRIVATE tools/upload.cpp)
-    target_link_libraries(h5objstore PRIVATE AWS::aws-c-s3)
+    # Resolve store crypto against the selected OpenSSL before the CRT's static archive.
+    target_link_libraries(h5objstore PRIVATE objstore_store OpenSSL::Crypto AWS::aws-c-s3)
   endif()
   install(TARGETS h5objstore)
 
@@ -535,6 +538,10 @@ if(OBJSTORE_BUILD_PROBE)
   target_link_libraries(test_native_smoke PRIVATE objstore_vfd objstore_engine)
   target_compile_options(test_native_smoke PRIVATE -Wall -Wextra)
   add_map_tests(native_smoke test_native_smoke)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME native_index_stats COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_index_stats.py $<TARGET_FILE:test_native_smoke>)
+  endif()
 
   option(OBJSTORE_BUILD_MAP_BENCH "Build local native map benchmark (without hooks)" OFF)
   if(OBJSTORE_BUILD_MAP_BENCH)

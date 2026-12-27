@@ -17,6 +17,7 @@
 
 #include "H5PLextern.h"
 
+#include "index_stats.hpp"
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #include "objstore/store_io.hpp"
@@ -259,49 +260,29 @@ write_stats(const file_t &file) noexcept
 {
     if (!file.session)
         return;
-    const auto             s = file.session->read_stats();
-    std::array<char, 1024> buffer{};
-    char                  *out  = buffer.data();
-    char                  *last = buffer.data() + buffer.size();
-    auto                   put  = [&](std::string_view text) noexcept {
-        const auto n = text.size();
-        if (static_cast<std::size_t>(last - out) < n)
-            return false;
-        std::char_traits<char>::copy(out, text.data(), n);
-        out += n;
-        return true;
-    };
-    auto field = [&](std::string_view key, std::uint64_t value, bool comma = true) noexcept {
-        if ((comma && !put(",")) || !put("\"") || !put(key) || !put("\":"))
-            return false;
-        const auto [end, ec] = std::to_chars(out, last, value);
-        if (ec != std::errc{})
-            return false;
-        out = end;
-        return true;
-    };
-    auto nullable = [&](std::string_view key, std::optional<std::uint64_t> value) noexcept {
-        if (value)
-            return field(key, *value);
-        return put(",\"") && put(key) && put("\":null");
-    };
-    const auto head = file.http ? std::optional(file.http->head) : std::nullopt;
-    const auto get  = file.http ? std::optional(file.http->get) : std::nullopt;
-    const auto peak = file.http ? std::optional(file.http->peak) : std::nullopt;
-    const auto body = file.http ? std::optional(file.http->body_bytes) : std::nullopt;
-    if (put("{") && field("read_calls", file.read_calls, false) && field("read_bytes", file.read_bytes) &&
-        field("page_hits", s.page_hits) && field("page_misses", s.page_misses) &&
-        field("admissions", s.admissions) && field("evictions", s.evictions) &&
-        field("rejections", s.rejections) && field("invalidations", s.invalidations) &&
-        field("prefetch_pages", s.prefetch_pages) && field("prefetch_admitted", s.prefetch_admitted) &&
-        field("prefetch_used", s.prefetch_used) && field("prefetch_unused", s.prefetch_unused) &&
-        field("warm_check_reused", s.warm_check_reused) && field("warm_check_fresh", s.warm_check_fresh) &&
-        field("coalesced_runs", s.coalesced_runs) && field("coalesced_pages", s.coalesced_pages) &&
-        nullable("http_head", head) && nullable("http_get", get) && nullable("http_body_bytes", body) &&
-        nullable("http_peak", peak) && put("}\n")) {
-        std::fwrite(buffer.data(), 1, static_cast<std::size_t>(out - buffer.data()), stderr);
-        std::fflush(stderr);
-    }
+    const auto   s = file.session->read_stats();
+    stats_line_t line;
+    line.field("read_calls", file.read_calls);
+    line.field("read_bytes", file.read_bytes);
+    line.field("page_hits", s.page_hits);
+    line.field("page_misses", s.page_misses);
+    line.field("admissions", s.admissions);
+    line.field("evictions", s.evictions);
+    line.field("rejections", s.rejections);
+    line.field("invalidations", s.invalidations);
+    line.field("prefetch_pages", s.prefetch_pages);
+    line.field("prefetch_admitted", s.prefetch_admitted);
+    line.field("prefetch_used", s.prefetch_used);
+    line.field("prefetch_unused", s.prefetch_unused);
+    line.field("warm_check_reused", s.warm_check_reused);
+    line.field("warm_check_fresh", s.warm_check_fresh);
+    line.field("coalesced_runs", s.coalesced_runs);
+    line.field("coalesced_pages", s.coalesced_pages);
+    line.field("http_head", file.http ? std::optional(file.http->head) : std::nullopt);
+    line.field("http_get", file.http ? std::optional(file.http->get) : std::nullopt);
+    line.field("http_body_bytes", file.http ? std::optional(file.http->body_bytes) : std::nullopt);
+    line.field("http_peak", file.http ? std::optional(file.http->peak) : std::nullopt);
+    line.finish(*file.session);
 }
 
 herr_t
@@ -378,7 +359,8 @@ try {
     const auto             options = parse_options({info.data(), static_cast<std::size_t>(len)});
     const std::string_view location(name);
     auto                   file = std::make_unique<file_t>();
-    file->emit_stats            = stats_enabled();
+    const bool collect_index    = index_stats_enabled();
+    file->emit_stats            = stats_enabled() || collect_index;
     file->region                = options.region;
     file->loopback_port         = options.loopback_port;
     file->concurrency           = options.concurrency;
@@ -439,6 +421,7 @@ try {
     config.page_cache_bytes = static_cast<std::size_t>(options.cache_bytes);
     config.page_validation  = options.validation;
     config.page_locality    = options.locality;
+    config.index_stats      = collect_index;
     config.hot_readahead    = options.hot_readahead;
     if (options.concurrency >= 3 && location.starts_with("s3://"))
         config.pack_read_concurrency = 2;
