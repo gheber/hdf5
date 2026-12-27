@@ -27,7 +27,7 @@ PAIRS = {
     'icjada_2784': ('ICJADA_RF01App_DANSTREAMER0_FastAnalogDAN_float32_111_1787733537580862784',
                     '476acd6ed2148871ed7f9a8073c3e287fd7de9cbe544da0cf3614d1770ee5f32'),
 }
-OBJ_OPTS = ('region=us-east-2;validation=reuse;locality=probe;cache_bytes=8388608;'
+OBJ_OPTS = ('region=us-east-2;validation=reuse;locality=probe;cache_bytes=67108864;'
             'prefetch_bytes=8388608;concurrency=4;readahead=hot')
 DS_RE = re.compile(r'^(?P<name>/.*?) +Dataset \{(?P<shape>[^}]*)\}\s*$')
 
