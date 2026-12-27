@@ -535,6 +535,68 @@ def check_pack_wave(server, helper, store, config, tmp, env):
         wave(4, stats, fault=True)
 
 
+def check_lazy_prefetch(server, run, helper, store, config):
+    # The initial warm-up waits for the first valid nonempty read, so open and close make no pack request.
+    info = config + ';validation=reuse;locality=adaptive;cache_bytes=8388608;prefetch_bytes=131072'
+
+    def packs():
+        with server.lock:
+            return [request for _, request in server.pack_trace]
+
+    with server.lock:
+        server.pack_trace.clear()
+    run(helper, '--lazy', store, info)
+    assert not packs(), packs()
+    # A failed warm-up stays pending: the retry fetches the prefix again and succeeds.
+    with server.lock:
+        server.pack_trace.clear()
+        server.fault = (1, 416)
+    try:
+        run(helper, '--lazy-retry', store, info)
+    finally:
+        server.fault = None
+    gets = [r for r in packs() if r[0] == 'GET']
+    assert len(gets) >= 2 and len(set(gets)) < len(gets), gets  # the faulted GET is repeated by the retry
+
+
+def check_tuner_wave(server, helper, store, config, tmp, env):
+    # Scan pages 1..16 of pack A to grow the window, then one demand across A and B (a parallel batch), then
+    # return to pages 33..35. The batch is demand only, but its runs reach the tuner, so the jump resets the
+    # window: the return reads 5 pages, not the 17 an unreset window would read.
+    info = config + ';validation=reuse;locality=probe;cache_bytes=8388608;readahead=hot;concurrency=4'
+    barrier = threading.Barrier(2, timeout=3)
+    pair = [('GET', f'bytes={64 + 127 * 65536}-{64 + 128 * 65536 - 1}'), ('GET', 'bytes=0-65599')]
+    with server.lock:
+        server.pack_trace.clear()
+        server.pair = pair, barrier
+    p = subprocess.Popen([helper, '--tuner-wave', store, info, '16', '33'], cwd=tmp, env=env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        marks = []
+        for name in ('grown', 'batch'):
+            assert p.stdout.readline().strip() == 'PHASE ' + name, p.stderr.read() if p.poll() else name
+            with server.lock:
+                marks.append(len(server.pack_trace))
+            p.stdin.write('\n')
+            p.stdin.flush()
+        out, err = p.communicate(timeout=20)
+    finally:
+        p.kill()
+        with server.lock:
+            server.pair = None
+    assert p.returncode == 0, (out, err)
+    assert not barrier.broken
+    with server.lock:
+        trace = [request for _, request in server.pack_trace]
+    batch, back = trace[marks[0]:marks[1]], trace[marks[1]:]
+    assert all(r in batch for r in pair), batch
+
+    def pages(trace):
+        return [(int(r[1].split('-')[1]) - int(r[1].split('=')[1].split('-')[0]) + 1) // 65536
+                for r in trace if r[0] == 'GET' and r[1]]
+    assert 5 in pages(back) and 17 not in pages(back), back
+
+
 def check_stats(server, dump, store, config, tmp, env):
     # HDF5_OBJSTORE_STATS=1 prints one plain JSON line per reader at close; it is off by default.
     pf = config + ';prefetch_bytes=131072'
@@ -724,6 +786,8 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         check_probe(server, run, helper, store, config.replace(tip, wave_tip))
         check_pack_wave(server, helper, store, config.replace(tip, wave_tip), tmp, env)
         check_hot_direct(server, run, helper, store, config.replace(tip, wave_tip), env)
+        check_lazy_prefetch(server, run, helper, store, config.replace(tip, wave_tip))
+        check_tuner_wave(server, helper, store, config.replace(tip, wave_tip), tmp, env)
         assert set(server.methods) <= {'GET', 'HEAD'}, server.methods
         assert not server.puts and not server.unexpected, (server.puts, server.unexpected)
         assert server.objects == objects, 'reading changed S3 objects'

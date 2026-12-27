@@ -103,8 +103,14 @@ budget leaves nothing cached.
 
 ## Experimental: prefetch the logical prefix
 
-Except with `locality=probe`, `prefetch_bytes=N` warms the first `N` logical bytes of the commit when the file opens. The reader works in
-chunks of at most 8 MiB, clipped to the end of the file. The default is `0`: nothing is prefetched.
+Except with `locality=probe`, `prefetch_bytes=N` warms the first `N` logical bytes of the commit. The warm-up is deferred: it runs on
+the first valid nonempty read, not in `H5FDopen`. The reader works in chunks of at most 8 MiB, clipped to the end of the
+file. The default is `0`: nothing is prefetched.
+
+Failure timing: `H5FDopen` (and so `H5Fopen`) reads and verifies only the commit and the nodes it needs. Option errors, a missing
+or damaged commit, and an EOF above the address limit fail the open. It makes no pack request, so `H5FDopen` followed by
+`H5FDclose` with no read costs no pack GET. A transfer or checksum error in the warm-up fails the first read instead.
+`H5Fis_accessible` does read (the superblock signature), so it triggers the warm-up as well.
 The value follows the `cache_bytes` syntax: plain decimal digits, a multiple of 65536, at most 134217728, at most once per string.
 
 The value must not exceed the page payload the cache can keep: 16 native pages when `cache_bytes` is omitted, or
@@ -130,7 +136,7 @@ from byte zero through EOF and all pages fit in cache, including the padded last
   if the size matches. A HEAD size mismatch or an ineligible mapping uses verified ranges.
 
 The reader checks the header, geometry, SHA-256 object ID and every page's CRC32C before
-caching a complete pack. Transfer or verification errors fail the open without a smaller
+caching a complete pack. Transfer or verification errors fail the triggering first read (the warm-up is deferred) without a smaller
 retry. Demand reads never trigger complete pack prefetch. Warm hits still use HEAD under `strict`.
 
 For example, the UConn snapshot (80 × 64 KiB pages) takes **3 GETs and 0 HEADs**: one GET
@@ -143,9 +149,10 @@ The pack buffer holds up to 8 MiB plus a 64-byte header and four bytes
 per page (576 bytes of overhead for 128 pages). The reader sizes this buffer from the expected geometry,
 not the reported object size. These limits exclude transport buffers and cache metadata.
 
-The eager warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
-ignored: after the EOA is restored, the open fails (`H5Fopen` returns a failure) and reports that error. It
-transfers the prefix even if the caller never reads it, and with `locality=normal` later reads can still evict warmed pages.
+The warm-up restores the end of allocation (EOA) whether it succeeds or not. A read error during the warm-up is not
+ignored: after the EOA is restored, the triggering read fails and reports that error. The warm-up stays pending, so the next valid
+read tries it again and whole-snapshot verification cannot be skipped by a retry. A read that is empty or outside the EOA does not
+start it. The prefix is transferred even if the caller reads little of it, and with `locality=normal` later reads can still evict warmed pages.
 Writers are unchanged.
 
 ```sh
@@ -180,15 +187,15 @@ HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore \
 
 `probe` treats `prefetch_bytes` as a ceiling, capped at 8 MiB. Zero still disables
 prefetch. A snapshot within that ceiling is warmed in full as before. Otherwise the
-reader warms at most the first 1 MiB (at least one native page for larger pages),
+reader warms at most the first 1 MiB on the first valid nonempty read (at least one native page for larger pages),
 limited by the ceiling. The first valid nonempty read extending past that initial
 range decides once: if the read ends within the ceiling, warm the remaining prefix
 before serving it. Otherwise cancel growth, even if later reads return to the prefix.
 There is no further speculation by default. The reader restores the end of
-allocation after each stage. A deferred transfer or checksum error fails the triggering
-read, not the earlier open. Bytes never fetched are not verified. A split prefix uses
-page checksums, not the complete pack digest. Use eager `adaptive` when open-time
-verification matters. A single nearby read can still cause overfetch, and an early
+allocation after each stage. A transfer or checksum error in either stage fails the triggering
+read, not the open. Bytes never fetched are not verified. A split prefix uses
+page checksums, not the complete pack digest. Use `adaptive` when whole-prefix
+verification on the first read matters. A single nearby read can still cause overfetch, and an early
 jump can suppress useful prefetch. Compare `prefetch_used` and `prefetch_unused`.
 
 In this mode a cold direct S3 slice starting at the first pack page can include the
@@ -225,6 +232,8 @@ arrive in the same GET as the demand. There is no background read.
   round is added, whichever comes first.
 * A demand that jumps more than two pages behind or ahead of the pages seen so far in
   that pack resets its window to 4.
+* A parallel batch of cold runs is demand only: it issues nothing speculative. Once validated, the caller records
+  the runs in demand order, so a jump inside a batch resets the window as above.
 * The reader keeps this state for at most 64 packs and drops the least recently used first.
   The state uses no clock and no random source.
 
@@ -285,7 +294,7 @@ HDF5_OBJSTORE_STATS=1 h5dump --vfd-name=objstore --vfd-info="commit=$id" -H "$st
 ```
 
 - `read_calls` counts successful VFD read calls and `read_bytes` sums their requested sizes. Neither
-  includes the driver's open-time prefetch.
+  includes the driver's initial prefetch.
 - `page_hits` and `page_misses` count native pages served from the cache and filled on demand,
   respectively. A partial page counts as one page. The driver counts pages for each successfully
   processed cache run, even if a later run in the same read fails.

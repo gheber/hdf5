@@ -632,6 +632,11 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 return std::unexpected(store_error(error_t{errc_t::io_error, "pack read worker failed"}));
             return std::unexpected(store_error(std::move(failed->outcome->error())));
         }
+        // Every run is validated. Record them in demand order on the caller, so a jump is seen by the tuner.
+        // A batch run is demand only: nothing speculative is issued or tracked for it.
+        if (config.hot_readahead)
+            for (const auto &run : wave)
+                tuner.access(run.pack, run.offset, run.pages.size(), psize);
         for (auto &run : wave) {
             headers.by_pack_id.merge(run.cache.by_pack_id);
             if (!run.cache.crc_tables.empty())

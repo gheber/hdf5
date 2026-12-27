@@ -136,6 +136,74 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
 
+    if (argc == 6 && strcmp(argv[1], "--tuner-wave") == 0) {
+        /* Pack A is pages 0..127, pack B pages 128..129. Scan A page by page to grow the window, make one
+         * demand read that spans A to B (a parallel batch), then return to the old frontier of A. */
+        const unsigned scan_end = (unsigned)strtoul(argv[4], NULL, 10), front = (unsigned)strtoul(argv[5], NULL, 10);
+        static unsigned char data[2 * 65536];
+        H5FD_t              *file;
+
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, 130 * 65536) >= 0);
+        for (unsigned page = 1; page <= scan_end; ++page) {
+            unsigned char one = 0xff;
+            CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, page * 65536, 1, &one) >= 0);
+            CHECK(one == 0);
+        }
+        /* Phase markers let the test server split its trace; the driver answers on stdin. */
+        printf("PHASE grown\n");
+        fflush(stdout);
+        CHECK(getchar() == '\n');
+        CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 127 * 65536, sizeof(data), data) >= 0);
+        for (size_t i = 0; i < sizeof(data); i++)
+            CHECK(data[i] == (i < 65536 ? 0x35 : 0xca));
+        printf("PHASE batch\n");
+        fflush(stdout);
+        CHECK(getchar() == '\n');
+        /* Return to the old frontier: three single page demands, in order. */
+        for (unsigned page = front; page < front + 3; ++page) {
+            unsigned char one = 0xff;
+            CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, (haddr_t)page * 65536, 1, &one) >= 0);
+            CHECK(one == 0);
+        }
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
+    if (argc == 4 && strcmp(argv[1], "--lazy") == 0) {
+        /* Open and close without a read: the deferred warm-up must cost no pack request. */
+        H5FD_t *file;
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
+    if (argc == 4 && strcmp(argv[1], "--lazy-retry") == 0) {
+        /* The first read fails inside the deferred warm-up; EOA is restored and the retry must warm again. */
+        unsigned char data = 0xff;
+        H5FD_t       *file;
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, 130 * 65536) >= 0);
+        CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 65536, 1, &data) < 0);
+        CHECK(H5FDget_eoa(file, H5FD_MEM_DRAW) == 130 * 65536);
+        CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 65536, 1, &data) >= 0);
+        CHECK(data == 0);
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
     if (argc == 5 && strcmp(argv[1], "--policies") == 0) {
         /* argv[2] is the store; argv[3] and argv[4] name the same commit, that differ in one policy field
          * (validation, locality, cache_bytes, prefetch_bytes or concurrency). Equal policies may share, but

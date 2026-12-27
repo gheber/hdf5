@@ -237,6 +237,7 @@ struct file_t : H5FD_t {
     std::uint64_t               prefetch_bytes;
     bool                        hot_readahead;
     std::uint64_t               probe_end  = 0; // Pending decision only; not part of file identity.
+    std::uint64_t               prefetch_end = 0; // Initial prefetch deferred to the first valid read.
     bool                        emit_stats = false;
     std::uint64_t               read_calls = 0;
     std::uint64_t               read_bytes = 0;
@@ -461,7 +462,10 @@ try {
                 end             = initial;
             }
         }
-        prefetch_range(*file->session, 0, end);
+        // Defer the warm-up: H5FDopen does no pack GET. Every open-time check above has already run, so only
+        // the commit and node reads happen here. H5Fis_accessible does read (the superblock signature), so it
+        // pays for the warm-up through the first read.
+        file->prefetch_end = end;
     }
     return file.release();
 }
@@ -530,6 +534,12 @@ try {
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency);
 #endif
+    // The first valid nonempty demand pays for the deferred initial prefetch. On failure the work stays pending
+    // (EOA is already restored by prefetch_range), so a retry cannot skip whole-snapshot verification.
+    if (f.prefetch_end && size && addr <= f.session->eoa() && size <= f.session->eoa() - addr) {
+        prefetch_range(*f.session, 0, f.prefetch_end);
+        f.prefetch_end = 0;
+    }
     // Only the first valid demand leaving the probe gets a vote. Never chase a distant jump
     // or use the temporary prefetch EOA to authorize a demand.
     if (f.probe_end && size && addr <= f.session->eoa() && size <= f.session->eoa() - addr) {
