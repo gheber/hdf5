@@ -46,6 +46,27 @@ corrupt(const char *message)
     return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
 }
 
+// read_pack verifies the content ID and physical CRCs. Compare every ordinal,
+// including unmapped pages, before switching authority to physical metadata.
+eresult_t<void>
+verify_downgrade(object_store_t &store, const leaf_pack_t &pack)
+{
+    auto physical = read_pack(store, format_hex64(pack.id));
+    if (!physical)
+        return std::unexpected(engine_error_t{physical.error().code, reason_t::none, physical.error().message});
+    if (physical->header.page_log2 != pack.header.page_log2 ||
+        physical->header.page_count != pack.header.page_count)
+        return corrupt("inherited pack geometry mismatch");
+    const auto stride = std::size_t{1} << pack.header.page_log2;
+    for (std::size_t i = 0; i < pack.header.page_count; ++i) {
+        const auto crc = crc32c(std::span(physical->pages).subspan(i * stride, stride));
+        for (unsigned j = 0; j < 4; ++j)
+            if (pack.crcs[4 * i + j] != static_cast<std::byte>(crc >> (8 * j)))
+                return corrupt("inherited pack checksum mismatch");
+    }
+    return {};
+}
+
 std::unexpected<engine_error_t>
 invalid(const char *message)
 {
@@ -281,7 +302,7 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared, unsi
     return ptr;
 }
 
-eresult_t<std::optional<node_slot_t>>
+eresult_t<std::optional<radix_slot_t>>
 radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
 {
     if (shared && &shared->store_ != &store_)
@@ -309,8 +330,17 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
             observations_->finish(page, depth, &(*object)->node);
         if (slot.kind == slot_kind_t::empty)
             return std::nullopt;
-        if (slot.kind != slot_kind_t::child)
-            return slot;
+        if (slot.kind != slot_kind_t::child) {
+            radix_slot_t result{slot, {}};
+            const auto  &packs = (*object)->node.packs;
+            if (!packs.empty()) {
+                auto it = std::ranges::find(packs, slot.object_id, &leaf_pack_t::id);
+                if (it == packs.end())
+                    return corrupt("missing leaf pack");
+                result.pack = std::shared_ptr<const leaf_pack_t>(*object, &*it);
+            }
+            return result;
+        }
         id = slot.object_id;
     }
 }
@@ -387,6 +417,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
 
     // Visit high digits first. When zero is the only surviving root digit, its child becomes
     // the root directly, before either a new wrapper or a soon-to-collapse node can be written.
+    const auto leaf_edits = edits;
     const auto shift   = 8 * node.level;
     bool       changed = !inherited, occupied = false;
     bool       check_native = extent && extent->kind == slot_kind_t::native_extent;
@@ -463,9 +494,52 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         }
         return radix_root_t{id, height};
     };
+
+    if (!node.level) {
+        // Inherited entries came from the verified node. Drop dead packs before
+        // merging staged tables, including after a suffix trim or full overwrite.
+        std::erase_if(node.packs, [&](const leaf_pack_t &pack) {
+            return std::ranges::find(node.slots, pack.id, &node_slot_t::object_id) == node.slots.end();
+        });
+        const auto inherited_count = node.packs.size();
+        std::size_t size = k_node_header_bytes + 4;
+        for (const auto &slot : node.slots)
+            if (slot.kind != slot_kind_t::empty)
+                size += 8;
+        for (const auto &pack : node.packs)
+            size += 40 + pack.crcs.size();
+        for (const auto &edit : leaf_edits) {
+            if (!edit.pack)
+                continue;
+            const auto &pack = *edit.pack;
+            if (pack.id != edit.slot.object_id || pack.header.page_log2 != geometry_.log2())
+                return invalid("inconsistent staged pack metadata");
+            auto it = std::ranges::find(node.packs, pack.id, &leaf_pack_t::id);
+            if (it != node.packs.end()) {
+                if (it->table_digest != pack.table_digest || it->header.page_count != pack.header.page_count)
+                    return corrupt("conflicting staged pack metadata");
+                continue;
+            }
+            size += 40 + pack.crcs.size();
+            if (size > k_max_node_bytes)
+                break;
+            node.packs.push_back(pack);
+        }
+        auto missing = [&](const node_slot_t &slot) {
+            return slot.kind != slot_kind_t::empty &&
+                   (slot.kind != slot_kind_t::page ||
+                    std::ranges::find(node.packs, slot.object_id, &leaf_pack_t::id) == node.packs.end());
+        };
+        if (size > k_max_node_bytes || (!node.packs.empty() && std::ranges::any_of(node.slots, missing))) {
+            for (const auto &pack : std::span(node.packs).first(inherited_count))
+                if (auto checked = verify_downgrade(store_, pack); !checked)
+                    return std::unexpected(std::move(checked.error()));
+            node.packs.clear();
+        }
+    }
+    // Identical mappings still require agreement with staged pack metadata.
     if (!changed)
         return reuse(old.root_node_id, inherited_size);
-
     if (replacing) {
         auto bytes = encode_node(node);
         if (!bytes)

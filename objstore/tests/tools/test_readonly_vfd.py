@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 
-from test_h5objstore import S3
+from test_h5objstore import S3, conventional_tip
 
 
 class ReadS3(S3):
@@ -741,6 +741,10 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
             image.write(b'\x35' * 65536 + b'\xca' * 65536 + b'\0' * 65536)
         wave_tip = import_commit(padded)
         padded.unlink()
+        # Keep the primary import compact, but exercise physical metadata on explicit fixtures.
+        chunk_tip = conventional_tip(server, chunk_tip)
+        padded_tip = conventional_tip(server, padded_tip)
+        wave_tip = conventional_tip(server, wave_tip)
         config += f';region=us-east-2;loopback-port={server.server_port}'
         assert server.puts and not server.unexpected, (server.puts, server.unexpected)
         objects = server.objects.copy()
@@ -866,15 +870,23 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
         assert not absent.parent.exists()
         assert snapshot(tmp) == before, 'reading or failed open changed the local store'
 
-        # The fixture occupies one page. Flip a payload byte without changing its length.
+        conventional = 'commit=' + conventional_tip(store, tip)
         pack, = (store / 'packs').iterdir()
         content = pack.read_bytes()
+        # A physical CRC change affects conventional reads only. Whole-pack
+        # prefetch on that fixture must reject the digest before checking CRCs.
         pack.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
         before = snapshot(tmp)
+        compare_tools(run, tools, fixture, store, config)
+        bad(store, conventional, 'pack page checksum mismatch')
+        bad(store, conventional + ';prefetch_bytes=65536', 'immutable object digest mismatch')
+        assert snapshot(tmp) == before
+
+        # Compact reads check the payload against the mapping even during prefetch.
+        pack.write_bytes(content[:64] + bytes([content[64] ^ 1]) + content[65:])
+        before = snapshot(tmp)
         bad(store, config, 'pack page checksum mismatch')
-        # The one-page fixture is a whole snapshot, so prefetch reads its complete pack and the full digest
-        # rejects the flipped byte first. Ineligible partial prefetch and its CRC check run in loopback mode.
-        bad(store, config + ';prefetch_bytes=65536', 'immutable object digest mismatch')
+        bad(store, config + ';prefetch_bytes=65536', 'pack page checksum mismatch')
     assert snapshot(tmp) == before, 'reader created a path or changed existing files'
 
 

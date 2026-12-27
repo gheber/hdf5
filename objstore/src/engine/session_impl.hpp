@@ -124,7 +124,7 @@ struct spec_tuner_t {
 struct session_impl_t {
     using bytes_t = std::vector<std::byte>;
     using pages_t = std::map<std::uint64_t, bytes_t>;
-    using slots_t = std::map<std::uint64_t, node_slot_t>;
+    using slots_t = std::map<std::uint64_t, radix_slot_t>;
 
     session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id, commit_t commit,
                    page_geometry_t geometry, std::optional<radix_binding_t> binding);
@@ -375,7 +375,8 @@ struct session_impl_t {
     eresult_t<void>            fail(engine_error_t error);
 
     // A non-null located supplies the already looked-up radix result (empty means unmapped).
-    using located_t = std::optional<node_slot_t>;
+    using located_t = std::optional<radix_slot_t>;
+    eresult_t<located_t> locate_page(std::uint64_t page);
     eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out,
                                 const located_t *located = nullptr);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr);

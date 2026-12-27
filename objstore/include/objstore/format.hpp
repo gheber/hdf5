@@ -46,12 +46,12 @@ inline constexpr std::size_t k_max_commit_bytes =
     k_commit_header_bytes + k_max_commit_var_bytes_v2 + k_commit_crc_bytes;
 inline constexpr std::size_t k_max_ref_bytes = k_ref_encoded_size;
 
-// Size filter only. The protected header determines the exact length on decode.
+// Size filter only. Compact leaves have a dictionary and a nonempty mapping tail.
 constexpr bool
 valid_node_size(std::uint64_t size) noexcept
 {
     constexpr auto prefix = k_node_header_bytes + k_node_bitmap_bytes;
-    return size == k_node_total_bytes_m1 ||
+    return (size >= k_node_header_bytes + 4 + 40 + 4 + 8 && size <= k_max_node_bytes && size % 4 == 0) ||
            (size >= prefix && size < k_node_total_bytes_m1 && (size - prefix) % k_node_slot_bytes == 0);
 }
 
@@ -76,10 +76,19 @@ struct node_slot_t {
     std::uint64_t byte_offset = 0;  // Absolute offset in the pack or sidecar.
 };
 
+struct leaf_pack_t {
+    sha256_t               id;
+    pack_header_t          header;
+    std::vector<std::byte> crcs;
+    sha256_t               table_digest;
+};
+
 struct node_t {
     std::uint8_t                              level  = 0;
     std::uint16_t                             fanout = k_node_fanout_m1;
     std::array<node_slot_t, k_node_fanout_m1> slots  = {};
+    // Only live entries are serialized, in first-slot order.
+    std::vector<leaf_pack_t> packs;
 };
 
 inline constexpr std::uint32_t k_commit_has_parent      = 1u << 0;
@@ -123,6 +132,9 @@ result_t<std::vector<std::byte>> encode_pack(std::uint8_t               page_log
 // Only the first 64 bytes are inspected, not the payload or checksum table.
 result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noexcept;
 
+// Capture the complete table from a freshly encoded pack if it can fit a leaf.
+result_t<std::optional<leaf_pack_t>> leaf_pack_from_encoded(const sha256_t &id,
+                                                           std::span<const std::byte> encoded);
 result_t<std::vector<std::byte>> encode_node(const node_t &node);
 // Legacy walkers must not mistake extents for child nodes.
 result_t<node_t> decode_node(std::span<const std::byte> bytes) noexcept;

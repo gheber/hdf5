@@ -182,7 +182,13 @@ check_publication(const os_info_t &i, string_view branch, bool fork, bool lost)
                 const auto count = std::ranges::count_if(
                     leaf.slots, [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
                 CHECK(r.phase == "publish" && leaf.level == 0 && count > 0 && count < 256);
-                CHECK(r.length == 64 + 48 * size_t(count));
+                CHECK(!leaf.packs.empty());
+                size_t expected = k_node_header_bytes + 4 + 8 * size_t(count);
+                for (const auto &pack : leaf.packs) {
+                    CHECK(pack.header.page_log2 == 12);
+                    expected += 40 + 4 * pack.header.page_count;
+                }
+                CHECK(r.length == expected);
                 nodes.add(r, r.receipt->created);
             }
             else {
