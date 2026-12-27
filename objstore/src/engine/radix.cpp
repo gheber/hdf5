@@ -494,8 +494,6 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         }
         return radix_root_t{id, height};
     };
-    if (!changed)
-        return reuse(old.root_node_id, inherited_size);
 
     if (!node.level) {
         // Inherited entries came from the verified node. Drop dead packs before
@@ -539,6 +537,9 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             node.packs.clear();
         }
     }
+    // Identical mappings still require agreement with staged pack metadata.
+    if (!changed)
+        return reuse(old.root_node_id, inherited_size);
     if (replacing) {
         auto bytes = encode_node(node);
         if (!bytes)

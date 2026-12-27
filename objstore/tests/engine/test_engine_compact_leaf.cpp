@@ -265,6 +265,23 @@ size_limit()
 }
 
 void
+same_id_overwrite()
+{
+    fixture_t f;
+    const auto g = page_geometry_t::make(12).value();
+    radix_t tree(*f.store, g, 0);
+    const radix_root_t root{f.save_node(f.wire), 1};
+    auto leaf = decode_node(f.wire).value();
+    auto &pack = leaf.packs.front();
+    const std::array edits{radix_edit_t{0, leaf.slots[0], &pack}};
+    CHECK(tree.rebuild(root, g.page_limit(), edits).value() == root);
+
+    pack.crcs.front() ^= std::byte{1}; // Unmapped ordinal, unchanged page mapping.
+    pack.table_digest = sha256(pack.crcs).value();
+    check_error(tree.rebuild(root, g.page_limit(), edits), errc_t::corrupt);
+}
+
+void
 downgrade()
 {
     base_fixture_t f;
@@ -340,6 +357,7 @@ main()
         conflicting_tables();
         size_limit();
         import_layout();
+        same_id_overwrite();
         downgrade();
         rewrite();
     });
