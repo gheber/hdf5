@@ -13,19 +13,19 @@ import argparse, json, math, os, pathlib as pl, re, subprocess as sp, sys, time
 BUCKET = 's3://gheber-hdf5-objstore-test/experiments/read/'
 PAIRS = {
     'banana': ('Banana-1_UDAR_NWDF_v2',
-               '71d272da8b616a4c319ab1090130476a1a539b2383691c380f1806318ddf0734'),
+               '7d90443c29cf2794f146a7fa2a1570ac9467d2adbcc2f163e0b405cc345dd9d4'),
     'ATL03': ('ATL03_20190928165055_00270510_004_01',
-              'e36fe3964ed4b06bc6959161924d41cfaf4fae9f09e4d25c9f38d54d6c70dd83'),
+              '07fb73b1a5218d99fca787f9037611e9be1460b64d1c8f2041e6b46e768d2792'),
     'sensor': ('dataset_sensor_range_1440_1690_0',
-               '5ddf704b1178a0ab6a0299ac32200b9351ec23c0913225c8efd271f86f5b18d5'),
+               '793fe2a8390b6ead4bcc9364dc3806ed09aae7a13da0e8d5a1a4cda7d3fb8dc9'),
     'page8mib': ('PAGE8MiB_ATL03_20190928165055_00270510_004_01',
-                 'ef3289c92ac6e9112a003ab42967e81b54924a3eff07d3ee918a504da2e7d7a7'),
+                 '276a31820769771d2be036e1801bbea73266693c5bdddbbc1402cab400aa4c69'),
     'raw_ir': ('03_Raw_IR_Data_001',
-               'b280fd2125a136b42b38d25c35dd73f989494bc4aedecf83d04ac757f6d5a7f4'),
+               'ddd22bef2bda1b0fffd2fb1acf6b96b741a025d5fd506d9eff71dc095a115eaf'),
     'icjada_7219': ('ICJADA_RF01App_DANSTREAMER0_FastAnalogDAN_float32_111_1787728644048147219',
-                    'd310f27bf4af08643789069c3d7a443adda1a49904f97aad71ba3813f4d1678d'),
+                    '55e4328edadbaee87a8550f118387256dcc41aae8bea252bcd4681f555edd8e1'),
     'icjada_2784': ('ICJADA_RF01App_DANSTREAMER0_FastAnalogDAN_float32_111_1787733537580862784',
-                    '86a34f95f421eee494c70749f1e2d4e6ed27b8c7920aa5871cc63589709e0dae'),
+                    '476acd6ed2148871ed7f9a8073c3e287fd7de9cbe544da0cf3614d1770ee5f32'),
 }
 OBJ_OPTS = ('region=us-east-2;validation=reuse;locality=probe;cache_bytes=8388608;'
             'prefetch_bytes=8388608;concurrency=4;readahead=hot')
@@ -140,7 +140,7 @@ def main():
         name, commit = PAIRS[key]
         uri = BUCKET + name + '.'
         drivers = [('ros3', [], uri + 'h5'),
-                   ('objstore', ['--vfd-info=commit=%s;%s' % (commit, OBJ_OPTS)], uri + 'objstore')]
+                   ('objstore', ['--vfd-info=commit=%s;%s' % (commit, OBJ_OPTS)], uri + 'h5os')]
         for rep in range(a.repeats):
             d = out / ('%s-%d' % (key, rep)); d.mkdir(exist_ok=True)
             steps = []
