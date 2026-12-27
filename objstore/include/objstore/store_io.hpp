@@ -39,9 +39,12 @@ struct pack_object_t {
 struct pack_header_cache_t {
     std::unordered_map<std::string, pack_header_t> by_pack_id;
     bool reuse_page_stat = false; // Only within one page access or one coalesced run, never across hits.
-    // Per-reader LRU. A worker only needs a private copy of its own pack's table.
+    // Per-reader LRU of raw checksum tables. A worker only needs a private copy of its own pack's table.
+    // The cache holds at most max_crc_packs tables and max_crc_bytes bytes in total, and no single table
+    // above max_crc_table bytes.
     static constexpr std::size_t                              max_crc_table = 4096;
-    static constexpr std::size_t                              max_crc_packs = 16;
+    static constexpr std::size_t                              max_crc_packs = 128;
+    static constexpr std::size_t                              max_crc_bytes = 64 * 1024;
     bool                                                      reuse_crc     = false;
     bool                                                      join_prefix   = false;
     std::list<std::pair<std::string, std::vector<std::byte>>> crc_tables;
