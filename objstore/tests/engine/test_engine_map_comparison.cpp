@@ -111,7 +111,12 @@ struct index_t {
         if (!nodes.contains(key)) {
             const auto count = std::ranges::count_if(
                 node.slots, [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
-            const auto size = count == 256 ? k_node_total_bytes_m1 : 64 + 48 * std::size_t(count);
+            auto size = count == 256 ? k_node_total_bytes_m1 : 64 + 48 * std::size_t(count);
+            if (!node.packs.empty()) {
+                size = 36 + 8 * count;
+                for (const auto &pack : node.packs)
+                    size += 40 + pack.crcs.size();
+            }
             CHECK(store.stat_immutable(kind_t::node, key).value().size == size);
             nodes.emplace(key, size);
             bytes += size;
@@ -190,7 +195,7 @@ report_uploads(const traffic_t &calls, const index_t &index, const index_t &prio
 
 void
 cold_read(object_store_t &store, const sha256_t &pin, std::uint64_t number, bool edited,
-          unsigned expected_nodes)
+          unsigned expected_nodes, bool conventional)
 {
     traffic_t calls(store);
     auto      reader = session_t::open_commit(calls, pin, {}).value();
@@ -198,7 +203,7 @@ cold_read(object_store_t &store, const sha256_t &pin, std::uint64_t number, bool
     CHECK(calls.sequence == "C" && calls.reads == 1);
     const auto open_bytes = calls.received;
     check_bytes(*reader, number * page, contents(number, edited));
-    CHECK(calls.sequence == "C" + std::string(expected_nodes, 'N') + "HSPI");
+    CHECK(calls.sequence == "C" + std::string(expected_nodes, 'N') + (conventional ? "HSPI" : "SP"));
     CHECK(calls.reads == calls.sequence.size());
     std::cout << (number == target ? " target_cold=" : " untouched_cold=") << calls.sequence
               << " read_requests=" << calls.reads - 1 << " read_B=" << calls.received - open_bytes;
@@ -284,11 +289,11 @@ compare(layout_t layout, map_policy_t policy)
         std::cout << " pages=" << index.pages.size() << " reachable_node_B=" << index.bytes
                   << " extents=" << index.extents.size() << " demoted=" << demoted;
         report_uploads(calls, index, prior);
-        cold_read(*store, pin, target, edited, sparse ? 4 : promote && !edited ? 1 : 2);
+        cold_read(*store, pin, target, edited, sparse ? 4 : promote && !edited ? 1 : 2, promote);
         if (edited) {
             const auto untouched = sparse ? keys[1] : span_pages + target;
             CHECK(index.extents.contains(span_pages) == promote);
-            cold_read(*store, pin, untouched, false, sparse ? 4 : promote ? 1 : 2);
+            cold_read(*store, pin, untouched, false, sparse ? 4 : promote ? 1 : 2, promote);
         }
         std::cout << " analytical_runs=" << runs << " list_rewrite_B=" << 56 * runs
                   << " onion_index_B=" << 20 * keys.size() << '\n';

@@ -220,6 +220,14 @@ namespace {
 // Upper bound of pages coalesced by one cached read run.
 constexpr std::size_t k_run_cap_bytes = std::size_t{1} << 20;
 
+// Direct-mapped slots can alias different logical pages with identical physical slices.
+// Tag the aligned offset there only; other policies key by exact page in the pinned tree.
+std::uint64_t
+cache_offset(std::uint64_t offset, bool compact, page_locality_t locality)
+{
+    return compact && locality == page_locality_t::normal ? offset | 1ULL : offset;
+}
+
 struct busy_t {
     bool &flag;
     explicit busy_t(bool &f) : flag(f)
@@ -332,16 +340,11 @@ session_impl_t::locate_page(std::uint64_t page)
     // Only radix returns a digest-verified leaf, including on private and shared cache hits.
     const auto &pack = *(**slot).pack;
     const auto  id   = format_hex64(pack.id);
-    auto       &known = headers.by_pack_id.try_emplace(id, pack.header).first->second;
-    if (known.page_log2 != pack.header.page_log2 || known.page_count != pack.header.page_count ||
-        (known.leaf_table_digest && *known.leaf_table_digest != pack.table_digest))
+    const auto [it, inserted] = headers.leaf_fingerprints.try_emplace(id, pack.header, pack.table_digest);
+    const auto &known = it->second;
+    if (!inserted && (known.header.page_log2 != pack.header.page_log2 ||
+                      known.header.page_count != pack.header.page_count || known.table_digest != pack.table_digest))
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "conflicting leaf pack metadata"});
-    if (!known.leaf_table_digest) {
-        auto cached = headers.find_crc(id);
-        if (!cached.empty() && !std::ranges::equal(cached, pack.crcs))
-            return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "conflicting pack table"});
-        known.leaf_table_digest = pack.table_digest;
-    }
     return slot;
 }
 
@@ -393,6 +396,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     // Writers must see backend failures even for staged or previously verified slices.
     const bool cacheable    = !prior && config.page_cache_max != 0;
     headers.reuse_page_stat = cacheable || slot.pack;
+    const auto tag          = cache_offset(slot.byte_offset, bool(slot.pack), config.page_locality);
     const auto index        = cacheable ? cache_key(page) : 0;
     auto       pack_error   = [&](error_t error) -> eresult_t<bool> {
         if (prior)
@@ -406,11 +410,12 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (cacheable) {
         auto hit = clean.find(index);
         if (hit != clean.end() && hit->second.pack == slot.object_id &&
-            hit->second.byte_offset == slot.byte_offset) {
+            hit->second.byte_offset == tag) {
             // Still check existence, size and the whole remaining extent, not just this page.
-            count_warm_check(warm_check_is_local(id));
+            const bool reuse = config.page_validation == page_validation_t::reuse;
+            count_warm_check(slot.pack ? reuse : warm_check_is_local(id));
             auto checked = check_warm_pack_range(store, id, slot.byte_offset, geometry.size(), required_pages,
-                                                 headers, config.page_validation == page_validation_t::reuse);
+                                                 headers, reuse, slot.pack.get());
             if (!checked)
                 return pack_error(std::move(checked.error()));
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
@@ -431,7 +436,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         std::ranges::copy(target.subspan(offset, out.size()), out.begin());
     if (cacheable) {
         count_pages(false, 1);
-        admit_page(index, cached_page_t{slot.object_id, slot.byte_offset, std::move(partial)});
+        admit_page(index, cached_page_t{slot.object_id, tag, std::move(partial)});
     }
     return true;
 }
@@ -505,7 +510,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         return slot.byte_offset + skip;
     };
     // The cached bytes when this exact physical page is cached, else null. Map nodes stay put until erased.
-    auto warm_at = [&](std::uint64_t pg, std::uint64_t offset, const sha256_t &pack) -> const bytes_t * {
+    auto warm_at = [&](std::uint64_t pg, std::uint64_t offset, const sha256_t &pack,
+                       bool compact = false) -> const bytes_t * {
+        offset = cache_offset(offset, compact, config.page_locality);
         const auto it = clean.find(cache_key(pg));
         if (it == clean.end() || it->second.pack != pack || it->second.byte_offset != offset)
             return nullptr;
@@ -516,7 +523,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         headers.forget_pack(id);
     };
     auto admit = [&](std::uint64_t first, const sha256_t &pack, std::uint64_t offset,
-                     std::span<const std::byte> all) {
+                     std::span<const std::byte> all, bool compact = false) {
+        offset = cache_offset(offset, compact, config.page_locality);
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
         const bool        direct  = config.page_locality == page_locality_t::normal;
@@ -672,7 +680,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 headers.save_crc(run.id, std::move(run.cache.crc_tables.front().second));
             count_pages(false, run.pages.size() / psize);
             count_run(run.pages.size() / psize);
-            admit(run.first, run.pack, run.offset, run.pages);
+            admit(run.first, run.pack, run.offset, run.pages, bool(run.leaf_pack));
             const auto bytes = std::span(run.pages).subspan(geometry.offset_of(addr));
             const auto n     = std::min<std::uint64_t>({bytes.size(), out.size(), eof - addr});
             std::ranges::copy(bytes.first(n), out.begin());
@@ -709,14 +717,16 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         if (head_off) {
             const auto &hs     = **head;
             const bool  extent = hs.kind == slot_kind_t::native_extent;
-            const auto *hit    = warm_at(first, *head_off, hs.object_id);
+            const auto *hit    = warm_at(first, *head_off, hs.object_id, bool(hs.pack));
             warm               = hit != nullptr;
             if (hit)
                 hits.push_back(hit);
             if (config.hot_readahead && !prefetching && !warm && !extent) {
                 hot_run         = true;
                 const auto name = format_hex64(hs.object_id);
-                if (const auto known = headers.by_pack_id.find(name); known != headers.by_pack_id.end())
+                if (hs.pack)
+                    pack_pages = hs.pack->header.page_count;
+                else if (const auto known = headers.by_pack_id.find(name); known != headers.by_pack_id.end())
                     pack_pages = known->second.page_count;
             }
             const auto run_limit = hot_run ? std::max(max_run, hot_limit) : max_run;
@@ -738,7 +748,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                          previous <= u64_max - psize &&
                          (**next).byte_offset == previous + psize)
                     next_off = (**next).byte_offset;
-                hit = next_off ? warm_at(pg, *next_off, hs.object_id) : nullptr;
+                hit = next_off ? warm_at(pg, *next_off, hs.object_id, bool(hs.pack)) : nullptr;
                 if (!next_off || (hit != nullptr) != warm) {
                     stash.emplace(pg, std::move(next));
                     break;
@@ -761,7 +771,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                     return false;
                 const auto &next = **stash->second;
                 if (next.kind != slot_kind_t::page || next.object_id == pack ||
-                    warm_at(stash->first, next.byte_offset, next.object_id))
+                    warm_at(stash->first, next.byte_offset, next.object_id, bool(next.pack)))
                     return false;
                 // Pending admissions could evict a warm page and lengthen the next cold run.
                 // Check its possible contiguous suffix without extra radix lookups.
@@ -771,7 +781,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                     if (offset > u64_max - psize)
                         break;
                     offset += psize;
-                    if (warm_at(stash->first + i, offset, next.object_id))
+                    if (warm_at(stash->first + i, offset, next.object_id, bool(next.pack)))
                         return false;
                 }
                 return std::ranges::none_of(wave, [&](const run_t &r) { return r.pack == next.object_id; });
@@ -784,10 +794,12 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 run.cache.reuse_page_stat = true;
                 run.cache.reuse_crc       = headers.reuse_crc;
                 run.cache.join_prefix     = headers.join_prefix;
-                if (auto table = headers.find_crc(run.id); !table.empty())
-                    run.cache.save_crc(run.id, bytes_t(table.begin(), table.end()));
-                if (auto it = headers.by_pack_id.find(run.id); it != headers.by_pack_id.end())
-                    run.cache.by_pack_id.insert(*it);
+                if (!run.leaf_pack) {
+                    if (auto table = headers.find_crc(run.id); !table.empty())
+                        run.cache.save_crc(run.id, bytes_t(table.begin(), table.end()));
+                    if (auto it = headers.by_pack_id.find(run.id); it != headers.by_pack_id.end())
+                        run.cache.by_pack_id.insert(*it);
+                }
                 if (!more) {
                     if (auto read = fetch_wave(); !read)
                         return read;
@@ -834,7 +846,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                     break;
                 const auto next = locate(q);
                 if (!(next && *next && (**next).kind == slot_kind_t::page &&
-                      (**next).object_id == slot.object_id &&
+                      bool((**next).pack) == bool(slot.pack) && (**next).object_id == slot.object_id &&
                       (**next).byte_offset == *head_off + (count + n) * psize))
                     break;
                 ++n;
@@ -866,9 +878,10 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         };
 
         if (warm) {
-            count_warm_check(warm_check_is_local(id));
+            const bool reuse = config.page_validation == page_validation_t::reuse;
+            count_warm_check(hs.pack ? reuse : warm_check_is_local(id));
             auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count),
-                                                 headers, config.page_validation == page_validation_t::reuse);
+                                                 headers, reuse, hs.pack.get());
             if (!checked) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(checked.error())));
@@ -894,7 +907,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 emit(k, all.subspan(k * psize, psize));
             count_pages(false, count);
             count_run(fetched);
-            admit(first, hs.object_id, *head_off, all.first(count * psize));
+            admit(first, hs.object_id, *head_off, all.first(count * psize), bool(hs.pack));
             if (ahead) {
                 const std::uint64_t lo = first + count;
                 tuner.issued(hs.object_id, *head_off + count * std::uint64_t{psize}, ahead, psize);
@@ -1041,6 +1054,34 @@ session_t::flush()
     return s.stage_packs();
 }
 
+namespace {
+// Keep the exact trailer of the bytes sent to the store. Never fetch a staged pack
+// or compute a second set of page checksums to construct a leaf.
+result_t<write_object_result_t>
+upload_pack(object_store_t &store, std::uint8_t log2, std::span<const std::byte> payload,
+            std::shared_ptr<const leaf_pack_t> &pack)
+{
+    auto encoded = encode_pack(log2, payload);
+    if (!encoded)
+        return std::unexpected(std::move(encoded.error()));
+    auto digest = sha256(*encoded);
+    if (!digest)
+        return std::unexpected(std::move(digest.error()));
+    auto metadata = leaf_pack_from_encoded(*digest, *encoded);
+    if (!metadata)
+        return std::unexpected(std::move(metadata.error()));
+    if (*metadata)
+        pack = std::make_shared<const leaf_pack_t>(std::move(**metadata));
+    auto id = format_hex64(*digest);
+    auto receipt = store.put_immutable(immutable_kind_t::pack, id, *encoded);
+    if (!receipt)
+        return std::unexpected(std::move(receipt.error()));
+    if (receipt->key != "packs/" + id || receipt->size != encoded->size() || receipt->sha256 != *digest)
+        return std::unexpected(error_t{errc_t::corrupt, "immutable upload receipt mismatch"});
+    return write_object_result_t{*digest, std::move(id), std::move(*receipt), encoded->size()};
+}
+} // namespace
+
 eresult_t<void>
 session_impl_t::stage_packs()
 {
@@ -1058,7 +1099,7 @@ session_impl_t::stage_packs()
             auto offset = pack_page_offset(s.geometry, i);
             if (!offset)
                 return s.fail(argument_error(offset.error()));
-            group.emplace_hint(group.end(), it->first, node_slot_t{slot_kind_t::page, {}, *offset});
+            group.emplace_hint(group.end(), it->first, radix_slot_t{{slot_kind_t::page, {}, *offset}, {}});
             payload.insert(payload.end(), it->second.begin(), it->second.end());
         }
 #ifdef OBJSTORE_ENABLE_TEST_HOOKS
@@ -1070,13 +1111,16 @@ session_impl_t::stage_packs()
 #endif
         // M2 allows further flushes for inspection after a sticky failure. Validate
         // them independently; never clear or reuse a vetoed publication ledger.
+        std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t discarded;
         auto written = stage_upload(s.store, s.sticky ? &discarded : &s.ledger, immutable_kind_t::pack,
-                                    write_pack(s.store, s.geometry.log2(), payload));
+                                    upload_pack(s.store, s.geometry.log2(), payload, pack));
         if (!written)
             return s.fail(std::move(written.error()));
-        for (auto &[page, slot] : group)
+        for (auto &[page, slot] : group) {
             slot.object_id = *written;
+            slot.pack      = pack;
+        }
         s.dirty.erase(s.dirty.begin(), it);
         s.staged.merge(group);
         ++s.packs_uploaded;

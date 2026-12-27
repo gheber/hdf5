@@ -149,7 +149,7 @@ prepare_advance(session_impl_t &s)
             if (!read)
                 return std::unexpected(store_error(std::move(read.error())));
         }
-        edits.push_back({page, slot});
+        edits.push_back({page, slot, slot.pack.get()});
     }
     auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger, s.config.map_policy);
     if (!root)

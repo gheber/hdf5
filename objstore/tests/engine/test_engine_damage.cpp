@@ -91,7 +91,7 @@ mapping_damage(errc_t code, bool pack)
         damage(pack_b(f), code, 64 + 7, 4);
     else {
         const auto commit = read_commit(*f.store, format_hex64(f.c1)).value();
-        damage(f.dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes);
+        damage(f.dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes + 4);
     }
     counted_store_t calls(*f.store);
     auto            cold = [&] {
@@ -148,7 +148,7 @@ identical_leaf(errc_t code, bool warm, std::size_t cutoff)
     if (warm)
         check_bytes(*writer, 4096, page);
     if (code != errc_t::ok)
-        damage(dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes);
+        damage(dir.lineage_root() / "nodes" / format_hex64(commit.root_node_id), code, k_node_header_bytes + 4);
     if (cutoff < 8192)
         CHECK(writer->set_eoa(cutoff) && writer->truncate());
     CHECK(writer->set_eoa(8192) && writer->write(4096, page));
@@ -536,7 +536,7 @@ shared_node_damage()
     read(*open(cfg), false);
     read(*open(cfg), true);
     // Same-size damage distinguishes a shared hit from a fresh digest check.
-    damage(path, errc_t::corrupt, k_node_header_bytes);
+    damage(path, errc_t::corrupt, k_node_header_bytes + 4);
     read(*open(cfg), true);
     failed_read(*open({}), 4096, errc_t::corrupt);
     failed_read(*open(zero), 4096, errc_t::corrupt);
@@ -567,13 +567,13 @@ shared_node_eviction()
     const auto c2     = write_c2(*writer);
     const auto root   = read_commit(*f.store, format_hex64(f.c1)).value().root_node_id;
     const auto path   = f.dir.lineage_root() / "nodes" / format_hex64(root);
-    damage(path, errc_t::corrupt, k_node_header_bytes);
+    damage(path, errc_t::corrupt, k_node_header_bytes + 4);
     check(f.c1, 0);
     check(c2, 1); // The second root displaces C1, forcing a digest check.
     auto cold = session_t::open_commit(*f.store, f.c1, cfg).value();
     CHECK(cold->set_eoa(cold->eof()));
     failed_read(*cold, 8192, errc_t::corrupt);
-    damage(path, errc_t::corrupt, k_node_header_bytes);
+    damage(path, errc_t::corrupt, k_node_header_bytes + 4);
 
     auto alternate = [&](unsigned start) {
         for (unsigned i = 0; i < 16; ++i) {
@@ -586,6 +586,22 @@ shared_node_eviction()
     other.get();
 }
 
+// These traffic assertions exercise physical header and checksum caching. Keep
+// a conventional mapping even when the writer creates compact leaves by default.
+struct conventional_fixture_t : c1_fixture_t {
+    conventional_fixture_t()
+    {
+        auto commit = read_commit(*store, format_hex64(c1)).value();
+        auto leaf = read_node(*store, format_hex64(commit.root_node_id)).value();
+        leaf.packs.clear();
+        commit.root_node_id = write_node(*store, leaf).value().id;
+        commit.op_id = mint_id128().value();
+        c1 = write_commit(*store, commit).value().id;
+        const auto prior = read_ref(*store, "main").value();
+        CHECK(advance_ref(*store, "main", prior, c1).outcome == cas_outcome_t::ok);
+    }
+};
+
 void
 page_cache()
 {
@@ -596,7 +612,7 @@ page_cache()
         return cfg;
     };
 
-    c1_fixture_t    f;
+    conventional_fixture_t f;
     const auto      expected = reference_snapshots().front();
     const auto      b_path   = pack_b(f);
     counted_store_t calls(*f.store);
@@ -903,7 +919,7 @@ void
 page_validation()
 {
     CHECK(engine_config_t{}.page_validation == page_validation_t::strict);
-    c1_fixture_t    f;
+    conventional_fixture_t f;
     const auto      expected = reference_snapshots().front();
     const auto      b_path   = pack_b(f);
     counted_store_t calls(*f.store);

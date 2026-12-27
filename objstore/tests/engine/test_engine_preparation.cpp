@@ -166,9 +166,9 @@ reuse(bool replace, bool drift)
         expected.push_back({kind_t::node, id, size, store.version(format_hex64(id))});
     };
     add_node(root, 160); // Two children, each with one page.
-    add_node(node.slots[0].object_id, 112);
+    add_node(node.slots[0].object_id, 88);
     if (replace)
-        add_node(node.slots[1].object_id, 112);
+        add_node(node.slots[1].object_id, 88);
     store.check(publication_kind_t::advance, result, expected);
 }
 

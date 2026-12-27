@@ -3693,3 +3693,24 @@ total is `25` CTest tests (`14` M1 plus `11` M0) with hooks `ON` and `23`
 3. **One kind-directory sync per immutable read call (D21):** Another process
    may link an object after an earlier directory sync, so the backend syncs the
    kind directory on every successful immutable read call.
+
+
+## Compact leaf read contract (experimental extension)
+
+For a native page mapped by a compact leaf, the reader uses the dictionary
+entry from that exact mapping after it verifies the node digest and decodes
+its geometry. The entry binds the pack ID, page size, page count and complete
+little-endian CRC-32C table. Two compact entries encountered for the same pack
+in one session must agree on geometry and table digest, even after node eviction.
+A conventional mapping still uses the physical pack header and checksum table.
+Neither source supplies cache entries for the other, even for the same pack ID.
+
+A cold compact run reads only the requested payload range. It checks alignment,
+page bounds and the exact object length `64 + page_count * (page_size + 4)`
+by fresh stat or a checked range response. It verifies every fetched page,
+including speculative pages, against the entry at its physical ordinal before
+admission. Errors never trigger a retry with conventional metadata or base data.
+A warm hit requires the same verification source and valid bounds. It checks
+size again unless the reader explicitly enables validation reuse, which cannot
+detect later deletion or truncation. Compact slices do not inspect the physical
+header or trailer or verify the whole pack digest. Full pack reads still do.

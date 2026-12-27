@@ -65,13 +65,15 @@ write_native(os_store_t &store, const char *branch, const engine_config_t &confi
 node_t
 expected_node(const bytes_t &image, map_policy_t policy)
 {
-    const auto pack = sha256(encode_pack(12, image).value()).value();
+    const auto encoded = encode_pack(12, image).value();
+    const auto pack    = sha256(encoded).value();
     node_t     node;
     if (policy == map_policy_t::hybrid) {
         node.level    = 1;
         node.slots[0] = {slot_kind_t::native_extent, pack, k_pack_header_bytes};
     }
     else {
+        node.packs.push_back(leaf_pack_from_encoded(pack, encoded).value().value());
         for (size_t i = 0; i < node.slots.size(); ++i)
             node.slots[i] = {slot_kind_t::page, pack, k_pack_header_bytes + i * page};
     }

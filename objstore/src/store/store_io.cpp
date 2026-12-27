@@ -366,7 +366,8 @@ check_header_range(const pack_header_t &header, std::uint64_t byte_offset, std::
 result_t<pack_header_t>
 prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                    std::size_t page_size, std::size_t required_pages, pack_header_cache_t *hdr_cache,
-                   std::optional<std::uint64_t> *range_total, std::span<std::byte> &prefix)
+                   std::optional<std::uint64_t> *range_total, std::span<std::byte> &prefix,
+                   const leaf_pack_t *leaf_pack = nullptr, bool reuse_validation = false)
 {
     if (auto valid = validate_object_id(pack_id_hex); !valid)
         return std::unexpected(std::move(valid.error()));
@@ -374,7 +375,16 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
         page_size > (1ULL << k_max_page_log2) || !required_pages)
         return fail(errc_t::invalid_argument, "invalid page size or count");
 
-    const bool reuse        = hdr_cache && hdr_cache->reuse_page_stat;
+    if (leaf_pack) {
+        const auto &header = leaf_pack->header;
+        if (auto local = check_header_range(header, byte_offset, page_size, required_pages); !local)
+            return std::unexpected(std::move(local.error()));
+        if (format_hex64(leaf_pack->id) != pack_id_hex || leaf_pack->crcs.size() != 4 * header.page_count)
+            return fail(errc_t::corrupt, "invalid compact pack binding");
+        if (reuse_validation)
+            return header;
+    }
+    const bool reuse        = leaf_pack || (hdr_cache && hdr_cache->reuse_page_stat);
     bool       check_on_get = false;
 #ifdef OBJSTORE_WITH_S3
     // The generic checked-range fallback does not verify Content-Range. Require direct S3.
@@ -392,7 +402,8 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
             return std::unexpected(std::move(meta.error()));
         size = meta->size;
     }
-    auto header = read_header(store, pack_id_hex, hdr_cache, size, prefix);
+    result_t<pack_header_t> header = leaf_pack ? result_t<pack_header_t>{leaf_pack->header}
+                                              : read_header(store, pack_id_hex, hdr_cache, size, prefix);
     if (!header)
         return std::unexpected(std::move(header.error()));
     if (!reuse) {
@@ -430,8 +441,13 @@ check_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint6
 result_t<pack_header_t>
 check_warm_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                       std::size_t page_size, std::size_t required_pages, pack_header_cache_t &hdr_cache,
-                      bool reuse_validation)
+                      bool reuse_validation, const leaf_pack_t *leaf_pack)
 {
+    if (leaf_pack) {
+        std::span<std::byte> prefix;
+        return prepare_pack_range(store, pack_id_hex, byte_offset, page_size, required_pages, nullptr,
+                                  nullptr, prefix, leaf_pack, reuse_validation);
+    }
     if (reuse_validation) {
         if (auto valid = validate_object_id(pack_id_hex); !valid)
             return std::unexpected(std::move(valid.error()));
@@ -517,7 +533,8 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
                              : std::span<std::byte>{};
     const bool joining = !prefix.empty();
     auto       header  = prepare_pack_range(store, pack_id_hex, byte_offset, page_size,
-                                            std::max(required_pages, count), hdr_cache, &checked_size, prefix);
+                                            std::max(required_pages, count), hdr_cache, &checked_size, prefix,
+                                            leaf_pack);
     const bool joined  = joining && prefix.empty();
     if (!header)
         return std::unexpected(std::move(header.error()));
@@ -533,10 +550,6 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     reuse = merge && hdr_cache && hdr_cache->reuse_crc &&
             header->page_count <= pack_header_cache_t::max_crc_table / 4;
 #endif
-    if (leaf_pack && (!checked_size || leaf_pack->header.page_count != header->page_count ||
-                      leaf_pack->header.page_log2 != header->page_log2 ||
-                      leaf_pack->crcs.size() != 4 * header->page_count || format_hex64(leaf_pack->id) != pack_id_hex))
-        return fail(errc_t::corrupt, "invalid compact pack binding");
     const auto cached = leaf_pack ? bytes_t(leaf_pack->crcs) : reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
     const bool             hit    = cached.size() == 4 * header->page_count;
     std::vector<std::byte> fetched;
@@ -571,7 +584,7 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     }
     for (std::size_t i = 0; i < count; ++i) {
         if (crc32c(out.subspan(i * page_size, page_size)) != read_le<std::uint32_t>(crcs, 4 * i)) {
-            if (hit)
+            if (hit && !leaf_pack)
                 hdr_cache->forget_pack(std::string(pack_id_hex));
             return fail(errc_t::corrupt, "pack page checksum mismatch");
         }

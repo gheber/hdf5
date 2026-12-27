@@ -266,8 +266,58 @@ test_checksums(immutable_kind_t kind, auto read, const bytes_t &bytes, std::size
 }
 
 void
+test_compact_reads(const bytes_t &bytes)
+{
+    fixture_t f;
+    const auto id = object_id(bytes);
+    const auto path = f.put(pack, id, bytes);
+    leaf_pack_t leaf{};
+    leaf.id = sha256(bytes).value();
+    leaf.header = decode_pack_header(bytes).value();
+    leaf.crcs.assign(bytes.end() - 12, bytes.end());
+    leaf.table_digest = sha256(leaf.crcs).value();
+    pack_header_cache_t cache;
+    cache.join_prefix = cache.reuse_crc = true;
+    bytes_t out(page_size, std::byte{0xa5});
+    auto compact = [&] {
+        return read_pack_page(*f.store, id, k_pack_header_bytes, page_size, out, &cache, 1, &leaf);
+    };
+    flip_bit(path, 0, bytes.front());
+    flip_bit(path, bytes.size() - 12, bytes[bytes.size() - 12]);
+    CHECK(compact());
+    CHECK(std::ranges::equal(out, std::span(bytes).subspan(k_pack_header_bytes, page_size)));
+    CHECK(cache.by_pack_id.empty() && cache.crc_tables.empty());
+    check_page(*f.store, id, bytes, 0, errc_t::corrupt, cache);
+    cache.by_pack_id.emplace(id, pack_header_t{12, 1});
+    cache.save_crc(id, bytes_t(12));
+    CHECK(compact());
+    CHECK(check_warm_pack_range(*f.store, id, k_pack_header_bytes, page_size, 3, cache, false, &leaf));
+    CHECK(fails(check_warm_pack_range(*f.store, id, k_pack_header_bytes, page_size, 4, cache, true, &leaf),
+                errc_t::corrupt));
+    const auto before = out;
+    leaf.crcs.front() ^= std::byte{1};
+    CHECK(fails(compact(), errc_t::corrupt) && out == before);
+    leaf.crcs.front() ^= std::byte{1};
+    CHECK(cache.by_pack_id.at(id).page_count == 1 && cache.find_crc(id).size() == 12);
+    bytes_t run(2 * page_size);
+    flip_bit(path, k_pack_header_bytes + 2 * page_size, bytes[k_pack_header_bytes + 2 * page_size]);
+    CHECK(fails(read_pack_pages(*f.store, id, k_pack_header_bytes + page_size, page_size, 2, run,
+                                nullptr, 1, &leaf), errc_t::corrupt));
+    fs::resize_file(path, bytes.size() + 1);
+    CHECK(fails(compact(), errc_t::corrupt));
+    fs::resize_file(path, bytes.size() - 1);
+    CHECK(fails(compact(), errc_t::short_object));
+    CHECK(fails(check_warm_pack_range(*f.store, id, k_pack_header_bytes, page_size, 1, cache, false, &leaf),
+                errc_t::short_object));
+    CHECK(check_warm_pack_range(*f.store, id, k_pack_header_bytes, page_size, 1, cache, true, &leaf));
+    CHECK(fs::remove(path));
+    CHECK(fails(compact(), errc_t::not_found) && out == before);
+}
+
+void
 test_warm_cache(const bytes_t &bytes)
 {
+    test_compact_reads(bytes);
     const auto id = object_id(bytes);
     for (bool truncate : {true, false}) {
         fixture_t           f;

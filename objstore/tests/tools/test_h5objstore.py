@@ -72,16 +72,57 @@ class S3(BaseHTTPRequestHandler):
                 self.server.unexpected.append(self.command)
 
 
+def crc32c(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+    return struct.pack('<I', crc ^ 0xffffffff)
+
+
+def conventional_tip(server, tip):
+    # These imports have a single sparse root. Reuse its original bitmap header
+    # and expand compact ordinals into conventional page slots for range tests.
+    def read(key):
+        if isinstance(server, Path):
+            return (server / key).read_bytes()
+        return server.objects['/test-bucket/images/' + key]
+
+    def put(kind, data):
+        digest = hashlib.sha256(data).hexdigest()
+        key = kind + '/' + digest
+        if isinstance(server, Path):
+            (server / key).write_bytes(data)
+        else:
+            server.objects['/test-bucket/images/' + key] = data
+        return digest
+
+    body = bytearray(read('commits/' + tip)[:-4])
+    leaf = read('nodes/' + body[80:112].hex())
+    assert leaf[:8] == b'X5OSNOD1' and leaf[10] == 0
+    packs = []
+    pos = 36
+    for _ in range(struct.unpack_from('<I', leaf, 32)[0]):
+        key, stride, pages = struct.unpack_from('<32sII', leaf, pos)
+        packs.append((key, stride))
+        pos += 40 + 4 * pages
+    bitmap = bytearray(32)
+    slots = bytearray()
+    for slot, index, ordinal in struct.iter_unpack('<HHI', leaf[pos:]):
+        bitmap[slot // 8] |= 1 << (slot % 8)
+        key, stride = packs[index]
+        slots.extend(struct.pack('<B7x32sQ', 2, key, 64 + ordinal * stride))
+    assert crc32c(bitmap) == leaf[16:20]
+    node = b'H' + leaf[1:32] + bitmap + slots
+    body[80:112] = bytes.fromhex(put('nodes', node))
+    body[48:64] = os.urandom(16)
+    body[172:176] = crc32c(body[:172])
+    return put('commits', bytes(body) + crc32c(body))
+
+
 def commit_variant(original, case):
     # Preserve both CRC32C fields so export reaches the binding or image check.
-    def crc32c(data):
-        crc = 0xffffffff
-        for byte in data:
-            crc ^= byte
-            for _ in range(8):
-                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
-        return struct.pack('<I', crc ^ 0xffffffff)
-
     body = bytearray(original[:-4])
     if case == 'signature':
         struct.pack_into('<Q', body, 64, 8)  # Logical EOF, just the signature.
@@ -185,6 +226,13 @@ def exercise(tmp, server=None):
         last = packs[-1]
         data = server.objects[last]
         server.objects[last] = data[:-1] + bytes([data[-1] ^ 1])
+        # Compact reads trust the mapping; conventional reads require the physical CRC.
+        run('export', store, tip, output)
+        assert output.read_bytes() == source.read_bytes()
+        output.unlink()
+        run('export', store, conventional_tip(server, tip), output, error='pack page checksum mismatch')
+        assert not output.exists() and not list(tmp.glob('.h5objstore-*'))
+        server.objects[last] = data[:64] + bytes([data[64] ^ 1]) + data[65:]
         run('export', store, tip, output, error='pack page checksum mismatch')
         assert not output.exists() and not list(tmp.glob('.h5objstore-*'))
         server.objects[last] = data

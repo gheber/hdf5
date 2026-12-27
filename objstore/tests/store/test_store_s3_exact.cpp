@@ -307,7 +307,7 @@ contents(std::uint64_t number)
 }
 
 scenario_t
-dense(map_policy_t policy)
+dense(map_policy_t policy, bool conventional = false)
 {
     scratch_dir_t  dir("s3_exact_dense");
     auto           store = local_store_t::open({dir.lineage_root(), dir.external_root()}).value();
@@ -327,16 +327,27 @@ dense(map_policy_t policy)
     const auto r = writer->publish();
     CHECK(r.status == publish_status_t::published);
     writer.reset();
-    const auto c    = read_commit(*store, format_hex64(r.commit_id)).value();
-    const auto root = read_node_with_extents(*store, format_hex64(c.root_node_id), 12).value();
+    auto c    = read_commit(*store, format_hex64(r.commit_id)).value();
+    auto root = read_node_with_extents(*store, format_hex64(c.root_node_id), 12).value();
     if (policy == map_policy_t::fixed) {
-        CHECK(c.height == 1);
+        CHECK(c.height == 1 && root.packs.size() == 1);
         for (const auto &slot : root.slots)
             CHECK(slot.kind == slot_kind_t::page);
     }
     else
         CHECK(c.height == 2 && root.slots[0].kind == slot_kind_t::native_extent);
-    return stage(dir, *store, r.commit_id, std::move(expected));
+    if (!conventional)
+        return stage(dir, *store, r.commit_id, std::move(expected));
+
+    // Preserve the physical CRC range tests with the same pack and a conventional leaf.
+    CHECK(policy == map_policy_t::fixed);
+    const auto compact = format_hex64(c.root_node_id);
+    root.packs.clear();
+    c.root_node_id = write_node(*store, root).value().id;
+    c.op_id        = mint_id128().value();
+    auto s = stage(dir, *store, write_commit(*store, c).value().id, std::move(expected));
+    CHECK(s.objects.erase("/bucket/lineage/nodes/" + compact) == 1); // Only reachable objects in matrix.
+    return s;
 }
 
 // Observe the actual response body after slicing pack ranges. HEAD advertises size but sends no body.
@@ -548,8 +559,9 @@ shared_nodes()
                     t.bytes);
         CHECK(t.node_heads == (control == off_a ? na : nb));
         std::size_t expected_bytes = 0;
+        // The original leaves each carry both pack CRCs. Only the new right leaf has one CRC.
         for (const auto &path : gets)
-            expected_bytes += path == na[0] || path == nb[0] ? 160 : 112; // Two children or one page.
+            expected_bytes += (path == na[0] || path == nb[0]) ? 160 : (path == nb[2] ? 88 : 92);
         CHECK(t.node_gets == gets && t.node_bytes == expected_bytes);
         CHECK(t.heads == base.heads && t.gets - gets.size() == base.gets - base.node_gets.size());
         CHECK(t.bytes - t.node_bytes == base.bytes - base.node_bytes);
@@ -567,7 +579,8 @@ exercise(std::string_view test)
 {
     if (test == "dense") {
         shared_nodes();
-        const auto fixed  = dense(map_policy_t::fixed);
+        matrix(dense(map_policy_t::fixed));
+        const auto fixed  = dense(map_policy_t::fixed, true);
         const auto hybrid = dense(map_policy_t::hybrid);
         CHECK(fixed.expected == hybrid.expected);
         for (const auto *s : {&fixed, &hybrid})

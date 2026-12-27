@@ -6,6 +6,7 @@
 
 #include "counted_store.hpp"
 #include "engine_fixture.hpp"
+#include "../../src/engine/radix.hpp"
 
 using namespace objstore;
 using namespace objstore_test;
@@ -101,7 +102,15 @@ codec()
     auto decoded = decode_node_with_extents(f.wire, 12).value();
     CHECK(decoded.slots[1].byte_offset == 64 + 2 * page && decoded.slots[1].object_id == f.pack.id);
     CHECK(!decode_node_with_extents(f.wire, 13));
-    CHECK(encode_node(decoded).value()[0] == std::byte{'H'});
+    CHECK(encode_node(decoded).value() == f.wire);
+    auto incomplete = decoded;
+    incomplete.packs.front().crcs.pop_back();
+    CHECK(!encode_node(incomplete));
+    incomplete = decoded;
+    incomplete.slots[2] = {slot_kind_t::page, {7}, 64};
+    CHECK(!encode_node(incomplete));
+    incomplete.slots[2] = {slot_kind_t::external_page, {7}, 64};
+    CHECK(!encode_node(incomplete));
     CHECK(valid_node_size(f.wire.size()));
     for (std::size_t n = 0; n < f.wire.size(); ++n)
         CHECK(!decode_node(std::span(f.wire).first(n)));
@@ -141,7 +150,9 @@ codec()
     f.wire.resize(88 + 256 * 8);
     for (unsigned i = 0; i < 256; ++i)
         put(f.wire, 88 + 8 * i, i);
-    CHECK(decode_node(f.wire).value().slots.back().object_id == f.pack.id);
+    const auto dense_leaf = decode_node(f.wire).value();
+    CHECK(dense_leaf.slots.back().object_id == f.pack.id);
+    CHECK(encode_node(dense_leaf).value() == f.wire);
 }
 
 void
@@ -206,6 +217,91 @@ conflicting_tables()
 }
 
 void
+import_layout()
+{
+    base_fixture_t f;
+    test_journal_t owner;
+    genesis_spec_t spec;
+    spec.branch = "image";
+    spec.page_log2 = 16;
+    CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, spec.branch, {}).value();
+    // Same geometry and flush boundaries as h5objstore import.
+    bytes_t chunk(8 << 20, std::byte{11});
+    CHECK(writer->set_eoa(2 * chunk.size()));
+    CHECK(writer->write(0, chunk) && writer->flush());
+    chunk.front() = std::byte{22};
+    CHECK(writer->write(chunk.size(), chunk) && writer->flush());
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    const auto head = read_commit(*f.store, format_hex64(result.commit_id)).value();
+    CHECK(head.height == 1);
+    const auto leaf = read_node_with_extents(*f.store, format_hex64(head.root_node_id), 16).value();
+    CHECK(leaf.packs.size() == 2 && leaf.packs[0].id != leaf.packs[1].id);
+    for (const auto &pack : leaf.packs) {
+        const auto encoded = f.store->get_immutable(immutable_kind_t::pack, format_hex64(pack.id),
+                                                     k_default_pack_target).value();
+        CHECK(pack.header.page_count == 128);
+        CHECK(std::ranges::equal(pack.crcs, std::span(encoded).last(512)));
+    }
+    CHECK(leaf.slots[128].object_id == leaf.packs[1].id && leaf.slots[128].byte_offset == 64);
+}
+
+void
+size_limit()
+{
+    constexpr auto pages = (k_max_node_bytes - k_node_header_bytes - 4 - 40 - 8) / 4;
+    const auto encoded = encode_pack(5, bytes_t(pages * 32)).value();
+    const auto id = sha256(encoded).value();
+    node_t leaf;
+    leaf.packs.push_back(leaf_pack_from_encoded(id, encoded).value().value());
+    leaf.slots[0] = {slot_kind_t::page, id, 64};
+    const auto exact = encode_node(leaf).value();
+    CHECK(exact.size() == k_max_node_bytes && decode_node(exact).value().packs.size() == 1);
+    leaf.slots[1] = leaf.slots[0];
+    CHECK(!encode_node(leaf));
+    const auto large = encode_pack(5, bytes_t((pages + 1) * 32)).value();
+    CHECK(!leaf_pack_from_encoded(sha256(large).value(), large).value());
+}
+
+void
+downgrade()
+{
+    base_fixture_t f;
+    const auto g = page_geometry_t::make(5).value();
+    radix_t tree(*f.store, g, 0);
+    auto make_pack = [&](unsigned count) {
+        const bytes_t payload(count * 32, std::byte{11});
+        const auto id = write_pack(*f.store, 5, payload).value().id;
+        return leaf_pack_from_encoded(id, encode_pack(5, payload).value()).value().value();
+    };
+    const auto original = make_pack(32);
+    for (unsigned count : {3020u, 3050u}) { // Overflow with overhead only, then CRC bytes alone.
+        const auto staged = make_pack(count);
+        const std::array edits{radix_edit_t{1, {slot_kind_t::page, staged.id, 64}, &staged}};
+        auto rebuild = [&](leaf_pack_t pack) {
+            node_t leaf;
+            leaf.slots[0] = {slot_kind_t::page, pack.id, 64};
+            leaf.packs.push_back(pack);
+            const auto root = write_node(*f.store, leaf).value().id;
+            return tree.rebuild({root, 1}, g.page_limit(), edits);
+        };
+        const auto root = rebuild(original).value();
+        const auto leaf = read_node_with_extents(*f.store, format_hex64(root.root_node_id), 5).value();
+        CHECK(leaf.packs.empty() && leaf.slots[0].object_id == original.id && leaf.slots[1].object_id == staged.id);
+        auto bad = original;
+        bad.crcs.back() ^= std::byte{1}; // Valid node digest, conflicting unmapped ordinal.
+        bad.table_digest = sha256(bad.crcs).value();
+        check_error(rebuild(bad), errc_t::corrupt);
+        bad = original;
+        --bad.header.page_count;
+        bad.crcs.resize(4 * bad.header.page_count);
+        bad.table_digest = sha256(bad.crcs).value();
+        check_error(rebuild(bad), errc_t::corrupt);
+    }
+}
+
+void
 rewrite()
 {
     fixture_t f;
@@ -222,7 +318,13 @@ rewrite()
     const auto head = read_commit(*f.store, format_hex64(result.commit_id)).value();
     auto bytes = f.store->get_immutable(immutable_kind_t::node, format_hex64(head.root_node_id),
                                         k_max_node_bytes).value();
-    CHECK(bytes[0] == std::byte{'H'});
+    CHECK(bytes[0] == std::byte{'X'});
+    const auto leaf = decode_node_with_extents(bytes, 12).value();
+    CHECK(leaf.packs.size() == 2);
+    CHECK(leaf.packs[0].id == leaf.slots[0].object_id);
+    CHECK(leaf.packs[1].id == f.pack.id && leaf.slots[1].byte_offset == 64 + 2 * page);
+    CHECK(leaf.packs[1].crcs == decode_node(f.wire).value().packs.front().crcs);
+    CHECK(encode_node(leaf).value() == bytes);
     auto reader = session_t::open_commit(*f.store, result.commit_id, {}).value();
     CHECK(reader->set_eoa(2 * page));
     check_bytes(*reader, 0, std::span(f.payload).subspan(page));
@@ -236,6 +338,9 @@ main()
         codec();
         reads();
         conflicting_tables();
+        size_limit();
+        import_layout();
+        downgrade();
         rewrite();
     });
 }

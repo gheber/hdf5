@@ -37,12 +37,14 @@ struct pack_object_t {
 // Per session, externally synchronized. A cold page read always checks a fresh size. A warm hit does too,
 // unless the caller opts in to reuse_validation (see check_warm_pack_range).
 struct pack_header_cache_t {
-    struct cached_header_t : pack_header_t {
-        cached_header_t(pack_header_t header = {}) : pack_header_t(header) {}
-        // Detect contradictions across leaf eviction without retaining unbounded CRC tables.
-        std::optional<sha256_t> leaf_table_digest;
+    // Only physical pack headers belong here. Leaf fingerprints detect contradictions
+    // across node eviction but never authorize a conventional read.
+    std::unordered_map<std::string, pack_header_t> by_pack_id;
+    struct leaf_fingerprint_t {
+        pack_header_t header;
+        sha256_t      table_digest;
     };
-    std::unordered_map<std::string, cached_header_t> by_pack_id;
+    std::unordered_map<std::string, leaf_fingerprint_t> leaf_fingerprints;
     bool reuse_page_stat = false; // Only within one page access or one coalesced run, never across hits.
     // Per-reader LRU of raw checksum tables. A worker only needs a private copy of its own pack's table.
     // The cache holds at most max_crc_packs tables and max_crc_bytes bytes in total, and no single table
@@ -103,13 +105,14 @@ result_t<pack_header_t> check_pack_range(object_store_t &store, std::string_view
                                          std::size_t          required_pages,
                                          pack_header_cache_t *hdr_cache = nullptr);
 
-// Check a slice that is already warm in a verified page cache. With reuse_validation and a cached header the
-// store is not asked: only the geometry and the slice bounds are checked locally. Otherwise this is exactly
-// check_pack_range with a fresh stat. Experimental: reuse cannot see deletion or truncation of the pack.
+// On warm and cold reads leaf_pack must come from the verified mapping, if supplied.
+// It provides geometry and CRCs independently of the physical pack cache.
+// Warm reuse with that mapping or a cached physical header checks bounds locally;
+// it cannot see deletion or truncation. Otherwise check a fresh size.
 result_t<pack_header_t> check_warm_pack_range(object_store_t &store, std::string_view pack_id_hex,
                                               std::uint64_t byte_offset, std::size_t page_size,
                                               std::size_t required_pages, pack_header_cache_t &hdr_cache,
-                                              bool reuse_validation);
+                                              bool reuse_validation, const leaf_pack_t *leaf_pack = nullptr);
 
 // Verify just this page's CRC, not the whole pack's SHA-256. On failure out is unchanged.
 // For an extent, require the selected page and its entire remaining suffix to fit the payload.
