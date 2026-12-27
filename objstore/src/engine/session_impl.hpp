@@ -375,7 +375,8 @@ struct session_impl_t {
     eresult_t<void>            fail(engine_error_t error);
 
     // A non-null located supplies the already looked-up radix result (empty means unmapped).
-    using located_t = std::optional<node_slot_t>;
+    using located_t = std::optional<radix_slot_t>;
+    eresult_t<located_t> locate_page(std::uint64_t page);
     eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out,
                                 const located_t *located = nullptr);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr);

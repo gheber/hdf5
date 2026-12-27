@@ -281,7 +281,7 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared, unsi
     return ptr;
 }
 
-eresult_t<std::optional<node_slot_t>>
+eresult_t<std::optional<radix_slot_t>>
 radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
 {
     if (shared && &shared->store_ != &store_)
@@ -309,8 +309,17 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
             observations_->finish(page, depth, &(*object)->node);
         if (slot.kind == slot_kind_t::empty)
             return std::nullopt;
-        if (slot.kind != slot_kind_t::child)
-            return slot;
+        if (slot.kind != slot_kind_t::child) {
+            radix_slot_t result{slot, {}};
+            const auto  &packs = (*object)->node.packs;
+            if (!packs.empty()) {
+                auto it = std::ranges::find(packs, slot.object_id, &leaf_pack_t::id);
+                if (it == packs.end())
+                    return corrupt("missing leaf pack");
+                result.pack = std::shared_ptr<const leaf_pack_t>(*object, &*it);
+            }
+            return result;
+        }
         id = slot.object_id;
     }
 }

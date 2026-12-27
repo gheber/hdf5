@@ -323,6 +323,28 @@ session_t::set_eoa(std::uint64_t eoa)
     return {};
 }
 
+eresult_t<session_impl_t::located_t>
+session_impl_t::locate_page(std::uint64_t page)
+{
+    auto slot = radix.lookup(root(), page, config.shared_node_cache);
+    if (!slot || !*slot || !(**slot).pack)
+        return slot;
+    // Only radix returns a digest-verified leaf, including on private and shared cache hits.
+    const auto &pack = *(**slot).pack;
+    const auto  id   = format_hex64(pack.id);
+    auto       &known = headers.by_pack_id.try_emplace(id, pack.header).first->second;
+    if (known.page_log2 != pack.header.page_log2 || known.page_count != pack.header.page_count ||
+        (known.leaf_table_digest && *known.leaf_table_digest != pack.table_digest))
+        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "conflicting leaf pack metadata"});
+    if (!known.leaf_table_digest) {
+        auto cached = headers.find_crc(id);
+        if (!cached.empty() && !std::ranges::equal(cached, pack.crcs))
+            return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "conflicting pack table"});
+        known.leaf_table_digest = pack.table_digest;
+    }
+    return slot;
+}
+
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
 session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
@@ -333,9 +355,9 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         std::ranges::copy(std::span(it->second).subspan(offset, out.size()), out.begin());
         return true;
     }
-    node_slot_t slot;
+    radix_slot_t slot;
     if (auto current = staged.find(page); current != staged.end())
-        slot = current->second;
+        slot = {current->second, {}};
     else if (located) {
         if (!*located)
             return false;
@@ -344,7 +366,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     else {
         if (page >= mask_from)
             return false;
-        auto inherited = radix.lookup(root(), page, config.shared_node_cache);
+        auto inherited = locate_page(page);
         if (!inherited)
             return std::unexpected(std::move(inherited.error()));
         if (!*inherited)
@@ -370,7 +392,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     const auto id = format_hex64(slot.object_id);
     // Writers must see backend failures even for staged or previously verified slices.
     const bool cacheable    = !prior && config.page_cache_max != 0;
-    headers.reuse_page_stat = cacheable;
+    headers.reuse_page_stat = cacheable || slot.pack;
     const auto index        = cacheable ? cache_key(page) : 0;
     auto       pack_error   = [&](error_t error) -> eresult_t<bool> {
         if (prior)
@@ -401,8 +423,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (cacheable || out.size() != geometry.size())
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
-    auto read =
-        read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers, required_pages);
+    auto read = read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers,
+                               required_pages, slot.pack.get());
     if (!read)
         return pack_error(std::move(read.error()));
     if (!partial.empty())
@@ -468,7 +490,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         if (pg >= mask_from)
             return located_t{};
-        return radix.lookup(root(), pg, config.shared_node_cache);
+        return locate_page(pg);
     };
     auto native = [](const located_t &l) {
         return l && (l->kind == slot_kind_t::page || l->kind == slot_kind_t::native_extent);
@@ -524,7 +546,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             auto       slot = locate(pg);
             if (!slot)
                 return std::unexpected(std::move(slot.error()));
-            if (!native(*slot))
+            if (!native(*slot) || (**slot).pack) // Compact mappings need only a payload range.
                 break;
             const auto &mapping = **slot;
             if (!i)
@@ -586,6 +608,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         std::string                   id;
         bytes_t                       pages;
         pack_header_cache_t           cache;
+        std::shared_ptr<const leaf_pack_t> leaf_pack;
         std::optional<result_t<void>> outcome = std::nullopt;
     };
     std::vector<run_t> wave;
@@ -603,7 +626,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 }
             } restore{m7_s3::set_http_sink({wave_sink.admit, wave_sink.record, wave_sink.user, parallel})};
             return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize, run.pages,
-                                                 &run.cache);
+                                   &run.cache, 1, run.leaf_pack.get());
         };
         for (std::size_t i = 0; i + 1 < wave.size(); ++i) {
             try {
@@ -711,7 +734,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                 if (extent)
                     next_off = physical(pg, hs);
                 else if (next && native(*next) && (**next).kind == slot_kind_t::page &&
-                         (**next).object_id == hs.object_id && previous <= u64_max - psize &&
+                         bool((**next).pack) == bool(hs.pack) && (**next).object_id == hs.object_id &&
+                         previous <= u64_max - psize &&
                          (**next).byte_offset == previous + psize)
                     next_off = (**next).byte_offset;
                 hit = next_off ? warm_at(pg, *next_off, hs.object_id) : nullptr;
@@ -755,7 +779,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             const bool more = can_extend();
             if (more || !wave.empty()) {
                 auto &run                 = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
-                                                              bytes_t(count * psize), pack_header_cache_t{});
+                                                              bytes_t(count * psize), pack_header_cache_t{},
+                                                              (**head).pack);
                 run.cache.reuse_page_stat = true;
                 run.cache.reuse_crc       = headers.reuse_crc;
                 run.cache.join_prefix     = headers.join_prefix;
@@ -858,7 +883,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         else {
             const auto fetched = count + ahead;
             bytes_t    buffer(fetched * psize);
-            auto read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required);
+            auto read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required,
+                                        hs.pack.get());
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));

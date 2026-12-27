@@ -22,6 +22,11 @@ struct radix_root_t {
     bool operator==(const radix_root_t &) const noexcept = default;
 };
 
+// Keep the selected dictionary entry alive through lookahead and worker dispatch, even without a FIFO.
+struct radix_slot_t : node_slot_t {
+    std::shared_ptr<const leaf_pack_t> pack;
+};
+
 struct radix_edit_t {
     std::uint64_t page;
     node_slot_t   slot;
@@ -45,8 +50,8 @@ class radix_t {
 
     // Return the terminal slot as stored (extent offsets name the first page).
     // Only a successful nullopt denotes a hole. No pack I/O.
-    eresult_t<std::optional<node_slot_t>> lookup(radix_root_t root, std::uint64_t page,
-                                                 node_cache_t *shared = nullptr);
+    eresult_t<std::optional<radix_slot_t>> lookup(radix_root_t root, std::uint64_t page,
+                                                  node_cache_t *shared = nullptr);
 
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.

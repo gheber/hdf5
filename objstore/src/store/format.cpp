@@ -436,11 +436,98 @@ encode_node(const node_t &node)
     return bytes;
 }
 
+// The dictionary is part of the node digest. Do not use any of it for I/O until read_object has
+// checked that digest. A size-only pass walks bounded lengths without allocating or hashing tables.
+namespace {
+result_t<std::size_t>
+compact_leaf(bytes_t bytes, node_t *node = nullptr, std::uint8_t page_log2 = 0)
+{
+    if (bytes.size() > k_max_node_bytes)
+        return codec_error(errc_t::corrupt, "oversized compact leaf");
+    std::array<std::byte, k_node_header_bytes> header;
+    std::ranges::copy(bytes.first(header.size()), header.begin());
+    header[0] = std::byte{'H'}; // The converter changes only byte zero, not the legacy CRC.
+    const bool sparse = header[11] == bitmap_encoding;
+    const auto count  = read_le<std::uint16_t>(header, 14);
+    if (!valid_header(header, node_magic) || header[10] != std::byte{} ||
+        read_le<std::uint16_t>(header, 12) != k_node_fanout_m1 || !reserved_zero(bytes.subspan(20, 8)) ||
+        (sparse ? !count || count >= k_node_fanout_m1
+                : header[11] != dense_encoding || !reserved_zero(bytes.subspan(14, 6))))
+        return codec_error(errc_t::corrupt, "invalid compact leaf header");
+
+    auto tail = bytes.subspan(header.size());
+    if (tail.size() < 4)
+        return codec_error(errc_t::short_object, "short dictionary count");
+    const auto packs = read_le<std::uint32_t>(tail, 0);
+    if (!packs || packs > (sparse ? count : k_node_fanout_m1))
+        return codec_error(errc_t::corrupt, "invalid compact dictionary count");
+    tail = tail.subspan(4);
+    if (node)
+        node->packs.reserve(packs);
+    for (unsigned i = 0; i < packs; ++i) {
+        if (tail.size() < 40)
+            return codec_error(errc_t::short_object, "short dictionary entry");
+        const auto size  = read_le<std::uint32_t>(tail, 32);
+        const auto pages = read_le<std::uint32_t>(tail, 36);
+        const auto log2  = static_cast<std::uint8_t>(std::countr_zero(size));
+        if (!std::has_single_bit(size) || !valid_page_log2(log2) || (page_log2 && log2 != page_log2) ||
+            !pages || pages > k_max_pack_payload_bytes / size || pages > k_max_node_bytes / 4)
+            return codec_error(errc_t::corrupt, "invalid compact pack geometry");
+        page_log2 = log2;
+        if (tail.size() - 40 < 4 * pages)
+            return codec_error(errc_t::short_object, "short compact checksum table");
+        if (node) {
+            sha256_t id;
+            read_id(tail, 0, id);
+            if (is_all_zero(id) || std::ranges::find(node->packs, id, &leaf_pack_t::id) != node->packs.end())
+                return codec_error(errc_t::corrupt, "zero or duplicate compact pack ID");
+            const auto table  = tail.subspan(40, 4 * pages);
+            auto       digest = sha256(table);
+            if (!digest)
+                return std::unexpected(std::move(digest.error()));
+            node->packs.push_back({id, {log2, pages}, {table.begin(), table.end()}, *digest});
+        }
+        tail = tail.subspan(40 + 4 * pages);
+    }
+    // The old dense encoding also permits holes. Its count field is reserved, not a population.
+    const auto mappings = sparse ? count : tail.size() / 8;
+    if (tail.size() < 8 * mappings || (!sparse && tail.size() % 8))
+        return codec_error(errc_t::short_object, "short compact mapping");
+    if (mappings < packs || mappings > k_node_fanout_m1 || tail.size() != 8 * mappings)
+        return codec_error(errc_t::corrupt, "invalid compact mapping count");
+    if (!node)
+        return bytes.size();
+
+    std::array<std::byte, k_node_bitmap_bytes> bitmap{};
+    unsigned next_pack = 0, next_slot = 0;
+    while (!tail.empty()) {
+        const auto slot    = read_le<std::uint16_t>(tail, 0);
+        const auto index   = read_le<std::uint16_t>(tail, 2);
+        const auto ordinal = read_le<std::uint32_t>(tail, 4);
+        if (slot < next_slot || slot >= k_node_fanout_m1 || index > next_pack || index >= packs)
+            return codec_error(errc_t::corrupt, "noncanonical compact mapping");
+        next_slot = slot + 1;
+        next_pack += index == next_pack;
+        const auto &pack = node->packs[index];
+        if (ordinal >= pack.header.page_count)
+            return codec_error(errc_t::corrupt, "compact ordinal outside pack");
+        node->slots[slot] = {slot_kind_t::page, pack.id, k_pack_header_bytes + (std::uint64_t{ordinal} << page_log2)};
+        bitmap[slot / 8] |= std::byte{1} << (slot % 8);
+        tail = tail.subspan(8);
+    }
+    if (next_pack != packs || (sparse && crc32c(bitmap) != read_le<std::uint32_t>(header, 16)))
+        return codec_error(errc_t::corrupt, "unused dictionary entry or inconsistent compact bitmap");
+    return bytes.size();
+}
+} // namespace
+
 result_t<std::size_t>
 format_detail::node_size(bytes_t bytes) noexcept
 {
     if (bytes.size() < k_node_header_bytes)
         return codec_error(errc_t::short_object, "short node header");
+    if (bytes[0] == std::byte{'X'})
+        return compact_leaf(bytes);
     if (!valid_header(bytes.first(k_node_header_bytes), node_magic, k_format_version_v2) ||
         (read_le<std::uint16_t>(bytes, 8) == k_format_version_v2 && bytes[10] > std::byte{1}) ||
         read_le<std::uint8_t>(bytes, 10) >= k_max_tree_height ||
@@ -463,6 +550,17 @@ decode_node(bytes_t bytes) noexcept
 result_t<node_t>
 decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
 {
+    if (bytes.size() >= k_node_header_bytes && bytes[0] == std::byte{'X'}) {
+        try {
+            node_t leaf;
+            if (auto decoded = compact_leaf(bytes, &leaf, page_log2); !decoded)
+                return std::unexpected(std::move(decoded.error()));
+            return leaf;
+        }
+        catch (const std::bad_alloc &) {
+            return codec_error(errc_t::io_error, "out of memory");
+        }
+    }
     auto expected = format_detail::node_size(bytes);
     if (!expected)
         return std::unexpected(std::move(expected.error()));

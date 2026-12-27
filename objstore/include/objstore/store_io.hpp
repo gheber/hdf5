@@ -37,7 +37,12 @@ struct pack_object_t {
 // Per session, externally synchronized. A cold page read always checks a fresh size. A warm hit does too,
 // unless the caller opts in to reuse_validation (see check_warm_pack_range).
 struct pack_header_cache_t {
-    std::unordered_map<std::string, pack_header_t> by_pack_id;
+    struct cached_header_t : pack_header_t {
+        cached_header_t(pack_header_t header = {}) : pack_header_t(header) {}
+        // Detect contradictions across leaf eviction without retaining unbounded CRC tables.
+        std::optional<sha256_t> leaf_table_digest;
+    };
+    std::unordered_map<std::string, cached_header_t> by_pack_id;
     bool reuse_page_stat = false; // Only within one page access or one coalesced run, never across hits.
     // Per-reader LRU of raw checksum tables. A worker only needs a private copy of its own pack's table.
     // The cache holds at most max_crc_packs tables and max_crc_bytes bytes in total, and no single table
@@ -110,7 +115,8 @@ result_t<pack_header_t> check_warm_pack_range(object_store_t &store, std::string
 // For an extent, require the selected page and its entire remaining suffix to fit the payload.
 result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                               std::size_t page_size, std::span<std::byte> out,
-                              pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1);
+                              pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1,
+                              const leaf_pack_t *leaf_pack = nullptr);
 
 // Read count consecutive pages with one fresh checked size, one range GET for the pages and at most one for
 // their CRCs. Every CRC is validated before success. out must hold exactly count pages and is unspecified on
@@ -118,7 +124,8 @@ result_t<void> read_pack_page(object_store_t &store, std::string_view pack_id_he
 // count and required_pages must be nonzero.
 result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                                std::size_t page_size, std::size_t count, std::span<std::byte> out,
-                               pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1);
+                               pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1,
+                               const leaf_pack_t *leaf_pack = nullptr);
 
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);

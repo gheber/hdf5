@@ -452,13 +452,14 @@ check_warm_pack_range(object_store_t &store, std::string_view pack_id_hex, std::
 result_t<void>
 read_pack_page(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                std::size_t page_size, std::span<std::byte> out, pack_header_cache_t *hdr_cache,
-               std::size_t required_pages)
+               std::size_t required_pages, const leaf_pack_t *leaf_pack)
 {
     if (out.size() != page_size || page_size > (1ULL << k_max_page_log2))
         return fail(errc_t::invalid_argument, "invalid output size");
     std::vector<std::byte> page(page_size);
     if (auto read =
-            read_pack_pages(store, pack_id_hex, byte_offset, page_size, 1, page, hdr_cache, required_pages);
+            read_pack_pages(store, pack_id_hex, byte_offset, page_size, 1, page, hdr_cache, required_pages,
+                            leaf_pack);
         !read)
         return read;
     std::ranges::copy(page, out.begin());
@@ -504,7 +505,7 @@ pack_header_cache_t::forget_pack(const std::string &id)
 result_t<void>
 read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64_t byte_offset,
                 std::size_t page_size, std::size_t count, std::span<std::byte> out,
-                pack_header_cache_t *hdr_cache, std::size_t required_pages)
+                pack_header_cache_t *hdr_cache, std::size_t required_pages, const leaf_pack_t *leaf_pack)
 {
     if (!count || !page_size || !required_pages ||
         count > std::numeric_limits<std::size_t>::max() / page_size || out.size() != count * page_size)
@@ -532,7 +533,11 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     reuse = merge && hdr_cache && hdr_cache->reuse_crc &&
             header->page_count <= pack_header_cache_t::max_crc_table / 4;
 #endif
-    const auto             cached = reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
+    if (leaf_pack && (!checked_size || leaf_pack->header.page_count != header->page_count ||
+                      leaf_pack->header.page_log2 != header->page_log2 ||
+                      leaf_pack->crcs.size() != 4 * header->page_count || format_hex64(leaf_pack->id) != pack_id_hex))
+        return fail(errc_t::corrupt, "invalid compact pack binding");
+    const auto cached = leaf_pack ? bytes_t(leaf_pack->crcs) : reuse ? hdr_cache->find_crc(pack_id_hex) : bytes_t{};
     const bool             hit    = cached.size() == 4 * header->page_count;
     std::vector<std::byte> fetched;
     bytes_t                crcs;
