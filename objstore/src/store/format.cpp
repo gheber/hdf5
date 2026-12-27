@@ -414,8 +414,8 @@ leaf_pack_from_encoded(const sha256_t &id, bytes_t encoded)
         return codec_error(errc_t::invalid_argument, "invalid encoded pack length");
     if (size > k_max_node_bytes - k_node_header_bytes - 4 - 40 - 8)
         return std::nullopt;
-    const auto table = encoded.last(size);
-    auto digest = sha256(table);
+    const auto table  = encoded.last(size);
+    auto       digest = sha256(table);
     if (!digest)
         return std::unexpected(std::move(digest.error()));
     return leaf_pack_t{id, *header, {table.begin(), table.end()}, *digest};
@@ -429,9 +429,9 @@ encode_compact(const node_t &node, std::uint16_t count, std::vector<std::byte> &
 {
     std::array<const leaf_pack_t *, k_node_fanout_m1> dictionary{};
     std::array<std::uint16_t, k_node_fanout_m1>       indices{};
-    std::uint32_t packs = 0;
-    std::uint8_t  log2 = 0;
-    std::size_t   size = k_node_header_bytes + 4 + 8 * count;
+    std::uint32_t                                     packs = 0;
+    std::uint8_t                                      log2  = 0;
+    std::size_t                                       size  = k_node_header_bytes + 4 + 8 * count;
     for (std::size_t i = 0; i < node.slots.size(); ++i) {
         const auto &slot = node.slots[i];
         if (slot.kind == slot_kind_t::empty)
@@ -477,7 +477,8 @@ encode_compact(const node_t &node, std::uint16_t count, std::vector<std::byte> &
             continue;
         write_le(bytes, pos, i);
         write_le(bytes, pos + 2, indices[i]);
-        write_le(bytes, pos + 4, static_cast<std::uint32_t>((slot.byte_offset - k_pack_header_bytes) >> log2));
+        write_le(bytes, pos + 4,
+                 static_cast<std::uint32_t>((slot.byte_offset - k_pack_header_bytes) >> log2));
         pos += 8;
     }
     return true;
@@ -531,7 +532,7 @@ compact_leaf(bytes_t bytes, node_t *node = nullptr, std::uint8_t page_log2 = 0)
         return codec_error(errc_t::corrupt, "oversized compact leaf");
     std::array<std::byte, k_node_header_bytes> header;
     std::ranges::copy(bytes.first(header.size()), header.begin());
-    header[0] = std::byte{'H'}; // The converter changes only byte zero, not the legacy CRC.
+    header[0]         = std::byte{'H'}; // The converter changes only byte zero, not the legacy CRC.
     const bool sparse = header[11] == bitmap_encoding;
     const auto count  = read_le<std::uint16_t>(header, 14);
     if (!valid_header(header, node_magic) || header[10] != std::byte{} ||
@@ -586,7 +587,7 @@ compact_leaf(bytes_t bytes, node_t *node = nullptr, std::uint8_t page_log2 = 0)
         return bytes.size();
 
     std::array<std::byte, k_node_bitmap_bytes> bitmap{};
-    unsigned next_pack = 0, next_slot = 0;
+    unsigned                                   next_pack = 0, next_slot = 0;
     while (!tail.empty()) {
         const auto slot    = read_le<std::uint16_t>(tail, 0);
         const auto index   = read_le<std::uint16_t>(tail, 2);
@@ -598,7 +599,8 @@ compact_leaf(bytes_t bytes, node_t *node = nullptr, std::uint8_t page_log2 = 0)
         const auto &pack = node->packs[index];
         if (ordinal >= pack.header.page_count)
             return codec_error(errc_t::corrupt, "compact ordinal outside pack");
-        node->slots[slot] = {slot_kind_t::page, pack.id, k_pack_header_bytes + (std::uint64_t{ordinal} << page_log2)};
+        node->slots[slot] = {slot_kind_t::page, pack.id,
+                             k_pack_header_bytes + (std::uint64_t{ordinal} << page_log2)};
         bitmap[slot / 8] |= std::byte{1} << (slot % 8);
         tail = tail.subspan(8);
     }

@@ -268,18 +268,18 @@ test_checksums(immutable_kind_t kind, auto read, const bytes_t &bytes, std::size
 void
 test_compact_reads(const bytes_t &bytes)
 {
-    fixture_t f;
-    const auto id = object_id(bytes);
-    const auto path = f.put(pack, id, bytes);
+    fixture_t   f;
+    const auto  id   = object_id(bytes);
+    const auto  path = f.put(pack, id, bytes);
     leaf_pack_t leaf{};
-    leaf.id = sha256(bytes).value();
+    leaf.id     = sha256(bytes).value();
     leaf.header = decode_pack_header(bytes).value();
     leaf.crcs.assign(bytes.end() - 12, bytes.end());
     leaf.table_digest = sha256(leaf.crcs).value();
     pack_header_cache_t cache;
     cache.join_prefix = cache.reuse_crc = true;
     bytes_t out(page_size, std::byte{0xa5});
-    auto compact = [&] {
+    auto    compact = [&] {
         return read_pack_page(*f.store, id, k_pack_header_bytes, page_size, out, &cache, 1, &leaf);
     };
     flip_bit(path, 0, bytes.front());
@@ -301,8 +301,9 @@ test_compact_reads(const bytes_t &bytes)
     CHECK(cache.by_pack_id.at(id).page_count == 1 && cache.find_crc(id).size() == 12);
     bytes_t run(2 * page_size);
     flip_bit(path, k_pack_header_bytes + 2 * page_size, bytes[k_pack_header_bytes + 2 * page_size]);
-    CHECK(fails(read_pack_pages(*f.store, id, k_pack_header_bytes + page_size, page_size, 2, run,
-                                nullptr, 1, &leaf), errc_t::corrupt));
+    CHECK(fails(
+        read_pack_pages(*f.store, id, k_pack_header_bytes + page_size, page_size, 2, run, nullptr, 1, &leaf),
+        errc_t::corrupt));
     fs::resize_file(path, bytes.size() + 1);
     CHECK(fails(compact(), errc_t::corrupt));
     fs::resize_file(path, bytes.size() - 1);
@@ -559,8 +560,8 @@ test_crc_budget()
 void
 test_crc_limits()
 {
-    static_assert(pack_header_cache_t::max_crc_bytes == 64 * 1024 && pack_header_cache_t::max_crc_packs == 128 &&
-                  pack_header_cache_t::max_crc_table == 4096);
+    static_assert(pack_header_cache_t::max_crc_bytes == 64 * 1024 &&
+                  pack_header_cache_t::max_crc_packs == 128 && pack_header_cache_t::max_crc_table == 4096);
     auto total = [](const pack_header_cache_t &c) {
         std::size_t n = 0;
         for (const auto &entry : c.crc_tables)
@@ -586,11 +587,14 @@ test_crc_limits()
         for (int i = 0; i < 16; ++i)
             cache.save_crc("t" + std::to_string(i), std::vector<std::byte>(2048));
         // 32 KiB of 1 KiB tables plus 32 KiB of 2 KiB tables is exactly the limit: nothing is evicted.
-        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 48 && cache.find_crc("s0").size() == 1024);
+        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 48 &&
+              cache.find_crc("s0").size() == 1024);
         // s0 is now hot. The 4 KiB table evicts exactly the four coldest, s1 to s4.
         cache.save_crc("big", std::vector<std::byte>(4096));
-        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 45 && cache.find_crc("big").size() == 4096);
-        CHECK(cache.find_crc("s1").empty() && cache.find_crc("s4").empty() && cache.find_crc("s5").size() == 1024);
+        CHECK(total(cache) == 64 * 1024 && cache.crc_tables.size() == 45 &&
+              cache.find_crc("big").size() == 4096);
+        CHECK(cache.find_crc("s1").empty() && cache.find_crc("s4").empty() &&
+              cache.find_crc("s5").size() == 1024);
         CHECK(cache.find_crc("s0").size() == 1024 && cache.find_crc("t15").size() == 2048);
     }
     {
@@ -600,7 +604,8 @@ test_crc_limits()
             cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
         CHECK(cache.crc_tables.size() == 16 && total(cache) == 64 * 1024);
         cache.save_crc("x", std::vector<std::byte>(1));
-        CHECK(cache.crc_tables.size() == 16 && cache.find_crc("0").empty() && cache.find_crc("x").size() == 1);
+        CHECK(cache.crc_tables.size() == 16 && cache.find_crc("0").empty() &&
+              cache.find_crc("x").size() == 1);
         CHECK(total(cache) == 15 * 4096 + 1);
     }
     {
@@ -609,10 +614,12 @@ test_crc_limits()
         for (int i = 0; i < 16; ++i)
             cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
         cache.save_crc("7", std::vector<std::byte>(4096));
-        CHECK(cache.crc_tables.size() == 16 && total(cache) == 64 * 1024 && cache.crc_tables.front().first == "7");
+        CHECK(cache.crc_tables.size() == 16 && total(cache) == 64 * 1024 &&
+              cache.crc_tables.front().first == "7");
         CHECK(cache.find_crc("0").size() == 4096);
         cache.save_crc("7", std::vector<std::byte>(8));
-        CHECK(cache.crc_tables.size() == 16 && total(cache) == 15 * 4096 + 8 && cache.find_crc("7").size() == 8);
+        CHECK(cache.crc_tables.size() == 16 && total(cache) == 15 * 4096 + 8 &&
+              cache.find_crc("7").size() == 8);
     }
     {
         // An empty or oversized table is never admitted and leaves the cache, even an old copy, alone.
@@ -621,13 +628,15 @@ test_crc_limits()
         cache.save_crc("a", std::vector<std::byte>(4097));
         cache.save_crc("a", {});
         cache.save_crc("b", std::vector<std::byte>(4097));
-        CHECK(cache.crc_tables.size() == 1 && cache.find_crc("a").size() == 4096 && cache.find_crc("b").empty());
+        CHECK(cache.crc_tables.size() == 1 && cache.find_crc("a").size() == 4096 &&
+              cache.find_crc("b").empty());
         // A key that views an entry the save evicts stays valid.
         for (int i = 0; i < 15; ++i)
             cache.save_crc(std::to_string(i), std::vector<std::byte>(4096));
         const std::string_view cold = cache.crc_tables.back().first;
         cache.save_crc(cold, std::vector<std::byte>(4096));
-        CHECK(cache.crc_tables.front().first == "a" && cache.crc_tables.size() == 16 && total(cache) == 64 * 1024);
+        CHECK(cache.crc_tables.front().first == "a" && cache.crc_tables.size() == 16 &&
+              total(cache) == 64 * 1024);
     }
 }
 

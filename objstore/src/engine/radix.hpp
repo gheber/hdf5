@@ -28,8 +28,8 @@ struct radix_slot_t : node_slot_t {
 };
 
 struct radix_edit_t {
-    std::uint64_t page;
-    node_slot_t   slot;
+    std::uint64_t      page;
+    node_slot_t        slot;
     const leaf_pack_t *pack = nullptr; // Borrowed for the synchronous rebuild.
 };
 
