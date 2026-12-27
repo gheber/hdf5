@@ -28,7 +28,7 @@ PAIRS = {
                     '86a34f95f421eee494c70749f1e2d4e6ed27b8c7920aa5871cc63589709e0dae'),
 }
 OBJ_OPTS = ('region=us-east-2;validation=reuse;locality=probe;cache_bytes=8388608;'
-            'prefetch_bytes=8388608;concurrency=2')
+            'prefetch_bytes=8388608;concurrency=4;readahead=hot')
 DS_RE = re.compile(r'^(?P<name>/.*?) +Dataset \{(?P<shape>[^}]*)\}\s*$')
 
 
