@@ -358,18 +358,18 @@ try {
         throw std::invalid_argument("missing or oversized objstore configuration");
     const auto             options = parse_options({info.data(), static_cast<std::size_t>(len)});
     const std::string_view location(name);
-    auto                   file = std::make_unique<file_t>();
-    const bool collect_index    = index_stats_enabled();
-    file->emit_stats            = stats_enabled() || collect_index;
-    file->region                = options.region;
-    file->loopback_port         = options.loopback_port;
-    file->concurrency           = options.concurrency;
-    file->validation            = options.validation;
-    file->locality              = options.locality;
-    file->have_cache_bytes      = options.have_cache_bytes;
-    file->cache_bytes           = options.cache_bytes;
-    file->prefetch_bytes        = options.prefetch_bytes;
-    file->hot_readahead         = options.hot_readahead;
+    auto                   file          = std::make_unique<file_t>();
+    const bool             collect_index = index_stats_enabled();
+    file->emit_stats                     = stats_enabled() || collect_index;
+    file->region                         = options.region;
+    file->loopback_port                  = options.loopback_port;
+    file->concurrency                    = options.concurrency;
+    file->validation                     = options.validation;
+    file->locality                       = options.locality;
+    file->have_cache_bytes               = options.have_cache_bytes;
+    file->cache_bytes                    = options.cache_bytes;
+    file->prefetch_bytes                 = options.prefetch_bytes;
+    file->hot_readahead                  = options.hot_readahead;
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
                                                                               : nullptr,

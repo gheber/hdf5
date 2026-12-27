@@ -60,7 +60,7 @@ class radix_t {
     struct observations_t {
         index_stats_t           stats;
         std::set<std::uint64_t> regions;
-        void finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept;
+        void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept;
     };
     bool valid_page(const node_slot_t &slot) const;
     using node_ptr_t = std::shared_ptr<const node_object_t>;
