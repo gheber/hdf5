@@ -20,7 +20,7 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
                                commit_t commit, page_geometry_t geometry,
                                std::optional<radix_binding_t> binding)
     : store(store), config(config), pin(id), snapshot(std::move(commit)), geometry(geometry),
-      radix(store, geometry, config.node_cache_max, binding), eof(snapshot.eof),
+      radix(store, geometry, config.node_cache_max, binding, config.index_stats), eof(snapshot.eof),
       base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
@@ -154,6 +154,12 @@ session_t::stats_t
 session_t::stats() const
 {
     return {impl_->dirty.size(), impl_->staged.size(), impl_->mask_from, impl_->packs_uploaded};
+}
+
+const index_stats_t *
+session_t::index_stats() const noexcept
+{
+    return impl_->radix.index_stats();
 }
 
 session_t::read_stats_t

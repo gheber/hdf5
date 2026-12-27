@@ -141,15 +141,89 @@ radix_t::validate(const node_t &node, std::uint8_t level) const
     return {};
 }
 
-eresult_t<radix_t::node_ptr_t>
-radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
+const index_stats_t *
+radix_t::index_stats() const noexcept
 {
+    if (!observations_)
+        return nullptr;
+    // Snapshot the actual private FIFO, including eviction and rebuild's cold start.
+    auto &stats = observations_->stats;
+    stats.cache_nodes.fill(0);
+    stats.cache_bytes.fill(0);
+    for (const auto &[id, entry] : cache_) {
+        ++stats.cache_nodes[entry->node.level];
+        stats.cache_bytes[entry->node.level] += entry->encoded_size;
+    }
+    return &stats;
+}
+
+void
+radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept
+{
+    ++stats.fetch_depth[depth];
+    const auto region = page / k_node_fanout_m1;
+    if (stats.regions_truncated)
+        return;
+    if (regions.size() == index_stats_t::region_limit) {
+        stats.regions_truncated = !regions.contains(region);
+        return;
+    }
+    try {
+        if (!regions.insert(region).second)
+            return;
+    }
+    catch (const std::bad_alloc &) {
+        stats.regions_truncated = true;
+        return;
+    }
+    ++stats.distinct_regions;
+    // A hole in a leaf still tells us the occupancy of the entire leaf. An absent
+    // ancestor proves zero occupancy without descending or probing any sibling.
+    std::size_t mapped = 0;
+    if (terminal && !terminal->level)
+        mapped = std::ranges::count_if(terminal->slots, [](const auto &slot) {
+            return slot.kind != slot_kind_t::empty;
+        });
+    else if (terminal && terminal->level == 1 && is_extent(terminal->slots[region % k_node_fanout_m1].kind)) {
+        mapped = k_node_fanout_m1;
+        ++stats.extent_regions;
+    }
+    ++stats.mapped_pages[mapped];
+}
+
+// Only this path reads a node body. Rebuild also probes replacement ids outside load().
+result_t<node_object_t>
+radix_t::fetch(const sha256_t &id, std::uint8_t level, unsigned *depth)
+{
+    auto object = read_node_object(store_, format_hex64(id), geometry_.log2());
+    if (observations_) {
+        auto &stats = observations_->stats;
+        const auto bytes = object ? object->encoded_size : 0;
+        ++stats.store_reads[level];
+        stats.store_bytes[level] += bytes;
+        if (depth)
+            ++*depth;
+        else {
+            ++stats.rebuild_reads[level];
+            stats.rebuild_bytes[level] += bytes;
+        }
+    }
+    return object;
+}
+
+eresult_t<radix_t::node_ptr_t>
+radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared, unsigned *depth)
+{
+    if (observations_)
+        ++observations_->stats.lookups[level];
     if (auto found = cache_.find(id); found != cache_.end()) {
         if (found->second->node.level != level)
             return corrupt("unexpected radix node level");
         return found->second;
     }
 
+    if (observations_)
+        ++observations_->stats.misses[level];
     const auto key  = std::pair{id, geometry_.log2()};
     auto      *pool = shared ? shared->impl_.get() : nullptr;
     node_ptr_t ptr;
@@ -185,9 +259,13 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared)
             evict();
             return std::unexpected(checked.error());
         }
+        if (observations_) {
+            ++observations_->stats.shared_hits[level];
+            observations_->stats.shared_bytes[level] += ptr->encoded_size;
+        }
     }
     else {
-        auto object = read_node_object(store_, format_hex64(id), geometry_.log2());
+        auto object = fetch(id, level, depth);
         if (!object)
             return std::unexpected(
                 engine_error_t{object.error().code, reason_t::none, object.error().message});
@@ -212,17 +290,23 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
         return corrupt("invalid radix root");
     if (page >= geometry_.page_limit())
         return invalid("page outside radix domain");
-    if (!root.height || (root.height < k_max_tree_height && (page >> (8 * root.height))))
+    unsigned depth = 0;
+    if (!root.height || (root.height < k_max_tree_height && (page >> (8 * root.height)))) {
+        if (observations_)
+            observations_->finish(page, depth, nullptr);
         return std::nullopt;
+    }
 
     auto id    = root.root_node_id;
     auto level = root.height;
     for (;;) {
         --level;
-        auto object = load(id, level, shared);
+        auto object = load(id, level, shared, &depth);
         if (!object)
             return std::unexpected(object.error());
         const auto &slot = (*object)->node.slots[(page >> (8 * level)) & 255];
+        if (observations_ && slot.kind != slot_kind_t::child)
+            observations_->finish(page, depth, &(*object)->node);
         if (slot.kind == slot_kind_t::empty)
             return std::nullopt;
         if (slot.kind != slot_kind_t::child)
@@ -390,14 +474,19 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (!id)
             return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
         // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
-        auto existing = read_node_object(store_, format_hex64(*id), geometry_.log2());
+        auto existing = fetch(*id, node.level, nullptr);
         if (existing)
             return reuse(*id, existing->encoded_size);
         const auto &error = existing.error();
         if (error.code != errc_t::not_found)
             return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
     }
-    auto written = stage_upload(store_, ledger, immutable_kind_t::node, write_node(store_, node));
+    auto upload = write_node(store_, node);
+    if (observations_ && upload) {
+        ++observations_->stats.rewritten_nodes[node.level];
+        observations_->stats.serialized_bytes[node.level] += upload->encoded_size;
+    }
+    auto written = stage_upload(store_, ledger, immutable_kind_t::node, std::move(upload));
     if (!written)
         return std::unexpected(std::move(written.error()));
     return radix_root_t{*written, height};

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 
 #include "objstore/engine.hpp"
@@ -36,8 +37,9 @@ struct radix_binding_t {
 class radix_t {
   public:
     radix_t(object_store_t &store, page_geometry_t geometry, std::size_t node_cache_max,
-            std::optional<radix_binding_t> binding = {})
-        : store_(store), geometry_(geometry), capacity_(node_cache_max), binding_(binding)
+            std::optional<radix_binding_t> binding = {}, bool collect = false)
+        : store_(store), geometry_(geometry), capacity_(node_cache_max), binding_(binding),
+          observations_(collect ? std::make_unique<observations_t>() : nullptr)
     {
     }
 
@@ -52,11 +54,20 @@ class radix_t {
                                     std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr,
                                     map_policy_t policy = map_policy_t::fixed);
 
+    const index_stats_t *index_stats() const noexcept;
+
   private:
+    struct observations_t {
+        index_stats_t           stats;
+        std::set<std::uint64_t> regions;
+        void finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept;
+    };
     bool valid_page(const node_slot_t &slot) const;
     using node_ptr_t = std::shared_ptr<const node_object_t>;
     eresult_t<void>         validate(const node_t &node, std::uint8_t level) const;
-    eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level, node_cache_t *shared);
+    result_t<node_object_t> fetch(const sha256_t &id, std::uint8_t level, unsigned *depth);
+    eresult_t<node_ptr_t>   load(const sha256_t &id, std::uint8_t level, node_cache_t *shared,
+                                 unsigned *depth = nullptr);
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       staged_ledger_t *ledger, map_policy_t policy, bool at_root,
@@ -68,6 +79,7 @@ class radix_t {
     const std::optional<radix_binding_t> binding_;
     std::map<sha256_t, node_ptr_t>       cache_;
     std::deque<sha256_t>                 fifo_;
+    std::unique_ptr<observations_t>      observations_;
 };
 
 } // namespace objstore

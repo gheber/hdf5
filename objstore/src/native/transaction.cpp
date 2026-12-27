@@ -1,4 +1,5 @@
 #include "native.hpp"
+#include "../index_stats.hpp"
 
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
@@ -99,9 +100,23 @@ close_primary(os_txn &t) noexcept
     return rc;
 }
 
+// H5Fclose precedes publication. Report once, just before the session is destroyed.
+void
+report_index(const os_txn &t) noexcept
+{
+    if (!t.session || t.damaged || !t.session->index_stats())
+        return;
+    stats_line_t line;
+    line.field("native_serial", t.info.serial);
+    line.field("writer", t.mode == OS_UPDATE);
+    line.field("published", t.info.state == OS_PUBLISHED);
+    line.finish(*t.session);
+}
+
 os_result_t
 discard(os_txn &t, os_state_t state) noexcept
 {
+    report_index(t);
     auto session = std::move(t.session);
     if (session && !t.damaged && session->state() == session_state_t::open) {
         try {
@@ -341,6 +356,7 @@ try {
     else {
         t->name = name;
         engine_config_t cfg;
+        cfg.index_stats    = index_stats_enabled();
         cfg.page_cache_max = max_pages;
         cfg.map_policy     = policy == OS_MAP_FIXED ? map_policy_t::fixed : map_policy_t::hybrid;
         cfg.base_verify    = verify ? base_verify_t::on : base_verify_t::off;
@@ -597,6 +613,7 @@ try {
     }
     else if (t->mode != OS_UPDATE || !t->session || !t->session->detach())
         return OS_BUSY;
+    report_index(*t);
     t->session.reset();
     t->info.state = OS_DETACHED;
     return OS_OK;
@@ -670,6 +687,7 @@ os_free(os_txn_t **handle)
         (t->info.state != OS_ABORTED && t->info.state != OS_PUBLISHED && t->info.state != OS_DEFEATED &&
          t->info.state != OS_DETACHED))
         return OS_BUSY;
+    report_index(*t);
     --t->store->users;
     delete t;
     *handle = nullptr;

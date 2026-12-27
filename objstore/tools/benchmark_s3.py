@@ -97,12 +97,28 @@ def run(cmd, env, out, timeout):
     return rc, dt
 
 
+def index_sessions(stderr):
+    # HDF5 may open multiple readers. Region counts and cache gauges are not additive.
+    sessions = []
+    for line in stderr.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get('index'), dict):
+            sessions.append(record['index'])
+    return sessions
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--pair', action='append', help='|'.join(PAIRS) + ' (substring, repeatable); default all')
     ap.add_argument('--workload', choices=['structure', 'first100', 'all'], default='all')
     ap.add_argument('--build', type=pl.Path, default=pl.Path(__file__).resolve().parents[4] /
                     'build/objstore/release/feature/object-store-vfd')
+    ap.add_argument('--index-stats', action='store_true',
+                    help='collect radix costs per objstore session in summary.json')
+    ap.add_argument('--hdf5-prefix', type=pl.Path, help='HDF5 installation (default: BUILD/hdf5-prefix)')
     ap.add_argument('--repeats', type=int, default=1)
     ap.add_argument('--timeout', type=int, default=1200)
     ap.add_argument('--out', type=pl.Path)
@@ -112,11 +128,13 @@ def main():
     if not sel:
         sys.exit('no pair matches ' + str(a.pair))
     b = a.build.resolve()
-    bindir = b / 'hdf5-prefix/bin'
+    bindir = (a.hdf5_prefix or b / 'hdf5-prefix') / 'bin'
     out = a.out or b / ('bench-s3-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()))
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = dict(os.environ, AWS_REGION='us-east-2', AWS_PROFILE='hdf5-objstore',
                HDF5_PLUGIN_PATH=str(b / 'plugins'), HDF5_OBJSTORE_STATS='1')
+    if a.index_stats:
+        env['HDF5_OBJSTORE_INDEX_STATS'] = '1'
     rows, ok = [], True
     for key in sel:
         name, commit = PAIRS[key]
@@ -170,7 +188,13 @@ def main():
                     ok &= eq
                     print('%s r%d %s equal=%s ros3=%.3f objstore=%.3f obj/ros=%.3f%s' %
                           (key, rep, step, eq, r[0], o[0], o[0] / r[0] if r[0] else float('nan'), extra), flush=True)
-                    rows.append(dict(pair=key, rep=rep, step=step, equal=eq, ros3=r[0], objstore=o[0], datasets=extra))
+                    row = dict(pair=key, rep=rep, step=step, equal=eq, ros3=r[0], objstore=o[0], datasets=extra)
+                    if a.index_stats:
+                        row['index_sessions'] = index_sessions(o[2])
+                        if not row['index_sessions']:
+                            ok = False
+                            print('FAILED', key, rep, step, 'missing index stats', flush=True)
+                    rows.append(row)
     (out / 'summary.json').write_text(json.dumps(rows, indent=1))
     print('summary', out / 'summary.json', 'ok' if ok else 'FAILED')
     return 0 if ok else 1
