@@ -1,5 +1,4 @@
-// objperf: serial read benchmark of one dataset from two paired sources
-// (typically ROS3 versus the objstore VFD). Public HDF5 C API only.
+// objperf: paired reads (typically ROS3 versus objstore) or local native writes.
 // See objstore/docs/objperf.md.
 #include <hdf5.h>
 #include <H5FDros3.h>
@@ -175,6 +174,7 @@ void usage(const char *p)
         "          --b-vfd=... --b-file=... [--b-info=STR] [--b-label=L]\n"
         "          [--rows=N] [--blocks=N] [--start=ROW] [--stride=ROWS] [--repeats=N]\n"
         "          [--max-bytes=N] [--region=R]\n"
+        "or: objperf --mode=write --store=NEW_DIR [--elements=N] [--updates=N] [--update-elements=N]\n"
         "--a-info is the objstore driver string (commit=ID;opts). See objstore/docs/objperf.md.\n", p);
 }
 
@@ -200,8 +200,12 @@ bool parse_u64(const std::string &s, uint64_t &v)
 
 } // namespace
 
+int run_write(int argc, char **argv);
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !std::strcmp(argv[1], "--mode=write"))
+        return run_write(argc, argv);
     options_t o;
     o.src[0].label = "a";
     o.src[1].label = "b";
