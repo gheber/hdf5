@@ -12,6 +12,8 @@ import argparse, json, math, os, pathlib as pl, re, subprocess as sp, sys, time
 
 BUCKET = 's3://gheber-hdf5-objstore-test/experiments/read/'
 PAIRS = {
+    'av3_rfl': ('AV320250228t154201_000_L2A_OE_5988d8f5_RFL_ORT_enhanced_v1.nc',
+                '0a50d8c929b6d1b8f5b8dd2653facba7cc204b57c6535973e9dc0c2b044b8bc5'),
     'banana': ('Banana-1_UDAR_NWDF_v2',
                '7d90443c29cf2794f146a7fa2a1570ac9467d2adbcc2f163e0b405cc345dd9d4'),
     'ATL03': ('ATL03_20190928165055_00270510_004_01',
