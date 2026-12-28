@@ -10,7 +10,7 @@ pinned readers see the same bytes while another writer publishes a revision.
 
 Start at the [documentation index](docs/README.md) to build the companion
 project, import or export a snapshot with `h5objstore`, read a pinned commit
-with stock HDF5 tools, or publish a native update to a local store. See the
+with stock HDF5 tools, or publish a transactional update to a local store. See the
 [architecture overview](docs/architecture.md) for how the storage layers fit
 together.
 
@@ -74,9 +74,9 @@ OBJSTORE_SEED=1 "$b/test_engine_differential"
 "$b/test_engine_differential" /path/to/prefix.trace
 ```
 
-## Building and testing the M3 native VFD
+## Building and testing the M3 transactional VFD
 
-The [native VFD specification](docs/native-vfd.md) covers existing HDF5 images
+The [transactional VFD specification](docs/transactional-vfd.md) covers existing HDF5 images
 on a local filesystem, not `H5Fcreate`. For the M3 test setup, start with a
 cleanly closed, immutable `sec2` file and use M2 `create_genesis` to create an
 initial commit and branch. The adapter reads pinned commits and branches.
@@ -116,7 +116,7 @@ cmake --build "$b" -j4 && ctest --test-dir "$b" --output-on-failure
 `AUTO` omits the M0 probe, M3 adapter and M4 stock comparison. The full suite
 includes store, engine, probe, native, Onion and publication tests. Hooks enable the native
 acceptance cases and additional store tests. To run only native tests, add
-`-R '^native_'` to CTest. See [instrumented restart tests](docs/native-vfd.md#instrumented-restart-tests)
+`-R '^native_'` to CTest. See [instrumented restart tests](docs/transactional-vfd.md#instrumented-restart-tests)
 for the separate Valgrind procedure.
 
 ### Installing the experimental C adapter
@@ -219,7 +219,7 @@ At E2, `create_genesis`, `fork_branch` and `session_t::open_branch_write` borrow
 an open, bound `local_journal_t`. Keep it alive through the call or session.
 The engine sends only after it durably installs the frozen request and staging
 ledger. Keep the record and target graph until explicit store retirement.
-The engine returns the operation ID in `publish_result_t::op`. Native callers
+The engine returns the operation ID in `publish_result_t::op`. Transactional callers
 can read `os_info_t.operation` and `reason` with `os_info`. `journal_uncertain`
 means no send, but an intent may survive. Like unknown delivery, this returns
 `OS_UNKNOWN` and blocks abort and free. Only unknown delivery permits `os_detach`
@@ -301,13 +301,13 @@ trial. There is no cache eviction or warm-up exclusion.
 Each driver runs one cumulative history: write 4 MiB aligned to 1 MiB, edit a
 64-byte hyperslab, create 256 groups, extend an empty dataset to 4 MiB with
 64 KiB chunks, repeat with deflate level 4 if available, then delete and
-recreate the dense dataset at 1 MiB. Native drivers also fork the dense
+recreate the dense dataset at 1 MiB. Transactional drivers also fork the dense
 revision before editing main. Reopens check the changed data or groups and
 fork isolation. The smoke fixture checks all four initial spans for hybrid
 promotion versus fixed leaves, then the edited leaf and its untouched neighbor.
 
 `elapsed_ns` measures steady-clock wall time from transaction and file access
-setup through HDF5 close and, for native writes, approval and publication.
+setup through HDF5 close and, for transactional writes, approval and publication.
 Fork measures only transaction begin through publication. Genesis, input
 generation, verification, storage inspection and transaction free are outside
 timing. Controls include file close but have no equivalent journal or branch

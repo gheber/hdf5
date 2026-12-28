@@ -36,7 +36,7 @@ The command creates a new local directory exclusively, refuses even an empty exi
 and leaves it in place on success or failure. Keep the external base, store and journal together.
 No remote backend or plugin is needed for writes.
 
-An empty sec2 base seeds `main`. In `write`, `update` and `commit`, version 0 writes `/data` through the native driver as a
+An empty sec2 base seeds `main`. In `write`, `update` and `commit`, version 0 writes `/data` through the transactional driver as a
 one-dimensional array of little-endian unsigned 32-bit integers, initially equal to their indices.
 Each update writes a contiguous range of `--update-elements` values, starting at zero and
 advancing by that width modulo the number of valid starts. Version v sets index i to i + v

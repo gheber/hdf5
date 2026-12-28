@@ -1,4 +1,4 @@
-// objperf: paired reads (typically ROS3 versus objstore) or local native writes.
+// objperf: paired reads (typically ROS3 versus objstore) or local transactional writes.
 // See objstore/docs/objperf.md.
 #include <hdf5.h>
 #include <H5FDros3.h>

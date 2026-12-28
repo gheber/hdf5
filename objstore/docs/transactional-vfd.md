@@ -1,9 +1,14 @@
-# Native HDF5 virtual file driver: technical reference
+# Transactional HDF5 virtual file driver: technical reference
 
-> The original, longer design text is archived in [archived native VFD design](history/native-vfd.md).
+> The original, longer design text is archived in [archived transactional VFD design](history/native-vfd.md).
 > It is not maintained. This page is the current reference. The authority for signatures is the
 > [installed header](../include/objstore_vfd.h). The authority for behavior is `src/native/`
 > (`transaction.cpp`, `vfd.cpp`, `native.hpp`).
+>
+> **Naming.** This driver was formerly called the "native" VFD. The name was dropped because "native"
+> already means the default native VOL connector and, to some, the sec2 (POSIX) driver. Source
+> directories, files, CTest names (`native_*`), environment variables (`OBJSTORE_NATIVE_*`) and
+> archived texts keep the old word. The native VOL connector, which `os_open` requires, is unchanged.
 
 **Close never publishes.** The caller must approve a clean final close and then publish explicitly.
 
@@ -19,7 +24,7 @@
   use, cross-file features, file images, merging, signing and garbage collection. No format
   changes. No backend qualification.
 - Durable intent and recovery are specified in [publication and recovery](publication-recovery.md).
-  The native layer has no restart or retirement interface.
+  The transactional layer has no restart or retirement interface.
 - Read-only access with stock tools is in [read-only plug-in](readonly-vfd.md).
 
 ## 2. C interface

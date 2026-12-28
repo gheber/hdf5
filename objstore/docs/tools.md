@@ -48,7 +48,7 @@ export HDF5_PLUGIN_PATH="$b/plugins"
 work=$(mktemp -d)
 ```
 
-`cmake --install` installs `h5objstore`, the native adapter and its header, but not the plug-in.
+`cmake --install` installs `h5objstore`, the transactional adapter and its header, but not the plug-in.
 Use `$b/plugins` for the plug-in in these examples.
 
 ## h5objstore
@@ -172,7 +172,7 @@ g++ -std=c++23 -O2 -Wall -Wextra -I"$h5/include" -Iobjstore/include \
 Defaults are 1,048,576 elements, 3 updates and 1,024 elements per update. The command prints one
 `version=` line per commit, then `verified` lines, then `result verified=N ok`. The store directory must
 not exist. It then holds `external/`, `journal/` and `store/` (see
-[getting started](getting-started.md#native-update-lifecycle)). An existing directory fails with
+[getting started](getting-started.md#transactional-update-lifecycle)). An existing directory fails with
 `refusing to reuse existing directory` (exit 1), and an `s3://` path or `--update-elements=0` fails
 with a usage message (exit 2).
 
@@ -301,4 +301,4 @@ path. See the cost and permission notes in [h5objstore](h5objstore.md#aws-s3-wri
 
 - [getting started](getting-started.md): the end-to-end walk through.
 - [README](../README.md): milestones and rules.
-- [Native VFD](native-vfd.md), [read-only VFD](readonly-vfd.md), [S3 reads](history/m7-s3.md).
+- [Transactional VFD](transactional-vfd.md), [read-only VFD](readonly-vfd.md), [S3 reads](history/m7-s3.md).

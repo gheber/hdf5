@@ -11,7 +11,7 @@ R3a, R3b, R5 and the Onion import item; preserve the map-policy and S3 paths. Th
 sets the import, read and adaptive rules in `design.tex`, fork and publication
 rules in `interface.tex` and `publication.tex`, and tests 4, 5 and 15 in
 `evaluation.tex`. This design extends [store format](store-format.md) and [storage engine](storage-engine.md);
-[native VFD](native-vfd.md) remains the HDF5 adapter. These are implementation contracts, not results.
+[transactional VFD](transactional-vfd.md) remains the HDF5 adapter. These are implementation contracts, not results.
 
 ## Import interface and revision selection
 
@@ -275,9 +275,9 @@ subtrees or sidecar metadata on reopen.
   old-EOF-clipped `resolve` before patching; a full overwrite needs no old bytes.
   For an unmapped boundary the base limit suffices. Prepare before mutation.
   Operational failures during engine write, truncate or flush are sticky and
-  block publication. Preserve storage-engine argument-error behavior and native-VFD callback rules.
+  block publication. Preserve storage-engine argument-error behavior and transactional-VFD callback rules.
 - **Publication.** Flush stages native packs only and keeps staged pages readable.
-  On explicit publish require storage-engine and native-VFD gates including `EOA == EOF`. Prune masked
+  On explicit publish require storage-engine and transactional-VFD gates including `EOA == EOF`. Prune masked
   paths, apply surviving staged edits by path copying and share untouched nodes
   and slices. In `publication.cpp` inherit the base, page geometry, descriptor
   and import provenance unchanged from v2. Persist the session's `base_limit`,

@@ -13,8 +13,8 @@ Sources: [engine publication](../src/engine/publication.cpp),
 [typed store interface](../include/objstore/store_io.hpp),
 [journal](../include/objstore/publication_journal.hpp),
 [recovery API](../include/objstore/publication_recovery.hpp),
-[engine API](../include/objstore/engine.hpp), [native C header](../include/objstore_vfd.h) and
-[native adapter](native-vfd.md).
+[engine API](../include/objstore/engine.hpp), [transactional C header](../include/objstore_vfd.h) and
+[transactional adapter](transactional-vfd.md).
 
 ## Store requirements
 
@@ -83,7 +83,7 @@ journal. Discovery never sends. File and directory durability are re-established
 | Staged objects per record | 4096 | `max_objects` |
 | Text field (namespace, version, token) | 4096 bytes | `max_text` |
 | Pack and commit sizes | `k_max_pack_bytes`, `k_max_commit_bytes` | same file |
-| Ancestry walk | caller `walk_limit`; tip counts; last permitted commit is tested; zero is invalid in the native API | `observe` in `src/store/publication_recovery.cpp` |
+| Ancestry walk | caller `walk_limit`; tip counts; last permitted commit is tested; zero is invalid in the transactional API | `observe` in `src/store/publication_recovery.cpp` |
 
 Truncation, overflow, trailing bytes and unknown versions are rejected.
 
@@ -165,7 +165,7 @@ Success marks the session `detached` or the transaction `OS_DETACHED` and permit
 
 After an unknown delivery, use `session_t::reconcile(limit)` (writer) or `os_reconcile` (native
 update or fork). A positive limit bounds the read-only walk. Apply the decision table. Only proof
-of success or loss changes state. Native callers get `OS_OK` (now `OS_PUBLISHED`) or `OS_LOST` (now
+of success or loss changes state. Transactional callers get `OS_OK` (now `OS_PUBLISHED`) or `OS_LOST` (now
 `OS_DEFEATED`). Otherwise `OS_UNKNOWN` keeps the diagnostics and permits later reconciliation or E3
 detach if the evidence still matches.
 

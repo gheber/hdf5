@@ -13,7 +13,7 @@ This is a prototype. Its interfaces and file formats can change.
 | --- | --- |
 | Import or export a file | [h5objstore](h5objstore.md) |
 | Read a local or S3 snapshot | [Read-only plug-in](readonly-vfd.md) · [S3 limits](getting-started.md#s3-boundaries) |
-| Fork or update a local snapshot from C | [Update example](getting-started.md#native-update-lifecycle) · [Native API](native-vfd.md) |
+| Fork or update a local snapshot from C | [Update example](getting-started.md#transactional-update-lifecycle) · [Transactional API](transactional-vfd.md) |
 | Import an Onion revision | [Onion compatibility](onion-compatibility.md) |
 | Run a benchmark | [Tools and scripts](tools.md) · [objperf](objperf.md) |
 
