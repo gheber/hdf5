@@ -1,13 +1,25 @@
-# Object store virtual file driver: implementation branch
+# HDF5 object store virtual file driver
 
-This directory holds the proof-of-concept implementation for the
-[object store VFD RFC](https://github.com/gheber/object-store-vfd-rfc). It is an
-experiment. It is not a release proposal, it has no stable wire format, and
-this branch must not be merged into `develop` as a finished feature.
+The [object store VFD RFC](https://github.com/gheber/object-store-vfd-rfc)
+starts with a 1 TiB HDF5 file in an object store. One researcher wants to
+correct a few datasets, another wants to try a different processing step, and
+other jobs still need the original. S3 cannot patch an object in place, and
+copying the whole file for each small change is slow and expensive. This
+prototype stores revisions as immutable commits and shares unchanged pages, so
+pinned readers see the same bytes while another writer publishes a revision.
 
-Use [h5objstore](docs/h5objstore.md) to import a closed HDF5 file into a local
-store or S3 and export it by commit ID. The CLI can create immutable S3 objects;
-the public S3 store remains read-only.
+Start at the [documentation index](docs/README.md) to build the companion
+project, import or export a snapshot with `h5objstore`, read a pinned commit
+with stock HDF5 tools, or publish a native update to a local store. See the
+[architecture overview](docs/architecture.md) for how the storage layers fit
+together.
+
+This is an experiment, not a release proposal. Its APIs and on-disk formats
+are unstable, and this branch must not be merged into `develop` as a finished
+feature. The public S3 store and the HDF5 plug-in are read-only. On both local
+storage and S3, `h5objstore import` copies immutable objects and prints a commit
+ID; it does not create or update a branch. S3 branch publication is a separate
+experiment.
 
 ## Reproducibility record
 
@@ -35,25 +47,13 @@ files only. It is not the implementation baseline.
 
 ## Milestones
 
-The charter defines milestones M0 to M7. Each milestone's exit evidence and
-test results are recorded in the experiment repository, not here. This branch
-holds code, fixture generators, tests and benchmark commands.
-
-| Milestone | Status |
-| --- | --- |
-| M0: VFD probe | exit evidence collected; findings not yet recorded in the experiment repository |
-| M1: Local store | [Store format and interfaces](docs/store-format.md) implemented |
-| M2: Storage engine | [Byte engine and reference traces](docs/storage-engine.md) implemented; exit evidence collected locally |
-| M3: Native integration | [Native VFD](docs/native-vfd.md) implemented for the local store; experimental |
-| M4: Onion compatibility | [Onion v1](docs/onion-compatibility.md) local import, wire corpus and stock comparison (checkpoint 4); experimental |
-| M5: Publication | [Publication and recovery](docs/publication-recovery.md) E5: locally qualified publication races and journal recovery after restart |
-| M6: Map policies | M6.1 selects the native map policy. M6.2 checks stored bytes, memory type independence and imported page geometry. M6.3 adds a local map benchmark. |
-| M7: S3 | [Read an exact commit from S3](docs/m7-s3.md) (experimental C++ store) |
-| M7.6: Writable qualification | [Offline conditional publication qualification](docs/m7-writable-qualification.md): loopback emulator evidence only, test-only write path, no live S3 |
-| M7.9a: Offline report | [Offline benchmark report](docs/m79a-report.md): one validated report from the loopback discovery benchmark and the local native traffic benchmark |
-| M7.9b: Workloads | [Workload characterization](docs/m79b-workloads.md): five local suites (194 cases) and `--m79b` consolidated summary; local store and VFD accounting plus timing, no live S3 |
-| M7.9c: History scaling | [History scaling](docs/m79c-history.md): loopback append-only slot publication cost and native commit-chain update, storage, cold read and reconciliation cost by history depth; `--history` report flag; local store and loopback emulator, no live S3 |
-| M7.9d: Pinned S3 reads | [S3 read latency and request cost](docs/m79d-s3.md): one known commit on live S3 and a matched loopback fixture; no discovery or writes |
+See the [implementation timeline](docs/timeline.md) for the branch history,
+milestone notes and benchmark evidence. The milestone test recipes below use
+Debug builds to reproduce the checks with assertions and debugging symbols.
+Debug is not a requirement for the VFD. [Getting started](docs/getting-started.md)
+uses an optimized Release build; use Release for performance measurements.
+Set the build type separately for HDF5 and the companion project, and record
+both for benchmarks.
 
 ## Building and testing M2 without HDF5
 
@@ -74,16 +74,28 @@ OBJSTORE_SEED=1 "$b/test_engine_differential"
 
 ## Building and testing the M3 native VFD
 
-The [native VFD specification](docs/native-vfd.md) covers existing, self-contained
-HDF5 files on a local filesystem. Start with a cleanly closed, immutable `sec2`
-file and use M2 `create_genesis` to initialize the lineage. The adapter can read
-pinned commits and branches, update a branch or fork from a commit. Flush only
-stages data. Before `OS_UPDATE` or `OS_FORK`, call `os_store_bind_journal` with
-an existing private journal directory outside the store, a stable namespace
-and a nonzero lineage ID (32 hex digits). The store holds the lock until free.
-Readers need no journal. To publish an update, call `os_close`, approve the
-successful close with `os_decide`, then call `os_publish`. The adapter does
-not support `H5Fcreate`, native restart recovery or remote stores.
+The [native VFD specification](docs/native-vfd.md) covers existing HDF5 images
+on a local filesystem, not `H5Fcreate`. For the M3 test setup, start with a
+cleanly closed, immutable `sec2` file and use M2 `create_genesis` to create an
+initial commit and branch. The adapter reads pinned commits and branches.
+`OS_UPDATE` takes a branch name and opens its current HDF5 image for editing.
+`OS_FORK` takes an exact commit ID from the same local store and creates a new
+branch at that commit without opening the HDF5 image, copying data, or making
+another commit. The source need not already have a branch. To edit an older
+commit, a local `h5objstore import` commit, or a supported local Onion import,
+fork it first, then update the new branch. Keep any referenced external base
+or sidecar available and immutable. See the [example of forking an imported
+commit](docs/getting-started.md#fork-an-imported-commit).
+
+Before `OS_UPDATE` or `OS_FORK`, call `os_store_bind_journal` with an existing
+private journal directory outside the store, a stable namespace and a nonzero
+lineage ID (32 hex digits). The store holds the lock until free. Readers need
+no journal. For an update, flush only stages data. Call `os_close`, approve the
+successful close with `os_decide`, then call `os_publish`. For a fork, call
+`os_decide` and `os_publish` without an open or close. The fork publishes only
+if the new branch name is unused. See [publication and recovery](docs/publication-recovery.md)
+for recovery semantics and [S3 boundaries](docs/getting-started.md#s3-boundaries)
+for remote access.
 
 Install the baseline HDF5 shared C library (Debug) outside the working tree.
 These commands use Linux with `pidfd_open` for restart tests, C and C++23
