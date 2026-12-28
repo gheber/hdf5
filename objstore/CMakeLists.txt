@@ -371,6 +371,11 @@ if(OBJSTORE_BUILD_PROBE)
 
   find_package(Python3 3.7 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME list_commits
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_list_commits.py
+                     $<TARGET_FILE:h5objstore> ${CMAKE_CURRENT_SOURCE_DIR}/tools/list_commits.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles)
+    set_tests_properties(list_commits PROPERTIES TIMEOUT 60)
     set(cli_modes local)
     if(OBJSTORE_WITH_S3)
       list(APPEND cli_modes loopback)
