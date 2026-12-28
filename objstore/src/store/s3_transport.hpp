@@ -63,6 +63,15 @@ class transport_t {
     }
 };
 
+// How put_immutable confirms an immutable upload through the experimental slot writer.
+// Every mode still checks the caller's ID against the local SHA-256 and requires a well-formed
+// reply (status, Content-Length, empty 200 body) before it returns a receipt.
+enum class immutable_readback_t {
+    full,              // Default. Always GET the object back and compare every byte, for 200 and 412.
+    trust_200,         // Skip the GET only for a complete 200 with an ETag; always verify a 412.
+    trust_200_and_412, // Also skip it for 412. Trusted fresh test prefixes only; see docs/m88-readback.md.
+};
+
 // request and ref_request use keys relative to the fresh run directory after reservation.
 struct live_write_config_t {
     // Caller supplies experiments/publish/<unique Unix nanoseconds>, at most five minutes old.
@@ -73,6 +82,8 @@ struct live_write_config_t {
     unsigned max_requests = 4096;
     unsigned max_retries  = 2; // Extra attempts per transient GET.
     unsigned timeout_ms   = 60000;
+    // Per-writer. Affects only put_immutable of s3_slot_store_t; refs, slots and reads never change.
+    immutable_readback_t immutable_readback = immutable_readback_t::full;
 };
 bool valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.

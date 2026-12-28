@@ -16,15 +16,30 @@ slot_namespace(const live_write_config_t &run)
     return "M7.8d/" + endpoint + "/" + run.region + "/" + run.bucket + "/" + run.prefix;
 }
 
+namespace {
+// A value outside the enumeration must fail closed before any request, never fall back to trust.
+bool
+valid_readback(const live_write_config_t &run)
+{
+    return run.immutable_readback == immutable_readback_t::full ||
+           run.immutable_readback == immutable_readback_t::trust_200 ||
+           run.immutable_readback == immutable_readback_t::trust_200_and_412;
+}
+} // namespace
+
 std::unique_ptr<s3_slot_store_t>
 s3_slot_store_t::open(const live_write_config_t &run)
 {
+    if (!valid_readback(run))
+        return {};
     return make(run, connect_slots(run), {});
 }
 
 std::unique_ptr<s3_slot_store_t>
 s3_slot_store_t::loopback(const live_write_config_t &run, slot_access_t access, const std::string &identity)
 {
+    if (!valid_readback(run))
+        return {};
     return make(run, loopback_slots(run, access, identity), identity);
 }
 
@@ -47,7 +62,8 @@ s3_slot_store_t::make(const live_write_config_t &run, std::unique_ptr<transport_
 s3_slot_store_t::s3_slot_store_t(const live_write_config_t &run, std::unique_ptr<transport_t> client,
                                  std::unique_ptr<objstore::s3_store_t> reader, const std::string &identity)
     : client_(std::move(client)), reader_(std::move(reader)), namespace_(slot_namespace(run)),
-      identity_(identity), run_root_(run.prefix + "/"), writer_(run.allow_write)
+      identity_(identity), run_root_(run.prefix + "/"), writer_(run.allow_write),
+      readback_(run.immutable_readback)
 {
 }
 
@@ -89,7 +105,7 @@ s3_slot_store_t::put_immutable(objstore::immutable_kind_t k, std::string_view id
 {
     if (!writer_)
         return reader_->put_immutable(k, id, d);
-    return upload_checked(*client_, k, id, d);
+    return upload_checked(*client_, k, id, d, readback_);
 }
 
 objstore::result_t<objstore::object_meta_t>

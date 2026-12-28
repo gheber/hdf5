@@ -16,6 +16,7 @@
 #include "s3_slot_budget.hpp"
 #include "s3_slot_discovery.hpp"
 #include "s3_slot_native.hpp"
+#include "s3_slot_readback.hpp"
 #endif
 
 namespace {
@@ -389,6 +390,10 @@ publication(server_t &server, const live_write_config_t &run)
 void
 offline(std::string_view which)
 {
+    if (which == "readback") {
+        slot_readback::exercise(new_prefix);
+        return;
+    }
     server_t            server;
     live_write_config_t run{"bucket", "us-east-1", new_prefix(), true, server.port};
     server.run_prefix = run.prefix + "/";

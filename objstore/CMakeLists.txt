@@ -495,7 +495,7 @@ if(OBJSTORE_BUILD_PROBE)
         set_tests_properties(native_s3_slots_contract PROPERTIES TIMEOUT 60)
       endif()
       foreach(case guards protocol publication protected budget discovery native restart_missing restart_delayed restart_lost
-                   restart_compete restart_evidence race race_lost_reply)
+                   restart_compete restart_evidence race race_lost_reply readback)
         add_test(NAME native_s3_slots_${case} COMMAND test_native_s3_slots ${case})
         set_tests_properties(native_s3_slots_${case} PROPERTIES TIMEOUT 60)
       endforeach()
