@@ -1,303 +1,249 @@
-# M5 design review: publication and recovery
+# Publication and recovery
 
-Design and implementation checkpoints. Scope: [DRAFT-3 publication](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/sections/publication.tex),
-[charter R4 and R6](https://github.com/gheber/object-store-vfd-rfc/blob/875605f/poc/CHARTER.md)
-and [evaluation tests 6–10](https://github.com/gheber/object-store-vfd-rfc/blob/75f9752/sections/evaluation.tex).
-Use a local journal and a deterministic object store emulator. No changes to
-HDF5 core, object formats, remote ref permissions or garbage collection.
+Current technical reference for publication, the caller-owned journal, outcomes, recovery and
+limits. The original design review is archived in
+[history/publication-recovery.md](history/publication-recovery.md). It is not maintained.
 
-## Review decisions
+Only the conditional write of one branch reference publishes. A pack, a commit, a clean close or a
+durable intent is not evidence that the branch changed. The design uses a local journal and a
+deterministic object store emulator. It changes no HDF5 core, object format, remote ref permission
+or garbage collection.
 
-Only the conditional write of one branch reference publishes. A pack, commit,
-clean close or durable intent is not evidence that the branch changed.
+Sources: [engine publication](../src/engine/publication.cpp),
+[typed store interface](../include/objstore/store_io.hpp),
+[journal](../include/objstore/publication_journal.hpp),
+[recovery API](../include/objstore/publication_recovery.hpp),
+[engine API](../include/objstore/engine.hpp), [native C header](../include/objstore_vfd.h) and
+[native adapter](native-vfd.md).
 
-* Split preparation from submission in [engine publication](../src/engine/publication.cpp)
-  and the [typed store interface](../include/objstore/store_io.hpp). Calling
-  `create_ref` or `advance_ref` again would generate a different head. Prepare
-  once, freeze bytes and condition, and give the sender no identity generator.
-  Route genesis publication, metadata-only forks and updates through this gate.
-  Import alone remains immutable-only. No unjournaled fallback for writers.
-* Put the protocol below the [native adapter](native-vfd.md). The engine owns
-  preparation and outcomes; the caller supplies the journal and store binding
-  before publishing. At E2 the adapter adds eligibility checks and reports the
-  operation id and outcome. E3 adds detach. E4 adds live reconciliation and exact
-  retry. Native scan and retirement remain outside this interface. Keep close, decision and explicit publish calls distinct.
-* Require strongly consistent head reads (body and token together), atomic
-  conditional create and replace, and permanent invalidation of old tokens.
-  Branches never rewind, disappear or reuse names. Reject unknown or reusable
-  token semantics for writes, including retry. Immutable pins remain readable.
-  Fresh generations cannot compensate for a store that accepts stale tokens.
+## Store requirements
+
+* Head reads are strongly consistent: body and token are read together.
+* Conditional create and replace are atomic. Old tokens expire permanently.
+* Branches never rewind, disappear or reuse names. A store with unknown or reusable token
+  semantics is rejected for writes, including retry. Immutable pins stay readable.
+* Fresh generations cannot compensate for a store that accepts stale tokens.
 
 ## Prepare and freeze
 
-One owner serializes operations per transaction. Pin `(H0,E0)` once at open
-for advance. Never refresh the opaque token E0. A head H contains commit C,
-generation g and incarnation i. Creation has no prior head.
+One owner serializes operations per transaction. For advance, `(H0,E0)` is pinned once at open and
+the opaque token E0 is never refreshed. A head H holds commit C, generation g and incarnation i.
 
-1. For HDF5 writes require a successful checked final close under
-   `H5F_CLOSE_SEMI`, no other file identifiers or children, zero attachments,
-   no sticky error, final logical EOF equal to EOA and explicit application
-   approval. Flush and close never publish. A fork needs approval but no file.
-2. Finish staging. Keep a ledger from the first flush through final commit.
-   For each uploaded pack, node and commit compare receipt key, SHA-256 digest
-   against the intended key, byte count and exact version where available.
-   Verify existing objects before reuse. Preserve M2 damage checks; an alias
-   or later good flush cannot clear a failure. Missing evidence vetoes intent.
-3. For advance, write a fresh commit with parent C0, unique operation id `op`
-   and target branch `b`. Keep i, mint g and use `If-Match: E0`. For creation
-   mint both i and g and use `If-None-Match: *`. Genesis uses its new root;
-   a fork validates a retained commit (including an Onion import) and uses a
-   fresh journal op, not the source commit's op. It uploads no new commit.
-4. Serialize H1 once with the existing codec. Save the exact request below.
-   No automatic retries in any layer. Mark the transaction unresolved before
-   entering the sender so exceptions cannot reopen the preparation path.
+1. Eligibility for HDF5 writes: a successful checked final close under `H5F_CLOSE_SEMI`, no other
+   file identifiers or children, zero attachments, no sticky error, final logical EOF equal to EOA,
+   and explicit application approval. Flush and close never publish. A fork needs approval but no
+   file.
+2. Staging keeps a ledger from the first flush. For each pack, node and commit the receipt key,
+   SHA-256 digest, byte count and exact version (where available) are compared with the intended
+   values. Existing objects are verified before reuse. Missing evidence vetoes intent, and a later
+   good flush cannot clear a failure.
+3. Advance writes a fresh commit (parent C0, unique operation id `op`, branch `b`), keeps i, mints
+   g and uses `If-Match: E0`. Creation mints i and g and uses `If-None-Match: *`. Genesis uses its
+   new root. A fork validates a retained commit (including an Onion import), uploads no commit and
+   uses a fresh journal op, not the source commit's op.
+4. H1 is serialized once with the existing codec. The exact request is frozen. No layer retries
+   automatically. The transaction is marked unresolved before the sender is entered.
 
-## Caller-owned journal
+Genesis, fork and update all go through this gate. Import alone is immutable-only. Writers have no
+unjournaled fallback.
 
-Use a pre-existing durable private directory outside the store. One owner
-holds an exclusive directory lock across scan and all live operations; reject
-another owner. Competing writers can use independent directories. The caller
-must retain and rediscover every directory. Detach transfers responsibility
-within this journal, not by copying or moving the file.
+## Journal
 
-One immutable record per `(lineage, op)` with a safe canonical filename:
+The journal is a pre-existing durable private directory outside the store. One owner holds an
+exclusive lock across scan and all live operations. Competing writers use separate directories.
+The caller retains and rediscovers every directory.
 
-* magic, format version, bounded length-prefixed fields and whole payload
-  checksum; reject truncation, overflow, trailing bytes and unknown versions;
-* stable store namespace and lineage, op, branch and operation kind, exact H1
-  bytes and condition, plus H0 and opaque E0 only for advance; no credentials;
-* pending commit id and deduplicated staged keys including verified reuses,
-  with lengths, digests and versions. A conservative superset is acceptable.
-  Protect the target graph as well as this list. Retain all pins, ancestors,
-  bases and sidecars externally; the list alone cannot authorize collection.
+Each record is immutable, one per `(lineage, op)`, with a safe canonical filename (`intent-` prefix).
+It holds: magic `OSJOURNL`, format version, length-prefixed fields, a whole-payload checksum, the
+store namespace and lineage, op, branch, kind, exact H1 bytes and condition, H0 and E0 (advance
+only), the pending commit id, and deduplicated staged keys with length, digest and version. No
+credentials. The staged list may be a conservative superset. It does not authorize collection: the
+caller retains all pins, ancestors, bases and sidecars.
 
-Write a unique temporary file, check all writes, `fsync` the file, check close,
-install under the final name atomically without replacement, then `fsync` the
-directory. Only then send. Never overwrite a collision. A temporary name alone
-is never actionable. On installation failure, abort requires proof of both
-no prior send and durable absence of this intent. If installation succeeded
-but directory sync failed, send nothing;
-remove only this attempt's entry and sync the directory before acknowledging
-abort. If rollback cannot be proved durable, block cleanup and report journal
-uncertainty, not a successful abort. A surviving final record looks like a crash
-before send. Never tell the caller it was cancelled if recovery can replay it.
+Installation order: write a unique temporary file, check every write, `fsync`, check close, install
+atomically without replacement, `fsync` the directory. Only then send. A collision is never
+overwritten. A temporary name is never actionable.
 
-At startup scan final names under lock. Validate filename, checksum, binding,
-head encoding, operation kind and condition before use. Report unreadable,
-corrupt or inconsistent records; preserve them, prohibit replay and mark the
-retention inventory incomplete. Never treat a scan error as an empty journal.
-Re-establish file and directory durability before replay of a surviving entry.
-Discovery itself never sends. A crash after install, before send, during send
-or after a reply leaves the same recovery question. Never infer first send
-from an absent response or a local counter.
+Failure during installation:
+
+* Proven absence and no send: abort is allowed (`journal_failed`).
+* Installed but the directory sync failed: send nothing, remove only this entry, sync the
+  directory. If rollback cannot be proved durable, report `journal_uncertain`.
+
+Startup scan reads final names under lock. It validates filename, checksum, binding, head encoding,
+kind and condition. Unreadable, corrupt or inconsistent records are preserved, replay is
+prohibited, and the retention inventory is marked incomplete. A scan error is never an empty
+journal. Discovery never sends. File and directory durability are re-established before replay.
+
+### Limits
+
+| Limit | Value | Source |
+| --- | --- | --- |
+| Journal record size | 4 MiB | `max_record` in `src/store/publication_journal.cpp` |
+| Staged objects per record | 4096 | `max_objects` |
+| Text field (namespace, version, token) | 4096 bytes | `max_text` |
+| Pack and commit sizes | `k_max_pack_bytes`, `k_max_commit_bytes` | same file |
+| Ancestry walk | caller `walk_limit`; tip counts; last permitted commit is tested; zero is invalid in the native API | `observe` in `src/store/publication_recovery.cpp` |
+
+Truncation, overflow, trailing bytes and unknown versions are rejected.
 
 ## Lifetime and outcomes
 
 | State | Allowed actions |
 | --- | --- |
-| Open or closing | Stage as permitted; abort vetoes publication but cannot force close. |
-| Failed before intent | Finish cleanup, abort and free. No later success clears a veto. |
+| Open or closing | Stage. Abort vetoes publication but cannot force close. |
+| Failed before intent | Cleanup, abort, free. A later success does not clear the veto. |
 | Eligible | Explicit publish or abort. Preparation failure before install can be abandoned. |
-| Intent recorded or unresolved | No abort, ordinary publish or destructive release. Free is busy. Serialize send, reconciliation and detach. |
-| Detached | After validating durable ownership, release live resources only. Failed transfer leaves the handle busy. Journal owns the fence. |
-| Published, lost or aborted | No further mutation. Free still requires all FAPL and VFD borrows and retained file identifiers released. |
+| Intent recorded or unresolved | No abort, ordinary publish or destructive release. Free is busy. Send, reconcile and detach are serialized. |
+| Detached | Live resources are released. Journal owns the fence. A failed transfer leaves the handle busy. |
+| Published, lost or aborted | No mutation. Free needs all FAPL, VFD borrows and retained file identifiers released. |
 
-A confirmed write returns `OK`. Only a proven first transmission with an
-unambiguous HTTP 412 returns immediate `LOST`. Any 409, timeout, lost reply,
-5xx, ambiguous exception or 412 after possible retransmission returns
-`UNKNOWN`. A retry can lose against its own successful first send. A terminal
-reply resolves the live handle, not the journal cleanup obligation.
+Write results:
+
+| Evidence | Result |
+| --- | --- |
+| Confirmed write | `OK` |
+| First transmission, proven, unambiguous HTTP 412 | `LOST` immediately |
+| 409, timeout, lost reply, 5xx, ambiguous exception, or 412 after possible retransmission | `UNKNOWN` |
+
+A terminal reply resolves the live handle, not the journal cleanup obligation.
+
+Engine results (`create_genesis`, `fork_branch`, `session_t::open_branch_write` need a caller-owned
+`local_journal_t` with a stable namespace and lineage, outliving the call or session):
+
+* `refused` with `journal_failed`: nothing sent, abort allowed.
+* `journal_uncertain`: nothing sent, an intent may survive. Session stays `unknown`. Do not abort
+  or republish. Reopen and scan the journal.
+* Installed, then a sender failure before the conditional write: `unknown`, replayable.
+* `publish_result_t::op` carries the operation id. The engine never retires a record.
+
+Native: bind the journal with `os_store_bind_journal` before update or fork. `os_info` reports
+`operation` and `reason`. Uncertain installation and unknown delivery both return `OS_UNKNOWN` and
+leave the handle `OS_UNRESOLVED`. Publish, release, abort and free stay busy.
 
 ## Recovery decision table
 
-Before reading the branch, `reconcile` validates the frozen request against
-its retained target using the same rules as `retry_exact`. A missing or
-inconsistent target gives `UNKNOWN` without retry. This target read does
-not count against the ancestry walk limit.
+`retryable` is set only when the store reports writable refs. Reconcile and retry both require non-reusable tokens in the store capabilities; without them the result is `UNKNOWN`, not retryable, with no send. The token check applies to the walk row as well: "same token" must agree with "head equals H0", else backend violation.
 
-Read the named branch once per `reconcile`, without mutation. Validate the
-head and token together. Apply the first matching rule. No cached head,
-object listing or journal timestamp is proof.
+`reconcile` first validates the frozen request against its retained target with the same rules as
+`retry_exact`. A missing or inconsistent target gives `UNKNOWN` without retry. This read does not
+count against the walk limit. It then reads the branch once, without mutation, validates head and
+token together, and applies the first matching row. Cached heads, listings and timestamps are not
+proof.
 
 | Evidence | Result | Exact retry permitted? |
 | --- | --- | --- |
 | Read failure, malformed data, or absent advance ref | `UNKNOWN` | No |
 | Create and ref absent | `UNKNOWN` | Yes |
-| Create and ref present | Same incarnation: `OK`; different: `LOST` | No |
-| Advance and E equals E0 with unchanged H0 | `UNKNOWN` | Yes |
-| Advance with inconsistent token/body or changed incarnation | `UNKNOWN`, flag backend violation | No |
-| Advance with changed token | Walk retained parents from current tip | No |
+| Create and ref present | Same incarnation `OK`; different `LOST` | No |
+| Advance, E equals E0, H0 unchanged | `UNKNOWN` | Yes |
+| Advance, inconsistent token/body or changed incarnation | `UNKNOWN`, backend violation | No |
+| Advance, changed token, and generation or tip commit equal to H0's | `UNKNOWN`, backend violation, no walk | No |
+| Advance, changed token, generation and tip both differ from H0's | Walk retained parents from the current tip | No |
 
-Validate each commit before using it. Stop at the first `(op,b)` match
-(`OK`) or C0 (`LOST`). A missing or damaged commit, cycle, unrelated root or
-configured walk limit without proof gives `UNKNOWN`. Count the tip against
-the limit and test the last permitted commit. Never infer loss from elapsed
-time. The proof depends on forward-only history and permanent expiry of E0.
-Two creators can name the same source; only incarnation distinguishes them.
-A later writer can hide our tip but not remove our operation from its ancestry.
-
-`retry_exact` requires explicit caller authorization and a fresh retryable
-observation above. Validate the frozen request against the retained target,
-including parent, branch and op for advance. Submit identical H1, key and
-condition once, with no new uploads, identity, token or rebase. A delayed
-original and a retry cannot both satisfy the same condition. Return `OK` on
-success, otherwise `UNKNOWN` for ambiguous delivery including any retry 412.
-
-Retire explicitly only after `reconcile` proves `OK` or `LOST`, including after
-successful retry. Unlink under lock and sync the directory. Report cleanup
-failure separately from publication; repeat reconciliation if the file returns
-after restart. Never expire unresolved entries or drop their retention fences.
-
-## Store checkpoint
-
-[Recovery API](../include/objstore/publication_recovery.hpp) callers supply the
-store namespace and lineage independently of the locked journal. The backend
-cannot discover that binding. Each call loads the named record from disk and
-syncs the validated file and directory. A failed check leaves the outcome
-unknown. `retryable` describes the observed ref, not a reusable authorization.
-`retry_exact` reads again, validates the target commit, and sets `attempted`
-when entering the sender. A refusal is unknown, not a loss. Use `reconcile`
-for ancestry proofs. Neither operation retires records. The caller still
-retains the full graph; the store does not audit every page or external base.
-`retire` runs `reconcile` again, never sends, and reports cleanup separately:
-`refused` without proof, `retired` after durable removal, or `failed` with the
-original verdict intact. An ambiguous unlink or failed directory sync fences
-this owner. Reopen and scan before releasing retention; retire any surviving
-record only after fresh proof.
-
-## Engine checkpoint E2: durable intent before submission
-
-Preparation may write
-immutable objects but never changes a ref. The private publication owns the
-operation id, kind, frozen request and ledger. Genesis and advance use the
-new commit's operation id. A fork reads and verifies the source commit, then
-uses a separate operation id and an empty ledger. The one engine sender
-passes the frozen request to `submit_ref` once without refreshing the token.
-
-The ledger retains distinct uploads from the first flush, even after a trim
-or overwrite. Size and digest come from the encoding, not the receipt. Each
-PUT requires matching metadata. Reuse also requires a full digest check
-between matching metadata reads, including unchanged and replacement nodes
-on edited paths that needed no PUT. This adds I/O. Inherited subtrees are
-not inventoried. The ledger does not replace suspect slice checks or graph
-retention. [The preparation test](../tests/engine/test_engine_preparation.cpp)
-loads the engine's actual record inside `put_ref` and compares the request,
-condition and retained evidence for all three publication kinds.
-
-`create_genesis`, `fork_branch` and `session_t::open_branch_write` require a
-caller-owned `local_journal_t` opened with a stable store namespace and lineage.
-The journal must outlive the call or writer session. Readers need no journal.
-The engine persists the frozen request and ledger before its only send. It
-returns the operation id in `publish_result_t::op` once prepared. It never
-retires a record, even after a definitive reply. Use the store API above for
-recovery and retirement.
-
-* A failed installation with proven absence returns `refused` with reason
-  `journal_failed`. Nothing was sent and the writer can abort.
-* `journal_uncertain` means nothing was sent but the intent may survive.
-  The session stays `unknown`. Do not abort or republish. Retain the journal
-  and graph. Reopen and scan a fenced journal before recovery.
-* Once installed, even a sender failure before the conditional write leaves
-  a replayable intent. It returns `unknown`, not an abortable refusal.
-
-The native caller binds a journal with `os_store_bind_journal` before starting
-an update or fork. `os_info` reports `operation` and `reason`. Both uncertain
-installation and unknown delivery return `OS_UNKNOWN` and leave the handle
-`OS_UNRESOLVED`. Publish, release, abort and free stay busy.
+Ancestry walk: validate each commit. Stop at the first `(op,b)` match (`OK`, and the commit must
+equal our H1 tip or it is a backend violation) or at C0 (`LOST`). A missing or damaged commit, a
+cycle, an unrelated root, or reaching the walk limit gives `UNKNOWN`. A match whose commit is not our H1 tip is `UNKNOWN` with backend violation. Loss is never inferred from
+elapsed time. The proof relies on forward-only history and permanent expiry of E0. Two creators of
+one source are told apart only by incarnation. A later writer can hide our tip but not remove our
+operation from its ancestry.
 
 ## E3: detach unknown delivery
 
-After the sender returns an unknown outcome (including a caught exception),
-`session_t::detach()` or `os_detach` can transfer responsibility to the original
-locked journal. Close all file identifiers, attachments and FAPL borrows first.
-Neither an in-flight publication nor `journal_uncertain` qualifies. The writer
-or native fork keeps the checksum from the successful install. Detach rereads
-and syncs the named record under the same binding and compares that checksum,
-including the exact request and every staged entry. A fenced owner, missing,
-corrupt or substituted record, or sync failure leaves the handle unresolved
-and busy. No transfer sends, resolves, retires or aborts anything.
+After an unknown outcome (including a caught exception), `session_t::detach()` or `os_detach`
+transfers responsibility to the original locked journal. Close file identifiers, attachments and
+FAPL borrows first. An in-flight publication and `journal_uncertain` do not qualify. Detach rereads
+and syncs the record under the same binding and compares the checksum saved at install, including
+the request and every staged entry. A fenced owner, or a missing, corrupt or substituted record, or
+a sync failure, leaves the handle unresolved and busy. Detach never sends, resolves, retires or
+aborts.
 
-Success releases live writer state and marks the session `detached` or the
-transaction `OS_DETACHED`. Inspect the original diagnostics with `os_info`
-before `os_free`. Keep the journal and target graph after freeing the store;
-reopen with the same binding for store recovery.
-
-With test hooks enabled, [engine publication](../tests/engine/test_engine_publication.cpp)
-injects installation and rollback faults in the local journal. It checks for
-zero ref submissions, abort eligibility and surviving evidence after reopen.
+Success marks the session `detached` or the transaction `OS_DETACHED` and permits free. Read
+`os_info` first. Keep the journal and target graph. Reopen with the same binding for store recovery.
 
 ## E4: live recovery
 
-After an unknown delivery, use `session_t::reconcile(limit)` for a live writer
-or `os_reconcile` for a native update or fork. A positive limit bounds the
-read-only ancestry walk. Apply the decision table above. Only proof of success
-or loss changes state. Native callers receive `OS_OK` or `OS_LOST`; otherwise
-`OS_UNKNOWN` keeps the original diagnostics and permits later reconciliation
-or E3 detach if the evidence still matches.
+After an unknown delivery, use `session_t::reconcile(limit)` (writer) or `os_reconcile` (native
+update or fork). A positive limit bounds the read-only walk. Apply the decision table. Only proof
+of success or loss changes state. Native callers get `OS_OK` (now `OS_PUBLISHED`) or `OS_LOST` (now
+`OS_DEFEATED`). Otherwise `OS_UNKNOWN` keeps the diagnostics and permits later reconciliation or E3
+detach if the evidence still matches.
 
-`session_t::retry_exact()` and `os_retry_exact` explicitly authorize at most
-one send per call. Neither relies on a previous retryable observation. A retry
-412 leaves the operation unresolved: reconcile again. No call stages objects,
-changes the original pin or releases the journal's retention obligation.
+`session_t::retry_exact()` and `os_retry_exact` authorize at most one send per call, only when a
+fresh read shows the original condition. Neither relies on an earlier retryable observation. A
+retry 412 is `UNKNOWN`, never `LOST`: reconcile again. A retry that gets a success reply with an empty token, or a token equal to E0 (advance), is `UNKNOWN` with backend violation, not `OK`. Retry refuses without a send unless the store has writable refs and non-reusable tokens; its fresh read must show the original condition (`retryable`), and a changed token or violation stops it before any send. Neither stages objects, changes the pin or
+releases journal retention.
 
-Both operations use a single fresh, synced load checked against the checksum
-saved at installation, including the staged list. A changed or unreadable record
-cannot supply proof or a retry. Uncertain installation never arms live recovery.
-Serialize publication, recovery and detach; nested calls cannot start another
-operation. Once detached or resolved, use the store interface for any further
-proof and explicit retirement, even after a successful retry.
+Both load the record once, freshly synced, and require the checksum saved at installation,
+including the staged list. A changed or unreadable record gives no proof and no retry. Uncertain
+installation never arms live recovery. Publication, recovery and detach are serialized, and
+nested calls (for example from a callback during publication) cannot start another operation.
+Native results: `OS_BUSY` means not recoverable now (no intent digest) or recovery in progress;
+`OS_REFUSED` means the handle is not `OS_UNRESOLVED`. Once detached or resolved, use the store
+interface.
 
-## E5: engine qualification
+## Store-level recovery and retirement
 
-Rerun E5 and the E4 reentry regression in an existing build:
+Callers of the [recovery API](../include/objstore/publication_recovery.hpp) pass the store
+namespace and lineage separately from the locked journal, because the backend cannot discover the
+binding. `recovery_result_t` has `outcome`, `retryable` (an observation, not an authorization),
+`backend_violation` and `attempted` (the sender was entered). Each call loads and syncs the record.
+
+* `reconcile(store, binding, journal, op, walk_limit[, installed])`: no mutation.
+* `retry_exact(store, binding, journal, op[, installed])`: reads again, validates the target, sends
+  at most once. A refusal is `unknown`, not a loss.
+* `retire(...)`: runs `reconcile` again, never sends. Cleanup is reported separately:
+  `refused` without proof, `retired` after durable removal, `failed` with the verdict intact.
+
+Retire only after `OK` or `LOST` (including after a successful retry). Unlink under lock and sync
+the directory. An ambiguous unlink or failed directory sync fences the owner: reopen, scan, and
+retire a surviving record only after fresh proof. Never expire unresolved entries or drop their
+retention fences. Retiring does not audit every page or external base.
+
+## Ledger
+
+The ledger keeps distinct uploads from the first flush, even after a trim or overwrite. Size and
+digest come from the encoding, not the receipt. Each PUT needs matching metadata. Reuse also needs a
+full digest check between matching metadata reads, including unchanged and replaced nodes on edited
+paths that needed no PUT. Inherited subtrees are not inventoried. The ledger does not replace graph
+retention. [The preparation test](../tests/engine/test_engine_preparation.cpp) checks the request,
+condition and evidence for all three kinds.
+
+## Qualification
+
+Rerun in an existing build `$b`:
 
 ```sh
 ctest --test-dir "$b" -R '^engine_(qualification|restart|publication)$' --no-tests=error --output-on-failure
 ```
 
-[Engine qualification](../tests/engine/test_engine_qualification.cpp) races two
-updates on one token and two forks from one commit after both intents are in
-place. Each race requires one winner and one precondition failure. The test
-checks the reopened winner's bytes and verifies that the pinned reader and
-reopened original remain unchanged.
+* [Engine qualification](../tests/engine/test_engine_qualification.cpp): two updates on one token
+  and two forks from one commit each give one winner and one precondition failure. Reopened
+  winner bytes are checked and the pinned reader and original stay unchanged. A retry repeats
+  branch, body and token. A delayed original or a retry that loses its reply gives `UNKNOWN`, and
+  reconciliation proves success with no third send.
+* [Engine restart](../tests/engine/test_engine_restart.cpp): the scanned ledger matches four
+  independent uploads, including a superseded pack. Writer exit before send recovers with one
+  explicit retry. A lost success reply plus detach recovers by reconciliation. No objects are
+  uploaded again. Frozen ref bytes, retirement, an empty scan and the reopened snapshot are checked.
+* [Engine publication](../tests/engine/test_engine_publication.cpp): hook-injected installation and
+  rollback faults give zero ref submissions, abort eligibility and surviving evidence after reopen.
+  It also holds the E4 reentry regression: a callback during publication cannot start
+  reconciliation or an exact retry.
 
-An exact retry must repeat the branch, body and token. Whether a delayed
-original beats the retry or the retry succeeds but loses its reply, the caller
-sees `UNKNOWN`. Reconciliation must prove success without a third send.
+These emulator and process checks do not establish remote store semantics or durability under power
+loss.
 
-[Engine restart](../tests/engine/test_engine_restart.cpp) compares the scanned
-ledger with four independently recorded uploads, including a superseded pack.
-After writer exit before send, recovery uses one explicit retry. After a lost
-success reply and detach, reconciliation needs no send. Neither path uploads
-objects again. Both check the frozen ref bytes, explicit retirement, an empty
-scan and the reopened snapshot.
+## Acceptance matrix
 
-[Engine publication](../tests/engine/test_engine_publication.cpp) retains the E4
-reentry regression: a callback during publication cannot start reconciliation
-or an exact retry. These local emulator and process recovery checks do not
-establish remote store semantics or durability under power loss.
-
-## Implementation checkpoints and acceptance
-
-1. Add a scripted emulator behind [object store I/O](../include/objstore/object_store.hpp).
-   Keep authoritative state outside the crashing client. Record request bytes,
-   condition, delivery, actual mutation and client observation independently.
-   Hold and release requests at barriers, not with sleeps. First test: apply an
-   advance, drop its reply, advance again, restart and prove the earlier win
-   without another write. Control: a competing sibling won instead.
-2. Add frozen requests, receipt ledger and local journal. Kill the writer at
-   each persistence and send boundary, including retirement. Inject partial
-   writes, sync errors, failed rollback, collisions, wrong bindings, malformed
-   files and concurrent recovery. Compare scanned keys with an independent
-   traversal of the pending snapshot after detach and fresh process startup.
-3. Integrate engine and native lifecycle. Exercise this matrix on the emulator
-   and rerun the existing byte, native and Onion suites. These are exit gates,
-   not results.
+Emulator rules: authoritative state lives outside the crashing client; request bytes, condition,
+delivery, mutation and observation are recorded independently; barriers, not sleeps, hold requests.
+These are exit gates, not results.
 
 | RFC test | Required observations |
 | --- | --- |
-| 6, publication | Fail each upload, digest, length and journal step; no pre-intent ref write. Script every response and recovery row for creation and advance where applicable. Race two creators on one source and two writers on one token. Verify one winner, complete reopened snapshots, unchanged pins, identical retry bytes, late delivery and dropped retry success. |
-| 7, teardown | Sticky write, flush and truncate failures despite later success, teardown flush failure and application veto after clean close all prevent submission and allow abort. |
-| 8, sizes | Logical EOF reported independently; reject superblock EOA above EOF at open. Isolate final inequality with a synthetic trace and no sticky error. |
-| 9, ownership | With an open child, failed close retains one attachment; release cannot detach. Close child, finish retained ID cleanup, observe one to zero, at most three release calls, abort and free without publication. Test borrows, post-intent refusal, busy free, failed and successful detach and restart. |
-| 10, tokens | In an isolated backend probe change A to B and back to A. Attempt replacement using the first token. Reject writable admission if it can succeed. Run a nonreusing control; a passing probe alone is not a guarantee. |
+| 6, publication | Fail each upload, digest, length and journal step with no pre-intent ref write. Script every response and recovery row. Race two creators on one source and two writers on one token: one winner, complete reopened snapshots, unchanged pins, identical retry bytes. |
+| 7, teardown | Sticky write, flush or truncate failures, teardown flush failure and application veto after clean close prevent submission and allow abort. |
+| 8, sizes | Logical EOF reported independently. Superblock EOA above EOF rejected at open. Final inequality isolated with a synthetic trace. |
+| 9, ownership | Failed close with an open child retains one attachment. After child close, attachments go one to zero within three release calls, then abort and free without publication. Test borrows, post-intent refusal, busy free, failed and successful detach, restart. |
+| 10, tokens | Backend probe: change A to B to A, then replace using the first token. Reject writable admission if it succeeds. Run a nonreusing control. A passing probe alone is not a guarantee. |
