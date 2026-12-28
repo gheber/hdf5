@@ -371,23 +371,19 @@ def run_sweep(traffic, measured, warmup, execute):
 # M7.9b.3: dataset size and mapping policy. Geometry is recomputed here from the row's own offset.
 SCALING_SIZES = (262144, 524288, 1048576, 4194304, 16777216, 33554432)
 SCALING_WORKLOADS = ("tail_4k", "full_rewrite", "demote_4k")
-# Only the full leaves eliminated by extent promotion have a fixed size.
+# A full dense leaf. Only a node of exactly this size is eliminated by extent promotion.
 NODE_BYTES = 12320
 
 
+# One stored node is dense (12320), bitmap (64 + 48 * n) or a compact leaf (a multiple of four, at
+# least 88), as in valid_node_size (include/objstore/format.hpp). A CSV column only sums the nodes.
 def node_total(count, size):
-    # The CSV aggregates dense and bitmap nodes. Check for a possible split.
-    if not 64 * count <= size <= NODE_BYTES * count:
+    # Each node is 64 or in [88, 12320] in steps of four. Let j nodes be the second kind: they cover
+    # every multiple of four from 88 * j to 12320 * j, so solve for j instead of looping over count.
+    extra = size - 64 * count
+    if count < 1 or size % 4 or extra < 0:
         return False
-    # Each dense node adds 16 bytes over a maximal bitmap node. The residue
-    # modulo 48 repeats after three candidates; the slot count only decreases.
-    first = max(0, (size - count * (64 + 255 * 48) + 15) // 16)
-    for dense in range(first, min(count + 1, first + 3)):
-        sparse = count - dense
-        slots, remainder = divmod(size - dense * NODE_BYTES - sparse * 64, 48)
-        if not remainder and 0 <= slots <= sparse * 255:
-            return True
-    return False
+    return extra == 0 or max(1, -(-extra // (NODE_BYTES - 64))) <= min(count, extra // 24)
 
 
 MAX_TREE_HEIGHT = 8
