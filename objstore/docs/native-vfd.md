@@ -1,6 +1,6 @@
 # Native HDF5 virtual file driver: technical reference
 
-> The original, longer design text is archived in [history/native-vfd.md](history/native-vfd.md).
+> The original, longer design text is archived in [archived native VFD design](history/native-vfd.md).
 > It is not maintained. This page is the current reference. The authority for signatures is the
 > [installed header](../include/objstore_vfd.h). The authority for behavior is `src/native/`
 > (`transaction.cpp`, `vfd.cpp`, `native.hpp`).
@@ -12,20 +12,20 @@
 - One local store per lineage per process. Never use a store across `fork`. Serialize calls
   across live transactions. Finish every transaction before `H5close`.
 - The driver opens existing, self-contained, nonzero-length files only. A file is bound by an
-  immutable external key, exact size and independent SHA-256 (see [M1](store-format.md) and
-  [M2](storage-engine.md)). `create_genesis` publishes at once, so it cannot back `H5Fcreate`.
+  immutable external key, exact size and independent SHA-256 (see [store format](store-format.md) and
+  [storage engine](storage-engine.md)). `create_genesis` publishes at once, so it cannot back `H5Fcreate`.
   Create, exclusive and truncating opens are rejected.
 - Out of scope: private HDF5 APIs, library patches, a stable ABI, MPI, SWMR, async or reentrant
   use, cross-file features, file images, merging, signing and garbage collection. No format
   changes. No backend qualification.
-- Durable intent and recovery are specified in [publication-recovery.md](publication-recovery.md).
+- Durable intent and recovery are specified in [publication and recovery](publication-recovery.md).
   The native layer has no restart or retirement interface.
-- Read-only access with stock tools is in [readonly-vfd.md](readonly-vfd.md).
+- Read-only access with stock tools is in [read-only plug-in](readonly-vfd.md).
 
 ## 2. C interface
 
 The functions belong to the adapter `objstore_vfd`, not to HDF5. The implementation is C++23 on
-the shared HDF5 C library and public `H5FDdevelop.h`. It links [M2](../include/objstore/engine.hpp)
+the shared HDF5 C library and public `H5FDdevelop.h`. It links the [storage engine](../include/objstore/engine.hpp)
 privately.
 
 ### 2.1 Types
@@ -66,14 +66,14 @@ negative values or values above `OS_FORK` return `OS_INVALID` with a null transa
 
 ### 2.3 Begin modes
 
-| Mode | Selector; M2 operation | File access | `new_branch` / `name` |
+| Mode | Selector; engine operation | File access | `new_branch` / `name` |
 | --- | --- | --- | --- |
 | `OS_COMMIT` | 64 lowercase hex digits; `open_commit` | `H5F_ACC_RDONLY` | NULL / required |
 | `OS_BRANCH` | branch name; `open_branch_read` | `H5F_ACC_RDONLY` | NULL / required |
 | `OS_UPDATE` | branch name; `open_branch_write` | `H5F_ACC_RDWR` | NULL / required |
 | `OS_FORK` | exact commit id, checked with `read_commit` | none; no session, no FAPL | required valid branch / NULL |
 
-`name` is one nonempty logical name bound at begin, never a path lookup. `verify=1` turns on M2
+`name` is one nonempty logical name bound at begin, never a path lookup. `verify=1` turns on storage-engine
 base checks. Begin pins once. Writers save the head and the opaque token from that same read and
 never refresh them. `OS_UPDATE` and `OS_FORK` need a bound, unfenced journal and a backend with
 writable refs and non-reusable tokens; otherwise they return `OS_REFUSED`. A cached read
@@ -193,7 +193,7 @@ succeeds. Two reference cases need at most three release calls:
 [open group](../tests/test_semi_close_release.cpp) and
 [failing flush or truncate on close](../tests/test_sticky_errors.cpp).
 
-`os_abort` is BUSY while an attachment or primary exists; otherwise it discards once (M2 abort if
+`os_abort` is BUSY while an attachment or primary exists; otherwise it discards once (engine abort if
 usable). Repeat abort or release afterwards succeeds.
 
 ## 5. Publication gates and errors
@@ -206,7 +206,7 @@ usable). Repeat abort or release afterwards succeeds.
 - Only `os_publish` and explicit `os_retry_exact` write refs after setup. Callbacks and cleanup
   never publish. The driver close callback neither flushes nor truncates.
 - Update publishes through `session_t::publish` once. Fork calls `fork_branch` once with
-  `If-None-Match: *` and a fresh incarnation. Premature publish returns REFUSED unchanged. An M2
+  `If-None-Match: *` and a fresh incarnation. Premature publish returns REFUSED unchanged. An engine
   refusal returns REFUSED and FAILED. Success is OK. A definite first loss is LOST. There is no
   automatic retry, rebase or rollback.
 - The first failed write, flush or truncate callback is latched before it returns, in fixed
@@ -220,12 +220,12 @@ usable). Repeat abort or release afterwards succeeds.
   and still calls the engine detach (an exception there returns BUSY), and `os_reconcile` and
   `os_retry_exact` return BUSY for a damaged transaction.
 - `os_info` works in any live state and keeps pin, last sizes, first sticky callback and sequence,
-  and the error code and reason. `attempted` is the M2 head that was tried; it is not proof of
+  and the error code and reason. `attempted` is the engine head that was tried; it is not proof of
   publication. `operation` is not proof of a send.
 
 ### 5.1 Unknown delivery and recovery
 
-If a ref write is possible (including an exception escaping publish) or M2 reports unknown,
+If a ref write is possible (including an exception escaping publish) or the engine reports unknown,
 `os_publish` returns `OS_UNKNOWN` and the state is UNRESOLVED. The transaction and store stay
 alive. Release, abort, free and publish return BUSY. A reason of `journal_uncertain` means nothing
 was sent but an intent may survive; do not discard it, and it cannot be detached or recovered live.
@@ -254,7 +254,7 @@ was sent but an intent may survive; do not discard it, and it cannot be detached
   the superblock write status and add tagged flushes, so NULL keeps that block out. Rely on
   private views and conditional publication.
 - NULL locks do not remove close traffic. Last RDWR close truncates and flushes; later HDF5 steps
-  may dirty the superblock through `H5F_eoa_dirty` and write it after the closing flush. M2
+  may dirty the superblock through `H5F_eoa_dirty` and write it after the closing flush. Engine
   publish stages any remaining dirty pages. Never assume a flush follows the last write.
 - Addressing: absolute offsets. Maximum endpoint is `min(HADDR_MAX, INT64_MAX)`; require
   `0 < maxaddr <= class maximum` and pinned EOF within it. Reject undefined addresses, lossy
@@ -262,7 +262,7 @@ was sent but an intent may survive; do not discard it, and it cannot be detached
   `n <= EOA-a`. Zero length at EOA succeeds without growth.
 - One address space for all `H5FD_mem_t`. `get_eoa` starts at zero; `set_eoa` only sets the limit
   (also on read-only probes); `get_eof` is the logical length.
-- Reads and writes go to M2. Below EOF the order is: dirty or staged bytes, shrink mask, committed
+- Reads and writes go to the storage engine. Below EOF the order is: dirty or staged bytes, shrink mask, committed
   map, base below `base_limit`, zeros. `[EOF,EOA)` reads as zeros. A required object error never
   falls through, and a failed read keeps the caller's buffer. Writes may extend EOF. Flush only
   stages. Truncate reconciles EOF to EOA. Repeated callbacks run in order regardless of `closing`.
@@ -288,7 +288,7 @@ harness uses it. Production builds have no such path.
   `F`. Strict runs (no application `H5Fflush`) require zero submitted slices outside `T`, at most
   one per index in `T`, total page payload at most `|T| * S`, one commit and one ref advance.
   Each fork makes one ref creation and no immutable PUT.
-- **General replay** (separate from `T`) models the boundary copies M2 makes
+- **General replay** (separate from `T`) models the boundary copies the engine makes
   ([`prepare_boundary`](../src/engine/session.cpp)); these explain engine fixups and never extend
   the N1 allowance. Runs with intermediate `H5Fflush` report superseded bytes separately.
 

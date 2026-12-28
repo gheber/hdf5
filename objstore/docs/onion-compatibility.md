@@ -1,4 +1,4 @@
-# M4: import closed Onion v1 snapshots
+# Import closed Onion v1 snapshots
 
 **Design frozen after independent review.** Convert one public revision into one independent, immutable
 root in the existing byte engine. Import the map, not the data. Trusted import reads
@@ -7,11 +7,11 @@ HDF5 nor permission to write refs. Opening, editing and exporting use the same
 engine as native snapshots. No sidecar writer, repair, history replay or HDF5 change.
 
 Scope: [charter](https://github.com/gheber/object-store-vfd-rfc/blob/8f02bb9b90e330a68b76d19e6a140fdf884f6455/poc/CHARTER.md)
-R3a, R3b, R5 and M4; preserve the M6 and M7 paths. The [governing RFC](https://github.com/gheber/object-store-vfd-rfc/tree/e9a73e7ddd3a536da63519f91e74da53d6af5aaa/sections)
+R3a, R3b, R5 and the Onion import item; preserve the map-policy and S3 paths. The [governing RFC](https://github.com/gheber/object-store-vfd-rfc/tree/e9a73e7ddd3a536da63519f91e74da53d6af5aaa/sections)
 sets the import, read and adaptive rules in `design.tex`, fork and publication
 rules in `interface.tex` and `publication.tex`, and tests 4, 5 and 15 in
-`evaluation.tex`. This design extends [M1](store-format.md) and [M2](storage-engine.md);
-[M3](native-vfd.md) remains the HDF5 adapter. These are implementation contracts, not results.
+`evaluation.tex`. This design extends [store format](store-format.md) and [storage engine](storage-engine.md);
+[native VFD](native-vfd.md) remains the HDF5 adapter. These are implementation contracts, not results.
 
 ## Import interface and revision selection
 
@@ -21,7 +21,7 @@ not a branch head. The call borrows its arguments synchronously. The spec contai
 
 - `sidecar` and optional `base`, both using `commit_base_binding_t` (store-relative
   key, exact version or empty, byte size, optional independent SHA-256);
-- `public_revision` (u64, explicit, no latest sentinel), `branch` (validated M1
+- `public_revision` (u64, explicit, no latest sentinel), `branch` (validated store-format
   label for the commit only), and `verify` (`base_verify_t`, default `off`).
 
 Validate the entire current history, including unselected records, even for
@@ -55,7 +55,7 @@ Mint a fresh nonzero `op_id` with `mint_id128`; validate the label but never
 resolve it. For each selected `(a,p)` make a kind 4 edit at page `a/S` with
 absolute offset `p`. Call `radix_t::rebuild` with an empty root, the geometry's
 `page_limit()` as the mask and these sorted edits, then `write_commit`.
-Use M1 typed writes and check key, size and digest receipts,
+Use store-format typed writes and check key, size and digest receipts,
 including deduplicated writes. Return the ID only after success. A later failure
 can leave unreferenced immutable objects, never a ref. Do not call `create_genesis`
 (it publishes), read or update refs, stage packs or require `writable_refs`.
@@ -134,7 +134,7 @@ check framing before dependent reads. Use exactly these input classes:
 | Class | Rejection |
 | --- | --- |
 | `malformed` | Bad magic or any of five checksum types, truncated structure, arithmetic overflow, impossible count, length mismatch, overlapping metadata, invalid physical slice |
-| `unsupported` | Unknown version or header bits; zero or non-power-of-two page size; power of two outside M1 `5..16` log2 (32 B to 64 KiB is a prototype limit, not an Onion limit) |
+| `unsupported` | Unknown version or header bits; zero or non-power-of-two page size; power of two outside the store-format `5..16` log2 (32 B to 64 KiB is a prototype limit, not an Onion limit) |
 | `locked` | Valid v1 header with write lock; no recovery attempt |
 | `inconsistent` | `ORRS` and `OHDH` disagree on supported page sizes, wrong slot number, unavailable revision, missing or contradictory base pairing or size, misaligned, duplicate, descending or out-of-EOF logical address |
 
@@ -147,7 +147,7 @@ report a transport failure as malformed metadata or silently skip a bad revision
 
 Keep native v1 bytes and rejection rules intact, including packs and refs. Only
 nodes and commits below may use the u16 version **2** at offset 8; keep the
-existing eight-byte magic strings. Use M1 little-endian integers, raw IDs,
+existing eight-byte magic strings. Use store-format little-endian integers, raw IDs,
 CRC-32C and SHA-256 over the entire encoded object for its key. Decide versions
 from the object itself, not its ancestry. No memory type or request hint on wire.
 
@@ -161,7 +161,7 @@ source descriptor even on revision zero (provenance only), an empty index or a
 descendant that has replaced all external pages. An empty map has height and
 root ID zero. Reading canonical bytes never needs a sidecar page.
 
-The 176-byte `H5OSCOM1` header retains M1 fields and validity rules:
+The 176-byte `H5OSCOM1` header retains store-format fields and validity rules:
 
 | Offset | Contents |
 | --- | --- |
@@ -172,7 +172,7 @@ The 176-byte `H5OSCOM1` header retains M1 fields and validity rules:
 | 152, 156, 160, 172 | u32 external count, u32 variable bytes `V`, 12 zeros, CRC-32C of `[0,172)` |
 
 At 176 encode the four v1 strings in order: branch, base key, base version,
-provenance. Each has its own immediately preceding u16 byte length. Keep M1
+provenance. Each has its own immediately preceding u16 byte length. Keep store-format
 limits (255, 4096, 1024, 4096 bytes), syntax and absence rules. **Only in v2**
 append the following canonical descriptor `D` immediately after provenance:
 
@@ -183,7 +183,7 @@ append the following canonical descriptor `D` immediately after provenance:
 | 44, 46 | u16 key length `k`, u16 version length `v` |
 | 48, `48+k` | `k` key bytes, then `v` version bytes, no terminators |
 
-Require M1 `validate_external_key` (`1..4096` bytes), `0..1024` bytes of non-NUL
+Require store-format `validate_external_key` (`1..4096` bytes), `0..1024` bytes of non-NUL
 UTF-8 version text, no normalization. `D` is exactly `48+k+v` bytes (`49..5168`).
 Define the slot binding ID as **SHA-256 of exactly `D`**, raw 32 bytes, nonzero.
 It is not the sidecar payload digest, an object key or a table ordinal. Recompute
@@ -212,13 +212,13 @@ to find pages, infer ancestry or authorize a mutable source.
 at 10, byte 1 at 11, u16 fan-out 256 at 12, 14 zeros at 14, CRC-32C of `[0,28)`
 at 28), then 256 slots at `32+48i`. Slot offsets: u8 kind at 0, seven zeros at
 1, raw ID[32] at 8, u64 byte offset at 40. Kinds 0 empty, 1 child and 2 native
-page retain M1 rules; 3 remains reserved. Reject empty nodes and unknown kinds.
+page retain store-format rules; 3 remains reserved. Reject empty nodes and unknown kinds.
 
 New kind **4** (`external_page`) is leaf-only: binding ID and absolute sidecar
 `p`, not a native page ordinal. A node is v2 **iff it directly contains kind 4**.
 A leaf may mix 2 and 4; every interior node, even above v2 leaves, is v1. Replacing
 the last external slot produces a v1 leaf. Update both codec and typed
-`store_io.cpp::node_size` header checks. Preserve M1 short-object versus corrupt
+`store_io.cpp::node_size` header checks. Preserve store-format short-object versus corrupt
 errors, whole-object hash checks and native page CRC checks.
 
 For kind 4 the codec requires level zero, a nonzero ID and
@@ -250,7 +250,7 @@ subtrees or sidecar metadata on reopen.
   without the required digests, including at engine open/export. Keep v1 behavior.
   With verification requested at import, hash each bound object before writing;
   metadata consumed must itself come from a verified stream. One implementation
-  uses M1 `hash_and_capture` per metadata request and a scan for the base.
+  uses store-format `hash_and_capture` per metadata request and a scan for the base.
   Count these full scans separately, not as trusted import.
 - **Range reads.** Generalize `read_base_range` for both bindings. With verification
   on, hash the whole object in bounded chunks, capturing requested bytes from
@@ -275,9 +275,9 @@ subtrees or sidecar metadata on reopen.
   old-EOF-clipped `resolve` before patching; a full overwrite needs no old bytes.
   For an unmapped boundary the base limit suffices. Prepare before mutation.
   Operational failures during engine write, truncate or flush are sticky and
-  block publication. Preserve M2 argument-error behavior and M3 callback rules.
+  block publication. Preserve storage-engine argument-error behavior and native-VFD callback rules.
 - **Publication.** Flush stages native packs only and keeps staged pages readable.
-  On explicit publish require M2/M3 gates including `EOA == EOF`. Prune masked
+  On explicit publish require storage-engine and native-VFD gates including `EOA == EOF`. Prune masked
   paths, apply surviving staged edits by path copying and share untouched nodes
   and slices. In `publication.cpp` inherit the base, page geometry, descriptor
   and import provenance unchanged from v2. Persist the session's `base_limit`,
@@ -348,12 +348,12 @@ subtrees or sidecar metadata on reopen.
    process. Stock Onion has no truncate callback. Verify the old pin and source
    hashes, untouched neighbours, mixed native/external reads, and replacement
    of the last external slot. A fork alone writes only a ref.
-6. **M6 and M7 handoff.** Generate two SHA-256-recorded 4 KiB fixtures with the
+6. **Handoff to map policies and S3.** Generate two SHA-256-recorded 4 KiB fixtures with the
    same fully indexed, logically aligned 1 MiB span. In one, all 256 slices
    follow at stride 4096 in logical order in one sidecar; in the other, break
-   adjacency. Both use page slots at M4. Only the first is eligible at M6;
+   adjacency. Both use page slots at import. Only the first is eligible for map policies;
    no repacking, payload inspection or type inference. Test demotion without
-   copying 255 neighbours. Other page sizes stay page-mapped. At M7 stage raw
+   copying 255 neighbours. Other page sizes stay page-mapped. For S3 stage raw
    fixtures and immutable-key snapshots unchanged on S3 to preserve IDs. Run
    direct imports with only `nodes/*` and `commits/*` uploads, record their IDs
    (exact versions change bindings; fresh operations also change IDs), then

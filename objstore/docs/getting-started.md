@@ -3,7 +3,7 @@
 This guide takes you from a clean checkout to five tasks: import a local HDF5 file, read it back
 with stock HDF5 tools, export it, publish a native update, and know where S3 stops. It is an
 experiment, not a release feature. Read the [branch README](../README.md) for its status, rules and
-milestone list. For the other programs in this directory see [tools.md](tools.md).
+milestone list. For the other programs in this directory see [tools and scripts](tools.md).
 
 The default path is local: it needs no network or credentials. The S3 section describes optional
 behavior; it does not ask you to run against a live bucket.
@@ -23,7 +23,7 @@ You need Linux, CMake 3.20 or later, Ninja, C and C++23 compilers, OpenSSL devel
 an installed **shared** HDF5 C library. Use HDF5 2.4.0 for this guide: the plug-in is built only
 for that version. Use `h5dump` and `h5stat` from the same prefix so the tools and plug-in load the
 same `libhdf5`. If you also want to build `objperf`, use an HDF5 installation built with
-`HDF5_ENABLE_ROS3_VFD=ON` (see [tools.md](tools.md#objperf)).
+`HDF5_ENABLE_ROS3_VFD=ON` (see [tools and scripts](tools.md#objperf)).
 
 Run from the repository root and keep using the same shell. Put the build directory outside the
 working tree.
@@ -73,7 +73,7 @@ described in the [README](../README.md#building-and-testing-the-m3-native-vfd).
 ## Import and export a local file
 
 Use a closed, self-contained, regular HDF5 file that nothing changes while you import. The full
-rules and limits (16 GiB, user blocks, external files) are in [h5objstore.md](h5objstore.md).
+rules and limits (16 GiB, user blocks, external files) are in [h5objstore](h5objstore.md).
 
 ```sh
 export LD_LIBRARY_PATH="$h5/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"  # if needed at runtime
@@ -127,13 +127,13 @@ Rules the driver enforces:
 From C, call `H5Pset_driver_by_name(fapl, "objstore", "commit=<id>;options")` and keep that property
 list, because `H5Fget_access_plist` does not return the string. All tuning options (`validation`,
 `cache_bytes`, `locality`, `prefetch_bytes`, `concurrency`, `readahead`) and the statistics line you get
-with `HDF5_OBJSTORE_STATS=1` are in [readonly-vfd.md](readonly-vfd.md). Two warnings from there apply
+with `HDF5_OBJSTORE_STATS=1` are in [read-only plug-in](readonly-vfd.md). Two warnings from there apply
 here: `validation=reuse` trades integrity checks for speed and is not for auditing a store, and all
 tuning options are experimental.
 
 Compare a store read with the original file by using `objperf`. It reads the same selection from
 two sources, in alternating order, and exits 1 on any error or byte difference. Use the build
-command in [tools.md](tools.md#objperf) with the current `$h5`, `$b` and `$work` to create
+command in [tools and scripts](tools.md#objperf) with the current `$h5`, `$b` and `$work` to create
 `$work/objperf`. Keep `HDF5_PLUGIN_PATH` set as above.
 
 ```sh
@@ -142,7 +142,7 @@ command in [tools.md](tools.md#objperf) with the current `$h5`, `$b` and `$work`
   --b-label=objstore --b-vfd=objstore --b-file="$work/store" --b-info="commit=$id"
 ```
 
-On success the last line is `result errors=0 mismatches=0 ok`. Timings vary. See [objperf.md](objperf.md).
+On success the last line is `result errors=0 mismatches=0 ok`. Timings vary. See [objperf](objperf.md).
 
 ## Native update lifecycle
 
@@ -234,7 +234,7 @@ The last `h5dump` command should show `(98): 98, 99, 7, 7, 7, 7, 104, 105`.
 `objperf` uses namespace `objperf` and lineage ID `01000000000000000000000000000000`. Use the same
 pair for every writer of one lineage. The adapter does not enforce a common pair across writers.
 
-Rules from [native-vfd.md](native-vfd.md) and the header:
+Rules from [native VFD](native-vfd.md) and the header:
 
 - `OS_UPDATE` and `OS_FORK` need `os_store_bind_journal` first. The journal directory must be private,
   durable and outside the store. The store holds its lock until `os_store_free`. Readers need no
@@ -242,7 +242,7 @@ Rules from [native-vfd.md](native-vfd.md) and the header:
 - A veto (`os_decide(t, 0)`) cannot be undone. Any HDF5 or application error should veto.
 - Call every function from one thread at a time, and finish all transactions before `H5close`.
 - If `os_publish` returns `OS_UNKNOWN`, keep the transaction and journal. Follow
-  [publication-recovery.md](publication-recovery.md#e4-live-recovery) to determine whether you can
+  [publication and recovery](publication-recovery.md#e4-live-recovery) to determine whether you can
   reconcile or retry the original submission.
 - `h5objstore import` does not publish a branch in the destination, and `H5Fcreate` through the adapter
   is not supported.
@@ -272,8 +272,8 @@ What the branch does and does not do with S3 today:
 | `h5objstore import FILE s3://bucket/prefix --region R` | Writes real objects. Each uses `If-None-Match: *`; the CLI reads each back and sends the requested commit last. Can incur charges. Failed imports can leave objects. | [h5objstore.cpp](../tools/h5objstore.cpp), [upload.cpp](../tools/upload.cpp) and the optional `h5objstore_loopback` test. |
 | `h5objstore export s3://bucket/prefix ID OUT --region R [--width N]` | Reads with HTTPS GET and HEAD. | Same. |
 | Plug-in read, `commit=ID;region=R` with an `s3://` name | Read-only, exact commit only. | Optional `readonly_vfd_loopback` test. |
-| `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [m7-s3.md](history/m7-s3.md). |
-| Native update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [m7-writable-qualification.md](history/m7-writable-qualification.md). |
+| `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [S3 reads](history/m7-s3.md). |
+| Native update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [writable qualification](history/m7-writable-qualification.md). |
 | Qualifiers and slot experiment | Test only, loopback emulator in CTest. Live runs need a separate build flag, an explicit command-line opt-in and separate authorization. | Same page, including the live ETag-reuse result and the eight open gates. |
 
 CLI argument rules:
@@ -287,7 +287,7 @@ CLI argument rules:
 
 Use only the AWS CRT default credential chain, for example an assigned role. Never put credentials in a
 command or URL. The S3 prefix must be nonempty with no trailing slash and contain only letters, digits
-and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contract.py` in [tools.md](tools.md).
+and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contract.py` in [tools and scripts](tools.md).
 
 ## When something fails
 
@@ -309,5 +309,5 @@ and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contra
 - [Read an object-store commit with stock HDF5 tools](readonly-vfd.md): every driver option.
 - [Native VFD](native-vfd.md) and [publication and recovery](publication-recovery.md): the full contract.
 - [Read an exact commit from S3](history/m7-s3.md) and [writable qualification](history/m7-writable-qualification.md).
-- [tools.md](tools.md): every program, script and benchmark.
+- [tools and scripts](tools.md): every program, script and benchmark.
 - [README](../README.md): status, rules and milestones.

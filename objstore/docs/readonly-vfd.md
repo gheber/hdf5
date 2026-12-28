@@ -118,7 +118,9 @@ The value must not exceed the page payload the cache can keep: 16 native pages w
 larger value is an open error. `prefetch_bytes` is part of the file comparison, so opens that differ in it never
 share a reader.
 
-### M8.10: bounded metadata GET and complete packs
+<a id="m810-bounded-metadata-get-and-complete-packs"></a>
+
+### Bounded metadata GET and complete packs
 
 The direct S3 reader fetches each commit or node with one GET and no preliminary HEAD,
 even without prefetch. It enforces the object type and caller size limits and checks
@@ -159,7 +161,9 @@ Writers are unchanged.
 h5dump --vfd-name=objstore --vfd-info="commit=$id;cache_bytes=8388608;locality=adaptive;prefetch_bytes=8388608" -H "$store"
 ```
 
-### M8.11: partial pack reads and bounded prefix probing
+<a id="m811-partial-pack-reads-and-bounded-prefix-probing"></a>
+
+### Partial pack reads and bounded prefix probing
 
 With the page cache enabled, a direct S3 reader can check a cold header without a
 preliminary HEAD. The exact 206 response must report the requested interval and a
@@ -335,7 +339,7 @@ h5dump --vfd-name=objstore --vfd-info="commit=$id" --page-buffer-size=8388608 \
 
 Repeat without `--page-buffer-size` for comparison. The plug-in does not enable
 this HDF5 buffer by default. Hits never reach the VFD, but filling whole file
-pages can transfer more data. Compare [M7.11 loopback results](verified-page-cache.md#m711-atl03-loopback).
+pages can transfer more data. Compare [ATL03 loopback results](verified-page-cache.md#atl03-loopback).
 
 ## Reader limits and diagnostics
 

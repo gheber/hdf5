@@ -1,6 +1,8 @@
 # Verified pages in a pinned reader
 
-## M7.11 ATL03 loopback
+<a id="m711-atl03-loopback"></a>
+
+## ATL03 loopback
 
 Stock HDF5 2.4 `h5dump` read indices 0–99 of `/gt1l/heights/h_ph` in the
 [ATL03 example](readonly-vfd.md#try-a-page-buffer-for-page-files). Each case
@@ -9,11 +11,11 @@ reference ID. Counts are per loopback invocation, including metadata reads.
 
 | Read-only plug-in | HDF5 page buffer | HEAD | GET | Response body (B) |
 |---|---:|---:|---:|---:|
-| M7.10 | off | 3,503 | 376 | 12,109,024 |
-| M7.11 | off | 3,322 | 376 | 12,109,024 |
-| M7.11 | 8, 16 or 32 MiB (each) | 11 | 58 | 25,217,024 |
+| With pack HEAD requests | off | 3,503 | 376 | 12,109,024 |
+| Without redundant pack HEAD requests | off | 3,322 | 376 | 12,109,024 |
+| Without redundant pack HEAD requests | 8, 16 or 32 MiB (each) | 11 | 58 | 25,217,024 |
 
-**Plug-in default:** M7.11 removed 181 pack HEADs with an identical GET ledger.
+**Plug-in default:** The run without redundant pack HEAD requests issued 3,322 HEADs against 3,503 with them (181 fewer). Both runs show 376 GETs and 12,109,024 body bytes.
 For a cold run with a decoded header, the S3 plug-in derives the expected pack
 size from that header. Both payload and checksum GETs must return HTTP 206 with
 the exact interval, byte count and expected total in `Content-Range`. A header
@@ -34,7 +36,7 @@ A second read of that page needs only one HEAD to check that the pack still
 exists and has the expected size. Within one multi-page read, adjacent pages in
 the same pack that are all warm or all cold share one pack stat per bounded run.
 These are loopback counts, not live S3 latency measurements. The
-[M7.9d live measurements](history/m79d-s3.md) used the uncached driver.
+[live S3 measurements](history/m79d-s3.md) used the uncached driver.
 
 ### Opt in
 
@@ -69,7 +71,7 @@ stored data for later changes.
 
 `engine_config_t::page_validation` is `strict` by default. Setting it to
 `page_validation_t::reuse` (read-only plug-in option `validation=reuse`, see
-[readonly-vfd.md](readonly-vfd.md#experimental-reuse-validation-of-warm-pages))
+[read-only plug-in](readonly-vfd.md#experimental-reuse-validation-of-warm-pages))
 lets a verified warm native page hit, single page or coalesced run, skip the
 pack existence and size stat. The cached header still bounds the page and the
 remaining extent locally. Cold pages, headers that are missing, and writers are
@@ -80,7 +82,7 @@ is zero.
 ### Budget and prefix locality
 
 `engine_config_t::page_cache_bytes` (read-only plug-in option `cache_bytes=`, see
-[readonly-vfd.md](readonly-vfd.md#experimental-page-cache-budget-and-locality)) sets `page_cache_max` to the byte
+[read-only plug-in](readonly-vfd.md#experimental-page-cache-budget-and-locality)) sets `page_cache_max` to the byte
 budget divided by the page size when it is nonzero. The plug-in sets `page_cache_max` to 16 when the option is
 omitted and to zero for an explicit `cache_bytes=0`. `engine_config_t::page_locality` selects the eviction.
 `page_locality_t::prefix` keys the cache by logical page and holds the lowest pages read on demand. It never reads
@@ -95,11 +97,11 @@ pack from both orderings before any promotion. The extra state is one list and o
 
 ### Prefix prefetch
 
-The read-only plug-in option `prefetch_bytes=` (see [readonly-vfd.md](readonly-vfd.md#experimental-prefetch-the-logical-prefix))
+The read-only plug-in option `prefetch_bytes=` (see [read-only plug-in](readonly-vfd.md#experimental-prefetch-the-logical-prefix))
 reads the logical prefix through `session_t::read` in chunks of at most 8 MiB. The default is no
 prefetch. `page_locality_t::probe` uses adaptive eviction, but lets the driver defer or cancel
 prefix growth. The driver restores EOA after each stage and propagates failures to the open or
-triggering read. See the [partial read policy](readonly-vfd.md#m811-partial-pack-reads-and-bounded-prefix-probing).
+triggering read. See the [partial read policy](readonly-vfd.md#partial-pack-reads-and-bounded-prefix-probing).
 
 ### Reuse the pack size and coalesce runs within one read
 
@@ -115,7 +117,7 @@ checks and up to 16 checksum tables of 4 KiB each per pinned direct S3 reader.
 Coalescing operates strictly inside one `session_t::read` call over the logical pages
 that call touches, clipped to `eof`. There is no speculative read-ahead beyond the
 requested byte span, except the opt-in `readahead=hot` of the read-only plug-in (see
-[readonly-vfd.md](readonly-vfd.md#experimental-read-ahead-on-nearby-demands)), and no coalescing
+[read-only plug-in](readonly-vfd.md#experimental-read-ahead-on-nearby-demands)), and no coalescing
 across separate `read` calls. Partial start and
 end pages are still verified as full native pages before copying the requested slice.
 
@@ -161,7 +163,7 @@ use the serial default.
 
 ### Compare identical reads on loopback
 
-Use the offline build from [M7.9d](history/m79d-s3.md). Run the binary directly. `--cache`
+Use the offline build from the [live S3 measurements](history/m79d-s3.md). Run the binary directly. `--cache`
 is a loopback option only. The live binary and report runner retain the original
 uncached experiments, and none of the `--cache` figures below measure or claim
 live S3 latency, throughput or cost.
@@ -228,7 +230,7 @@ of 2 HEAD and 4 range GETs), while the three single-page cold reads (`within64`,
 
 The sixteen `small16x64` calls still execute separately with no read-ahead or cross-call
 coalescing: the first uses three requests and each of the other fifteen uses one HEAD
-(18 requests, saving 77.5% vs 80 uncached, compared with 93.75% when M7.9d replaced sixteen
+(18 requests, saving 77.5% vs 80 uncached, compared with 93.75% when the live S3 run replaced sixteen
 calls with one `contig1024` read). In `full32k`, all nine pages are already warm, so the
 entire 32 KiB scan executes as one warm run with a single HEAD and zero response bytes
 (down from 9 HEADs at `ea1e01dab49`). Neither workload predicts the cost of a cold scan on

@@ -4,7 +4,7 @@ This is the current reference for the experimental object formats, the
 `object_store_t` contract, the local directory backend and the typed integrity
 checks under `objstore/`. It describes the code, not the history of its design.
 The original milestone-era text is archived as
-[history/store-format.md](history/store-format.md) and is not maintained.
+[archived store format design](history/store-format.md) and is not maintained.
 
 Authoritative sources:
 [`format.hpp`](../include/objstore/format.hpp) and
@@ -839,7 +839,7 @@ Sources are in [`tests/store/`](../tests/store/).
 | --- | --- |
 | `OBJSTORE_ENABLE_TEST_HOOKS` | Compiles the hooks and the two hook tests. |
 | `OBJSTORE_WITH_S3` | Builds `s3_store_t` and the S3 tests. |
-| `OBJSTORE_WITH_HDF5` (`AUTO`, `ON`, `OFF`) | Builds the M0 probe, native VFD and stock comparison. The store does not need it. |
+| `OBJSTORE_WITH_HDF5` (`AUTO`, `ON`, `OFF`) | Builds the probe, native VFD and stock comparison. The store does not need it. |
 
 ---
 
@@ -860,4 +860,4 @@ Sources are in [`tests/store/`](../tests/store/).
   [timeline](history/README.md).
 - Original proposal: <https://github.com/gheber/object-store-vfd-rfc>.
 - Original milestone-era text of this document:
-  [history/store-format.md](history/store-format.md).
+  [archived store format design](history/store-format.md).
