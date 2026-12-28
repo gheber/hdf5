@@ -1,6 +1,6 @@
 // M7.3: import a closed Onion pair whose canonical file and sidecar live only on a read-only S3
 // source (M7.2 loopback), writing nodes and a commit to a separate local destination.
-// See docs/m7-s3.md. The source is never copied locally; no AWS, signing or TLS is involved.
+// See docs/history/m7-s3.md. The source is never copied locally; no AWS, signing or TLS is involved.
 #include <array>
 #include <expected>
 #include <map>

@@ -1,5 +1,5 @@
 // M7.2: read-only exact-commit exports through the S3 adapter against a loopback fixture server.
-// See docs/m7-s3.md.
+// See docs/history/m7-s3.md.
 #include <array>
 #include <atomic>
 #include <fstream>

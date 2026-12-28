@@ -34,7 +34,7 @@ A second read of that page needs only one HEAD to check that the pack still
 exists and has the expected size. Within one multi-page read, adjacent pages in
 the same pack that are all warm or all cold share one pack stat per bounded run.
 These are loopback counts, not live S3 latency measurements. The
-[M7.9d live measurements](m79d-s3.md) used the uncached driver.
+[M7.9d live measurements](history/m79d-s3.md) used the uncached driver.
 
 ### Opt in
 
@@ -44,7 +44,7 @@ S3 still requires an exact commit. The engine setting is `engine_config_t::page_
 Zero disables the cache. `os_begin` and `os_begin_with_map` retain their old behavior.
 Writers never use the cache, including when they read inherited or staged data.
 
-[Shared index nodes](shared-index-nodes.md) are a separate C++ opt-in. Enabling
+[Shared index nodes](history/shared-index-nodes.md) are a separate C++ opt-in. Enabling
 the page cache does not share decoded nodes across readers.
 
 Each reader starts empty and owns its pages until eviction, abort or destruction.
@@ -156,12 +156,12 @@ reads and external object reads are unchanged. Rebuild C++ store implementations
 against the updated `object_store_t` interface. The C API is unchanged.
 
 For the C++ option to overlap cold runs from distinct packs in one call, see
-[Concurrent cold pack reads](concurrent-cold-pack-reads.md). The comparisons below
+[Concurrent cold pack reads](history/concurrent-cold-pack-reads.md). The comparisons below
 use the serial default.
 
 ### Compare identical reads on loopback
 
-Use the offline build from [M7.9d](m79d-s3.md). Run the binary directly. `--cache`
+Use the offline build from [M7.9d](history/m79d-s3.md). Run the binary directly. `--cache`
 is a loopback option only. The live binary and report runner retain the original
 uncached experiments, and none of the `--cache` figures below measure or claim
 live S3 latency, throughput or cost.

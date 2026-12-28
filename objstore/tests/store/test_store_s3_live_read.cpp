@@ -1,7 +1,7 @@
 // M7.8a: opt-in live read of the M7.4 routed native fixture. The canonical file and its Onion sidecar
 // live only on real S3 (staged by tests/store/live_s3_read.sh); lineage nodes and the commit are
 // imported into a local directory. Production transport is read-only (HEAD and GET). Nothing here
-// writes to S3. See docs/m7-s3.md.
+// writes to S3. See docs/history/m7-s3.md.
 //
 //   test_store_s3_live_read emit <dir>    write the fixture bytes (offline, no environment needed)
 //   test_store_s3_live_read import <work> import the pair from S3, verified; writes <work>/commit.hex

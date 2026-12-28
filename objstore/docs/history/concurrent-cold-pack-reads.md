@@ -13,7 +13,7 @@ and values above 4 clamp to 4. Writers, uncached readers, other stores (includin
 wrappers) and callers with a thread-local HTTP test sink stay serial. The C API
 has no width setting.
 
-The [reader](../src/engine/session.cpp) groups consecutive cold runs of plain
+The [reader](../../src/engine/session.cpp) groups consecutive cold runs of plain
 native `page` slots from distinct packs within one call. A repeated pack, hit,
 extent, hole or external mapping ends the group. A lone run stays serial. The
 caller resolves mappings and fetches one run alongside up to three workers;
@@ -22,7 +22,7 @@ if launch fails it fetches the unlaunched runs itself.
 Each run has private header state and a payload buffer of at most
 `max(1, floor(1 MiB / page_size))` pages. At 4 KiB per page that is at most
 4 MiB of group payload at width 4, separate from checksums, transport buffers,
-worker overhead, the full read staging buffer and the [verified page cache](verified-page-cache.md).
+worker overhead, the full read staging buffer and the [verified page cache](../verified-page-cache.md).
 After all fetches finish and pass verification, the caller merges headers and
 fills the same direct-mapped cache in logical order. On fetch failure it admits
 nothing from that group, evicts every failed pack's header and pages, and leaves
@@ -30,7 +30,7 @@ the caller's output untouched. Earlier successful groups can remain cached.
 
 ## Read-only VFD: request slots versus pack width
 
-The [read-only VFD](readonly-vfd.md#experimental-overlap-s3-requests) counts HTTP
+The [read-only VFD](../readonly-vfd.md#experimental-overlap-s3-requests) counts HTTP
 request slots, not packs. `concurrency=1` (default) is serial. At `2`, one pack can
 fetch its payload and CRC32C entries together after header and geometry checks.
 At `3` and `4`, the driver sets the S3 pack width to **two**, subject to the same
@@ -75,7 +75,7 @@ pages and 32 checksum bytes). Including the leaf node, every one-pack read used
 ## Reproduce
 
 From the repository root, set `off` to an external Release build directory and
-`crt` to the installed CRT prefix. The [benchmark](../bench/s3_pack_reads.cpp)
+`crt` to the installed CRT prefix. The [benchmark](../../bench/s3_pack_reads.cpp)
 uses a local responder only.
 
 ```sh

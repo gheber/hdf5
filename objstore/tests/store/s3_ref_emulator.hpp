@@ -4,7 +4,7 @@
 // QUALIFICATION HARNESS ONLY: every guarantee it shows (atomic conditional create or replace,
 // single-key read-after-write, token freshness) holds because a mutex and a counter say so here.
 // None of it is evidence about a live S3 service, bucket policy or IAM. See
-// docs/m7-writable-qualification.md.
+// docs/history/m7-writable-qualification.md.
 //
 // Default mode serves refs only. Immutable mode refuses refs and accepts create-only PUT, HEAD and GET.
 

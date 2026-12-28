@@ -47,8 +47,10 @@ files only. It is not the implementation baseline.
 
 ## Milestones
 
-See the [implementation timeline](docs/timeline.md) for the branch history,
-milestone notes and benchmark evidence. The milestone test recipes below use
+See the [documentation index](docs/README.md) for current guides and the
+[tools and benchmarks reference](docs/tools.md). Milestone notes, benchmark
+results and archived guides are indexed in [docs/history](docs/history/README.md).
+The milestone test recipes below use
 Debug builds to reproduce the checks with assertions and debugging symbols.
 Debug is not a requirement for the VFD. [Getting started](docs/getting-started.md)
 uses an optimized Release build; use Release for performance measurements.
@@ -338,4 +340,4 @@ competing `If-Match` replacement, stale and ABA writers, lost replies with readb
 negative controls (broken servers, content-derived tokens). The server is a loopback emulator and the write
 path is test-only; the public S3 store remains read-only. Passing is evidence about the client and the
 harness, not about live S3, bucket policy or IAM. See the
-[remaining live gates](docs/m7-writable-qualification.md#what-this-does-and-does-not-show).
+[remaining live gates](docs/history/m7-writable-qualification.md#what-this-does-and-does-not-show), also summarized in [S3 boundaries](docs/getting-started.md#s3-boundaries).

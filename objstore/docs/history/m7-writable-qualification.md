@@ -2,7 +2,7 @@
 
 These tests exercise conditional refs, immutable uploads and native HDF5 publication
 against an **emulator on IPv4 loopback**. It does not qualify live S3. The production
-[`s3_store_t`](../include/objstore/s3_store.hpp) stays read-only: `put_ref`, `get_ref` and
+[`s3_store_t`](../../include/objstore/s3_store.hpp) stays read-only: `put_ref`, `get_ref` and
 `put_immutable` still return `unsupported` (`store_s3_writable_read_only` shows that no request reaches
 the server). No live AWS endpoint, credentials, signing or TLS are used.
 

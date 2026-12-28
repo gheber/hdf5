@@ -5,7 +5,7 @@
 // The server is s3_ref_emulator_t. Passing here shows that the CLIENT sends the right conditional
 // requests, maps statuses to outcomes correctly and reconciles by readback. It does NOT show that live S3
 // or any bucket policy has the guarantees the emulator is told to have. See
-// docs/m7-writable-qualification.md.
+// docs/history/m7-writable-qualification.md.
 
 #include <cstring>
 #include <latch>

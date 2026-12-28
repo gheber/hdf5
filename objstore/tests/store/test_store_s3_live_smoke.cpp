@@ -1,5 +1,5 @@
 // M7.8a: opt-in, read-only smoke check of s3_store_t against a live S3 object (HEAD, full and range
-// reads through the real CRT transport). Never written by this test. See docs/m7-s3.md.
+// reads through the real CRT transport). Never written by this test. See docs/history/m7-s3.md.
 // Exit status 77 (CTest SKIP_RETURN_CODE) when OBJSTORE_LIVE_S3_KEY is unset.
 #include <cstdio>
 #include <cstdlib>

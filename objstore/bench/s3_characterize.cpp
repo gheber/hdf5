@@ -29,7 +29,7 @@ static_assert(start + slab <= count && sizeof(int) == 4 &&
               (2048 + count * sizeof(int) + 4095) / 4096 == pages);
 
 #ifdef OBJSTORE_LIVE_S3_BENCH
-// The retained synthetic fixture in docs/m7-writable-qualification.md. No ref or marker lookup.
+// The retained synthetic fixture in docs/history/m7-writable-qualification.md. No ref or marker lookup.
 constexpr char pin[] = "62076f4c3dcf01a4e82049565ebbe84cf863de610494e8e01941f28ddc3fc11c";
 
 bool

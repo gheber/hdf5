@@ -4,7 +4,7 @@
 Runs only bench_s3_discovery (IPv4 loopback emulator) and bench_native_traffic (local store) from an
 existing build directory: csv, amplification and trials for the fixed and hybrid map policies. It has
 no endpoint or credential input and passes the children a minimal environment. See
-docs/m79a-report.md, docs/m79b-modification.md, docs/m79b-locality.md, docs/m79b-scaling.md, docs/m79b-layout.md, docs/m79b-reads.md, docs/m79b-workloads.md and docs/m79c-history.md.
+docs/history/m79a-report.md, docs/history/m79b-modification.md, docs/history/m79b-locality.md, docs/history/m79b-scaling.md, docs/history/m79b-layout.md, docs/history/m79b-reads.md, docs/history/m79b-workloads.md and docs/history/m79c-history.md.
 """
 import argparse
 import csv
@@ -22,7 +22,7 @@ POLICIES = ("fixed", "hybrid")
 MAX_MEASURED, MAX_WARMUP = 100, 20
 TIMEOUT_S = 900
 
-# These mirror the fixed workload of the benchmarks (docs/m79a-*.md). The benchmarks check the same
+# These mirror the fixed workload of the benchmarks (docs/history/m79a-*.md). The benchmarks check the same
 # values themselves; checking them again here catches a truncated or edited output file.
 REF_SIZE, MARKER, MISS = 80, 5, 37
 SLOT_CASES = (0, 1, 10, 100)
