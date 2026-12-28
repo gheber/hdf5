@@ -10,7 +10,7 @@ run live operations without separate authorization.
 | Tool | Purpose | Build target | Status |
 | --- | --- | --- | --- |
 | [`h5objstore`](#h5objstore) | Import a file into a store, export a commit | `h5objstore` | Run (local), Live (S3) |
-| [`tools/list_commits.py`](#list-commits) | List every commit ID in a store, no payload | none | Run (local, mocked S3), Live (S3) |
+| [`tools/list_commits.py`](#list-commits) | List every commit ID in a store; payload only with `--verbose` | none | Run (local, mocked S3), Live (S3) |
 | [`libh5fd_objstore.so`](#read-only-plug-in) | Read a commit with stock HDF5 tools | `objstore_vfd_plugin` | Run |
 | [`objperf`](#objperf) | Paired reads and local versioned writes | none (`g++` command) | Run |
 | [`bench/offline_report.py`](#offline-report) | Validated report from two offline benchmarks | needs `bench_s3_discovery`, `bench_native_traffic` | Code |
@@ -83,13 +83,23 @@ After the full build, the [local checks](getting-started.md#check-the-build) inc
 ## List commits
 
 ```text
-python3 objstore/tools/list_commits.py STORE [--region REGION]
+python3 objstore/tools/list_commits.py STORE [--region REGION] [--verbose]
 ```
 
 `STORE` is a local store directory or `s3://bucket/prefix`. The tool prints the 64-digit ID of every
-object stored as `commits/<id>`, sorted, one per line, and nothing else. It does not need a ref, so
+object stored as `commits/<id>`, sorted, one per line, and nothing else. By default it never reads a commit payload. It does not need a ref, so
 it also lists commits that `h5objstore import` wrote without one (each import also stores its genesis
-commit). It never reads a commit payload and never writes.
+commit). It never writes.
+
+- `--verbose` reads each commit and prints one line per commit with tab-separated fields: the full
+  64-digit ID, the actual parent ID (`<none>` for a root commit) and the logical size in bytes. The size
+  is the `eof` field of the [commit](store-format.md#commit), not the size of the stored object. Local
+  reads open `commits/<id>`; S3 runs `aws s3api get-object` with a range of the maximum commit size, so
+  it also needs `s3:GetObject`. Each object must hash (SHA-256) to its ID and must pass the commit
+  header, CRC-32C and field checks of `decode_commit`, which the script repeats. Any failure, such as a
+  digest mismatch, a short or long object or an invalid field, is an error with no standard output at
+  all. Output is written only after every commit has been checked. The script does not check the pack,
+  node or base objects that a commit refers to.
 
 - Local: it lists the `commits/` directory of the store.
 - S3: it runs `aws s3api list-objects-v2 --no-paginate` with the prefix `<prefix>/commits/` and follows
@@ -103,7 +113,8 @@ commit). It never reads a commit payload and never writes.
   not check that the objects are valid. A listing is not atomic, so commits written during the run may
   be missed. `--region` is rejected for a local store. The loopback test port is not supported.
 - Test: CTest case `list_commits` imports real files into a local store, and runs the S3 path against
-  a fake `aws` that serves three pages. It needs no AWS access.
+  a fake `aws` that serves three pages and mocked `get-object` calls. It covers `--verbose` and
+  malformed commits. It needs no AWS access.
 
 ## Read-only plug-in
 
