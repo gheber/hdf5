@@ -79,7 +79,24 @@ struct transaction_t {
         p.close();
         return file; // Borrowed until os_close.
     }
+    // Exact-commit reader through the verified page cache (verify=1). Writers keep using open().
+    hid_t
+    open_cached(os_store_t *store, const char *commit, size_t pages)
+    {
+        check(os_begin_read_cached(store, OS_COMMIT, commit, "objperf.h5", 1, pages, &ptr) == OS_OK && ptr,
+              "os_begin_read_cached");
+        os_info_t info{};
+        check(os_info(ptr, &info) == OS_OK && std::string_view(commit) == info.pin,
+              "reader pinned a different commit");
+        handle_t p(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
+        hid_t    file;
+        check(H5Pset_fapl_objstore(p.id, ptr) >= 0 && os_open(ptr, p.id, &file) == OS_OK, "os_open reader");
+        p.close();
+        return file; // Borrowed until os_close.
+    }
 };
+
+constexpr size_t verify_cache_pages = 256;
 
 void
 genesis(const fs::path &root)
@@ -161,7 +178,7 @@ history(os_store_t *store, workload_t w)
         if (v)
             offset = (offset + w.width) % (w.elements - w.width + 1);
         transaction_t tx;
-        hid_t         file = tx.open(store, commits[v].c_str());
+        hid_t         file = tx.open_cached(store, commits[v].c_str(), verify_cache_pages);
         handle_t      d(H5Dopen2(file, "/data", H5P_DEFAULT), H5Dclose);
         handle_t      space(H5Dget_space(d.id), H5Sclose);
         handle_t      type(H5Dget_type(d.id), H5Tclose);

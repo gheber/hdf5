@@ -45,8 +45,10 @@ elements). Zero updates writes only version 0.
 Each version reports its distinct commit ID and logical bytes. `write_ms` covers `H5Dwrite`
 only. `publication_ms` starts immediately afterwards and covers handle closure, final file close,
 approval and `os_publish`, including deferred writes. Setup and verification are not timed.
-After the last publication the tool reopens every dataset version by commit ID and checks the
-shape, type and all elements, including unchanged ranges. A failure returns nonzero.
+After the last publication the tool reopens every dataset version by exact commit ID through the
+cached reader (`os_begin_read_cached` with `verify=1` and 256 pages, see
+[verified page cache](verified-page-cache.md)) and checks the shape, type and all elements,
+including unchanged ranges. Writers do not use the cache. A failure returns nonzero.
 
 ## Paired reads
 
