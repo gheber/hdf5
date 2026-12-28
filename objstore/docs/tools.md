@@ -10,6 +10,7 @@ run live operations without separate authorization.
 | Tool | Purpose | Build target | Status |
 | --- | --- | --- | --- |
 | [`h5objstore`](#h5objstore) | Import a file into a store, export a commit | `h5objstore` | Run (local), Live (S3) |
+| [`tools/list_commits.py`](#list-commits) | List every commit ID in a store, no payload | none | Run (local, mocked S3), Live (S3) |
 | [`libh5fd_objstore.so`](#read-only-plug-in) | Read a commit with stock HDF5 tools | `objstore_vfd_plugin` | Run |
 | [`objperf`](#objperf) | Paired reads and local versioned writes | none (`g++` command) | Run |
 | [`bench/offline_report.py`](#offline-report) | Validated report from two offline benchmarks | needs `bench_s3_discovery`, `bench_native_traffic` | Code |
@@ -78,6 +79,31 @@ id=$("$b/h5objstore" import tools/test/testfiles/twithub.h5 "$work/store") &&
 
 After the full build, the [local checks](getting-started.md#check-the-build) include
 `h5objstore_local`. An S3 build also registers `h5objstore_loopback` if Python is available.
+
+## List commits
+
+```text
+python3 objstore/tools/list_commits.py STORE [--region REGION]
+```
+
+`STORE` is a local store directory or `s3://bucket/prefix`. The tool prints the 64-digit ID of every
+object stored as `commits/<id>`, sorted, one per line, and nothing else. It does not need a ref, so
+it also lists commits that `h5objstore import` wrote without one (each import also stores its genesis
+commit). It never reads a commit payload and never writes.
+
+- Local: it lists the `commits/` directory of the store.
+- S3: it runs `aws s3api list-objects-v2 --no-paginate` with the prefix `<prefix>/commits/` and follows
+  `NextContinuationToken` page by page. It needs the AWS CLI on `PATH`, the CLI's own credentials and
+  `s3:ListBucket`. `--region` is passed on to the CLI; without it the CLI configuration decides.
+  A trailing slash on the prefix is ignored. The prefix must not be empty.
+- Every key under `commits/` must be exactly 64 lowercase hex digits. Any other entry, a failed
+  `aws` call or malformed output is an error: exit code 1, a `list_commits:` message on standard error
+  and no standard output. A zero-byte `commits/` folder marker is ignored.
+- Limits: it lists commits written by any branch, so it cannot tell which one is a branch tip. It does
+  not check that the objects are valid. A listing is not atomic, so commits written during the run may
+  be missed. `--region` is rejected for a local store. The loopback test port is not supported.
+- Test: CTest case `list_commits` imports real files into a local store, and runs the S3 path against
+  a fake `aws` that serves three pages. It needs no AWS access.
 
 ## Read-only plug-in
 

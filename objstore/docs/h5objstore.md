@@ -19,6 +19,9 @@ is a separate publication.
 **Save the 64-digit hexadecimal commit ID** printed on success with the store
 location. There is no destination branch, ref or latest-version lookup.
 
+To list the commit IDs that a store holds, including those with no ref, see
+[`list_commits.py`](tools.md#list-commits).
+
 ## Build and run offline
 
 From the repository root, use Linux, CMake 3.20 or later, C and C++23 compilers,
