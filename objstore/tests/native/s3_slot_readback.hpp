@@ -59,7 +59,8 @@ one_mode(mode_t mode, prefix_t new_prefix)
     auto store = s3_slot_store_t::open(run);
     CHECK(store);
 
-    const std::array<std::byte, 4> raw{std::byte{1}, std::byte{2}, std::byte{3}, static_cast<std::byte>(mode)};
+    const std::array<std::byte, 4> raw{std::byte{1}, std::byte{2}, std::byte{3},
+                                       static_cast<std::byte>(mode)};
     const auto                     id  = sha256_hex(raw).value();
     const auto                     key = server.run_prefix + "lineage/packs/" + id;
 
@@ -79,12 +80,13 @@ one_mode(mode_t mode, prefix_t new_prefix)
     CHECK(c.put == 1 && c.put_412 == 1 && c.get == (both ? 0u : 1u) && !c.other);
 
     // A local ID mismatch never reaches the wire, in any mode.
-    mark = cursor(server);
+    mark       = cursor(server);
     auto wrong = store->put_immutable(immutable_kind_t::pack, std::string(64, '0'), raw);
     CHECK(!wrong && wrong.error().code == errc_t::invalid_argument && cursor(server) == mark);
 
     // A PUT failure is never replayed and never read back.
-    const std::array<std::byte, 4> other{std::byte{9}, std::byte{9}, std::byte{9}, static_cast<std::byte>(mode)};
+    const std::array<std::byte, 4> other{std::byte{9}, std::byte{9}, std::byte{9},
+                                         static_cast<std::byte>(mode)};
     const auto                     other_id  = sha256_hex(other).value();
     const auto                     other_key = server.run_prefix + "lineage/packs/" + other_id;
     mark                                     = cursor(server);
