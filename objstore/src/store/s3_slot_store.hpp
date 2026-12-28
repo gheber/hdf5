@@ -73,6 +73,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
     std::unique_ptr<objstore::s3_store_t> reader_;
     std::string                           namespace_, identity_, run_root_;
     bool                                  writer_;
+    immutable_readback_t                  readback_;
     std::mutex                            mu_;
     std::map<std::string, std::uint64_t>  seen_;
 };

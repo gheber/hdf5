@@ -21,7 +21,8 @@ run_reader(const live_write_config_t &run)
 }
 
 inline std::optional<objstore::put_receipt_t>
-upload(transport_t &client, objstore::immutable_kind_t kind, std::span<const std::byte> bytes)
+upload(transport_t &client, objstore::immutable_kind_t kind, std::span<const std::byte> bytes,
+       immutable_readback_t readback = immutable_readback_t::full)
 {
     using namespace objstore;
     const auto digest = sha256(bytes);
@@ -35,6 +36,13 @@ upload(transport_t &client, objstore::immutable_kind_t kind, std::span<const std
         (!put.length.empty() && put.length != std::to_string(put.body.size())) ||
         (put.status == 200 && !put.body.empty()))
         return {};
+
+    // In the trusted cases the receipt comes from the local digest and size: the server only
+    // acknowledged the PUT. A 200 must carry an ETag, so a bare proxy reply is not accepted.
+    const bool trusted = put.status == 200 ? (readback != immutable_readback_t::full && !put.etag.empty())
+                                           : readback == immutable_readback_t::trust_200_and_412;
+    if (trusted)
+        return put_receipt_t{key, {}, bytes.size(), *digest, put.status == 200};
 
     // Neither a successful PUT nor a precondition failure establishes what is stored.
     const auto get    = client.request(false, path, {}, {}, bytes.size());
@@ -50,14 +58,22 @@ upload(transport_t &client, objstore::immutable_kind_t kind, std::span<const std
 
 inline objstore::result_t<objstore::put_receipt_t>
 upload_checked(transport_t &client, objstore::immutable_kind_t kind, std::string_view id,
-               std::span<const std::byte> bytes)
+               std::span<const std::byte> bytes, immutable_readback_t readback)
 {
     using namespace objstore;
     if (sha256_hex(bytes) != id)
         return std::unexpected(objstore::error_t{errc_t::invalid_argument, "immutable ID mismatch"});
-    if (auto receipt = upload(client, kind, bytes))
+    if (auto receipt = upload(client, kind, bytes, readback))
         return *receipt;
     return std::unexpected(objstore::error_t{errc_t::io_error, "upload verification failed"});
+}
+
+// Fixed signature for function-pointer users: always full verification.
+inline objstore::result_t<objstore::put_receipt_t>
+upload_checked(transport_t &client, objstore::immutable_kind_t kind, std::string_view id,
+               std::span<const std::byte> bytes)
+{
+    return upload_checked(client, kind, id, bytes, immutable_readback_t::full);
 }
 
 } // namespace m7_s3

@@ -161,6 +161,15 @@ for field in ("policy", "alignment", "logical_bytes", "file_address", "pages", "
     except report["ReportError"]:
         pass
 
+# 6b. node_total, from valid_node_size: a node is 64 or a multiple of four in [88, 12320].
+node_total = report["node_total"]
+for count, size in ((1, 64), (1, 88), (1, 112), (1, 152), (1, 12304), (1, 12320), (2, 128), (2, 152),
+                    (2, 176), (2, 12384), (3, 112 + 152 + 12320), (3, 3 * 12320), (10 ** 18, 64 * 10 ** 18)):
+    check(node_total(count, size), f"node_total accepts ({count}, {size})")
+for count, size in ((1, 0), (1, 60), (1, 68), (1, 84), (1, 153), (1, 12324), (2, 132), (2, 136), (2, 24644),
+                    (0, 0), (0, 88), (-1, 88), (1, -88), (10 ** 18, 64 * 10 ** 18 + 4)):
+    check(not node_total(count, size), f"node_total refuses ({count}, {size})")
+
 # 7. M7.9b.2 locality: hand-written geometry, independent of the runner's own plan table.
 # case: (logical calls, span bytes, first page, last page, unique pages, touched extents)
 GEOMETRY = {
