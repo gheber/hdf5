@@ -69,7 +69,8 @@ class transport_t {
 enum class immutable_readback_t {
     full,              // Default. Always GET the object back and compare every byte, for 200 and 412.
     trust_200,         // Skip the GET only for a complete 200 with an ETag; always verify a 412.
-    trust_200_and_412, // Also skip it for 412. Trusted fresh test prefixes only; see docs/history/m88-readback.md.
+    trust_200_and_412, // Also skip it for 412. Trusted fresh test prefixes only; see
+                       // docs/history/m88-readback.md.
 };
 
 // request and ref_request use keys relative to the fresh run directory after reservation.
