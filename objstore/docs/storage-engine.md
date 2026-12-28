@@ -81,7 +81,7 @@ Four operations change four different things, and the engine never combines them
 number of packs this session uploaded.
 
 **Result types.** `eresult_t<T>` is `std::expected<T, engine_error_t>`. An `engine_error_t` holds an
-M1 `errc_t` code, a `reason_t` and a message. The reason names the engine rule that failed. It is
+store-format `errc_t` code, a `reason_t` and a message. The reason names the engine rule that failed. It is
 `none` when the code and message come unchanged from the store layer. Section 5 lists the reasons.
 `publish_result_t` holds a status, the attempted commit id and ref head, an error, the journal
 operation id and, after an unknown delivery, the digest of the journaled intent.
@@ -270,18 +270,18 @@ must abort and open a new session. A refused session cannot publish again.
 | Pack, node or commit upload fails | refused | refused | `upload_failed` | writer's code |
 | Immutable key exists with different bytes | refused | refused | `conflict` | `conflict` |
 | Other preparation or lookup failure | refused | refused | `none` | underlying code |
-| Request cannot be frozen, or the store lacks safe refs | refused | refused | `ref_pre_cas` | M1 code |
+| Request cannot be frozen, or the store lacks safe refs | refused | refused | `ref_pre_cas` | store-format code |
 | Journal fenced by an earlier uncertain update | refused | refused | `journal_failed` | `uncertain` |
 | Journal write failed with intent proven absent | refused | refused | `journal_failed` | journal's code |
 | Journal outcome uncertain, nothing sent | `journal_uncertain` | unknown, no intent digest | `journal_uncertain` | `uncertain` |
-| Ref failed before the conditional write, after the intent was journaled | unknown | unknown | `ref_pre_cas` | M1 code |
+| Ref failed before the conditional write, after the intent was journaled | unknown | unknown | `ref_pre_cas` | store-format code |
 | Conditional write succeeded | published | published | `none` | `ok` |
 | Conditional write definitely refused | lost | lost | `cas_lost` | `precondition_failed` |
 | Conditional write outcome unknown | unknown | unknown | `cas_unknown` | `uncertain` |
 | An exception crossed the sender | unknown | unknown | `exception` | `uncertain` |
 
 `overflow`, `beyond_eoa`, `bad_config`, `bad_state` and `read_only` use `invalid_argument`. All
-other failures keep the M1 code and message with reason `none` unless the table says otherwise.
+other failures keep the store-format code and message with reason `none` unless the table says otherwise.
 Genesis and fork use the same result mapping without a session state.
 
 For `published`, `lost`, `unknown` and `journal_uncertain` the result holds the exact attempted
@@ -524,7 +524,7 @@ tests are in `tests/engine/`, listed in `CMakeLists.txt` as `engine_*`, and run 
 | N2 | A write that ends one byte beyond EOA fails and changes no page. |
 | N3 | Zero length succeeds at EOA, fails above EOA and never extends EOF. |
 | N4 | Lower EOA to 5000 on the base, overwrite byte 4999, raise EOA without truncating. Bytes 5000 to 8191 survive. EOF stays 16384. |
-| N5 | Build a mapped page with nonzero slack and EOF 100 through M1. With EOA 200, `[100, 200)` reads zero. Grow to 4096 and check zeros again. Repeat by writing beyond page 0 instead of truncating. |
+| N5 | Build a mapped page with nonzero slack and EOF 100 through the store format. With EOA 200, `[100, 200)` reads zero. Grow to 4096 and check zeros again. Repeat by writing beyond page 0 instead of truncating. |
 | N6 | A pack target below `64+S+4`, or invalid genesis geometry, gives `bad_config`. |
 | N7 | `L=5`, no base, EOF and EOA 9600, height 1. Reading page 299 returns zero with no store read. |
 | N8 | Shrink to zero and publish: zero height, zero root and `B=0`. Test an empty genesis too. |

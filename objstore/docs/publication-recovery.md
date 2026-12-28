@@ -2,7 +2,7 @@
 
 Current technical reference for publication, the caller-owned journal, outcomes, recovery and
 limits. The original design review is archived in
-[history/publication-recovery.md](history/publication-recovery.md). It is not maintained.
+[archived publication and recovery design](history/publication-recovery.md). It is not maintained.
 
 Only the conditional write of one branch reference publishes. A pack, a commit, a clean close or a
 durable intent is not evidence that the branch changed. The design uses a local journal and a
