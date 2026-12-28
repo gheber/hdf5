@@ -66,3 +66,16 @@ store into a writer.
   and the Dec 28 integration (`0f5f2442a8`) brought in [`objperf`](objperf.md)
   for paired reads and local versioned writes, plus [M8.8 optional immutable readback](m88-readback.md)
   for the experimental slot writer. Full readback remains the default.
+
+## Archived original guides
+
+The current guides ([store format](store-format.md), [byte engine](storage-engine.md),
+[native VFD](native-vfd.md), [publication and recovery](publication-recovery.md))
+replace these texts. The originals are kept unchanged, with a historical notice, in `history/`:
+
+| Milestone | Archived original | Current guide |
+| --- | --- | --- |
+| M1 | [history/store-format.md](history/store-format.md) | [store-format.md](store-format.md) |
+| M2 | [history/storage-engine.md](history/storage-engine.md) | [storage-engine.md](storage-engine.md) |
+| M3 | [history/native-vfd.md](history/native-vfd.md) | [native-vfd.md](native-vfd.md) |
+| M5 | [history/publication-recovery.md](history/publication-recovery.md) | [publication-recovery.md](publication-recovery.md) |

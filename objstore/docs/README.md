@@ -24,6 +24,7 @@ uses the public HDF5 VFD interface and builds separately from HDF5.
 | Run a benchmark or find a tool or script | [Tools, scripts and benchmarks](tools.md) |
 | Understand the storage layers | [Architecture and worked example](architecture.md), [store format](store-format.md), [byte engine](storage-engine.md), and [publication and recovery](publication-recovery.md). |
 | Find a milestone, design note, or benchmark result | [Implementation timeline](timeline.md) |
+| Read the original milestone-era text of a guide | [Archived guides](history/) listed in the [timeline](timeline.md#archived-original-guides): [store format](history/store-format.md), [byte engine](history/storage-engine.md), [native VFD](history/native-vfd.md), [publication and recovery](history/publication-recovery.md) |
 
 ## What works and what is experimental
 
