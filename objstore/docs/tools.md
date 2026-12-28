@@ -143,7 +143,7 @@ with a usage message (exit 2).
 
 `bench/offline_report.py` runs `bench_s3_discovery` (loopback emulator) and `bench_native_traffic`
 (local store) for both map policies and validates the output. Detail:
-[m79a-report.md](m79a-report.md). Use the Python standard library only. Set `bench_b` to a separate,
+[m79a-report.md](history/m79a-report.md). Use the Python standard library only. Set `bench_b` to a separate,
 fully built directory with shared HDF5, S3, hooks, `OBJSTORE_LIVE_S3_WRITE` and
 `OBJSTORE_LIVE_S3_SLOTS` enabled.
 Leave the live read, smoke and benchmark options off; the runner checks for those live test and
@@ -161,7 +161,7 @@ The report writes `discovery.csv`, `native_traffic_*.csv`, `native_amplification
 - The output directory must not exist. Remove a failed directory yourself.
 - `--measured` is 1 to 100, `--warmup` 0 to 20. Add `--sweep`, `--locality`, `--scaling`, `--layout`,
   `--reads`, `--m79b` or `--history` for the larger suites described in
-  [m79b-workloads.md](m79b-workloads.md) and [m79c-history.md](m79c-history.md).
+  [m79b-workloads.md](history/m79b-workloads.md) and [m79c-history.md](history/m79c-history.md).
 
 Run one benchmark by hand with `bench_native_traffic MODE`. The mode list printed by an unknown mode is
 `csv, amplification, trials, sweep, locality, scaling, layout, reads, history, adaptive, check`.
@@ -171,7 +171,7 @@ Run one benchmark by hand with `bench_native_traffic MODE`. The mode list printe
 
 `bench/workloads.py` builds two synthetic files (contiguous and compressed chunked), imports them,
 reads selections with the plug-in and with stock `sec2`, and writes `results.jsonl` and
-`manifest.json`. Detail, the ATL03 mode and replay mode: [workloads.md](workloads.md).
+`manifest.json`. Detail, the ATL03 mode and replay mode: [workloads.md](history/workloads.md).
 
 ```sh
 python3 -B objstore/bench/workloads.py --output "$work/workloads" \
@@ -187,7 +187,7 @@ needs a real ATL03 file. The `--replay` mode with `s3://` URIs reads S3 and is *
 
 ## Pinned S3 read report
 
-`bench/s3_report.py` runs one matched read benchmark. Detail and results: [m79d-s3.md](m79d-s3.md).
+`bench/s3_report.py` runs one matched read benchmark. Detail and results: [m79d-s3.md](history/m79d-s3.md).
 By default it uses loopback. Real S3 needs `--allow-live-s3-read`, a bucket, a region and a profile,
 and a separate live build. **Do not use those flags without authorization.**
 
@@ -204,7 +204,7 @@ python3 -B objstore/bench/s3_report.py --build-dir "$bench_b" --output "$work/s3
 
 `tools/s3_contract.py` is offline. It makes no network or AWS call. It prints a deny-only bucket policy
 and checks an exported policy plus an evidence file against the same profile. Detail:
-[m83-storage-contract.md](m83-storage-contract.md) and the docstring of the script.
+[m83-storage-contract.md](history/m83-storage-contract.md) and the docstring of the script.
 
 ```sh
 python3 -B objstore/tools/s3_contract.py generate --bucket example-bucket \
@@ -236,9 +236,9 @@ Each benchmark needs a build with specific switches.
 | Program | How to run | What it does |
 | --- | --- | --- |
 | `bench_map` | `OBJSTORE_TRIALS=10 ./bench_map > map.csv` from the build directory | Local map policy benchmark. Needs `OBJSTORE_BUILD_MAP_BENCH=ON`, hooks off. See the [README](../README.md#m63-local-map-benchmark). |
-| `bench_store_trace` | `bench_store_trace OUTPUT_DIR`, env `OBJSTORE_TRIALS`, `OBJSTORE_QUICK=1` | Store call traffic. Same switch. See [m64-store.md](m64-store.md). |
-| `bench/memory.sh` | Run from a configured Ninja build directory | Memory probe. See [m64-memory.md](m64-memory.md). |
-| `bench/native_profile.sh`, `bench/native_flame.py` | `sh native_profile.sh BUILD_DIR`, then Callgrind | Instruction counts, not sampled time. See [m64-native.md](m64-native.md). |
+| `bench_store_trace` | `bench_store_trace OUTPUT_DIR`, env `OBJSTORE_TRIALS`, `OBJSTORE_QUICK=1` | Store call traffic. Same switch. See [m64-store.md](history/m64-store.md). |
+| `bench/memory.sh` | Run from a configured Ninja build directory | Memory probe. See [m64-memory.md](history/m64-memory.md). |
+| `bench/native_profile.sh`, `bench/native_flame.py` | `sh native_profile.sh BUILD_DIR`, then Callgrind | Instruction counts, not sampled time. See [m64-native.md](history/m64-native.md). |
 | `bench_s3_pack_reads` | `bench_s3_pack_reads [--measure]` | Loopback pack read costs. Its CTest case runs without arguments. |
 | `bench_s3_discovery` | `bench_s3_discovery [slots]` | Loopback slot discovery. Printed CSV with request counts. |
 
@@ -250,13 +250,13 @@ offline examples. Write tests can leave objects behind.
 | Program | Gate |
 | --- | --- |
 | `tools/benchmark_s3.py` | Compares ROS3 with the objstore driver on a fixed team bucket and an AWS profile. The bucket name, region and profile are in the script. Not for general use. |
-| `qualify_s3_write` | Build with `OBJSTORE_LIVE_S3_WRITE=ON`. Needs `--allow-live-s3-write BUCKET REGION`. See [m7-writable-qualification.md](m7-writable-qualification.md#m78-manual-live-qualification). |
+| `qualify_s3_write` | Build with `OBJSTORE_LIVE_S3_WRITE=ON`. Needs `--allow-live-s3-write BUCKET REGION`. See [m7-writable-qualification.md](history/m7-writable-qualification.md#m78-manual-live-qualification). |
 | `qualify_s3_slots` | Build with `OBJSTORE_LIVE_S3_SLOTS=ON`. Needs `--allow-live-s3-slots BUCKET REGION`. |
 | `bench_s3_live` | Build with `OBJSTORE_LIVE_S3_BENCH=ON`. Needs `--allow-live-s3-read BUCKET us-east-2`. |
 | `test_store_s3_live_smoke`, `test_store_s3_live_read` | Opt-in CTest cases that skip (exit 77) unless a live key is set. |
 
 The live ETag-reuse result and the open gates before any writable S3 are in
-[m7-writable-qualification.md](m7-writable-qualification.md#what-this-does-and-does-not-show).
+[m7-writable-qualification.md](history/m7-writable-qualification.md#what-this-does-and-does-not-show).
 `h5objstore import s3://...` is the only tool here that writes real objects through the production code
 path. See the cost and permission notes in [h5objstore.md](h5objstore.md#aws-s3-writes-real-objects-and-can-incur-charges).
 
@@ -264,4 +264,4 @@ path. See the cost and permission notes in [h5objstore.md](h5objstore.md#aws-s3-
 
 - [getting-started.md](getting-started.md): the end-to-end walk through.
 - [README](../README.md): milestones and rules.
-- [Native VFD](native-vfd.md), [read-only VFD](readonly-vfd.md), [S3 reads](m7-s3.md).
+- [Native VFD](native-vfd.md), [read-only VFD](readonly-vfd.md), [S3 reads](history/m7-s3.md).

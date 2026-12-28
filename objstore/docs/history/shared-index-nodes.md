@@ -2,12 +2,12 @@
 
 A shared radix node saves a node GET on reopen, not the HEAD. Readers can also
 reuse unchanged subtrees across commits. This C++ option is independent of the
-[verified page cache](verified-page-cache.md) and does not share pack headers or pages.
+[verified page cache](../verified-page-cache.md) and does not share pack headers or pages.
 
 ## Opt in
 
 Use the same `object_store_t` instance for the cache and each reader. With `store`
-and a commit ID `id`, the [C++ engine API](../include/objstore/engine.hpp) looks like this:
+and a commit ID `id`, the [C++ engine API](../../include/objstore/engine.hpp) looks like this:
 
 ```cpp
 objstore::node_cache_t nodes(store, 5);
@@ -46,7 +46,7 @@ From the workspace root with the release build already configured:
 cmake --build build/hdf5/release/m79b --target test_store_s3_exact -j2 && ctest --test-dir build/hdf5/release/m79b -R '^store_s3_exact_dense$' -V --no-tests=error
 ```
 
-The [shared_nodes test](../tests/store/test_store_s3_exact.cpp) serves two exact
+The [shared_nodes test](../../tests/store/test_store_s3_exact.cpp) serves two exact
 commits from one loopback endpoint. Under hybrid mapping, A writes 4 KiB pages
 0 and 256 in separate leaves. B rewrites only page 256, changing the root and
 right leaf. Five shared entries fit both roots and all three distinct leaves.

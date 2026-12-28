@@ -272,8 +272,8 @@ What the branch does and does not do with S3 today:
 | `h5objstore import FILE s3://bucket/prefix --region R` | Writes real objects. Each uses `If-None-Match: *`; the CLI reads each back and sends the requested commit last. Can incur charges. Failed imports can leave objects. | [h5objstore.cpp](../tools/h5objstore.cpp), [upload.cpp](../tools/upload.cpp) and the optional `h5objstore_loopback` test. |
 | `h5objstore export s3://bucket/prefix ID OUT --region R [--width N]` | Reads with HTTPS GET and HEAD. | Same. |
 | Plug-in read, `commit=ID;region=R` with an `s3://` name | Read-only, exact commit only. | Optional `readonly_vfd_loopback` test. |
-| `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [m7-s3.md](m7-s3.md). |
-| Native update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [m7-writable-qualification.md](m7-writable-qualification.md). |
+| `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [m7-s3.md](history/m7-s3.md). |
+| Native update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [m7-writable-qualification.md](history/m7-writable-qualification.md). |
 | Qualifiers and slot experiment | Test only, loopback emulator in CTest. Live runs need a separate build flag, an explicit command-line opt-in and separate authorization. | Same page, including the live ETag-reuse result and the eight open gates. |
 
 CLI argument rules:
@@ -308,6 +308,6 @@ and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contra
 - [h5objstore](h5objstore.md): limits, S3 permissions, resource use.
 - [Read an object-store commit with stock HDF5 tools](readonly-vfd.md): every driver option.
 - [Native VFD](native-vfd.md) and [publication and recovery](publication-recovery.md): the full contract.
-- [Read an exact commit from S3](m7-s3.md) and [writable qualification](m7-writable-qualification.md).
+- [Read an exact commit from S3](history/m7-s3.md) and [writable qualification](history/m7-writable-qualification.md).
 - [tools.md](tools.md): every program, script and benchmark.
 - [README](../README.md): status, rules and milestones.

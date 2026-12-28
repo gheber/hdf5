@@ -69,9 +69,9 @@ rebase. If delivery is unknown, reconciliation reads the head and walks a
 bounded history without writing; an explicit exact retry can only resubmit the
 original request. See [publication and recovery](publication-recovery.md).
 
-The public [S3 store](m7-s3.md) is read-only and opens exact commits.
+The public [S3 store](history/m7-s3.md) is read-only and opens exact commits.
 `h5objstore import` can create immutable S3 objects and sends the requested
-commit last; it publishes no branch. The separate [slot experiment](m87-live-slots.md)
+commit last; it publishes no branch. The separate [slot experiment](history/m87-live-slots.md)
 uses append-only publication slots; public native slot attachment is loopback
 only, not a supported live S3 writer.
 

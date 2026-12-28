@@ -17,7 +17,7 @@ Related pages:
 - [Publication and recovery](publication-recovery.md): the journal, unknown outcomes, `reconcile`,
   `retry_exact` and `detach`.
 - [Verified pages in a pinned reader](verified-page-cache.md) and
-  [concurrent cold pack reads](concurrent-cold-pack-reads.md): measurements of the reader caches.
+  [concurrent cold pack reads](history/concurrent-cold-pack-reads.md): measurements of the reader caches.
 - [Native VFD](native-vfd.md) and [read-only VFD](readonly-vfd.md): the HDF5 adapters that sit on
   top of this engine.
 
@@ -588,7 +588,7 @@ never uses the page cache. It reaches the store on every read of staged or inher
   it, so that a decoded node is kept once. Its key is the node id and the page size. A hit still
   checks, through the store, that the node exists and has the expected size. It checks the level
   and the slot rules again. It does not check the digest again, so a same-size change to a stored
-  node is not detected. Writers and exports ignore it. See [shared index nodes](shared-index-nodes.md).
+  node is not detected. Writers and exports ignore it. See [shared index nodes](history/shared-index-nodes.md).
 
 ### Reader page cache
 

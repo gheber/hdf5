@@ -1,6 +1,6 @@
 #!/bin/sh
 # M7.8a: stage the M7.4 synthetic pair under a fresh experiments/read/<timestamp>/ prefix and run the
-# opt-in live read test against it. See objstore/docs/m7-s3.md.
+# opt-in live read test against it. See objstore/docs/history/m7-s3.md.
 #
 # Writes to S3 only with `put-object --if-none-match '*'` (conditional create) on keys under the fresh
 # prefix. With --replace it also makes one `--if-match` conditional overwrite of the sidecar this run

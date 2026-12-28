@@ -1,7 +1,7 @@
 // M7.9a.3/.4: offline accounting of one native HDF5 read-then-update workload on a local store.
 // Joins three layers per phase: logical dataset calls (counted here, around H5Dread and H5Dwrite),
 // VFD callbacks and engine-to-store requests (both from the existing native test hooks). Counts only.
-// No network, no credentials. See docs/m79a-native-traffic.md for the columns and the limits.
+// No network, no credentials. See docs/history/m79a-native-traffic.md for the columns and the limits.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>

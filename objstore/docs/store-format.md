@@ -20,7 +20,7 @@ prototype revisions. See [Compatibility](#compatibility).
 
 Related guides: [architecture](architecture.md), [byte engine](storage-engine.md),
 [Onion import](onion-compatibility.md), [publication and recovery](publication-recovery.md),
-[S3 backend](m7-s3.md).
+[S3 backend](history/m7-s3.md).
 
 ## Contents
 
@@ -423,7 +423,7 @@ On error, a ranged read makes no promise about the contents of `out` unless a
 function below says so.
 
 Backends: `local_store_t` (this document); `s3_store_t` (`OBJSTORE_WITH_S3`,
-supports external versions, see [S3 backend](m7-s3.md)); and `routed_store_t`,
+supports external versions, see [S3 backend](history/m7-s3.md)); and `routed_store_t`,
 which sends external keys only to a read-only source and lineage objects and
 refs only to a destination, with no fallback between them.
 
@@ -856,8 +856,8 @@ Sources are in [`tests/store/`](../tests/store/).
   [`hash.hpp`](../include/objstore/hash.hpp).
 - Guides: [architecture](architecture.md), [byte engine](storage-engine.md),
   [Onion import](onion-compatibility.md),
-  [publication and recovery](publication-recovery.md), [S3 backend](m7-s3.md),
-  [timeline](timeline.md).
+  [publication and recovery](publication-recovery.md), [S3 backend](history/m7-s3.md),
+  [timeline](history/README.md).
 - Original proposal: <https://github.com/gheber/object-store-vfd-rfc>.
 - Original milestone-era text of this document:
   [history/store-format.md](history/store-format.md).
