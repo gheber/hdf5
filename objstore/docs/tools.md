@@ -300,5 +300,5 @@ path. See the cost and permission notes in [h5objstore](h5objstore.md#aws-s3-wri
 ## Related
 
 - [getting started](getting-started.md): the end-to-end walk through.
-- [README](../README.md): milestones and rules.
+- [README](../README.md): status and rules.
 - [Transactional VFD](transactional-vfd.md), [read-only VFD](readonly-vfd.md), [S3 reads](history/m7-s3.md).

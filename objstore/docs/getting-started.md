@@ -2,8 +2,7 @@
 
 This guide takes you from a clean checkout to five tasks: import a local HDF5 file, read it back
 with stock HDF5 tools, export it, publish a transactional update, and know where S3 stops. It is an
-experiment, not a release feature. Read the [branch README](../README.md) for its status, rules and
-milestone list. For the other programs in this directory see [tools and scripts](tools.md).
+experiment, not a release feature. Read the [branch README](../README.md) for its status and rules. For the other programs in this directory see [tools and scripts](tools.md).
 
 The default path is local: it needs no network or credentials. The S3 section describes optional
 behavior; it does not ask you to run against a live bucket.
@@ -310,4 +309,4 @@ and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contra
 - [Transactional VFD](transactional-vfd.md) and [publication and recovery](publication-recovery.md): the full contract.
 - [Read an exact commit from S3](history/m7-s3.md) and [writable qualification](history/m7-writable-qualification.md).
 - [tools and scripts](tools.md): every program, script and benchmark.
-- [README](../README.md): status, rules and milestones.
+- [README](../README.md): status and rules.

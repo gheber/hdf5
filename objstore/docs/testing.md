@@ -32,17 +32,20 @@ The [transactional VFD specification](transactional-vfd.md) covers existing HDF5
 on a local filesystem, not `H5Fcreate`. For the test setup, start with a
 cleanly closed, immutable `sec2` file and use the engine's `create_genesis` to create an
 initial commit and branch. The adapter reads pinned commits and branches.
-`OS_UPDATE` takes a branch name and opens its current HDF5 image for editing.
-`OS_FORK` takes an exact commit ID from the same local store and creates a new
-branch at that commit without opening the HDF5 image, copying data, or making
-another commit. The source need not already have a branch. To edit an older
+`os_begin` with `OS_UPDATE` selects a branch, and `os_open` then opens its current
+HDF5 image for editing. `OS_FORK` takes an exact commit ID from the same local store.
+It creates a new branch at that commit. It does not open the image, copy data or
+write a commit. The source need not already have a branch. To edit an older
 commit, a local `h5objstore import` commit, or a supported local Onion import,
 fork it first, then update the new branch. Keep any referenced external base
 or sidecar available and immutable. See the [example of forking an imported
 commit](getting-started.md#fork-an-imported-commit).
 
 Before `OS_UPDATE` or `OS_FORK`, bind a private journal directory with
-`os_store_bind_journal`. A transaction then ends with `os_decide` and `os_publish`.
+`os_store_bind_journal`. An update then runs `os_begin`, `os_open`, `os_close`,
+`os_decide` and `os_publish`. A fork runs `os_begin`, `os_decide` and `os_publish`,
+with no open or close. If `os_publish` returns `OS_UNKNOWN`, see
+[live recovery](publication-recovery.md#e4-live-recovery).
 [Publication and recovery](publication-recovery.md) describes the journal and the
 transaction states. [S3 boundaries](getting-started.md#s3-boundaries) covers remote access.
 
@@ -130,9 +133,11 @@ build above, run the tests that need no HDF5:
 ctest --test-dir "$b" -R '^(publication_|engine_(preparation|qualification|restart|publication)$)' --output-on-failure --no-tests=error
 ```
 
-The `publication_*` tests use a [scripted store](../tests/publication/scripted_store.hpp) and a
-[recovery oracle](../tests/publication/recovery_oracle.hpp). Enable `OBJSTORE_ENABLE_TEST_HOOKS`
-to add the crash and fault injection cases. With HDF5 and hooks enabled, this command runs the
+The `publication_hold_release`, `publication_hidden_win`, `publication_sibling_win` and
+`publication_retry_*` tests use a [scripted store](../tests/publication/scripted_store.hpp) and a
+[recovery oracle](../tests/publication/recovery_oracle.hpp). The `publication_journal_*` tests
+cover the journal without either. Enable `OBJSTORE_ENABLE_TEST_HOOKS` to add the journal crash
+and fault injection cases. With HDF5 and hooks enabled, this command runs the
 live update and fork tests:
 
 ```sh
@@ -154,15 +159,15 @@ extent into page mappings. A full contiguous replacement can form an extent
 again. Other page sizes retain their geometry and use page mappings. Neither
 the HDF5 free space map nor callback memory types select this policy.
 
-Set `b` to the build directory without HDF5 and to the build directory with HDF5 above, in
-turn. Run the full suite in each:
+Run the full suite twice: once in the build without HDF5 and once in the build with HDF5.
 
 ```sh
 cmake --build "$b" -j4 && ctest --test-dir "$b" -j4 --output-on-failure
 ```
 
 For focused checks after building, run the first command in either build.
-The second requires HDF5 and `OBJSTORE_ENABLE_TEST_HOOKS=ON`.
+The second requires HDF5. Without `OBJSTORE_ENABLE_TEST_HOOKS=ON`, only its
+`native_smoke_*` cases match.
 
 ```sh
 ctest --test-dir "$b" -R '^(engine_(extents|map_comparison|replay_.*|differential_.*)|onion_(import|corpus))$' --output-on-failure --no-tests=error
@@ -174,9 +179,8 @@ both transitions. `onion_corpus` checks adjacent 2 KiB pages on import, after
 a one-byte edit and after a full rewrite. `native_mixed_types` compares raw,
 metadata and mixed callback writes with a direct engine write. After reopening,
 it reads aligned and unaligned ranges without hints and checks the stored node
-and commit bytes against an encoding that uses no memory types. Only the branch
-and operation ID vary between publications, so the commit checksums and IDs can
-differ. The `native_n1_*`, `native_n2_*` and `native_n3_*` cases (reader isolation, address reuse
+and commit bytes against an encoding that uses no memory types. Publications differ only
+in branch and operation ID, so the test does not compare commit checksums or IDs. The `native_n1_*`, `native_n2_*` and `native_n3_*` cases (reader isolation, address reuse
 and restart) run under both policies. CTest sets `OBJSTORE_TEST_MAP` for these cases, including
 child processes. This is not an adapter configuration variable.
 
@@ -202,17 +206,22 @@ same seeded bytes. Fixed and hybrid alternate first place. The sec2 and stock
 Onion controls follow, also alternating. Compare matching phases within a
 trial. There is no cache eviction or warm-up exclusion.
 
-Each driver runs one cumulative history: write 4 MiB aligned to 1 MiB, edit a
-64-byte hyperslab, create 256 groups, extend an empty dataset to 4 MiB with
-64 KiB chunks, repeat with deflate level 4 if available, then delete and
-recreate the dense dataset at 1 MiB. Transactional drivers also fork the dense
-revision before editing main. Reopens check the changed data or groups and
+Each driver runs one cumulative history in these steps:
+
+1. Write 4 MiB aligned to 1 MiB.
+2. Edit a 64-byte hyperslab.
+3. Create 256 groups.
+4. Extend an empty dataset to 4 MiB with 64 KiB chunks.
+5. Repeat step 4 with deflate level 4, if available.
+6. Delete and recreate the dense dataset at 1 MiB.
+
+Transactional drivers also fork the dense revision before editing main. Reopens check the changed data or groups and
 fork isolation. The smoke fixture checks all four initial spans for hybrid
 promotion versus fixed leaves, then the edited leaf and its untouched neighbor.
 
-`elapsed_ns` measures steady-clock wall time from transaction and file access
-setup through HDF5 close and, for transactional writes, approval and publication.
-Fork measures only transaction begin through publication. Genesis, input
+`elapsed_ns` is steady-clock wall time. It starts at transaction and file access
+setup and stops at HDF5 close. For transactional writes, it also includes approval
+and publication. Fork measures only transaction begin through publication. Genesis, input
 generation, verification, storage inspection and transaction free are outside
 timing. Controls include file close but have no equivalent journal or branch
 publication. Onion uses the latest revision with 4 KiB pages. These are local
@@ -238,8 +247,9 @@ Cases that can leave HDF5 in a damaged state run in forked child processes.
 
 ## S3 writable qualification tests
 
-Needs `-DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON`. Run
-`ctest --test-dir "$b" -R '^store_s3_writable_' --output-on-failure`. The cases cover conditional create,
+Needs `-DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON` and the `aws-c-s3` CMake
+package. In a build with both switches, run
+`ctest --test-dir "$b" -R '^store_s3_writable_' --output-on-failure --no-tests=error`. The cases cover conditional create,
 competing `If-Match` replacement, stale and ABA writers, lost replies with readback reconciliation, and
 negative controls (broken servers, content-derived tokens). The server is a loopback emulator and the write
 path is test-only; the public S3 store remains read-only. Passing is evidence about the client and the

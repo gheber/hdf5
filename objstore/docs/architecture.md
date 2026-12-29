@@ -72,7 +72,7 @@ original request. See [publication and recovery](publication-recovery.md).
 The public [S3 store](history/m7-s3.md) is read-only and opens exact commits.
 `h5objstore import` can create immutable S3 objects and sends the requested
 commit last; it publishes no branch. The separate [slot experiment](history/m87-live-slots.md)
-uses append-only publication slots; public native slot attachment is loopback
+uses append-only publication slots; public transactional VFD slot attachment is loopback
 only, not a supported live S3 writer.
 
 The public transactional API opens existing images; it does not support `H5Fcreate`.
