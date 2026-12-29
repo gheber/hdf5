@@ -159,7 +159,7 @@
     },
     "count": { "type": "integer", "minimum": 0 },
     "optional_count": { "type": ["integer", "null"], "minimum": 0 },
-    "http_totals": {
+    "http_fields": {
       "type": "object",
       "required": [
         "requests", "head", "get", "put", "ranged_get", "retries", "objects",
@@ -197,13 +197,47 @@
         "peak_in_flight": { "$ref": "#/$defs/count" },
         "busy_ns": { "$ref": "#/$defs/count" },
         "overlap_ns": { "$ref": "#/$defs/count" },
-        "cache_hits": { "$ref": "#/$defs/count" },
-        "cache_misses": { "$ref": "#/$defs/count" },
         "estimated_request_usd": { "type": ["number", "null"], "minimum": 0 }
       },
       "if": { "properties": { "ttfb_samples": { "const": 0 } } },
       "then": { "properties": { "ttfb_total_ns": { "type": "null" } } },
       "else": { "properties": { "ttfb_total_ns": { "type": "integer", "minimum": 1 } } }
+    },
+    "http_totals": {
+      "$ref": "#/$defs/http_fields",
+      "properties": {
+        "cache_hits": { "$ref": "#/$defs/count" },
+        "cache_misses": { "$ref": "#/$defs/count" }
+      }
+    },
+    "writer_totals": {
+      "$ref": "#/$defs/http_fields",
+      "properties": {
+        "cache_hits": { "type": "null" },
+        "cache_misses": { "type": "null" }
+      }
+    },
+    "writer_phase": {
+      "$ref": "#/$defs/writer_totals",
+      "unevaluatedProperties": false
+    },
+    "writer_http": {
+      "$ref": "#/$defs/writer_totals",
+      "unevaluatedProperties": false,
+      "required": ["phases"],
+      "properties": {
+        "phases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["setup", "prepare", "publish", "verify"],
+          "properties": {
+            "setup": { "$ref": "#/$defs/writer_phase" },
+            "prepare": { "$ref": "#/$defs/writer_phase" },
+            "publish": { "$ref": "#/$defs/writer_phase" },
+            "verify": { "$ref": "#/$defs/writer_phase" }
+          }
+        }
+      }
     },
     "http_phase": {
       "$ref": "#/$defs/http_totals",
@@ -351,7 +385,11 @@
       "additionalProperties": false
     },
     "run_write": {
-      "description": "Start of a write, update, commit, append, history or mixed run. Has no mode field; take the mode from transaction.",
+      "description": "Start of a write-family run. Only S3 runs include backend and target fields. Take the mode from transaction.",
+      "oneOf": [
+        { "maxProperties": 5 },
+        { "required": ["backend", "s3_bucket", "s3_region", "s3_prefix", "s3_loopback"] }
+      ],
       "type": "object",
       "properties": {
         "schema": {
@@ -368,6 +406,15 @@
           "pattern": "^[0-9]+-[0-9]+$",
           "description": "<system_clock nanoseconds since epoch>-<pid>."
         },
+        "backend": { "const": "s3" },
+        "s3_bucket": {
+          "type": "string", "minLength": 3, "maxLength": 63,
+          "pattern": "^[a-z0-9][a-z0-9.-]*[a-z0-9]$",
+          "not": { "pattern": "[.][.-]|-[.]|^[0-9]+([.][0-9]+){3}$" }
+        },
+        "s3_region": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
+        "s3_prefix": { "type": "string", "pattern": "^experiments/publish/[1-9][0-9]*$" },
+        "s3_loopback": { "type": "boolean" },
         "metadata": {
           "$ref": "#/$defs/metadata"
         }
@@ -681,7 +728,7 @@
           "type": "integer",
           "minimum": 0
         },
-        "http": { "type": "null" },
+        "http": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/writer_http" }] },
         "timers_s": {
           "$ref": "#/$defs/timers_s"
         },
@@ -702,6 +749,32 @@
         "timers_s",
         "counters"
       ],
+      "if": { "required": ["http"], "properties": { "http": { "type": "object" } } },
+      "then": {
+        "oneOf": [
+          { "properties": { "mode": { "const": "write" }, "version": { "const": 0 } } },
+          { "properties": { "mode": { "enum": ["update", "commit"] }, "version": { "const": 1 } } }
+        ],
+        "properties": {
+          "start": { "const": 0 },
+          "elements": { "minimum": 1, "maximum": 16777216 },
+          "counters": {
+            "properties": {
+              "logical_bytes": { "$ref": "#/$defs/count" },
+              "eoa_bytes": { "$ref": "#/$defs/count" },
+              "eof_bytes": { "$ref": "#/$defs/count" },
+              "store_dir_bytes": { "type": "null" },
+              "store_dir_bytes_delta": { "type": "null" },
+              "requests": { "$ref": "#/$defs/count" },
+              "bytes_read": { "$ref": "#/$defs/count" },
+              "bytes_written": { "$ref": "#/$defs/count" },
+              "retries": { "$ref": "#/$defs/count" },
+              "cache_hits": { "type": "null" },
+              "cache_misses": { "type": "null" }
+            }
+          }
+        }
+      },
       "additionalProperties": false
     },
     "verified": {

@@ -572,6 +572,9 @@ if(OBJSTORE_BUILD_PROBE)
     add_executable(objperf tools/objperf.cpp tools/objperf_write.cpp)
     target_link_libraries(objperf PRIVATE objstore_vfd objstore_engine ${OBJSTORE_HDF5_TARGET})
     target_compile_options(objperf PRIVATE -Wall -Wextra)
+    if(OBJSTORE_LIVE_S3_SLOTS)
+      target_compile_definitions(objperf PRIVATE OBJSTORE_LIVE_S3_SLOTS=1)
+    endif()
     if(TARGET objstore_vfd_plugin AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # Export just the optional telemetry binding, not the executable's static store or CRT.
       target_compile_definitions(objstore_vfd_plugin PRIVATE OBJSTORE_METRICS_HOST=1)
@@ -586,6 +589,13 @@ if(OBJSTORE_BUILD_PROBE)
                        $<TARGET_FILE:objperf>)
       set_tests_properties(objperf_cli PROPERTIES TIMEOUT 300
                            ENVIRONMENT "OBJPERF_SCHEMA=${CMAKE_CURRENT_SOURCE_DIR}/docs/objperf.schema.json")
+      if(OBJSTORE_LIVE_S3_SLOTS)
+        add_test(NAME objperf_writer_s3_loopback
+                 COMMAND ${Python3_EXECUTABLE} -EB ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_objperf_writer_s3.py
+                         $<TARGET_FILE:objperf>)
+        set_tests_properties(objperf_writer_s3_loopback PROPERTIES TIMEOUT 90
+                             ENVIRONMENT "OBJPERF_SCHEMA=${CMAKE_CURRENT_SOURCE_DIR}/docs/objperf.schema.json")
+      endif()
       if(OBJSTORE_WITH_S3 AND TARGET objstore_vfd_plugin AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME objperf_http_loopback
                  COMMAND ${Python3_EXECUTABLE} -EB ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_objperf_http.py
