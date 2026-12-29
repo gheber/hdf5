@@ -131,7 +131,7 @@ struct workload_t {
 int64_t
 dir_bytes(const fs::path &p)
 {
-    int64_t n = 0;
+    int64_t         n = 0;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
         if (it->is_regular_file(ec))
@@ -152,7 +152,7 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
     std::vector<std::string> commits;
     std::set<std::string>    seen;
     std::vector<uint32_t>    data(w.elements);
-    const hsize_t            extent = w.elements;
+    const hsize_t            extent    = w.elements;
     const auto               store_dir = root / "store";
     for (uint64_t v = 0; v <= w.updates; ++v) {
         const hsize_t count = v ? w.width : extent;
@@ -163,12 +163,12 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         const bool staged = w.mode == mode_t::commit && v;
         for (size_t i = 0; i < count; ++i)
             data[i] = uint32_t(start + i + v);
-        const int64_t dir_before = out.jsonl && timed ? dir_bytes(store_dir) : 0;
+        const int64_t     dir_before = out.jsonl && timed ? dir_bytes(store_dir) : 0;
         objperf::timers_t t;
-        transaction_t tx;
-        auto           t0   = timer_t_::now();
-        hid_t          file = tx.open(store);
-        t.open              = secs(t0, timer_t_::now());
+        transaction_t     tx;
+        auto              t0   = timer_t_::now();
+        hid_t             file = tx.open(store);
+        t.open                 = secs(t0, timer_t_::now());
         handle_t mem(H5Screate_simple(1, &count, nullptr), H5Sclose);
         handle_t d(
             v ? H5Dopen2(file, "/data", H5P_DEFAULT)
@@ -188,8 +188,8 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         auto closed = timer_t_::now();
         t.close     = secs(written, closed);
         check(os_decide(tx.ptr, 1) == OS_OK, "approve");
-        auto decided = timer_t_::now();
-        t.decide     = secs(closed, decided);
+        auto decided   = timer_t_::now();
+        t.decide       = secs(closed, decided);
         auto status    = os_publish(tx.ptr);
         auto published = timer_t_::now();
         t.publish      = secs(decided, published);
@@ -208,13 +208,15 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
             continue;
         if (out.jsonl) {
             objperf::counters_t c;
-            c.logical_bytes = int64_t(count) * int64_t(sizeof(uint32_t));
-            c.eoa_bytes     = int64_t(info.eoa);
-            c.eof_bytes     = int64_t(info.eof);
-            c.store_dir_bytes = dir_bytes(store_dir);
+            c.logical_bytes         = int64_t(count) * int64_t(sizeof(uint32_t));
+            c.eoa_bytes             = int64_t(info.eoa);
+            c.eof_bytes             = int64_t(info.eof);
+            c.store_dir_bytes       = dir_bytes(store_dir);
             c.store_dir_bytes_delta = *c.store_dir_bytes - dir_before;
-            auto j = out.record("transaction");
-            j.str("mode", w.mode == mode_t::write ? "write" : w.mode == mode_t::update ? "update" : "commit")
+            auto j                  = out.record("transaction");
+            j.str("mode", w.mode == mode_t::write    ? "write"
+                          : w.mode == mode_t::update ? "update"
+                                                     : "commit")
                 .u64("version", commits.size() - 1)
                 .str("commit", info.attempted)
                 .u64("start", start)
@@ -230,7 +232,8 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
             char write_ms[40] = "n/a";
             if (t.write)
                 std::snprintf(write_ms, sizeof write_ms, "%.6f", *t.write * 1e3);
-            const double publication = staged ? *t.publish : t.close.value_or(0) + t.decide.value_or(0) + *t.publish;
+            const double publication =
+                staged ? *t.publish : t.close.value_or(0) + t.decide.value_or(0) + *t.publish;
             std::printf("version=%zu commit=%s start=%zu bytes=%zu write_ms=%s publication_ms=%.6f\n",
                         commits.size() - 1, info.attempted, size_t(start), size_t(count) * sizeof(uint32_t),
                         write_ms, publication * 1e3);
@@ -277,13 +280,15 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
 void
 series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::path &root)
 {
-    using mode_t = workload_t::mode_t;
-    const char *const mode_name = w.mode == mode_t::append ? "append" : w.mode == mode_t::history ? "history" : "mixed";
-    const auto        store_dir = root / "store";
+    using mode_t                       = workload_t::mode_t;
+    const char *const        mode_name = w.mode == mode_t::append    ? "append"
+                                         : w.mode == mode_t::history ? "history"
+                                                                     : "mixed";
+    const auto               store_dir = root / "store";
     std::vector<std::string> commits;
     std::set<std::string>    seen;
     std::vector<uint32_t>    expected, data;
-    auto size_at = [&](uint64_t v) { return hsize_t(w.elements) + hsize_t(v) * w.width; };
+    auto                     size_at = [&](uint64_t v) { return hsize_t(w.elements) + hsize_t(v) * w.width; };
 
     auto publish_version = [&](uint64_t v, bool timed) {
         const hsize_t count = v ? w.width : w.elements, start = v ? size_at(v - 1) : 0, total = start + count;
@@ -291,7 +296,7 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
         for (size_t i = 0; i < count; ++i)
             data[i] = uint32_t(start + i + v);
         expected.insert(expected.end(), data.begin(), data.end());
-        const int64_t dir_before = out.jsonl && timed ? dir_bytes(store_dir) : 0;
+        const int64_t     dir_before = out.jsonl && timed ? dir_bytes(store_dir) : 0;
         objperf::timers_t t;
         transaction_t     tx;
         auto              t0   = timer_t_::now();
@@ -327,8 +332,8 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
         auto closed = timer_t_::now();
         t.close     = secs(written, closed);
         check(os_decide(tx.ptr, 1) == OS_OK, "approve");
-        auto decided = timer_t_::now();
-        t.decide     = secs(closed, decided);
+        auto decided   = timer_t_::now();
+        t.decide       = secs(closed, decided);
         auto status    = os_publish(tx.ptr);
         auto published = timer_t_::now();
         t.publish      = secs(decided, published);
@@ -351,27 +356,32 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
             c.store_dir_bytes       = dir_bytes(store_dir);
             c.store_dir_bytes_delta = *c.store_dir_bytes - dir_before;
             auto j                  = out.record("transaction");
-            j.str("mode", mode_name).u64("version", v).str("commit", info.attempted).u64("start", start).u64("elements", count);
+            j.str("mode", mode_name)
+                .u64("version", v)
+                .str("commit", info.attempted)
+                .u64("start", start)
+                .u64("elements", count);
             objperf::put_timers(j, t);
             objperf::put_counters(j, c);
             out.emit(j);
         }
         else
-            std::printf("version=%zu commit=%s start=%zu bytes=%zu write_ms=%.6f publication_ms=%.6f\n", size_t(v),
-                        info.attempted, size_t(start), size_t(count) * sizeof(uint32_t), *t.write * 1e3,
-                        (*t.close + *t.decide + *t.publish) * 1e3);
+            std::printf("version=%zu commit=%s start=%zu bytes=%zu write_ms=%.6f publication_ms=%.6f\n",
+                        size_t(v), info.attempted, size_t(start), size_t(count) * sizeof(uint32_t),
+                        *t.write * 1e3, (*t.close + *t.decide + *t.publish) * 1e3);
     };
 
     // Pinned exact-commit read of the whole snapshot. Only H5Dread is timed; comparison is outside the timer.
     auto read_version = [&](uint64_t v, bool row) {
-        const hsize_t n = size_at(v);
+        const hsize_t         n = size_at(v);
         std::vector<uint32_t> got(n);
         transaction_t         tx;
         hid_t                 file = tx.open_cached(store, commits[v].c_str(), verify_cache_pages);
         handle_t              d(H5Dopen2(file, "/data", H5P_DEFAULT), H5Dclose);
         handle_t              space(H5Dget_space(d.id), H5Sclose);
         handle_t              type(H5Dget_type(d.id), H5Tclose);
-        check(H5Sget_simple_extent_ndims(space.id) == 1 && hsize_t(H5Sget_simple_extent_npoints(space.id)) == n &&
+        check(H5Sget_simple_extent_ndims(space.id) == 1 &&
+                  hsize_t(H5Sget_simple_extent_npoints(space.id)) == n &&
                   H5Tequal(type.id, H5T_STD_U32LE) > 0,
               "unexpected dataset shape or type");
         auto r0 = timer_t_::now();
@@ -381,7 +391,8 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
         type.close();
         space.close();
         d.close();
-        check(os_close(tx.ptr) == OS_OK && os_abort(tx.ptr) == OS_OK && os_free(&tx.ptr) == OS_OK, "close reader");
+        check(os_close(tx.ptr) == OS_OK && os_abort(tx.ptr) == OS_OK && os_free(&tx.ptr) == OS_OK,
+              "close reader");
         if (!std::equal(got.begin(), got.end(), expected.begin()))
             throw std::runtime_error("dataset mismatch at commit " + commits[v]);
         if (!row)
@@ -392,7 +403,11 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
             t.read          = rs;
             c.logical_bytes = int64_t(n) * int64_t(sizeof(uint32_t));
             auto j          = out.record("transaction");
-            j.str("mode", mode_name).u64("version", v).str("commit", commits[v]).u64("start", 0).u64("elements", n);
+            j.str("mode", mode_name)
+                .u64("version", v)
+                .str("commit", commits[v])
+                .u64("start", 0)
+                .u64("elements", n);
             objperf::put_timers(j, t);
             objperf::put_counters(j, c);
             out.emit(j);
@@ -425,10 +440,10 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
 int
 run_write(int argc, char **argv)
 try {
-    workload_t  w;
-    std::string path;
+    workload_t        w;
+    std::string       path;
     objperf::output_t out;
-    bool        updates_set = false, width_set = false;
+    bool              updates_set = false, width_set = false;
     if (argc < 2 || !std::string_view(argv[1]).starts_with("--mode=")) {
         std::fprintf(stderr, "first argument must be --mode=write|update|commit|append|history|mixed\n");
         return 2;

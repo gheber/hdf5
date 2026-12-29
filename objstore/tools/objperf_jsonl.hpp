@@ -67,7 +67,7 @@ class json_t {
                     ok = ((unsigned char)s[i + k] & 0xC0) == 0x80;
                 if (ok && n >= 3) {
                     unsigned char c1 = (unsigned char)s[i + 1];
-                    ok = !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0) &&
+                    ok               = !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0) &&
                          !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 >= 0x90);
                 }
                 if (ok) {
@@ -188,9 +188,9 @@ struct timers_t {
 // Counters the tool can observe. Counters the public API does not expose stay unset and serialize
 // as null. Zero would be a false measurement.
 struct counters_t {
-    std::optional<int64_t> logical_bytes;     // bytes requested or written through HDF5
+    std::optional<int64_t> logical_bytes;        // bytes requested or written through HDF5
     std::optional<int64_t> eoa_bytes, eof_bytes; // os_info after publish
-    std::optional<int64_t> store_dir_bytes;       // regular file bytes under <store>/store after the operation
+    std::optional<int64_t> store_dir_bytes;      // regular file bytes under <store>/store after the operation
     std::optional<int64_t> store_dir_bytes_delta; // growth of store_dir_bytes caused by the operation
     // Never available from this tool. Always null in schema version 1.
     std::optional<int64_t> requests, bytes_read, bytes_written, cache_hits, cache_misses, retries;
@@ -344,8 +344,8 @@ put_metadata(json_t &j, int argc, char **argv)
     H5get_libversion(&maj, &min, &rel);
     char host[256] = "";
     gethostname(host, sizeof host - 1);
-    char      utc[32] = "";
-    std::time_t now   = std::time(nullptr);
+    char        utc[32] = "";
+    std::time_t now     = std::time(nullptr);
     std::tm     tm{};
     gmtime_r(&now, &tm);
     std::strftime(utc, sizeof utc, "%Y-%m-%dT%H:%M:%SZ", &tm);

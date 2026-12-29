@@ -17,7 +17,8 @@
 // for the same window. Both are verified to agree. After publication the pinned commit is opened
 // and every written page is compared with its deterministic content.
 #ifndef OBJSTORE_LIVE_S3_SLOTS
-#error "objperf_slots needs OBJSTORE_LIVE_S3_SLOTS (s3_slot_store_t) and the OBJSTORE_LIVE_S3_WRITE test transport"
+#error                                                                                                       \
+    "objperf_slots needs OBJSTORE_LIVE_S3_SLOTS (s3_slot_store_t) and the OBJSTORE_LIVE_S3_WRITE test transport"
 #endif
 
 #include <algorithm>
@@ -50,8 +51,8 @@ using m7_s3::live_write_config_t;
 using m7_s3::slot_access_t;
 using steady = std::chrono::steady_clock;
 
-constexpr std::uint64_t k_leaf_pages = 256; // Pages per radix leaf at the default geometry.
-constexpr std::string_view k_schema  = "objperf.engine_slots";
+constexpr std::uint64_t    k_leaf_pages = 256; // Pages per radix leaf at the default geometry.
+constexpr std::string_view k_schema     = "objperf.engine_slots";
 
 enum class arm_t { serial, concurrent };
 
@@ -104,11 +105,11 @@ written_pages(unsigned leaves, unsigned pages_per_leaf)
 // ---- worker-safe client HTTP sink ----------------------------------------------------------------
 
 struct client_sink_t {
-    static constexpr std::size_t n = 3; // head, get, put
+    static constexpr std::size_t              n = 3; // head, get, put
     std::array<std::atomic<std::uint64_t>, n> calls{}, ok{}, req_bytes{}, resp_bytes{};
     std::atomic<std::uint64_t>                s2xx{}, s4xx{}, s5xx{}, s_other{}, ranged{};
     std::atomic<std::uint64_t>                acquire_ns{}, ttfb_ns{}, stream_ns{};
-    std::atomic<unsigned>                     inflight{}, max_inflight{}, inflight_head{}, max_inflight_head{};
+    std::atomic<unsigned> inflight{}, max_inflight{}, inflight_head{}, max_inflight_head{};
 
     static void
     raise(std::atomic<unsigned> &max, unsigned v) noexcept
@@ -134,15 +135,16 @@ struct client_sink_t {
     static void
     record(const m7_s3::http_exchange_t &e, void *user) noexcept
     {
-        auto &s = *static_cast<client_sink_t *>(user);
+        auto      &s = *static_cast<client_sink_t *>(user);
         const auto i = idx(e.method);
         ++s.calls[i];
         s.ok[i] += e.ok ? 1 : 0;
         s.req_bytes[i] += e.request_body_bytes;
         s.resp_bytes[i] += e.response_body_bytes;
-        (e.status >= 200 && e.status < 300 ? s.s2xx : e.status >= 400 && e.status < 500 ? s.s4xx
-                                              : e.status >= 500 && e.status < 600        ? s.s5xx
-                                                                                         : s.s_other)++;
+        (e.status >= 200 && e.status < 300   ? s.s2xx
+         : e.status >= 400 && e.status < 500 ? s.s4xx
+         : e.status >= 500 && e.status < 600 ? s.s5xx
+                                             : s.s_other)++;
         s.ranged += e.ranged ? 1 : 0;
         s.acquire_ns += e.acquire_ns;
         s.ttfb_ns += e.ttfb_ns;
@@ -170,7 +172,9 @@ struct client_sink_t {
 
 struct scoped_sink_t {
     m7_s3::http_sink_t previous;
-    explicit scoped_sink_t(client_sink_t &s) : previous(m7_s3::set_http_sink(s.binding())) {}
+    explicit scoped_sink_t(client_sink_t &s) : previous(m7_s3::set_http_sink(s.binding()))
+    {
+    }
     ~scoped_sink_t()
     {
         m7_s3::set_http_sink(previous);
@@ -203,7 +207,7 @@ summarize_server(const std::vector<s3_ref_emulator_t::observed_t> &log, std::siz
 {
     server_summary_t s;
     for (std::size_t i = from; i < to; ++i) {
-        const auto &o = log[i];
+        const auto      &o = log[i];
         std::string_view rel(o.key);
         if (rel.starts_with(run_prefix))
             rel.remove_prefix(run_prefix.size());
@@ -217,7 +221,8 @@ summarize_server(const std::vector<s3_ref_emulator_t::observed_t> &log, std::siz
         if (o.status < 200 || o.status >= 300) {
             ++s.non2xx;
             if (!(o.method == "GET" && cls == "slots" && o.status == 404))
-                std::fprintf(stderr, "objperf_slots: unexpected %s %s -> %d\n", o.method.c_str(), o.key.c_str(), o.status);
+                std::fprintf(stderr, "objperf_slots: unexpected %s %s -> %d\n", o.method.c_str(),
+                             o.key.c_str(), o.status);
             else
                 ++s.slot_probe_404;
         }
@@ -250,21 +255,21 @@ struct config_t {
 };
 
 struct run_result_t {
-    arm_t                    arm{};
-    bool                     warmup = false;
-    unsigned                 round = 0, position = 0;
-    objperf::timers_t        timers;
-    double                   total_s = 0;
-    std::uint64_t            logical_bytes = 0, eoa = 0, eof = 0, page_size = 0;
-    std::uint64_t            client_total = 0;
-    server_summary_t         server;
+    arm_t                        arm{};
+    bool                         warmup = false;
+    unsigned                     round = 0, position = 0;
+    objperf::timers_t            timers;
+    double                       total_s       = 0;
+    std::uint64_t                logical_bytes = 0, eoa = 0, eof = 0, page_size = 0;
+    std::uint64_t                client_total = 0;
+    server_summary_t             server;
     std::array<std::uint64_t, 3> c_calls{}, c_req{}, c_resp{};
-    std::uint64_t            c_acquire_ns = 0, c_ttfb_ns = 0, c_stream_ns = 0, c_5xx = 0, c_4xx = 0, c_ranged = 0;
-    unsigned                 max_inflight = 0, max_inflight_head = 0;
-    std::string              commit_hex;
-    bool                     client_matches_server = false, contents_ok = false, hole_ok = false;
-    bool                     ref_moved = false, published = false, tip_ok = false;
-    std::uint64_t            verify_pages = 0, verify_requests = 0;
+    std::uint64_t c_acquire_ns = 0, c_ttfb_ns = 0, c_stream_ns = 0, c_5xx = 0, c_4xx = 0, c_ranged = 0;
+    unsigned      max_inflight = 0, max_inflight_head = 0;
+    std::string   commit_hex;
+    bool          client_matches_server = false, contents_ok = false, hole_ok = false;
+    bool          ref_moved = false, published = false, tip_ok = false;
+    std::uint64_t verify_pages = 0, verify_requests = 0;
 };
 
 run_result_t
@@ -273,11 +278,12 @@ run_once(const config_t &cfg, arm_t arm)
     run_result_t r;
     r.arm = arm;
 
-    s3_ref_emulator_t server;
+    s3_ref_emulator_t   server;
     live_write_config_t run{"bucket", "us-east-1",
-                            "experiments/publish/" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                         std::chrono::system_clock::now().time_since_epoch())
-                                                         .count()),
+                            "experiments/publish/" +
+                                std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::system_clock::now().time_since_epoch())
+                                                   .count()),
                             true, server.port};
     run.concurrent_sibling_heads = arm == arm_t::concurrent;
     server.run_prefix            = run.prefix + "/";
@@ -293,7 +299,7 @@ run_once(const config_t &cfg, arm_t arm)
     auto          store    = s3_slot_store_t::loopback(run, slot_access_t::provision, identity);
     CHECK(store);
     const journal_binding_t binding{m7_s3::slot_namespace(run), lineage};
-    auto                    journal = local_journal_t::open(dir.lineage_root().parent_path(), binding).value();
+    auto journal = local_journal_t::open(dir.lineage_root().parent_path(), binding).value();
 
     // Untimed setup: genesis and a forked branch whose head is then moved by the measured publish.
     genesis_spec_t spec;
@@ -310,13 +316,13 @@ run_once(const config_t &cfg, arm_t arm)
         log_start = server.log.size();
     }
 
-    const auto pages = written_pages(cfg.leaves, cfg.pages_per_leaf);
-    client_sink_t sink;
+    const auto       pages = written_pages(cfg.leaves, cfg.pages_per_leaf);
+    client_sink_t    sink;
     publish_result_t pub;
     {
         scoped_sink_t bound(sink);
-        const auto    t_all = steady::now();
-        auto          t     = steady::now();
+        const auto    t_all  = steady::now();
+        auto          t      = steady::now();
         auto          opened = session_t::open_branch_write(*store, *journal, branch, {});
         CHECK(opened);
         r.timers.open = since(t);
@@ -339,8 +345,8 @@ run_once(const config_t &cfg, arm_t arm)
         CHECK(s.flush());
         r.timers.close = since(t); // Flush is this control's close phase.
 
-        t   = steady::now();
-        pub = s.publish();
+        t                = steady::now();
+        pub              = s.publish();
         r.timers.publish = since(t);
         r.eoa            = s.eoa();
         r.eof            = s.eof();
@@ -354,7 +360,7 @@ run_once(const config_t &cfg, arm_t arm)
     r.logical_bytes = pages.size() * r.page_size;
     r.commit_hex    = format_hex64(pub.commit_id);
 
-    std::size_t log_end = 0;
+    std::size_t                                log_end = 0;
     std::vector<s3_ref_emulator_t::observed_t> window;
     {
         std::lock_guard g2(server.mu);
@@ -368,22 +374,22 @@ run_once(const config_t &cfg, arm_t arm)
         r.c_req[i]   = sink.req_bytes[i];
         r.c_resp[i]  = sink.resp_bytes[i];
     }
-    r.client_total      = sink.total_calls();
-    r.c_acquire_ns      = sink.acquire_ns;
-    r.c_ttfb_ns         = sink.ttfb_ns;
-    r.c_stream_ns       = sink.stream_ns;
-    r.c_4xx             = sink.s4xx;
-    r.c_5xx             = sink.s5xx;
-    r.c_ranged          = sink.ranged;
-    r.max_inflight      = sink.max_inflight;
-    r.max_inflight_head = sink.max_inflight_head;
-    r.client_matches_server =
-        sink.inflight == 0 && r.c_calls[0] == r.server.head && r.c_calls[1] == r.server.get &&
-        r.c_calls[2] == r.server.put && r.c_req[2] == r.server.put_req_bytes;
+    r.client_total          = sink.total_calls();
+    r.c_acquire_ns          = sink.acquire_ns;
+    r.c_ttfb_ns             = sink.ttfb_ns;
+    r.c_stream_ns           = sink.stream_ns;
+    r.c_4xx                 = sink.s4xx;
+    r.c_5xx                 = sink.s5xx;
+    r.c_ranged              = sink.ranged;
+    r.max_inflight          = sink.max_inflight;
+    r.max_inflight_head     = sink.max_inflight_head;
+    r.client_matches_server = sink.inflight == 0 && r.c_calls[0] == r.server.head &&
+                              r.c_calls[1] == r.server.get && r.c_calls[2] == r.server.put &&
+                              r.c_req[2] == r.server.put_req_bytes;
 
     // ---- verification, outside the measured window and its counters ------------------------------
-    r.tip_ok     = pub.head.tip_commit_id == pub.commit_id;
-    r.ref_moved  = store->get_ref(branch).value().version_token != head_before;
+    r.tip_ok                = pub.head.tip_commit_id == pub.commit_id;
+    r.ref_moved             = store->get_ref(branch).value().version_token != head_before;
     std::size_t verify_from = 0;
     {
         std::lock_guard g2(server.mu);
@@ -405,7 +411,7 @@ run_once(const config_t &cfg, arm_t arm)
         std::vector<std::byte> got(rs.page_size());
         for (auto p : pages) {
             const auto want = page_bytes(p, rs.page_size());
-            const auto rd = rs.read(p * rs.page_size(), got);
+            const auto rd   = rs.read(p * rs.page_size(), got);
             if (!rd || got != want) {
                 if (r.contents_ok)
                     std::fprintf(stderr, "objperf_slots: page %llu %s\n", (unsigned long long)p,
@@ -455,7 +461,11 @@ objperf::json_t
 record(const char *kind, const std::string &run_id)
 {
     objperf::json_t j;
-    j.begin_object().str("schema", k_schema).u64("schema_version", 1).str("record", kind).str("run_id", run_id);
+    j.begin_object()
+        .str("schema", k_schema)
+        .u64("schema_version", 1)
+        .str("record", kind)
+        .str("run_id", run_id);
     return j;
 }
 
@@ -555,7 +565,8 @@ parse_uint(std::string_view arg, std::string_view name, unsigned lo, unsigned hi
     const auto s   = std::string(arg.substr(name.size()));
     const auto v   = std::strtoul(s.c_str(), &end, 10);
     if (s.empty() || *end || v < lo || v > hi) {
-        std::fprintf(stderr, "objperf_slots: %.*s needs an integer in [%u,%u]\n", int(name.size() - 1), name.data(), lo, hi);
+        std::fprintf(stderr, "objperf_slots: %.*s needs an integer in [%u,%u]\n", int(name.size() - 1),
+                     name.data(), lo, hi);
         std::exit(2);
     }
     return static_cast<unsigned>(v);
@@ -577,10 +588,11 @@ main(int argc, char **argv)
         else if (a.starts_with("--warmup="))
             cfg.warmup = parse_uint(a, "--warmup=", 0, 100);
         else {
-            std::fprintf(stderr,
-                         "usage: objperf_slots [--leaves=N>=2] [--pages=1..256 per leaf] [--rounds=R ABBA rounds] "
-                         "[--warmup=W unmeasured A,B pairs]\n"
-                         "Engine-level loopback WRITER control. Offline only, no HDF5 data. JSON Lines on stdout.\n");
+            std::fprintf(
+                stderr,
+                "usage: objperf_slots [--leaves=N>=2] [--pages=1..256 per leaf] [--rounds=R ABBA rounds] "
+                "[--warmup=W unmeasured A,B pairs]\n"
+                "Engine-level loopback WRITER control. Offline only, no HDF5 data. JSON Lines on stdout.\n");
             return a == "--help" ? 0 : 2;
         }
     }
@@ -592,7 +604,8 @@ main(int argc, char **argv)
             j.str("level", "engine")
                 .boolean("hdf5_data", false)
                 .str("label", "engine-level loopback WRITER control, not an HDF5 benchmark")
-                .str("arms", "A=serial (concurrent_sibling_heads=false), B=concurrent (true); same binary, same sink")
+                .str("arms",
+                     "A=serial (concurrent_sibling_heads=false), B=concurrent (true); same binary, same sink")
                 .str("order", "ABBA per round")
                 .u64("leaves", cfg.leaves)
                 .u64("pages_per_leaf", cfg.pages_per_leaf)
@@ -607,32 +620,44 @@ main(int argc, char **argv)
         }
 
         struct pin_t {
-            std::set<std::string>                node_keys;
-            std::uint64_t                        node = 0, pack = 0, commit = 0, slot = 0, put_bytes = 0, requests = 0;
-            std::uint64_t                        head = 0, get = 0, put = 0, pack_bytes = 0;
+            std::set<std::string> node_keys;
+            std::uint64_t         node = 0, pack = 0, commit = 0, slot = 0, put_bytes = 0, requests = 0;
+            std::uint64_t         head = 0, get = 0, put = 0, pack_bytes = 0;
             std::map<std::string, std::uint64_t> classes;
         };
-        std::optional<pin_t> pin;
+        std::optional<pin_t>      pin;
         std::vector<run_result_t> runs;
-        bool ok = true;
+        bool                      ok = true;
 
         auto check_run = [&](run_result_t &r) {
-            const auto &s = r.server;
-            bool good = r.published && r.ref_moved && r.tip_ok && r.contents_ok && r.hole_ok &&
-                        r.client_matches_server && s.non2xx == s.slot_probe_404 && r.c_4xx == s.slot_probe_404 && r.c_5xx == 0 &&
-                        s.node_puts == cfg.leaves + 1u && s.commit_puts >= 1 && s.slot_puts >= 1 &&
+            const auto &s    = r.server;
+            bool        good = r.published && r.ref_moved && r.tip_ok && r.contents_ok && r.hole_ok &&
+                        r.client_matches_server && s.non2xx == s.slot_probe_404 &&
+                        r.c_4xx == s.slot_probe_404 && r.c_5xx == 0 && s.node_puts == cfg.leaves + 1u &&
+                        s.commit_puts >= 1 && s.slot_puts >= 1 &&
                         r.logical_bytes == std::uint64_t(cfg.leaves) * cfg.pages_per_leaf * r.page_size;
             // Only 404s on slot GETs (create-only probes of absent slots) are accepted as non-2xx.
             // Every run must do the identical work: same node keys, same per-class request counts and bytes.
             // The first run (a warm-up when present) pins the expectation.
             if (!pin) {
-                pin = pin_t{s.node_keys, s.node_puts, s.pack_puts, s.commit_puts, s.slot_puts, s.put_req_bytes,
-                            s.head + s.get + s.put, s.head, s.get, s.put, s.pack_put_bytes, s.by_class};
+                pin = pin_t{s.node_keys,
+                            s.node_puts,
+                            s.pack_puts,
+                            s.commit_puts,
+                            s.slot_puts,
+                            s.put_req_bytes,
+                            s.head + s.get + s.put,
+                            s.head,
+                            s.get,
+                            s.put,
+                            s.pack_put_bytes,
+                            s.by_class};
             }
             else {
-                good = good && s.node_keys == pin->node_keys && s.node_puts == pin->node && s.pack_puts == pin->pack &&
-                       s.commit_puts == pin->commit && s.slot_puts == pin->slot && s.put_req_bytes == pin->put_bytes &&
-                       s.head + s.get + s.put == pin->requests && s.by_class == pin->classes;
+                good = good && s.node_keys == pin->node_keys && s.node_puts == pin->node &&
+                       s.pack_puts == pin->pack && s.commit_puts == pin->commit && s.slot_puts == pin->slot &&
+                       s.put_req_bytes == pin->put_bytes && s.head + s.get + s.put == pin->requests &&
+                       s.by_class == pin->classes;
             }
             if (!good)
                 ok = false;
@@ -640,15 +665,15 @@ main(int argc, char **argv)
         };
 
         auto go = [&](arm_t arm, bool warm, unsigned round, unsigned pos) {
-            auto r     = run_once(cfg, arm);
-            r.warmup   = warm;
-            r.round    = round;
-            r.position = pos;
+            auto r          = run_once(cfg, arm);
+            r.warmup        = warm;
+            r.round         = round;
+            r.position      = pos;
             const bool good = check_run(r);
             emit_sample(run_id, r);
             if (!good)
-                std::fprintf(stderr, "objperf_slots: run %s round %u pos %u FAILED verification\n", arm_name(arm),
-                             round, pos);
+                std::fprintf(stderr, "objperf_slots: run %s round %u pos %u FAILED verification\n",
+                             arm_name(arm), round, pos);
             runs.push_back(std::move(r));
         };
 
@@ -683,11 +708,12 @@ main(int argc, char **argv)
             emit(j);
         }
         {
-            auto j = record("comparison", run_id);
+            auto       j  = record("comparison", run_id);
             const auto sp = median(pick(arm_t::serial, pub_s)), cp = median(pick(arm_t::concurrent, pub_s));
-            const auto sf = median(pick(arm_t::serial, flush_s)), cf = median(pick(arm_t::concurrent, flush_s));
+            const auto sf = median(pick(arm_t::serial, flush_s)),
+                       cf = median(pick(arm_t::concurrent, flush_s));
             const auto st = median(pick(arm_t::serial, total)), ct = median(pick(arm_t::concurrent, total));
-            unsigned max_head = 0;
+            unsigned   max_head = 0;
             for (const auto &r : runs)
                 if (r.arm == arm_t::concurrent)
                     max_head = std::max(max_head, r.max_inflight_head);

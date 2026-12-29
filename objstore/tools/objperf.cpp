@@ -164,8 +164,8 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
         bool     size_ok = true;
         for (int i = 1; i < rank && size_ok; i++)
             size_ok = mul_ok(row_elems, shape.dims[i], row_elems);
-        if (!mul_ok(o.blocks - 1, step, tail) || !add_ok(o.start, tail, last) || !add_ok(last, o.rows, last) ||
-            last > shape.dims[0]) {
+        if (!mul_ok(o.blocks - 1, step, tail) || !add_ok(o.start, tail, last) ||
+            !add_ok(last, o.rows, last) || last > shape.dims[0]) {
             std::fprintf(stderr, "ERROR %s: selection exceeds dim 0 extent %llu\n", s.label.c_str(),
                          (unsigned long long)shape.dims[0]);
             goto done;
@@ -175,8 +175,8 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
                   mul_ok(block_bytes, shape.elem, block_bytes) && mul_ok(block_bytes, o.blocks, total_bytes);
         if (!size_ok || total_bytes > o.max_bytes || total_bytes > std::numeric_limits<size_t>::max()) {
             if (size_ok)
-                std::fprintf(stderr, "ERROR %s: selection of %llu bytes exceeds --max-bytes\n", s.label.c_str(),
-                             (unsigned long long)total_bytes);
+                std::fprintf(stderr, "ERROR %s: selection of %llu bytes exceeds --max-bytes\n",
+                             s.label.c_str(), (unsigned long long)total_bytes);
             else
                 std::fprintf(stderr, "ERROR %s: selection size overflows 64 bits and exceeds --max-bytes\n",
                              s.label.c_str());
@@ -211,7 +211,8 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
                 goto done;
             }
             auto   r0 = clock_t_::now();
-            herr_t rc = H5Dread(dset, mtype, mspace, space, H5P_DEFAULT, out.data() + (size_t)b * block_bytes);
+            herr_t rc =
+                H5Dread(dset, mtype, mspace, space, H5P_DEFAULT, out.data() + (size_t)b * block_bytes);
             read_s += seconds(r0, clock_t_::now());
             if (rc < 0) {
                 fail_stack("H5Dread failed", s.label);
@@ -254,7 +255,8 @@ usage(const char *p)
         "          --b-vfd=... --b-file=... [--b-info=STR] [--b-label=L]\n"
         "          [--rows=N] [--blocks=N] [--start=ROW] [--stride=ROWS] [--repeats=N]\n"
         "          [--max-bytes=N] [--region=R] [--format=text|jsonl] [--mode=read]\n"
-        "or: objperf --mode=write|update|commit|append|history|mixed --store=NEW_DIR [--elements=N] [--updates=N] [--update-elements=N]\n"
+        "or: objperf --mode=write|update|commit|append|history|mixed --store=NEW_DIR [--elements=N] "
+        "[--updates=N] [--update-elements=N]\n"
         "--a-info is the objstore driver string (commit=ID;opts). See objstore/docs/objperf.md.\n",
         p);
 }
@@ -289,9 +291,8 @@ int
 main(int argc, char **argv)
 {
     if (argc > 1 && (!std::strcmp(argv[1], "--mode=write") || !std::strcmp(argv[1], "--mode=update") ||
-                     !std::strcmp(argv[1], "--mode=commit") ||
-                     !std::strcmp(argv[1], "--mode=append") || !std::strcmp(argv[1], "--mode=history") ||
-                     !std::strcmp(argv[1], "--mode=mixed")))
+                     !std::strcmp(argv[1], "--mode=commit") || !std::strcmp(argv[1], "--mode=append") ||
+                     !std::strcmp(argv[1], "--mode=history") || !std::strcmp(argv[1], "--mode=mixed")))
         return run_write(argc, argv);
     options_t o;
     o.src[0].label = "a";
@@ -335,13 +336,15 @@ main(int argc, char **argv)
                 goto bad;
             goto next;
         }
-        (void)((num = number("--rows", UINT64_MAX, o.rows)) || (num = number("--blocks", uint_max, o.blocks)) ||
-            (num = number("--start", UINT64_MAX, o.start)) || (num = number("--stride", UINT64_MAX, o.stride)) ||
-            (num = number("--repeats", uint_max, o.repeats)) ||
-            (num = number("--max-bytes", UINT64_MAX, o.max_bytes)));
+        (void)((num = number("--rows", UINT64_MAX, o.rows)) ||
+               (num = number("--blocks", uint_max, o.blocks)) ||
+               (num = number("--start", UINT64_MAX, o.start)) ||
+               (num = number("--stride", UINT64_MAX, o.stride)) ||
+               (num = number("--repeats", uint_max, o.repeats)) ||
+               (num = number("--max-bytes", UINT64_MAX, o.max_bytes)));
         if (num == 1)
             goto next;
-    bad:
+bad:
         std::fprintf(stderr, "bad argument: %s\n", a);
         usage(argv[0]);
         return 2;
@@ -362,7 +365,7 @@ next:;
     unsigned            errors = 0, mismatches = 0;
     std::vector<double> open_s[2], read_s[2];
     uint64_t            bytes = 0;
-    objperf::output_t out;
+    objperf::output_t   out;
     out.jsonl  = o.jsonl;
     out.run_id = objperf::make_run_id();
     if (o.jsonl) {
@@ -422,12 +425,14 @@ next:;
                     i++;
                 if (o.jsonl) {
                     auto j = out.record("mismatch");
-                    j.u64("repeat", r).boolean("shape_equal", shape[0].equals(shape[1])).u64("first_diff_byte", i);
+                    j.u64("repeat", r)
+                        .boolean("shape_equal", shape[0].equals(shape[1]))
+                        .u64("first_diff_byte", i);
                     out.emit(j);
                 }
                 else
-                std::printf("repeat %u MISMATCH shape_equal=%d first_diff_byte=%zu\n", r,
-                            (int)shape[0].equals(shape[1]), i);
+                    std::printf("repeat %u MISMATCH shape_equal=%d first_diff_byte=%zu\n", r,
+                                (int)shape[0].equals(shape[1]), i);
             }
             else {
                 verified = true;
@@ -438,7 +443,7 @@ next:;
         if (o.jsonl) {
             if (verified)
                 for (int k = 0; k < 2; k++) {
-                    auto j = out.record("sample");
+                    auto              j = out.record("sample");
                     objperf::timers_t tm;
                     tm.open = t[k].open_s;
                     tm.read = t[k].read_s;
@@ -453,7 +458,10 @@ next:;
                 }
             else if (!(ok[0] && ok[1])) {
                 auto j = out.record("error");
-                j.u64("repeat", r).str("message", "read failed").boolean("a_ok", ok[0]).boolean("b_ok", ok[1]);
+                j.u64("repeat", r)
+                    .str("message", "read failed")
+                    .boolean("a_ok", ok[0])
+                    .boolean("b_ok", ok[1]);
                 out.emit(j);
             }
         }
@@ -478,7 +486,9 @@ next:;
     }
     if (o.jsonl) {
         auto j = out.record("result");
-        j.u64("errors", errors).u64("mismatches", mismatches).str("status", errors || mismatches ? "FAILED" : "ok");
+        j.u64("errors", errors)
+            .u64("mismatches", mismatches)
+            .str("status", errors || mismatches ? "FAILED" : "ok");
         out.emit(j);
     }
     else
