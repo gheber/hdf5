@@ -176,8 +176,8 @@ metadata and mixed callback writes with a direct engine write. After reopening,
 it reads aligned and unaligned ranges without hints and checks the stored node
 and commit bytes against an encoding that uses no memory types. Only the branch
 and operation ID vary between publications, so the commit checksums and IDs can
-differ. The native N1 isolation, N2 address reuse and N3 restart cases run
-under both policies. CTest sets `OBJSTORE_TEST_MAP` for these cases, including
+differ. The `native_n1_*`, `native_n2_*` and `native_n3_*` cases (reader isolation, address reuse
+and restart) run under both policies. CTest sets `OBJSTORE_TEST_MAP` for these cases, including
 child processes. This is not an adapter configuration variable.
 
 ### Local map benchmark
