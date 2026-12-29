@@ -41,15 +41,10 @@ fork it first, then update the new branch. Keep any referenced external base
 or sidecar available and immutable. See the [example of forking an imported
 commit](getting-started.md#fork-an-imported-commit).
 
-Before `OS_UPDATE` or `OS_FORK`, call `os_store_bind_journal` with an existing
-private journal directory outside the store, a stable namespace and a nonzero
-lineage ID (32 hex digits). The store holds the lock until free. Readers need
-no journal. For an update, flush only stages data. Call `os_close`, approve the
-successful close with `os_decide`, then call `os_publish`. For a fork, call
-`os_decide` and `os_publish` without an open or close. The fork publishes only
-if the new branch name is unused. See [publication and recovery](publication-recovery.md)
-for recovery semantics and [S3 boundaries](getting-started.md#s3-boundaries)
-for remote access.
+Before `OS_UPDATE` or `OS_FORK`, bind a private journal directory with
+`os_store_bind_journal`. A transaction then ends with `os_decide` and `os_publish`.
+[Publication and recovery](publication-recovery.md) describes the journal and the
+transaction states. [S3 boundaries](getting-started.md#s3-boundaries) covers remote access.
 
 Install the HDF5 shared C library (Debug) outside the working tree.
 These commands use Linux with `pidfd_open` for restart tests, C and C++23
@@ -127,65 +122,22 @@ the low 32 bits of the 64-bit fields. No generated binaries are required.
 
 ## Publication and recovery tests
 
-With either build above, run `ctest --test-dir "$b" -R '^publication_' --output-on-failure`.
-The [scripted store](../tests/publication/scripted_store.hpp) records ref bytes and
-conditions, delivery, backend changes and client observations separately.
-`publication_hold_release` parks a request before delivery and then drops it.
-`publication_hidden_win` loses the reply to a successful advance and moves the
-branch again. In `publication_sibling_win`, a sibling wins while the first
-request is parked. The client again sees an unknown outcome.
+[Publication and recovery](publication-recovery.md) describes the behavior under test and
+lists the [qualification tests](publication-recovery.md#qualification) in detail. With either
+build above, run the tests that need no HDF5:
 
-After the writer exits, a new process opens the persistent local store. The
-[test oracle](../tests/publication/recovery_oracle.hpp) uses the original branch,
-operation and pinned head with its token, not the trace. It reads the current
-head and walks validated parents without writing. The restart tests compare
-`reconcile` with this oracle at walk limits one and two.
+```sh
+ctest --test-dir "$b" -R '^(publication_|engine_(preparation|qualification|restart|publication)$)' --output-on-failure --no-tests=error
+```
 
-The standalone [publication journal](../include/objstore/publication_journal.hpp).
-A caller prepares one ref body and condition, checks staged receipts in a ledger,
-and persists an intent in a pre-existing durable private directory outside the
-object store. This uses Linux directory locks, atomic no-replacement rename and
-file and directory sync. The caller supplies a stable store namespace and lineage
-ID and must retain the directory and the target graph. The journal accepts records
-up to 4 MiB, with up to 4096 staged objects and 4096 bytes per opaque token or
-version. A SHA-256 checksum detects damage; it does not authenticate the directory.
+The `publication_*` tests use a [scripted store](../tests/publication/scripted_store.hpp) and a
+[recovery oracle](../tests/publication/recovery_oracle.hpp). Enable `OBJSTORE_ENABLE_TEST_HOOKS`
+to add the crash and fault injection cases. With HDF5 and hooks enabled, this command runs the
+live update and fork tests:
 
-`publication_journal_*` covers fresh-process discovery, exact request bytes,
-receipt verification, collisions, exclusive ownership, malformed records and
-wrong bindings. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for crash and syscall fault
-injection. Temporary files never count as intents. A rollback that cannot be
-proved durable fences the owner; incomplete inventory must block cleanup.
-Scanning syncs the directory before reporting a complete inventory. It does
-not send or certify an intent for replay.
-
-[Store recovery](../include/objstore/publication_recovery.hpp) requires the caller's
-independent store binding and a locked journal. `reconcile` reads the branch
-without writing it. Calling `retry_exact` authorizes one conditional submission,
-not a rebase. Both reload the record and sync its file and directory. The retry
-tests compare wire requests and exercise refusal and a delayed original that
-wins against its retry.
-
-`retire` checks the outcome again and removes the record only if it can prove
-that publication won or lost. Cleanup errors do not change that verdict.
-`create_genesis`, `fork_branch` and `session_t::open_branch_write` borrow
-an open, bound `local_journal_t`. Keep it alive through the call or session.
-The engine sends only after it durably installs the frozen request and staging
-ledger. Keep the record and target graph until explicit store retirement.
-The engine returns the operation ID in `publish_result_t::op`. Transactional callers
-can read `os_info_t.operation` and `reason` with `os_info`. `journal_uncertain`
-means no send, but an intent may survive. Like unknown delivery, this returns
-`OS_UNKNOWN` and blocks abort and free. Only unknown delivery permits `os_detach`
-after closing all borrows. Success permits free, not journal cleanup.
-
-Run `ctest --test-dir "$b" -R '^engine_(preparation|publication)$' --output-on-failure`
-to check the engine gate. Enable `OBJSTORE_ENABLE_TEST_HOOKS` for installation
-and rollback faults. With HDF5 and hooks enabled, run `ctest --test-dir "$b" -R '^native_n7_live_' --output-on-failure` for live updates and forks.
-
-After unknown delivery, call `os_reconcile(t, limit, &proof)` with a positive
-walk limit to check the outcome without writing. Only `os_retry_exact(t, &proof)`
-authorizes another send. It checks the original evidence and branch condition
-again. Neither call permits recovery from `journal_uncertain` or retires the
-intent. See [live recovery](publication-recovery.md#e4-live-recovery).
+```sh
+ctest --test-dir "$b" -R '^native_n7_live_' --output-on-failure --no-tests=error
+```
 
 ## Map policy tests
 
