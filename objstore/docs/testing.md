@@ -229,7 +229,7 @@ two-level map. Control rows leave these storage fields blank.
 To select only the probe tests in the HDF5 build, run:
 
 ```sh
-ctest --test-dir "$b" -E '^(store_|engine_|native_|onion_|publication_)' --output-on-failure
+ctest --test-dir "$b" -R '^(lifecycle|fapl_counts|close_degree|cmp_binding|mem_types|semi_close_release|sticky_errors|eof_eoa|bounds|reuse_.*)$' --output-on-failure --no-tests=error
 ```
 
 The probe driver stores bytes in an ordinary local file and records every
