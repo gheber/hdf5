@@ -272,7 +272,7 @@ Each benchmark needs a build with specific switches.
 
 | Program | How to run | What it does |
 | --- | --- | --- |
-| `bench_map` | `OBJSTORE_TRIALS=10 ./bench_map > map.csv` from the build directory | Local map policy benchmark. Needs `OBJSTORE_BUILD_MAP_BENCH=ON`, hooks off. See the [README](../README.md#m63-local-map-benchmark). |
+| `bench_map` | `OBJSTORE_TRIALS=10 ./bench_map > map.csv` from the build directory | Local map policy benchmark. Needs `OBJSTORE_BUILD_MAP_BENCH=ON`, hooks off. See the [testing guide](testing.md#local-map-benchmark). |
 | `bench_store_trace` | `bench_store_trace OUTPUT_DIR`, env `OBJSTORE_TRIALS`, `OBJSTORE_QUICK=1` | Store call traffic. Same switch. See [store profiles](history/m64-store.md). |
 | `bench/memory.sh` | Run from a configured Ninja build directory | Memory probe. See [engine memory profile](history/m64-memory.md). |
 | `bench/native_profile.sh`, `bench/native_flame.py` | `sh native_profile.sh BUILD_DIR`, then Callgrind | Instruction counts, not sampled time. See [native profiles](history/m64-native.md). |

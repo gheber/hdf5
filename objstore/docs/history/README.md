@@ -13,10 +13,10 @@ baseline, charter and RFC revision.
 
 | Date | What landed | Notes and evidence |
 | --- | --- | --- |
-| Dec 20 | Instrumented VFD callback probe (`c6c4b71abf`); POSIX object store with conditional references (`7696eb4de5`). | [M0 probe](../../README.md#testing-the-m0-probe), [M1 store interfaces and formats](../store-format.md) |
+| Dec 20 | Instrumented VFD callback probe (`c6c4b71abf`); POSIX object store with conditional references (`7696eb4de5`). | [M0 probe](../testing.md#probe-tests), [M1 store interfaces and formats](../store-format.md) |
 | Dec 21 | HDF5-independent byte snapshots (`12438624aa`); native local transactions with explicit publication (`6098b2d192`); pinned Onion v1 import (`76cfc43536`). | [M2 engine and reference traces](../storage-engine.md), [M3 transactional VFD](../transactional-vfd.md), [M4 Onion compatibility and stock comparisons](../onion-compatibility.md) |
 | Dec 21 | Durable intents, exact retries and local restart qualification (`50d1e96590`, `33b584073e`). | [M5 publication and recovery](../publication-recovery.md) |
-| Dec 21–22 | Hybrid extent reads and opt-in writes alongside fixed pages; local benchmark and profiling (`15082965a7`, `0cd88d0057`, `a63b9ee38f`). | [Extent reader](extent-reader.md), [M6.3 map benchmark](../../README.md#m63-local-map-benchmark), M6.4 profiles: [native](m64-native.md), [store traffic](m64-store.md), [engine memory](m64-memory.md) |
+| Dec 21–22 | Hybrid extent reads and opt-in writes alongside fixed pages; local benchmark and profiling (`15082965a7`, `0cd88d0057`, `a63b9ee38f`). | [Extent reader](extent-reader.md), [M6.3 map benchmark](../testing.md#local-map-benchmark), M6.4 profiles: [native](m64-native.md), [store traffic](m64-store.md), [engine memory](m64-memory.md) |
 
 ## S3 access and measurement (M7, December 22–23)
 

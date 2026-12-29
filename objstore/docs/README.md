@@ -15,6 +15,7 @@ This is a prototype. Its interfaces and file formats can change.
 | Read a local or S3 snapshot | [Read-only plug-in](readonly-vfd.md) · [S3 limits](getting-started.md#s3-boundaries) |
 | Fork or update a local snapshot from C | [Update example](getting-started.md#transactional-update-lifecycle) · [Transactional API](transactional-vfd.md) |
 | Import an Onion revision | [Onion compatibility](onion-compatibility.md) |
+| Build and run the tests | [Building and testing](testing.md) |
 | Run a benchmark | [Tools and scripts](tools.md) · [objperf](objperf.md) |
 
 Import returns a commit ID, not a branch. To edit an imported file locally,

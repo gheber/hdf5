@@ -68,7 +68,7 @@ ctest --test-dir "$b" -R '^(h5objstore_local|readonly_vfd_(api|local)|native_smo
 ```
 
 These checks need neither S3 nor test hooks. For the instrumented tests, use a separate build as
-described in the [README](../README.md#building-and-testing-the-m3-transactional-vfd).
+described in the [testing guide](testing.md#build-and-test-the-transactional-vfd).
 
 ## Import and export a local file
 
