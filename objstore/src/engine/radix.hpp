@@ -10,6 +10,7 @@
 #include <span>
 
 #include "objstore/engine.hpp"
+#include "objstore/store_io.hpp"
 
 namespace objstore {
 
@@ -77,7 +78,8 @@ class radix_t {
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       staged_ledger_t *ledger, map_policy_t policy, bool at_root,
-                                      bool replacing = false, const node_slot_t *extent = nullptr);
+                                      bool replacing = false, const node_slot_t *extent = nullptr,
+                                      std::optional<write_object_result_t> *pending_sibling = nullptr);
 
     object_store_t                      &store_;
     page_geometry_t                      geometry_;

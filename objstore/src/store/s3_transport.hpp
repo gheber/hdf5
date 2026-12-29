@@ -23,6 +23,9 @@ struct http_sink_t {
     void    *user;
     bool     parallel_ranges = false; // Opt in only with worker-safe callbacks.
     unsigned vfd_slots       = 0;     // Only a VFD scope without inherited hooks may authorize waves.
+    // Explicit: admit and record tolerate two concurrent HEADs from the calling thread and one
+    // helper thread. Unrelated to parallel_ranges; a sink with callbacks and no flag stays serial.
+    bool concurrent_heads = false;
 };
 // Bindings are thread-local. With parallel_ranges, callbacks may also run concurrently
 // on CRC and pack workers. set_http_sink returns the previous binding on the calling thread.
@@ -85,6 +88,9 @@ struct live_write_config_t {
     unsigned timeout_ms   = 60000;
     // Per-writer. Affects only put_immutable of s3_slot_store_t; refs, slots and reads never change.
     immutable_readback_t immutable_readback = immutable_readback_t::full;
+    // Opt in to overlapping the metadata checks of two sibling nodes. Honoured only for a writer
+    // with full readback; every other configuration keeps serial checks.
+    bool concurrent_sibling_heads = false;
 };
 bool valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.

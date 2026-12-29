@@ -237,6 +237,20 @@ if(OBJSTORE_WITH_S3)
     add_test(NAME store_s3_immutable COMMAND test_store_s3_immutable)
     set_tests_properties(store_s3_immutable PROPERTIES TIMEOUT 30)
 
+    # Needs s3_slot_store, which is compiled only under OBJSTORE_LIVE_S3_SLOTS.
+    if(OBJSTORE_LIVE_S3_SLOTS)
+      add_executable(test_store_s3_sibling_heads tests/store/test_store_s3_sibling_heads.cpp)
+      target_link_libraries(test_store_s3_sibling_heads PRIVATE objstore_engine Threads::Threads)
+      target_include_directories(test_store_s3_sibling_heads PRIVATE tests/store src/store)
+      target_compile_definitions(test_store_s3_sibling_heads PRIVATE OBJSTORE_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_options(test_store_s3_sibling_heads PRIVATE -Wall -Wextra)
+      foreach(case serial rendezvous fail_first fail_second
+                   odd_serial odd_rendezvous odd_fail_first odd_fail_second)
+        add_test(NAME store_s3_sibling_heads_${case} COMMAND test_store_s3_sibling_heads ${case})
+        set_tests_properties(store_s3_sibling_heads_${case} PROPERTIES TIMEOUT 60)
+      endforeach()
+    endif()
+
     add_executable(test_store_s3_writable tests/store/test_store_s3_writable.cpp)
     target_link_libraries(test_store_s3_writable PRIVATE objstore_engine Threads::Threads)
     target_include_directories(test_store_s3_writable PRIVATE tests/store tests/publication src/store)

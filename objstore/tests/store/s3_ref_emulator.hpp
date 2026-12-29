@@ -209,6 +209,13 @@ struct s3_ref_emulator_t {
         std::chrono::milliseconds limit{0};
         unsigned parties = 0, arrived = 0, present = 0; // present: key already stored on arrival.
         bool     open = false, timed_out = false;
+        // Node HEAD mode: match `key` as a prefix of requests with `method`. Every HEAD of a key in
+        // `fail_keys` is answered 503, after the rendezvous releases when it was one of the parties.
+        std::string              method = "PUT";
+        bool                     prefix = false;
+        std::set<std::string>    fail_keys; // Deterministic node keys to refuse.
+        std::vector<std::string> seen;      // Key of each held party, in arrival order.
+        std::set<std::string>    failed;    // Keys actually refused with 503.
     } gate;
 
     void
@@ -220,6 +227,25 @@ struct s3_ref_emulator_t {
         gate.limit   = limit;
     }
 
+    // Same rendezvous for HEADs of every key under `key_prefix` (sibling nodes). A HEAD of a key in
+    // `fail_keys` is refused with 503.
+    void
+    arm_head_rendezvous(std::string key_prefix, unsigned parties, std::chrono::milliseconds limit,
+                        std::set<std::string> fail_keys = {})
+    {
+        std::lock_guard g(gate.mu);
+        gate.key       = std::move(key_prefix);
+        gate.method    = "HEAD";
+        gate.prefix    = true;
+        gate.parties   = parties;
+        gate.limit     = limit;
+        gate.fail_keys = std::move(fail_keys);
+        gate.arrived = gate.present = 0;
+        gate.open = gate.timed_out = false;
+        gate.seen.clear();
+        gate.failed.clear();
+    }
+
   private:
     std::string               fault_key, get_503_key, stall_method, stall_key;
     fault_t                   next_fault    = fault_t::none;
@@ -229,14 +255,20 @@ struct s3_ref_emulator_t {
     std::condition_variable   stall_cv;
     std::optional<observed_t> delayed;
 
-    void
+    // True when this request must be answered 503 (a faulted HEAD role).
+    bool
     hold_at_gate(const std::string &method, const std::string &key)
     {
-        if (method != "PUT")
-            return;
         std::unique_lock lock(gate.mu);
-        if (!gate.parties || gate.open || key != gate.key)
-            return;
+        if (method != gate.method || !(gate.prefix ? key.starts_with(gate.key) : key == gate.key))
+            return false;
+        if (!gate.parties || gate.open) { // Not held (any more); a faulted key is still refused.
+            if (!gate.fail_keys.contains(key))
+                return false;
+            gate.failed.insert(key);
+            return true;
+        }
+        gate.seen.push_back(key);
         {
             std::lock_guard g(mu); // Order: gate.mu, then mu. Nothing takes them the other way round.
             if (objects.contains(key))
@@ -250,6 +282,11 @@ struct s3_ref_emulator_t {
             gate.timed_out = gate.open = true;
             gate.cv.notify_all();
         }
+        if (gate.fail_keys.contains(key)) {
+            gate.failed.insert(key);
+            return true;
+        }
+        return false;
     }
 
     std::string
@@ -342,7 +379,19 @@ struct s3_ref_emulator_t {
         const std::string prefix = "/bucket/";
         std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
         observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
-        hold_at_gate(method, key);
+        if (hold_at_gate(method, key)) {
+            obs.status = 503;
+            auto refused = reply(503, "Service Unavailable", {}, "SlowDown");
+            obs.response_body_bytes = 8;
+            if (method == "HEAD")
+                refused.resize(refused.find("\r\n\r\n") + 4);
+            {
+                std::lock_guard g(mu);
+                log.push_back(obs);
+            }
+            send_all(client.fd, refused);
+            return;
+        }
         std::string               out;
         bool                      drop = false;
         std::chrono::milliseconds hold{0};

@@ -2,6 +2,8 @@
 #include <cerrno>
 #include <concepts>
 #include <cstring>
+#include <future>
+#include <optional>
 #include <utility>
 
 #include <dirent.h>
@@ -12,6 +14,9 @@
 
 #include "journal_test_hooks.hpp"
 #include "objstore/publication_journal.hpp"
+#ifdef OBJSTORE_WITH_S3
+#include "s3_transport.hpp"
+#endif
 
 namespace objstore {
 namespace {
@@ -396,46 +401,143 @@ staged_ledger_t::verify(object_store_t &store, immutable_kind_t kind, const sha2
 {
     if (error_)
         return std::unexpected(*error_);
-    auto reject = [&](error_t error) -> result_t<void> {
-        veto(std::move(error));
+    auto object = validate(store, kind, id, intended_size, receipt);
+    if (!object) {
+        veto(std::move(object.error()));
         return std::unexpected(*error_);
-    };
+    }
+    return accept(std::move(*object));
+}
+
+result_t<void>
+staged_ledger_t::admit(const staged_object_t &object) const
+{
+    const auto found = objects_.find(std::pair(object.kind, object.id));
+    if (found != objects_.end() && found->second != object)
+        return fail(errc_t::corrupt, "conflicting staged receipts");
+    if (found == objects_.end() && objects_.size() >= max_objects)
+        return fail(errc_t::invalid_argument, "too many staged objects");
+    return {};
+}
+
+result_t<void>
+staged_ledger_t::accept(staged_object_t object)
+{
+    if (auto admitted = admit(object); !admitted) {
+        veto(std::move(admitted.error()));
+        return std::unexpected(*error_);
+    }
+    objects_.try_emplace(std::pair(object.kind, object.id), std::move(object));
+    return {};
+}
+
+result_t<staged_object_t>
+staged_ledger_t::validate(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                          std::uint64_t intended_size, const put_receipt_t *receipt,
+                          result_t<object_meta_t> *stat) const
+{
     staged_object_t object{kind, id, intended_size, {}};
     const auto      hex = format_hex64(id);
     if (!valid_staged(object) || (receipt && (receipt->key != std::string(kind_prefix(kind)) + '/' + hex ||
                                               receipt->sha256 != id || receipt->size != intended_size)))
-        return reject({errc_t::corrupt, "staged receipt does not match intended object"});
-    auto meta = store.stat_immutable(kind, hex);
+        return fail(errc_t::corrupt, "staged receipt does not match intended object");
+    auto meta = stat ? std::move(*stat) : store.stat_immutable(kind, hex);
     if (!meta)
-        return reject(std::move(meta.error()));
+        return std::unexpected(std::move(meta.error()));
     if (meta->size != intended_size || meta->version.size() > max_text ||
         (receipt && meta->version != receipt->version))
-        return reject({errc_t::corrupt, "staged object size or version mismatch"});
-    object.version   = std::move(meta->version);
-    const auto key   = std::pair(kind, id);
-    const auto found = objects_.find(key);
-    if (found != objects_.end() && found->second != object)
-        return reject({errc_t::corrupt, "conflicting staged receipts"});
-    if (found == objects_.end() && objects_.size() >= max_objects)
-        return reject({errc_t::invalid_argument, "too many staged objects"});
+        return fail(errc_t::corrupt, "staged object size or version mismatch");
+    object.version = std::move(meta->version);
+    if (auto admitted = admit(object); !admitted)
+        return std::unexpected(std::move(admitted.error()));
     if (!receipt || !receipt->created) {
         auto bytes = store.get_immutable(kind, hex, intended_size);
         if (!bytes)
-            return reject(std::move(bytes.error()));
+            return std::unexpected(std::move(bytes.error()));
         auto digest = sha256(*bytes);
         if (!digest)
-            return reject(std::move(digest.error()));
+            return std::unexpected(std::move(digest.error()));
         if (*digest != id || bytes->size() != intended_size)
-            return reject({errc_t::corrupt, "reused staged object does not match intended bytes"});
+            return fail(errc_t::corrupt, "reused staged object does not match intended bytes");
         // Check again after the read; immutable version tokens must identify the same object.
         auto after = store.stat_immutable(kind, hex);
         if (!after)
-            return reject(std::move(after.error()));
+            return std::unexpected(std::move(after.error()));
         if (after->version != object.version || after->size != intended_size)
-            return reject({errc_t::corrupt, "reused staged object changed during verification"});
+            return fail(errc_t::corrupt, "reused staged object changed during verification");
     }
-    objects_.try_emplace(key, std::move(object));
-    return {};
+    return object;
+}
+
+result_t<void>
+staged_ledger_t::record_sibling_pair(object_store_t &store, const write_object_result_t &first,
+                                     const write_object_result_t &second)
+{
+    constexpr auto kind = immutable_kind_t::node;
+    if (error_)
+        return std::unexpected(*error_);
+
+    // Only the two initial HEADs may overlap. No GET, digest or cache is shared between them.
+    // The store capability already accounts for the calling thread's HTTP sink.
+#ifdef OBJSTORE_WITH_S3
+    const auto sink = m7_s3::current_http_sink();
+#endif
+    const auto                             first_hex  = format_hex64(first.id);
+    const auto                             second_hex = format_hex64(second.id);
+    std::future<result_t<object_meta_t>>   job;
+    std::optional<result_t<object_meta_t>> stat_a, stat_b;
+    try {
+        if (store.concurrent_sibling_heads()) {
+            try {
+                job = std::async(std::launch::async, [&] {
+#ifdef OBJSTORE_WITH_S3
+                    // Sinks are thread-local. The store only opts in when this sink declared
+                    // concurrent_heads, so the helper may carry the same callbacks.
+                    struct restore_sink_t {
+                        m7_s3::http_sink_t previous;
+                        ~restore_sink_t()
+                        {
+                            m7_s3::set_http_sink(previous);
+                        }
+                    } restore{m7_s3::set_http_sink(sink)};
+#endif
+                    return store.stat_immutable(kind, second_hex);
+                });
+            }
+            catch (...) {
+                // A failed launch leaves the second HEAD to run serially below.
+            }
+        }
+        stat_a = store.stat_immutable(kind, first_hex);
+        stat_b = job.valid() ? job.get() : store.stat_immutable(kind, second_hex);
+    }
+    catch (...) {
+        if (job.valid())
+            job.wait();
+        veto({errc_t::io_error, "sibling verification failed"});
+        return std::unexpected(*error_);
+    }
+
+    // Serial order: the first is verified and recorded before the second is judged.
+    try {
+        auto one = validate(store, kind, first.id, first.encoded_size, &first.receipt, &*stat_a);
+        if (!one) {
+            veto(std::move(one.error()));
+            return std::unexpected(*error_);
+        }
+        if (auto recorded = accept(std::move(*one)); !recorded)
+            return recorded;
+        auto two = validate(store, kind, second.id, second.encoded_size, &second.receipt, &*stat_b);
+        if (!two) {
+            veto(std::move(two.error()));
+            return std::unexpected(*error_);
+        }
+        return accept(std::move(*two));
+    }
+    catch (...) {
+        veto({errc_t::io_error, "sibling verification failed"});
+        return std::unexpected(*error_);
+    }
 }
 
 local_journal_t::local_journal_t(journal_binding_t binding) : binding_(std::move(binding))

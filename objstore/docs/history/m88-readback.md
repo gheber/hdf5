@@ -54,3 +54,37 @@ Qualification (`qualify_s3_slots`) and the default are unchanged: full verificat
 against the loopback emulator. It asserts exact PUT and GET counts for creation and reuse in
 each mode, a local ID mismatch with no request, a 503 with one PUT and no GET, damaged stored
 bytes accepted only by `trust_200_and_412`, and an invalid enum value with zero requests.
+
+## Optional overlap of sibling node checks
+
+`live_write_config_t::concurrent_sibling_heads` (default `false`) is an experiment for the
+same slot writer. It lets the engine verify the metadata of two newly uploaded sibling nodes
+together instead of one after the other. It is per writer and off unless the caller sets it.
+
+```cpp
+m7_s3::live_write_config_t run{"bucket", "us-east-2", "experiments/publish/<ns>", true};
+run.concurrent_sibling_heads = true; // needs allow_write and full readback, see below
+auto store = m7_s3::s3_slot_store_t::open(run);
+```
+
+Scope and safety:
+
+- The flag takes effect only when `allow_write` is true and `immutable_readback` is
+  `immutable_readback_t::full`. With a read-only writer, `trust_200` or `trust_200_and_412`,
+  the flag is ignored and every check stays serial. No error is reported.
+- Each node is still uploaded and read back in full, one PUT at a time, as in the default
+  mode. Only the later ledger verification of exactly two sibling nodes under one parent can
+  overlap. A third sibling, or any other case, is recorded serially.
+- If either check fails, publication fails, and no parent node, commit or slot is written
+  after it. The failure is recorded in the staged ledger as in serial mode.
+- The engine also keeps the checks serial when an installed HTTP sink callback is not
+  declared safe for worker threads.
+- Other stores keep the default `object_store_t::concurrent_sibling_heads() == false`. Refs,
+  slots, reads and recovery do not change.
+- This page makes no claim about speed. Whether overlap helps on a real bucket has not been
+  measured here. Keep the default for anything but an experiment.
+
+Offline check: `ctest -R '^store_s3_sibling_heads_' --output-on-failure` runs
+`test_store_s3_sibling_heads` against the loopback emulator. It covers the serial control, a
+rendezvous that sees both checks in flight, a 503 on either sibling, and a third leaf that
+stays serial.

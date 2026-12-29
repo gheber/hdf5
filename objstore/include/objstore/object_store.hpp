@@ -86,6 +86,14 @@ class object_store_t {
 
     virtual ~object_store_t() = default;
 
+    // True only when stat_immutable, get_immutable and put_immutable are safe to call from two
+    // threads at once on this object and a sibling pair of node uploads may be verified together.
+    virtual bool
+    concurrent_sibling_heads() const noexcept
+    {
+        return false;
+    }
+
     virtual store_capabilities_t capabilities() const noexcept = 0;
 
     // Create if absent. Identical bytes succeed with created == false; different
