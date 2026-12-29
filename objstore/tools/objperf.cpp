@@ -17,7 +17,15 @@
 #include <type_traits>
 #include <vector>
 
-#include "objperf_jsonl.hpp"
+#include "objperf_http.hpp"
+
+static thread_local objstore::vfd_metrics_t *active_metrics;
+
+extern "C" __attribute__((visibility("default"))) objstore::vfd_metrics_t *
+objperf_vfd_metrics_v1() noexcept
+{
+    return active_metrics;
+}
 
 namespace {
 
@@ -28,6 +36,7 @@ struct source_t {
 };
 
 struct options_t {
+    objperf::prices_t prices;
     source_t    src[2];
     std::string dataset;
     std::string region    = "us-east-2";
@@ -41,6 +50,7 @@ struct options_t {
 };
 
 struct sample_t {
+    objstore::vfd_metrics_t metrics;
     double open_s = 0, read_s = 0;
 };
 
@@ -117,6 +127,11 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
     if (fapl < 0)
         return false;
 
+    struct binding_t {
+        objstore::vfd_metrics_t *previous = active_metrics;
+        ~binding_t() { active_metrics = previous; }
+    } binding;
+    active_metrics = o.jsonl && s.vfd == "objstore" ? &t.metrics : nullptr;
     auto t0 = clock_t_::now();
     file    = H5Fopen(s.file.c_str(), H5F_ACC_RDONLY, fapl);
     if (file < 0) {
@@ -202,6 +217,7 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
             fail_stack("H5Screate_simple failed", s.label);
             goto done;
         }
+        t.metrics.phase = &t.metrics.read;
         double read_s = 0;
         for (unsigned b = 0; b < o.blocks; b++) {
             st[0] = o.start + (uint64_t)b * step;
@@ -225,6 +241,7 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
         ok       = true;
     }
 done:
+    t.metrics.phase = &t.metrics.close;
     if (mtype >= 0)
         H5Tclose(mtype);
     if (type >= 0)
@@ -254,6 +271,7 @@ usage(const char *p)
         "usage: %s --dataset=PATH --a-vfd=sec2|ros3|objstore --a-file=NAME [--a-info=STR] [--a-label=L]\n"
         "          --b-vfd=... --b-file=... [--b-info=STR] [--b-label=L]\n"
         "          [--rows=N] [--blocks=N] [--start=ROW] [--stride=ROWS] [--repeats=N]\n"
+        "          [--read-usd-per-1000=N] [--put-usd-per-1000=N]\n"
         "          [--max-bytes=N] [--region=R] [--format=text|jsonl] [--mode=read]\n"
         "or: objperf --mode=write|update|commit|append|history|mixed --store=NEW_DIR [--elements=N] "
         "[--updates=N] [--update-elements=N]\n"
@@ -320,7 +338,7 @@ main(int argc, char **argv)
                 take(a, (p + "label").c_str(), o.src[k].label))
                 goto next;
         }
-        if (take(a, "--dataset", o.dataset) || take(a, "--region", o.region))
+        if (o.prices.parse(a) || take(a, "--dataset", o.dataset) || take(a, "--region", o.region))
             goto next;
         if (take(a, "--mode", v)) {
             if (v != "read")
@@ -453,7 +471,7 @@ next:;
                     j.str("file", objperf::redact_location(o.src[k].file));
                     j.str("info", objperf::redact_info(o.src[k].info)).boolean("verified", true);
                     objperf::put_timers(j, tm);
-                    objperf::put_counters(j, c);
+                    objperf::put_metrics(j, c, t[k].metrics, o.prices);
                     out.emit(j);
                 }
             else if (!(ok[0] && ok[1])) {

@@ -192,7 +192,7 @@ struct counters_t {
     std::optional<int64_t> eoa_bytes, eof_bytes; // os_info after publish
     std::optional<int64_t> store_dir_bytes;      // regular file bytes under <store>/store after the operation
     std::optional<int64_t> store_dir_bytes_delta; // growth of store_dir_bytes caused by the operation
-    // Never available from this tool. Always null in schema version 1.
+    // Set only for drivers that report these measurements.
     std::optional<int64_t> requests, bytes_read, bytes_written, cache_hits, cache_misses, retries;
 };
 

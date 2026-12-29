@@ -18,6 +18,13 @@
 #include "H5PLextern.h"
 
 #include "index_stats.hpp"
+#include "vfd_metrics.hpp"
+
+#ifdef OBJSTORE_METRICS_HOST
+// Optional host export: stock HDF5 tools load this module without objperf.
+extern "C" __attribute__((weak, visibility("default"))) objstore::vfd_metrics_t *
+objperf_vfd_metrics_v1() noexcept;
+#endif
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #include "objstore/store_io.hpp"
@@ -169,7 +176,8 @@ struct http_stats_t {
 #ifdef OBJSTORE_WITH_S3
 class http_scope_t {
   public:
-    http_scope_t(http_stats_t *stats, unsigned concurrency) noexcept : stats_(stats)
+    http_scope_t(http_stats_t *stats, unsigned concurrency, vfd_metrics_t *metrics) noexcept
+        : stats_(stats), metrics_(metrics)
     {
         previous_ = m7_s3::current_http_sink();
         // Never forward an existing thread-bound admission or recording hook to a worker.
@@ -199,6 +207,8 @@ class http_scope_t {
         if (!allowed)
             return false;
         std::lock_guard lock(self.stats_->mutex);
+        if (auto *m = self.metrics_)
+            m->transition(self.stats_->outstanding, self.stats_->outstanding + 1);
         ++self.stats_->outstanding;
         self.stats_->peak = std::max(self.stats_->peak, self.stats_->outstanding);
         return true;
@@ -210,6 +220,11 @@ class http_scope_t {
         const auto &self = *static_cast<const http_scope_t *>(user);
         {
             std::lock_guard lock(self.stats_->mutex);
+            if (auto *m = self.metrics_) {
+                m->transition(self.stats_->outstanding, self.stats_->outstanding - 1);
+                m->phase->record(exchange);
+                m->total.record(exchange);
+            }
             --self.stats_->outstanding;
             if (exchange.method == m7_s3::http_method_t::head)
                 ++self.stats_->head;
@@ -222,6 +237,7 @@ class http_scope_t {
     }
 
     http_stats_t      *stats_ = nullptr;
+    vfd_metrics_t     *metrics_;
     m7_s3::http_sink_t previous_{};
 };
 #endif
@@ -247,6 +263,16 @@ struct file_t : H5FD_t {
     std::unique_ptr<object_store_t> store;
     std::unique_ptr<session_t>      session;
 };
+
+vfd_metrics_t *
+current_metrics() noexcept
+{
+#ifdef OBJSTORE_METRICS_HOST
+    if (objperf_vfd_metrics_v1)
+        return objperf_vfd_metrics_v1();
+#endif
+    return nullptr;
+}
 
 bool
 stats_enabled() noexcept
@@ -371,9 +397,13 @@ try {
     file->prefetch_bytes                 = options.prefetch_bytes;
     file->hot_readahead                  = options.hot_readahead;
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(file->emit_stats && location.starts_with("s3://") ? &file->http.emplace()
-                                                                              : nullptr,
-                            file->concurrency);
+    auto *metrics = current_metrics();
+    if ((file->emit_stats || metrics) && location.starts_with("s3://")) {
+        file->http.emplace();
+        if (metrics)
+            metrics->http_observed = true;
+    }
+    http_scope_t http_scope(file->http ? &*file->http : nullptr, file->concurrency, metrics);
 #endif
     if (location.starts_with("s3://")) {
 #ifdef OBJSTORE_WITH_S3
@@ -450,6 +480,8 @@ try {
         // pays for the warm-up through the first read.
         file->prefetch_end = end;
     }
+    if (auto *m = current_metrics())
+        m->cache_observed = true;
     return file.release();
 }
 catch (const std::exception &e) {
@@ -514,9 +546,11 @@ try {
     if ((!buf && size) || addr > file->maxaddr || size > file->maxaddr - addr)
         return report(__func__, H5E_OVERFLOW, "invalid objstore read buffer or address range");
     auto &f = *static_cast<file_t *>(file);
+    auto *metrics = current_metrics();
 #ifdef OBJSTORE_WITH_S3
-    http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency);
+    http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency, metrics);
 #endif
+    const auto before = metrics ? f.session->read_stats() : decltype(f.session->read_stats()){};
     // The first valid nonempty demand pays for the deferred initial prefetch. On failure the work stays
     // pending (EOA is already restored by prefetch_range), so a retry cannot skip whole-snapshot
     // verification.
@@ -539,6 +573,13 @@ try {
         f.session->read(addr, size ? std::span(static_cast<std::byte *>(buf), size) : std::span<std::byte>{});
     if (!result)
         return report(__func__, H5E_READERROR, result.error().message.c_str());
+    if (metrics) {
+        const auto after = f.session->read_stats();
+        for (auto *p : {&metrics->total, metrics->phase}) {
+            p->hits += after.page_hits - before.page_hits;
+            p->misses += after.page_misses - before.page_misses;
+        }
+    }
     ++f.read_calls;
     f.read_bytes += size;
     return 0;

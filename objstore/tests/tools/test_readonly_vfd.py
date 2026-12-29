@@ -1,5 +1,6 @@
 """Read an imported commit through the dynamic plug-in, not through export."""
 
+from contextlib import contextmanager
 import difflib
 from http.server import ThreadingHTTPServer
 import json
@@ -890,28 +891,34 @@ def exercise(tmp, cli, plugins, fixture, mode, tools, server=None):
     assert snapshot(tmp) == before, 'reader created a path or changed existing files'
 
 
+@contextmanager
+def loopback_server():
+    with ThreadingHTTPServer(('127.0.0.1', 0), ReadS3) as http:
+        http.requests, http.bad_range_path = [], None
+        http.pair = None
+        http.lock = threading.Lock()
+        http.range_faults = {}
+        http.objects = {}
+        http.pack_trace, http.fault, http.ledger = [], None, {}
+        http.puts, http.reads, http.unexpected, http.methods = [], [], [], []
+        http.active = http.peak = 0
+        thread = threading.Thread(target=http.serve_forever)
+        thread.start()
+        try:
+            yield http
+        finally:
+            http.shutdown()
+            thread.join()
+
+
 def main(cli, plugins, fixture, mode, *tools):
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         if mode != 'loopback':
             exercise(tmp, cli, plugins, fixture, mode, tools)
             return
-        with ThreadingHTTPServer(('127.0.0.1', 0), ReadS3) as http:
-            http.requests, http.bad_range_path = [], None
-            http.pair = None
-            http.lock = threading.Lock()
-            http.range_faults = {}
-            http.objects = {}
-            http.pack_trace, http.fault, http.ledger = [], None, {}
-            http.puts, http.reads, http.unexpected, http.methods = [], [], [], []
-            http.active = http.peak = 0
-            thread = threading.Thread(target=http.serve_forever)
-            thread.start()
-            try:
-                exercise(tmp, cli, plugins, fixture, mode, tools, http)
-            finally:
-                http.shutdown()
-                thread.join()
+        with loopback_server() as http:
+            exercise(tmp, cli, plugins, fixture, mode, tools, http)
 
 
 if __name__ == '__main__':

@@ -222,6 +222,7 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
                 .u64("start", start)
                 .u64("elements", count);
             objperf::put_timers(j, t);
+            j.null("http"); // Native workloads here use only a local store.
             objperf::put_counters(j, c);
             out.emit(j);
         }
@@ -362,6 +363,7 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
                 .u64("start", start)
                 .u64("elements", count);
             objperf::put_timers(j, t);
+            j.null("http"); // Native workloads here use only a local store.
             objperf::put_counters(j, c);
             out.emit(j);
         }
@@ -409,6 +411,7 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
                 .u64("start", 0)
                 .u64("elements", n);
             objperf::put_timers(j, t);
+            j.null("http"); // Native workloads here use only a local store.
             objperf::put_counters(j, c);
             out.emit(j);
         }
