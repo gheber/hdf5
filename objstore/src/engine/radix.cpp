@@ -404,14 +404,14 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         mask_from - base >= (1ULL << (8 * height)))
         return old;
 
-    node_t        node;
+    node_t node;
     // At most one uploaded direct leaf child of this level-1 node waits here for its sibling.
     // It is flushed explicitly before this node is written. Error returns just drop it: no I/O
     // runs in a destructor, and the failed upload or pair has already vetoed the ledger.
     std::optional<write_object_result_t> pending;
-    std::uint64_t inherited_size = 0;
-    node.level                   = height - 1;
-    const bool inherited         = old.height == height;
+    std::uint64_t                        inherited_size = 0;
+    node.level                                          = height - 1;
+    const bool inherited                                = old.height == height;
     if (inherited) {
         auto loaded = load(old.root_node_id, node.level, nullptr);
         if (!loaded)
@@ -475,7 +475,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!child.height && group.empty() && !source)
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
-            const bool pair = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
+            const bool pair     = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
             auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
                                     replacing, source, pair ? &pending : nullptr);
             if (!result || collapse)

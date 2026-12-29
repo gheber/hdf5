@@ -42,14 +42,15 @@ struct observed_t {
 observed_t
 run_once(unsigned leaves, fault_mode_t mode, const std::vector<std::string> &baseline_nodes)
 {
-    s3_ref_emulator_t server;
+    s3_ref_emulator_t   server;
     live_write_config_t run{"bucket", "us-east-1",
-                            "experiments/publish/" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                         std::chrono::system_clock::now().time_since_epoch())
-                                                         .count()),
+                            "experiments/publish/" +
+                                std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::system_clock::now().time_since_epoch())
+                                                   .count()),
                             true, server.port};
     run.concurrent_sibling_heads = mode != fault_mode_t::serial;
-    server.run_prefix = run.prefix + "/";
+    server.run_prefix            = run.prefix + "/";
     server.slots = server.mixed = true;
     server.tokens               = s3_ref_emulator_t::tokens_t::content;
     server.slot_contract = "M8.3/create-only/retained/no-lifecycle/loopback:" + std::to_string(server.port) +
@@ -62,7 +63,7 @@ run_once(unsigned leaves, fault_mode_t mode, const std::vector<std::string> &bas
     auto          store    = s3_slot_store_t::loopback(run, slot_access_t::provision, identity);
     CHECK(store);
     const journal_binding_t binding{m7_s3::slot_namespace(run), lineage};
-    auto                    journal = local_journal_t::open(dir.lineage_root().parent_path(), binding).value();
+    auto journal = local_journal_t::open(dir.lineage_root().parent_path(), binding).value();
 
     genesis_spec_t spec;
     spec.branch  = "main";

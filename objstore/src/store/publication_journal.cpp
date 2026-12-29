@@ -477,8 +477,8 @@ staged_ledger_t::record_sibling_pair(object_store_t &store, const write_object_r
     if (error_)
         return std::unexpected(*error_);
 
-    // Only the two initial HEADs may overlap. No GET, digest or cache is shared between them.
-    // The store capability already accounts for the calling thread's HTTP sink.
+        // Only the two initial HEADs may overlap. No GET, digest or cache is shared between them.
+        // The store capability already accounts for the calling thread's HTTP sink.
 #ifdef OBJSTORE_WITH_S3
     const auto sink = m7_s3::current_http_sink();
 #endif

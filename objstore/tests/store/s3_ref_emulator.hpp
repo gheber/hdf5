@@ -380,8 +380,8 @@ struct s3_ref_emulator_t {
         std::string       key    = path.starts_with(prefix) ? path.substr(prefix.size()) : std::string{};
         observed_t        obs{method, key, if_none_match, if_match, body.size(), 0, false, body};
         if (hold_at_gate(method, key)) {
-            obs.status = 503;
-            auto refused = reply(503, "Service Unavailable", {}, "SlowDown");
+            obs.status              = 503;
+            auto refused            = reply(503, "Service Unavailable", {}, "SlowDown");
             obs.response_body_bytes = 8;
             if (method == "HEAD")
                 refused.resize(refused.find("\r\n\r\n") + 4);
