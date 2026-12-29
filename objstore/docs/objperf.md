@@ -43,6 +43,11 @@ advancing by that width modulo the number of valid starts. Version v sets index 
 modulo 2^32. The dataset has at most 16,777,216 elements. The width must be positive and smaller
 than `--elements`, but it is checked only when `--updates` is at least 1 or `--update-elements` is
 given. A small dataset with no updates (for example `--elements=4096 --updates=0`) is therefore valid.
+
+The series modes (`append`, `history`, `mixed`) grow the dataset to `--elements + --updates * --update-elements`
+values. That final size must not exceed 2^26 (67,108,864). A larger request is refused with exit code 2
+before any store is created or any data is allocated. `write`, `update` and `commit` do not grow the
+dataset and are not subject to this bound.
 Zero updates writes only version 0.
 
 ### Append, history and mixed

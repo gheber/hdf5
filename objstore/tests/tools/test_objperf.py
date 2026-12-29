@@ -236,6 +236,15 @@ class WriteBadInput(unittest.TestCase):
         for m in ('update', 'commit'):
             self.bad('--mode=' + m, '--store=@/s', '--updates=0', msg='needs --updates >= 1')
 
+    def test_series_size_limit(self):
+        # 16777216 + 60 * 1000000 > 2^26; refused in the parser, so nothing large is allocated.
+        for m in ('append', 'history', 'mixed'):
+            self.bad('--mode=' + m, '--store=@/s', '--elements=16777216', '--updates=60',
+                     '--update-elements=1000000', msg='exceeds 67108864')
+        # uint32 factors must not wrap in the product
+        self.bad('--mode=append', '--store=@/s', '--elements=16777216', '--updates=4294967295',
+                 '--update-elements=16777215', msg='exceeds 67108864')
+
 
 @unittest.skipIf(h5py is None, 'h5py and numpy are not installed')
 class PairedRead(unittest.TestCase):
