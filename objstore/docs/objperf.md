@@ -1,6 +1,6 @@
-# objperf: paired reads and local versioned write, append and history workloads
+# objperf: paired reads, local workloads and opt-in S3 writes
 
-`objperf` is a standalone CLI with seven modes: `read` (default, also selectable as `--mode=read`) and the six local modes `write`, `update`, `commit`, `append`, `history` and `mixed`. Read mode reads one fixed-size integer or float
+`objperf` is a standalone CLI with seven modes: `read` (default, also selectable as `--mode=read`) and the six write modes `write`, `update`, `commit`, `append`, `history` and `mixed`. All six run locally by default. The first three also support S3. Read mode reads one fixed-size integer or float
 dataset selection from two sources, one after the other, and compares the bytes.
 
 Each repeat opens source A and B in alternating order (A first on even repeats), reads the
@@ -81,6 +81,67 @@ cached reader (`os_begin_read_cached` with `verify=1` and 256 pages, see
 [verified page cache](verified-page-cache.md)) and checks the shape, type and all elements,
 including unchanged ranges. Writers do not use the cache. A failure returns nonzero.
 
+## Write to S3 (experimental, opt-in)
+
+Use the Linux CMake `objperf` target with shared HDF5 and a compatible ROS3 driver, not the
+manual local build above. Enable `OBJSTORE_WITH_HDF5`, `OBJSTORE_WITH_S3`,
+`OBJSTORE_ENABLE_TEST_HOOKS`, `OBJSTORE_LIVE_S3_WRITE` and `OBJSTORE_LIVE_S3_SLOTS`.
+These gates apply even to loopback. They do not authorize a live run.
+
+For an existing anonymous S3 emulator on `127.0.0.1`, for example:
+
+```sh
+objperf --mode=update --store=/tmp/objperf-new --format=jsonl \
+  --s3-bucket=test-bucket --s3-region=us-east-1 --s3-loopback-port=9000 \
+  --elements=4096 --updates=1 --update-elements=64
+```
+
+Put `--mode` first. Supply each option at most once. JSONL, a new **local** directory for the
+base image and journal, a bucket name (not a URL) and a region are required. Any S3 option
+or request price selects this path. Choose exactly one target:
+
+- **Loopback:** `--s3-loopback-port=1..65535`, with neither live flag. The tool does not start a server.
+- **Live S3:** omit the port. Only bucket `gheber-hdf5-objstore-test` in region `us-east-2` is accepted, and
+  the run uses a fresh prefix `experiments/objperf/<epoch nanoseconds>`. Supply all of:
+  `--allow-live-s3-write` and `--retain-s3-objects` (explicit acknowledgment; the tool never deletes
+  objects, even on failure), `--cleanup-scheduled-by=YYYY-MM-DDTHH:MM:SSZ` (a cleanup deadline in the
+  future and at most seven days away), `--read-usd-per-1000=R`, `--put-usd-per-1000=P` and
+  `--campaign-remaining-usd=B`, `--transfer-usd-per-gb=T`, `--storage-usd-per-gb-month=S` and
+  `--reserve-usd=X` (cleanup and other costs). Each of these USD values must be positive, finite and `<= 10`, and
+  you supply them explicitly as conservative upper rates. Preflight requires
+  `max_requests * max(R, P) / 1000 + G * T + G * S * 7/28 + X <= B`, where `G` is `--max-s3-bytes` in decimal GB.
+  It is conservative: every request is priced at the higher rate, and the whole byte cap counts both as
+  transfer and as stored for seven days.
+  Optional caps: `--max-s3-requests=1..2048` (default 512) and `--max-s3-bytes=1..268435456` (default 64 MiB).
+  The default AWS credential chain is used. Loopback rejects every live-only option.
+- **Preflight:** add `--preflight-only` to run all gates offline. It prints one `preflight` JSON line, and
+  creates no directory and uses no network or credentials.
+- **Limits:** the whole run, reservation and verification included, shares one request and one
+  request-plus-response body byte budget. Each exchange reserves its worst case before it is sent, and the
+  transport refuses it when the budget cannot cover it. Retries are off, and the run has a 300 s deadline.
+
+Before attempting to reserve `experiments/publish/<epoch nanoseconds>`, the writer creates
+`<store>/s3-destination.json` exclusively (mode `0600`) and syncs the file and its parent
+directory. If saving fails, it does not attempt reservation. The file records `s3_bucket`,
+`s3_region`, `s3_prefix`, `s3_loopback`, `s3_loopback_port` (zero for live S3), `s3_max_requests`, `s3_max_bytes`,
+`s3_cleanup_by_unix` (zero for loopback) and `lineage_id`.
+It identifies the intended destination even if the reservation reply is lost and no `run` line
+appears. It does not prove that reservation succeeded. You cannot supply a prefix or resume a run.
+The `run` line adds `backend`=`s3` and the first four destination fields to the usual metadata.
+
+If a publication outcome is unknown, including during setup, the writer reports `OS_UNKNOWN`
+on stderr with the operation ID, attempted commit ID (when available), journal path and reason.
+It exits with status 1 without aborting or automatically retrying the unresolved publication.
+**Preserve `<store>/journal` and `s3-destination.json`.** The publication may have succeeded.
+
+Only **one measured publication** is supported. Keep the default update count: `write` takes
+`--updates=0` (version 0); `update` and `commit` take `--updates=1` (version 1 after an untimed
+seed). The local size and width limits apply. There is no S3 `append`, `history` or `mixed`.
+The writer publishes the empty HDF5 image as native pages and checks every dataset version
+by exact commit ID. It then reads the `main` ref and requires its tip to match the final commit ID.
+Only after both checks pass does it emit `transaction`, one `verified` per version and a `summary`.
+If a snapshot check fails or `main` is unreadable or points elsewhere, published objects may remain.
+
 ## Paired reads
 
 Sources: `--a-vfd`/`--b-vfd` is `sec2`, `ros3` (anonymous access, `--region`) or `objstore`.
@@ -106,17 +167,17 @@ Treat an omitted field like `null`: telemetry is unavailable, not zero.
 
 | `record` | Mode | Fields beyond the envelope |
 |---|---|---|
-| `run` | all | `metadata`; read mode adds `mode`="read", `dataset`, `rows`, `blocks`, `start`, `stride`, `repeats` |
+| `run` | all | `metadata`; S3 writers add the five target fields above; read mode adds `mode`="read", `dataset`, `rows`, `blocks`, `start`, `stride`, `repeats` |
 | `sample` | read | `repeat`, `label`, `vfd`, `file`, `info`, `verified`=true, `timers_s`, `http`, `counters` |
 | `mismatch` | read | `repeat`, `shape_equal`, `first_diff_byte` |
 | `error` | read | `repeat`, `message`, `a_ok`, `b_ok` |
 | `summary` | read | `label`, `median_open_s`, `median_read_s`, `bytes`, `median_mib_s` |
 | `result` | read | `errors`, `mismatches`, `status` (`ok` or `FAILED`) |
-| `transaction` | all six local modes | `mode`, `version`, `commit`, `start`, `elements`, `timers_s`, `http`, `counters` |
-| `verified` | all six local modes | `version`, `commit`, `elements`, `ok` |
-| `summary` | all six local modes | `verified` (count), `ok` |
+| `transaction` | write modes | `mode`, `version`, `commit`, `start`, `elements`, `timers_s`, `http`, `counters` |
+| `verified` | write modes | `version`, `commit`, `elements`, `ok` |
+| `summary` | write modes | `verified` (count), `ok` |
 
-`summary` has two shapes: read mode has `label`, write modes have `verified`. `sample` is the read per-repeat record; write modes emit `transaction` instead. `transaction.mode` is one of the six local modes. `metadata` holds `tool`,
+`summary` has two shapes: read mode has `label`, write modes have `verified`. `sample` is the read per-repeat record; write modes emit `transaction` instead. `transaction.mode` is one of the six write modes. `metadata` holds `tool`,
 `started_utc`, `host`, `pid`, `hdf5_version`, `compiler`, `build_type` (null if not defined at
 build), `timer`=`steady_clock`, `time_unit`=`seconds` and the redacted `argv`.
 
@@ -137,7 +198,7 @@ For paired JSONL reads, use the matching Linux CMake `objperf` and `objstore_vfd
 targets. The manual link above does not export the telemetry hook. With the hook, local and
 S3 `objstore` samples report page `cache_hits` and `cache_misses` in `counters`. Only an
 instrumented `s3://` source reports `http` as an object. For local sources, `sec2`, `ros3`,
-plugins without the hook and all `transaction` records, `http` and the four HTTP counters
+plugins without the hook and all local `transaction` records, `http` and the four HTTP counters
 are `null`. Without cache observations the two cache counters are also `null`.
 
 `http` holds totals for one source and repeat. `http.phases.open`, `.read` and `.close`
@@ -160,7 +221,23 @@ wall time is not timed. Do not add the phase values to the sample totals.
 `counters.requests` and `counters.retries` mirror the HTTP totals. `counters.bytes_read`
 counts response bodies and `counters.bytes_written` counts request bodies.
 
-Read mode accepts `--read-usd-per-1000=N` for HEAD and GET and `--put-usd-per-1000=N`
+For an S3 `transaction`, `http` covers the **whole run through verification**, not just the
+measured publication. Its `phases` object has exactly these four entries:
+
+| Phase | Activity |
+|---|---|
+| `setup` | Store reservation, genesis, base image publication and any untimed version 0 seed |
+| `prepare` | Measured transaction from open through close and approval, even in `commit` mode |
+| `publish` | Publication, status inspection and writer release |
+| `verify` | Checks of all pinned dataset versions, including the seed, and the final `main` ref lookup |
+
+Exchanges count in the phase where they finish. Busy time splits at phase boundaries.
+`timers_s.publish` measures only `os_publish`; `logical_bytes` counts only the measured write.
+Both directory counters are null. `cache_hits` and `cache_misses` are required and null in
+`counters`, the HTTP total and every writer phase: the transport cannot observe the verification
+cache. Paired read HTTP objects still require numeric cache counts.
+
+Read mode and S3 writers accept `--read-usd-per-1000=N` for HEAD and GET and `--put-usd-per-1000=N`
 for PUT, each at most once with a finite rate from 0 through 1e12. For each total or phase,
 the estimate is `((head + get) * read_rate + put * put_rate) / 1000`. Supply at least one
 rate and a rate for every method group used in that scope. With a rate supplied, an idle
@@ -189,7 +266,7 @@ never timed. Verification is reported only by `verified` records.
   lines are omitted when any error or mismatch occurred. Exit code is 1 then.
 - Read `summary` and `result` come at the end; a crash leaves only the completed lines. A write
   failure prints to stderr, exits 1, and leaves no `summary` or `result`.
-- In local modes `run` lacks `mode`; take it from `transaction`. `verified` records come after all
+- In write modes `run` lacks `mode`; take it from `transaction`. `verified` records come after all
   publications (in `mixed`, after the interleaved read rows; in `history`, interleaved with its read rows). No `verified` or `summary` record is written for an unverified run.
 - One process reads the sources sequentially. The VFD can issue concurrent requests.
   There is no warm-up or cache control: the first repeat includes cold effects.

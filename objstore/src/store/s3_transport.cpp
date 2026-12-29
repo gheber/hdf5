@@ -190,6 +190,7 @@ struct request_t {
     bool         bounded_get   = false;
     bool         live_exchange = false;
     bool         ref_exchange  = false; // Test-only ref exchange: report every status, bounded body.
+    size_t       sent          = 0;     // Request body size, for the byte budget.
 
 #ifdef OBJSTORE_WITH_S3
     using clock_t = std::chrono::steady_clock;
@@ -347,6 +348,9 @@ class s3_transport_t final : public transport_t {
     deadline_t            deadline      = deadline_t::max();
     std::atomic<unsigned> remaining{0};
     unsigned              max_retries = 0;
+    // Budget of request plus response body bytes. Each exchange reserves its worst case up front.
+    bool                       byte_limited = false;
+    std::atomic<unsigned long long> bytes_left{0};
 
     bool
     init_io(unsigned threads)
@@ -421,6 +425,15 @@ class s3_transport_t final : public transport_t {
             }
             if (!left || steady_clock_t::now() >= deadline)
                 return {};
+            unsigned long long reserved_bytes = 0;
+            if (byte_limited) {
+                reserved_bytes = state.sent + (state.head ? 0 : state.limit);
+                auto room      = bytes_left.load();
+                while (room >= reserved_bytes && !bytes_left.compare_exchange_weak(room, room - reserved_bytes)) {
+                }
+                if (room < reserved_bytes)
+                    return {};
+            }
 
             // Each retry needs fresh callback state, including the destruction latch.
             request_t next{};
@@ -430,11 +443,18 @@ class s3_transport_t final : public transport_t {
             next.bounded_get     = state.bounded_get;
             next.live_exchange   = state.live_exchange;
             next.ref_exchange    = state.ref_exchange;
+            next.sent            = state.sent;
 #ifdef OBJSTORE_WITH_S3
             next.event       = state.event;
             next.event.retry = retries != 0;
 #endif
             auto reply = attempt(message, next);
+            if (byte_limited) {
+                // Give back what the worst case reserved but the exchange did not use.
+                const unsigned long long used = state.sent + reply.body.size();
+                if (used < reserved_bytes)
+                    bytes_left += reserved_bytes - used;
+            }
             if (steady_clock_t::now() >= deadline)
                 return {};
             if (!get)
@@ -612,6 +632,8 @@ class s3_transport_t final : public transport_t {
         deadline      = end;
         remaining     = config.max_requests;
         max_retries   = config.max_retries;
+        byte_limited  = config.max_bytes != 0;
+        bytes_left    = config.max_bytes;
     }
 
     response_t
@@ -793,6 +815,7 @@ class s3_transport_t final : public transport_t {
             return {};
         request_t state{};
         state.limit         = limit;
+        state.sent          = body.size();
         state.ref_exchange  = true;
         state.live_exchange = scoped;
 #ifdef OBJSTORE_WITH_S3
@@ -838,7 +861,7 @@ connect(const std::string &bucket, const std::string &region, unsigned port, uns
 bool
 valid_run(const live_write_config_t &config)
 {
-    constexpr std::string_view root   = "experiments/publish/";
+    const std::string_view     root   = config.objperf ? "experiments/objperf/" : "experiments/publish/";
     constexpr std::string_view chars  = "abcdefghijklmnopqrstuvwxyz0123456789-";
     const auto                &bucket = config.bucket, &region = config.region;
     if (!config.prefix.starts_with(root) || bucket.size() < 3 || bucket.size() > 63 ||
@@ -847,6 +870,11 @@ valid_run(const live_write_config_t &config)
         bucket.find_first_of("-.") == 0 || bucket.find_last_of("-.") == bucket.size() - 1 || region.empty() ||
         region.size() > 63 || region.find_first_not_of(chars) != std::string::npos || region.front() == '-' ||
         region.back() == '-' || config.loopback_port > 65535)
+        return false;
+    if (config.objperf &&
+        ((!config.loopback_port && (bucket != objperf_bucket || region != objperf_region)) ||
+         config.max_retries != 0 || !config.max_requests || config.max_requests > objperf_max_requests ||
+         !config.max_bytes || config.max_bytes > objperf_max_bytes || !config.timeout_ms))
         return false;
     using namespace std::chrono;
     const auto     run    = std::string_view(config.prefix).substr(root.size());
@@ -863,7 +891,8 @@ std::unique_ptr<transport_t>
 connect_live_write(const live_write_config_t &config)
 {
 #ifdef OBJSTORE_LIVE_S3_WRITE
-    if (!config.allow_write || !valid_run(config))
+    // objperf runs are budgeted and only valid through connect_slots.
+    if (config.objperf || !config.allow_write || !valid_run(config))
         return nullptr;
     auto client = connect(config.bucket, config.region, config.loopback_port);
     if (!client || !static_cast<s3_transport_t &>(*client).reserve(config.prefix))
@@ -912,7 +941,13 @@ connect_slots(const live_write_config_t &config)
     if (!valid_run(config))
         return nullptr;
     auto client = connect(config.bucket, config.region, config.loopback_port);
-    if (!client || !static_cast<s3_transport_t &>(*client).init_slots(config))
+    if (!client)
+        return nullptr;
+    // Bound the reservation too. The deadline covers the whole run, as for loopback.
+    if (config.objperf)
+        static_cast<s3_transport_t &>(*client).limit_slots(
+            config, steady_clock_t::now() + std::chrono::milliseconds(config.timeout_ms));
+    if (!static_cast<s3_transport_t &>(*client).init_slots(config))
         return nullptr;
     return client;
 }

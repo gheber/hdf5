@@ -28,7 +28,7 @@ struct prices_t {
 };
 
 inline void
-put_http_totals(json_t &j, const objstore::http_totals_t &t, const prices_t &prices)
+put_http_totals(json_t &j, const objstore::http_totals_t &t, const prices_t &prices, bool cache_available = true)
 {
     j.u64("requests", t.requests())
         .u64("head", t.head)
@@ -50,11 +50,11 @@ put_http_totals(json_t &j, const objstore::http_totals_t &t, const prices_t &pri
         j.u64("ttfb_total_ns", t.ttfb_ns);
     else
         j.null("ttfb_total_ns");
-    j.u64("peak_in_flight", t.peak)
-        .u64("busy_ns", t.busy_ns)
-        .u64("overlap_ns", t.overlap_ns)
-        .u64("cache_hits", t.hits)
-        .u64("cache_misses", t.misses);
+    j.u64("peak_in_flight", t.peak).u64("busy_ns", t.busy_ns).u64("overlap_ns", t.overlap_ns);
+    if (cache_available)
+        j.u64("cache_hits", t.hits).u64("cache_misses", t.misses);
+    else
+        j.null("cache_hits").null("cache_misses");
     if ((prices.read || prices.put) && (prices.read || !(t.head + t.get)) && (prices.put || !t.put)) {
         const double usd =
             ((t.head + t.get) * prices.read.value_or(0) + t.put * prices.put.value_or(0)) / 1000;

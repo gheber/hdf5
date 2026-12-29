@@ -2,12 +2,17 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <sys/stat.h>
@@ -16,6 +21,8 @@
 #include "objstore/publication_journal.hpp"
 #include "objperf_jsonl.hpp"
 #include "objstore_vfd.h"
+#include "objperf_s3.hpp"
+#include "objperf_writer_http.hpp"
 
 namespace {
 namespace fs   = std::filesystem;
@@ -58,16 +65,45 @@ struct store_t {
     }
 };
 
+void
+report_unknown(const fs::path &root, const char *operation, const char *attempted, std::string_view reason)
+{
+    std::fprintf(stderr,
+                 "OS_UNKNOWN: unresolved publication operation=%s attempted=%s journal=%s reason=%.*s; "
+                 "preserve the journal, no automatic retry\n",
+                 *operation ? operation : "unavailable", *attempted ? attempted : "unavailable",
+                 (root / "journal").c_str(), int(reason.size()), reason.data());
+}
+
 struct transaction_t {
     os_txn_t *ptr = nullptr;
     ~transaction_t()
     {
         if (ptr) {
+            os_info_t info{};
+            if (os_info(ptr, &info) == OS_OK && info.state == OS_UNRESOLVED) {
+                // Never abort an unresolved publication. A failed detach keeps the owner until exit.
+                if (std::string_view(info.reason) == "journal_uncertain" || os_detach(ptr) != OS_OK)
+                    std::fprintf(stderr, "unresolved publication not detached\n");
+                else if (os_free(&ptr) != OS_OK)
+                    std::fprintf(stderr, "failed to free detached writer\n");
+                return;
+            }
             os_decide(ptr, 0);
             os_release(ptr);
             os_abort(ptr);
             os_free(&ptr);
         }
+    }
+    os_info_t
+    published_info(os_result_t status, const fs::path &root) const
+    {
+        os_info_t info{};
+        check(os_info(ptr, &info) == OS_OK, "os_info after publish");
+        if (status == OS_UNKNOWN)
+            report_unknown(root, info.operation, info.attempted, info.reason);
+        check(status == OS_OK && info.state == OS_PUBLISHED && info.attempted[0], "os_publish");
+        return info;
     }
     hid_t
     open(os_store_t *store, const char *commit = nullptr)
@@ -100,10 +136,9 @@ struct transaction_t {
 
 constexpr size_t verify_cache_pages = 256;
 
-void
-genesis(const fs::path &root)
+std::vector<std::byte>
+base_image(const fs::path &root)
 {
-    using namespace objstore;
     const auto base = root / "external/base.h5";
     check(fs::create_directory(root / "external") && mkdir((root / "journal").c_str(), 0700) == 0,
           "create external and journal directories");
@@ -115,12 +150,64 @@ genesis(const fs::path &root)
     std::ifstream          input(base, std::ios::binary);
     std::vector<std::byte> bytes(fs::file_size(base));
     check(!bytes.empty() && input.read(reinterpret_cast<char *>(bytes.data()), bytes.size()), "read base");
+    return bytes;
+}
+
+void
+check_setup(const objstore::publish_result_t &result, const fs::path &root, const char *what,
+            objstore::session_t *writer = nullptr)
+{
+    using namespace objstore;
+    if (result.status == publish_status_t::unknown || result.status == publish_status_t::journal_uncertain) {
+        report_unknown(root, format_hex32(result.op).c_str(), format_hex64(result.commit_id).c_str(),
+                       to_string(result.error.reason));
+        // Genesis has no session. Only an installed intent permits a session to detach.
+        if (writer && result.intent_digest && !writer->detach())
+            std::fprintf(stderr, "unresolved publication not detached\n");
+    }
+    check(result.status == publish_status_t::published, what);
+}
+
+void
+genesis(const fs::path &root)
+{
+    using namespace objstore;
+    const auto     bytes   = base_image(root);
     auto           store   = local_store_t::open({root / "store", root / "external", true}).value();
     auto           journal = local_journal_t::open(root / "journal", {"objperf", {1}}).value();
     genesis_spec_t spec;
     spec.branch = "main";
     spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
-    check(create_genesis(*store, *journal, spec).status == publish_status_t::published, "create genesis");
+    check_setup(create_genesis(*store, *journal, spec), root, "create genesis");
+}
+
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+void
+s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::path &root)
+{
+    using namespace objstore;
+    // A remote reader cannot resolve the local base. Publish the empty HDF5 image as native pages.
+    genesis_spec_t spec;
+    spec.branch = "main";
+    check_setup(create_genesis(*store.backend, *store.journal, spec), root, "create S3 genesis");
+    auto writer = session_t::open_branch_write(*store.backend, *store.journal, spec.branch, {}).value();
+    check(writer->set_eoa(bytes.size()) && writer->write(0, bytes), "stage S3 base image");
+    check_setup(writer->publish(), root, "publish S3 base image", writer.get());
+}
+#endif
+
+bool
+valid_target(std::string_view bucket, std::string_view region)
+{
+    constexpr std::string_view label = "abcdefghijklmnopqrstuvwxyz0123456789-";
+    return bucket.size() >= 3 && bucket.size() <= 63 &&
+           bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") == bucket.npos &&
+           bucket.find_first_of("-.") != 0 && bucket.find_last_of("-.") != bucket.size() - 1 &&
+           !bucket.contains("..") && !bucket.contains(".-") && !bucket.contains("-.") &&
+           !(std::count(bucket.begin(), bucket.end(), '.') == 3 &&
+             bucket.find_first_not_of("0123456789.") == bucket.npos) &&
+           !region.empty() && region.size() <= 63 && region.find_first_not_of(label) == region.npos &&
+           region.front() != '-' && region.back() != '-';
 }
 
 struct workload_t {
@@ -146,8 +233,12 @@ secs(timer_t_::time_point a, timer_t_::time_point b)
 }
 
 void
-history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::path &root)
+history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::path &root,
+        objperf::writer_http_t *http, const objperf::prices_t &prices)
 {
+    // S3 has one measured transaction. Keep its row open until all pinned reads have completed.
+    std::optional<objperf::json_t> pending;
+    objperf::counters_t            counters;
     using mode_t = workload_t::mode_t;
     std::vector<std::string> commits;
     std::set<std::string>    seen;
@@ -161,9 +252,11 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         const bool timed = w.mode == mode_t::write || v;
         // Commit mode stages the update untimed and times only os_publish and os_free.
         const bool staged = w.mode == mode_t::commit && v;
+        if (http)
+            http->phase(timed ? "prepare" : "setup");
         for (size_t i = 0; i < count; ++i)
             data[i] = uint32_t(start + i + v);
-        const int64_t     dir_before = out.jsonl && timed ? dir_bytes(store_dir) : 0;
+        const int64_t     dir_before = out.jsonl && timed && !http ? dir_bytes(store_dir) : 0;
         objperf::timers_t t;
         transaction_t     tx;
         auto              t0   = timer_t_::now();
@@ -188,16 +281,17 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         auto closed = timer_t_::now();
         t.close     = secs(written, closed);
         check(os_decide(tx.ptr, 1) == OS_OK, "approve");
-        auto decided   = timer_t_::now();
-        t.decide       = secs(closed, decided);
+        auto decided = timer_t_::now();
+        t.decide     = secs(closed, decided);
+        if (http && timed) {
+            http->phase("publish");
+            decided = timer_t_::now();
+        }
         auto status    = os_publish(tx.ptr);
         auto published = timer_t_::now();
         t.publish      = secs(decided, published);
-        check(status == OS_OK, "os_publish");
-        os_info_t info{};
-        check(os_info(tx.ptr, &info) == OS_OK && info.state == OS_PUBLISHED && info.attempted[0] &&
-                  seen.insert(info.attempted).second,
-              "missing or duplicate commit");
+        const auto info = tx.published_info(status, root);
+        check(seen.insert(info.attempted).second, "duplicate commit");
         commits.emplace_back(info.attempted);
         auto freeing = timer_t_::now();
         check(os_free(&tx.ptr) == OS_OK, "free writer");
@@ -211,9 +305,11 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
             c.logical_bytes         = int64_t(count) * int64_t(sizeof(uint32_t));
             c.eoa_bytes             = int64_t(info.eoa);
             c.eof_bytes             = int64_t(info.eof);
-            c.store_dir_bytes       = dir_bytes(store_dir);
-            c.store_dir_bytes_delta = *c.store_dir_bytes - dir_before;
-            auto j                  = out.record("transaction");
+            if (!http) {
+                c.store_dir_bytes       = dir_bytes(store_dir);
+                c.store_dir_bytes_delta = *c.store_dir_bytes - dir_before;
+            }
+            auto j = out.record("transaction");
             j.str("mode", w.mode == mode_t::write    ? "write"
                           : w.mode == mode_t::update ? "update"
                                                      : "commit")
@@ -222,9 +318,15 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
                 .u64("start", start)
                 .u64("elements", count);
             objperf::put_timers(j, t);
-            j.null("http"); // Native workloads here use only a local store.
-            objperf::put_counters(j, c);
-            out.emit(j);
+            if (http) {
+                pending  = std::move(j);
+                counters = c;
+            }
+            else {
+                j.null("http");
+                objperf::put_counters(j, c);
+                out.emit(j);
+            }
         }
         else {
             // An unmeasured phase prints n/a, never 0. Legacy publication_ms spans the end of H5Dwrite to the
@@ -241,6 +343,17 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         }
     }
 
+    if (http)
+        http->phase("verify");
+    auto report_verified = [&](size_t v) {
+        if (out.jsonl) {
+            auto j = out.record("verified");
+            j.u64("version", v).str("commit", commits[v]).u64("elements", w.elements).boolean("ok", true);
+            out.emit(j);
+        }
+        else
+            std::printf("verified version=%zu commit=%s elements=%u\n", v, commits[v].c_str(), w.elements);
+    };
     // Replay the expected changes only after all commits exist, including overlapping updates.
     std::vector<uint32_t> expected(w.elements);
     size_t                offset = 0;
@@ -266,13 +379,20 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
               "close reader");
         if (data != expected)
             throw std::runtime_error("dataset mismatch at commit " + commits[v]);
-        if (out.jsonl) {
-            auto j = out.record("verified");
-            j.u64("version", v).str("commit", commits[v]).u64("elements", w.elements).boolean("ok", true);
-            out.emit(j);
-        }
-        else
-            std::printf("verified version=%zu commit=%s elements=%u\n", v, commits[v].c_str(), w.elements);
+        if (!http)
+            report_verified(v);
+    }
+    if (http) {
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+        // Exact snapshots prove the data, not that the final publication is visible on main.
+        const auto ref = objstore::read_ref(*store->backend, "main");
+        check(ref && objstore::format_hex64(ref->head.tip_commit_id) == commits.back(),
+              "main does not resolve to the final commit");
+#endif
+        http->emit(pending.value(), counters, prices);
+        out.emit(*pending);
+        for (size_t v = 0; v < commits.size(); ++v)
+            report_verified(v);
     }
 }
 // Chunked extensible dataset: version 0 creates /data with `elements`, version v grows it by `width` through
@@ -338,11 +458,8 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
         auto status    = os_publish(tx.ptr);
         auto published = timer_t_::now();
         t.publish      = secs(decided, published);
-        check(status == OS_OK, "os_publish");
-        os_info_t info{};
-        check(os_info(tx.ptr, &info) == OS_OK && info.state == OS_PUBLISHED && info.attempted[0] &&
-                  seen.insert(info.attempted).second,
-              "missing or duplicate commit");
+        const auto info = tx.published_info(status, root);
+        check(seen.insert(info.attempted).second, "duplicate commit");
         commits.emplace_back(info.attempted);
         auto freeing = timer_t_::now();
         check(os_free(&tx.ptr) == OS_OK, "free writer");
@@ -447,6 +564,14 @@ try {
     std::string       path;
     objperf::output_t out;
     bool              updates_set = false, width_set = false;
+    std::string       bucket, region, prefix;
+    uint32_t          port = 0;
+    bool              allow_live = false, retain = false, duplicate = false, preflight_only = false;
+    std::string       cleanup_text;
+    double            campaign_usd = -1, transfer_rate = -1, storage_rate = -1, reserve_usd = -1;
+    objperf::s3_limits_t limits;
+    objperf::prices_t prices;
+    std::set<std::string_view> options;
     if (argc < 2 || !std::string_view(argv[1]).starts_with("--mode=")) {
         std::fprintf(stderr, "first argument must be --mode=write|update|commit|append|history|mixed\n");
         return 2;
@@ -476,7 +601,63 @@ try {
             auto        result = std::from_chars(arg.data() + prefix.size(), end, out);
             return result.ec == std::errc{} && result.ptr == end;
         };
-        if (arg.starts_with("--store="))
+        if (!options.insert(arg.substr(0, arg.find('='))).second)
+            duplicate = true;
+        if (arg.starts_with("--s3-bucket="))
+            bucket = arg.substr(12);
+        else if (arg.starts_with("--s3-region="))
+            region = arg.substr(12);
+        else if (arg == "--allow-live-s3-write")
+            allow_live = true;
+        else if (arg == "--retain-s3-objects")
+            retain = true;
+        else if (arg == "--preflight-only")
+            preflight_only = true;
+        else if (arg.starts_with("--cleanup-scheduled-by="))
+            cleanup_text = arg.substr(23);
+        else if (arg.starts_with("--campaign-remaining-usd=") || arg.starts_with("--transfer-usd-per-gb=") ||
+                 arg.starts_with("--storage-usd-per-gb-month=") || arg.starts_with("--reserve-usd=")) {
+            const auto v = arg.substr(arg.find('=') + 1);
+            double     x = 0;
+            auto [stop, error] = std::from_chars(v.data(), v.data() + v.size(), x);
+            // Positive and finite; no value may exceed the campaign ceiling of 10 USD.
+            if (error != std::errc{} || stop != v.data() + v.size() || !std::isfinite(x) || x <= 0 || x > 10) {
+                std::fprintf(stderr, "need 0 < %.*s <= 10\n", (int)arg.find('='), arg.data());
+                return 2;
+            }
+            if (arg.starts_with("--campaign"))
+                campaign_usd = x;
+            else if (arg.starts_with("--transfer"))
+                transfer_rate = x;
+            else if (arg.starts_with("--storage"))
+                storage_rate = x;
+            else
+                reserve_usd = x;
+        }
+        else if (number("--max-s3-requests=", limits.max_requests)) {
+            if (!limits.max_requests || limits.max_requests > objperf::max_requests_cap) {
+                std::fprintf(stderr, "need --max-s3-requests=1..%u\n", objperf::max_requests_cap);
+                return 2;
+            }
+        }
+        else if (arg.starts_with("--max-s3-bytes=")) {
+            const auto v = arg.substr(15);
+            auto [stop, error] = std::from_chars(v.data(), v.data() + v.size(), limits.max_bytes);
+            if (error != std::errc{} || stop != v.data() + v.size() || !limits.max_bytes ||
+                limits.max_bytes > objperf::max_bytes_cap) {
+                std::fprintf(stderr, "need --max-s3-bytes=1..%llu\n", objperf::max_bytes_cap);
+                return 2;
+            }
+        }
+        else if (arg.starts_with("--s3-loopback-port=")) {
+            if (!number("--s3-loopback-port=", port) || !port || port > 65535) {
+                std::fprintf(stderr, "need --s3-loopback-port=1..65535\n");
+                return 2;
+            }
+        }
+        else if (prices.parse(arg))
+            continue;
+        else if (arg.starts_with("--store="))
             path = arg.substr(8);
         else if (arg == "--format=jsonl")
             out.jsonl = true;
@@ -497,6 +678,51 @@ try {
         std::fprintf(stderr, "this mode needs --updates >= 1\n");
         return 2;
     }
+    const bool s3 = options.contains("--s3-bucket") || options.contains("--s3-region") || port ||
+                    allow_live || retain || prices.read || prices.put || preflight_only ||
+                    options.contains("--cleanup-scheduled-by") ||
+                    options.contains("--campaign-remaining-usd") || options.contains("--transfer-usd-per-gb") ||
+                    options.contains("--storage-usd-per-gb-month") || options.contains("--reserve-usd") || options.contains("--max-s3-requests") ||
+                    options.contains("--max-s3-bytes");
+    if (s3) {
+        // Live S3 also needs a cleanup deadline within seven days, both request prices and a campaign
+        // budget that covers the worst case. Loopback accepts none of them.
+        const bool extra = !cleanup_text.empty() || campaign_usd > 0 || transfer_rate > 0 || storage_rate > 0 ||
+                           reserve_usd > 0;
+        bool       live_ok = true;
+        if (!port) {
+            std::tm tm{};
+            const char *end = strptime(cleanup_text.c_str(), "%Y-%m-%dT%H:%M:%SZ", &tm);
+            const auto  at  = end && !*end ? timegm(&tm) : time_t(-1);
+            const auto  now = std::time(nullptr);
+            limits.cleanup_by = at;
+            live_ok = bucket == "gheber-hdf5-objstore-test" && region == "us-east-2" && at > now && at <= now + 7 * 24 * 3600 && prices.read && prices.put && campaign_usd > 0 &&
+                      transfer_rate > 0 && storage_rate > 0 && reserve_usd > 0;
+            if (live_ok) {
+                // Worst case: every request at the higher price, the whole byte cap both transferred and
+                // stored for seven days (decimal GB and a 28 day month round up), plus the reserve.
+                const double gb = limits.max_bytes / 1e9;
+                const double total = limits.max_requests * std::max(*prices.read, *prices.put) / 1000 +
+                                     gb * transfer_rate + gb * storage_rate * (7.0 / 28.0) + reserve_usd;
+                live_ok = std::isfinite(total) && total <= campaign_usd;
+            }
+        }
+        const bool authorized = port ? !allow_live && !retain && !extra : allow_live && retain && live_ok;
+        const bool one = w.mode == workload_t::mode_t::write ? w.updates == 0 : w.updates == 1;
+        if (duplicate || !authorized || !out.jsonl || !one || w.mode >= workload_t::mode_t::append ||
+            !valid_target(bucket, region)) {
+            std::fprintf(stderr,
+                         "S3 needs --mode=write|update|commit (one measured transaction), "
+                         "--store=NEW_LOCAL_DIR --format=jsonl --s3-bucket=NAME --s3-region=REGION "
+                         "and either --s3-loopback-port=N or --allow-live-s3-write --retain-s3-objects "
+                         "--cleanup-scheduled-by=YYYY-MM-DDTHH:MM:SSZ (within 7 days) "
+                         "--campaign-remaining-usd=0..10 --read-usd-per-1000=R --put-usd-per-1000=P "
+                         "--transfer-usd-per-gb=T --storage-usd-per-gb-month=S --reserve-usd=X "
+                         "with requests, byte-cap transfer, 7 day storage and the reserve within the campaign budget; "
+                         "do not repeat options\n");
+            return 2;
+        }
+    }
     // The width only matters when an update exists, so a small --elements with no updates is valid.
     // An explicit width is always checked.
     const bool width_used = width_set || w.updates;
@@ -514,24 +740,57 @@ try {
         std::fprintf(stderr, "final series size elements + updates * update-elements exceeds 67108864\n");
         return 2;
     }
+#ifndef OBJSTORE_LIVE_S3_SLOTS
+    if (s3) {
+        std::fprintf(stderr, "S3 writes require OBJSTORE_LIVE_S3_SLOTS\n");
+        return 2;
+    }
+#endif
+    if (preflight_only) {
+        // Offline gate only: no directory, no network, no credentials.
+        std::printf("{\"preflight\":\"ok\",\"s3_loopback\":%s,\"s3_max_requests\":%u,\"s3_max_bytes\":%llu,"
+                    "\"s3_cleanup_by_unix\":%lld}\n",
+                    port ? "true" : "false", limits.max_requests, limits.max_bytes, (long long)limits.cleanup_by);
+        return 0;
+    }
     auto root = fs::absolute(path);
     check(fs::create_directory(root), "refusing to reuse existing directory");
-    genesis(root);
-    if (out.jsonl) {
+    objperf::writer_http_t http;
+    store_t                store;
+    if (s3) {
+        const auto bytes = base_image(root);
+        http.start();
+        store.ptr = objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits);
+        if (!store.ptr && !prefix.empty())
+            std::fprintf(stderr, "attempted S3 prefix: %s\n", prefix.c_str());
+        check(store.ptr && !prefix.empty(), "open S3 writer");
         out.run_id = objperf::make_run_id();
-        auto j     = out.record("run");
+        auto j = out.record("run");
         objperf::put_metadata(j, argc, argv);
+        j.str("backend", "s3").str("s3_bucket", bucket).str("s3_region", region)
+            .str("s3_prefix", prefix).boolean("s3_loopback", port != 0);
         out.emit(j);
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+        s3_genesis(*store.ptr, bytes, root);
+#endif
     }
-    store_t store;
-    check(os_store_open((root / "store").c_str(), (root / "external").c_str(), &store.ptr) == OS_OK &&
-              os_store_bind_journal(store.ptr, (root / "journal").c_str(), "objperf",
-                                    "01000000000000000000000000000000") == OS_OK,
-          "open store and bind journal");
+    else {
+        genesis(root);
+        if (out.jsonl) {
+            out.run_id = objperf::make_run_id();
+            auto j     = out.record("run");
+            objperf::put_metadata(j, argc, argv);
+            out.emit(j);
+        }
+        check(os_store_open((root / "store").c_str(), (root / "external").c_str(), &store.ptr) == OS_OK &&
+                  os_store_bind_journal(store.ptr, (root / "journal").c_str(), "objperf",
+                                        "01000000000000000000000000000000") == OS_OK,
+              "open store and bind journal");
+    }
     if (w.mode >= workload_t::mode_t::append)
         series(store.ptr, w, out, root);
     else
-        history(store.ptr, w, out, root);
+        history(store.ptr, w, out, root, s3 ? &http : nullptr, prices);
     check(os_store_free(&store.ptr) == OS_OK, "free store");
     if (out.jsonl) {
         auto j = out.record("summary");

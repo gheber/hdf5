@@ -142,6 +142,10 @@ main()
             cfg.prefix = prefix;
             CHECK(!m7_s3::connect_live_write(cfg));
         }
+        cfg = {"bucket", "us-east-1", "experiments/objperf/1"};
+        cfg.allow_write = true;
+        cfg.objperf     = true;
+        CHECK(!m7_s3::connect_live_write(cfg)); // Unbudgeted entry point refuses objperf.
         exercise();
         failures();
     });
