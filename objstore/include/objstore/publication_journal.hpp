@@ -33,12 +33,25 @@ class staged_ledger_t {
     // A path-copy hit has no PUT receipt. Verify the bytes between exact metadata reads.
     result_t<void> record_reuse(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                                 std::uint64_t intended_size);
+    // Two freshly written nodes, recorded in this order with the same checks as two record calls.
+    // Only the two initial stat_immutable calls may overlap, and only when the store opts in
+    // (which already accounts for any bound HTTP sink). Everything after them is serial, in order:
+    // the first is fully verified and recorded before the second is judged; a failure vetoes.
+    result_t<void> record_sibling_pair(object_store_t &store, const write_object_result_t &first,
+                                       const write_object_result_t &second);
     void           veto(error_t error);
 
   private:
     friend class local_journal_t;
-    result_t<void> verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
-                          std::uint64_t intended_size, const put_receipt_t *receipt);
+    result_t<void>             verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                                      std::uint64_t intended_size, const put_receipt_t *receipt);
+    // Pure with respect to the ledger and the store's state: no veto, no insertion, no cache.
+    // `stat`, when given, is the already returned first stat_immutable result for this object.
+    result_t<staged_object_t>  validate(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
+                                        std::uint64_t intended_size, const put_receipt_t *receipt,
+                                        result_t<object_meta_t> *stat = nullptr) const;
+    result_t<void>             admit(const staged_object_t &object) const;
+    result_t<void>             accept(staged_object_t object);
     std::map<std::pair<immutable_kind_t, sha256_t>, staged_object_t> objects_;
     std::optional<error_t>                                           error_;
 };

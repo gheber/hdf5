@@ -385,7 +385,8 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
 eresult_t<radix_root_t>
 radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
                    std::span<const radix_edit_t> edits, staged_ledger_t *ledger, map_policy_t policy,
-                   bool at_root, bool replacing, const node_slot_t *extent)
+                   bool at_root, bool replacing, const node_slot_t *extent,
+                   std::optional<write_object_result_t> *pending_sibling)
 {
     if (edits.empty() && ((!old.height && !extent) || base >= mask_from))
         return radix_root_t{};
@@ -404,6 +405,10 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         return old;
 
     node_t        node;
+    // At most one uploaded direct leaf child of this level-1 node waits here for its sibling.
+    // It is flushed explicitly before this node is written. Error returns just drop it: no I/O
+    // runs in a destructor, and the failed upload or pair has already vetoed the ledger.
+    std::optional<write_object_result_t> pending;
     std::uint64_t inherited_size = 0;
     node.level                   = height - 1;
     const bool inherited         = old.height == height;
@@ -470,8 +475,9 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             if (!child.height && group.empty() && !source)
                 continue;
             const bool collapse = at_root && i == 0 && !occupied;
+            const bool pair = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
             auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
-                                    replacing, source);
+                                    replacing, source, pair ? &pending : nullptr);
             if (!result || collapse)
                 return result;
             if (result->height)
@@ -484,6 +490,13 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     }
     if (!occupied)
         return radix_root_t{};
+    // The parent must not be recorded before its children.
+    if (pending) {
+        auto staged = stage_upload(store_, ledger, immutable_kind_t::node, std::move(*pending));
+        pending.reset();
+        if (!staged)
+            return std::unexpected(std::move(staged.error()));
+    }
     // The early full-keep return above inherits a subtree without staging it.
     auto reuse = [&](const sha256_t &id, std::uint64_t size) -> eresult_t<radix_root_t> {
         if (ledger) {
@@ -559,6 +572,27 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     if (observations_ && upload) {
         ++observations_->stats.rewritten_nodes[node.level];
         observations_->stats.serialized_bytes[node.level] += upload->encoded_size;
+    }
+    // Only a direct leaf child of a noncollapsing level-1 parent gets a slot. PUT and readback
+    // stay serial inside write_node; only the ledger verification of the pair is combined.
+    // A failed upload falls through: stage_upload vetoes the ledger and the parent drops its slot.
+    if (upload && pending_sibling) {
+        if (!*pending_sibling) {
+            const auto id = upload->id;
+            pending_sibling->emplace(std::move(*upload));
+            return radix_root_t{id, height};
+        }
+        auto first = std::move(**pending_sibling);
+        pending_sibling->reset();
+        // record_sibling_pair has already vetoed the ledger on failure.
+        auto recorded = ledger->record_sibling_pair(store_, first, *upload);
+        if (!recorded) {
+            auto &error = recorded.error();
+            return std::unexpected(engine_error_t{
+                error.code, error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed,
+                std::move(error.message)});
+        }
+        return radix_root_t{upload->id, height};
     }
     auto written = stage_upload(store_, ledger, immutable_kind_t::node, std::move(upload));
     if (!written)

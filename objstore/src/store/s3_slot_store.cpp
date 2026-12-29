@@ -63,8 +63,20 @@ s3_slot_store_t::s3_slot_store_t(const live_write_config_t &run, std::unique_ptr
                                  std::unique_ptr<objstore::s3_store_t> reader, const std::string &identity)
     : client_(std::move(client)), reader_(std::move(reader)), namespace_(slot_namespace(run)),
       identity_(identity), run_root_(run.prefix + "/"), writer_(run.allow_write),
-      readback_(run.immutable_readback)
+      readback_(run.immutable_readback),
+      sibling_heads_(run.concurrent_sibling_heads && run.allow_write &&
+                     run.immutable_readback == immutable_readback_t::full)
 {
+}
+
+bool
+s3_slot_store_t::concurrent_sibling_heads() const noexcept
+{
+    if (!sibling_heads_)
+        return false;
+    // Decided on the calling thread, where the sink is bound. An unsafe sink disables the option.
+    const auto sink = current_http_sink();
+    return (!sink.admit && !sink.record) || sink.concurrent_heads;
 }
 
 bool
