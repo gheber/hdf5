@@ -101,17 +101,18 @@ Add `--format=jsonl` (default `text`) to any mode. Stdout then holds one JSON ob
 flushed per line; stderr keeps diagnostics. Validate each line against
 [objperf.schema.json](objperf.schema.json) (JSON Schema 2020-12, `schema` is `objperf.result`,
 `schema_version` is `1`). Every record has `schema`, `schema_version`, `record` and `run_id`
-(`<epoch nanoseconds>-<pid>`, from `system_clock`; digits, a hyphen, digits). Records are closed objects: any new field or meaning raises `schema_version`.
+(`<epoch nanoseconds>-<pid>`, from `system_clock`; digits, a hyphen, digits). Records are closed objects. Older `objperf.result` v1 `sample` and `transaction` records may omit `http`.
+Treat an omitted field like `null`: telemetry is unavailable, not zero.
 
 | `record` | Mode | Fields beyond the envelope |
 |---|---|---|
 | `run` | all | `metadata`; read mode adds `mode`="read", `dataset`, `rows`, `blocks`, `start`, `stride`, `repeats` |
-| `sample` | read | `repeat`, `label`, `vfd`, `file`, `info`, `verified`=true, `timers_s`, `counters` |
+| `sample` | read | `repeat`, `label`, `vfd`, `file`, `info`, `verified`=true, `timers_s`, `http`, `counters` |
 | `mismatch` | read | `repeat`, `shape_equal`, `first_diff_byte` |
 | `error` | read | `repeat`, `message`, `a_ok`, `b_ok` |
 | `summary` | read | `label`, `median_open_s`, `median_read_s`, `bytes`, `median_mib_s` |
 | `result` | read | `errors`, `mismatches`, `status` (`ok` or `FAILED`) |
-| `transaction` | all six local modes | `mode`, `version`, `commit`, `start`, `elements`, `timers_s`, `counters` |
+| `transaction` | all six local modes | `mode`, `version`, `commit`, `start`, `elements`, `timers_s`, `http`, `counters` |
 | `verified` | all six local modes | `version`, `commit`, `elements`, `ok` |
 | `summary` | all six local modes | `verified` (count), `ok` |
 
@@ -124,12 +125,46 @@ Units: all `timers_s` values are seconds (wall time, `steady_clock`), printed wi
 MiB (2^20 bytes) per second of read time. Counters: `logical_bytes` (bytes selected or written
 through HDF5), `eoa_bytes`/`eof_bytes` (`os_info` after publish), `store_dir_bytes` (regular file
 bytes under `<store>/store` after the version) and `store_dir_bytes_delta` (growth caused by that
-version). `requests`, `bytes_read`, `bytes_written`, `cache_hits`, `cache_misses` and `retries`
-are always `null` in `objperf` (schema version 1): the tool cannot observe them, and null is not zero.
-In read samples and in `history`/`mixed` read rows `eoa_bytes`, `eof_bytes`, `store_dir_bytes` and `store_dir_bytes_delta` are also `null`: only `logical_bytes` is set. Every `timers_s` key is always present; a phase that does not exist for the record is `null`.
+version). Read samples and `history`/`mixed` read rows leave these four publication counters
+`null`. Every timer and counter key is present. `null` means unmeasured, not zero.
 
 Redaction: query strings are cut from `file` and argv values; values of `*-info` items whose key
 contains secret, token, password, session, credential or key become `REDACTED`.
+
+### Cache and HTTP telemetry
+
+For paired JSONL reads, use the matching Linux CMake `objperf` and `objstore_vfd_plugin`
+targets. The manual link above does not export the telemetry hook. With the hook, local and
+S3 `objstore` samples report page `cache_hits` and `cache_misses` in `counters`. Only an
+instrumented `s3://` source reports `http` as an object. For local sources, `sec2`, `ros3`,
+plugins without the hook and all `transaction` records, `http` and the four HTTP counters
+are `null`. Without cache observations the two cache counters are also `null`.
+
+`http` holds totals for one source and repeat. `http.phases.open`, `.read` and `.close`
+each repeat the same fields for setup, the block loop and cleanup, respectively. These are
+activity counts and durations, not `timers_s`: close can report activity even though its
+wall time is not timed. Do not add the phase values to the sample totals.
+
+| Fields in each total or phase | Meaning |
+|---|---|
+| `requests`, `head`, `get`, `put` | HTTP attempts, including retries. `requests` is the sum of the three methods. |
+| `ranged_get`, `retries` | GETs with a range and attempts marked as retries. Both are already counted in `requests`. |
+| `objects` | Attempts by object class: `pack`, `node`, `commit`, `ref`, `slot`, `external`, `other`. No object keys. |
+| `request_body_bytes`, `response_body_bytes` | Payload supplied to or received from the transport, not wire traffic or HDF5 logical bytes. |
+| `acquire_total_ns`, `stream_total_ns` | Sums of connection acquisition and stream durations in nanoseconds. Concurrent attempts can overlap. |
+| `ttfb_samples`, `ttfb_total_ns` | Count and sum of nonzero time-to-first-byte measurements. The sum is `null` without samples. |
+| `peak_in_flight`, `busy_ns`, `overlap_ns` | Maximum simultaneous attempts and elapsed nanoseconds with at least one or at least two attempts in flight, respectively. |
+| `cache_hits`, `cache_misses` | Page cache events during VFD reads, not HTTP attempts. |
+| `estimated_request_usd` | Estimated request charges in US dollars, or `null` without sufficient pricing. |
+
+`counters.requests` and `counters.retries` mirror the HTTP totals. `counters.bytes_read`
+counts response bodies and `counters.bytes_written` counts request bodies.
+
+Read mode accepts `--read-usd-per-1000=N` for HEAD and GET and `--put-usd-per-1000=N`
+for PUT, each at most once with a finite rate from 0 through 1e12. For each total or phase,
+the estimate is `((head + get) * read_rate + put * put_rate) / 1000`. Supply at least one
+rate and a rate for every method group used in that scope. With a rate supplied, an idle
+phase costs zero. The estimate excludes storage and data transfer.
 
 ### Timing boundaries
 
@@ -156,10 +191,10 @@ never timed. Verification is reported only by `verified` records.
   failure prints to stderr, exits 1, and leaves no `summary` or `result`.
 - In local modes `run` lacks `mode`; take it from `transaction`. `verified` records come after all
   publications (in `mixed`, after the interleaved read rows; in `history`, interleaved with its read rows). No `verified` or `summary` record is written for an unverified run.
-- One process, one thread, no warm-up and no cache control: the first repeat includes cold effects.
+- One process reads the sources sequentially. The VFD can issue concurrent requests.
+  There is no warm-up or cache control: the first repeat includes cold effects.
   Medians use the repeats of one run only. Times are not corrected for clock or I/O noise.
 - Directory counters walk the store after each version and are local-filesystem figures only.
-- Network request, retry and cache statistics are unavailable (null).
 - Series modes grow one dataset and read whole snapshots, so read cost rises with version. Version 0 is never timed in them.
 - Read rows go through the verified page cache; they are not cold-cache numbers.
 
@@ -185,7 +220,7 @@ and compares `concurrent_sibling_heads=false` (arm A, serial) with `true` (arm B
 
 Its output is **distinct**: schema name `objperf.engine_slots` (not `objperf.result`), same `schema_version` 1,
 same run id format and the shared `timers_s`/`counters` shape, but with extra records (`comparison`) and extra fields
-(`arm`, `client`, `server`, ...). Unlike `objperf`, it fills `counters.requests`, `bytes_read` and `bytes_written`
+(`arm`, `client`, `server`, ...). It fills `counters.requests`, `bytes_read` and `bytes_written`
 from its own client HTTP sink. Its `close` timer is `flush()` and `decide` is unused. The schema file in this
 directory does **not** validate it. The result is one control on one machine, with no confidence interval, and says
 nothing about real S3 latency.

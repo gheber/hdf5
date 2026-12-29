@@ -572,6 +572,12 @@ if(OBJSTORE_BUILD_PROBE)
     add_executable(objperf tools/objperf.cpp tools/objperf_write.cpp)
     target_link_libraries(objperf PRIVATE objstore_vfd objstore_engine ${OBJSTORE_HDF5_TARGET})
     target_compile_options(objperf PRIVATE -Wall -Wextra)
+    if(TARGET objstore_vfd_plugin AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      # Export just the optional telemetry binding, not the executable's static store or CRT.
+      target_compile_definitions(objstore_vfd_plugin PRIVATE OBJSTORE_METRICS_HOST=1)
+      target_link_options(objperf PRIVATE "LINKER:--export-dynamic-symbol=objperf_vfd_metrics_v1")
+      add_dependencies(objperf objstore_vfd_plugin)
+    endif()
     target_compile_definitions(objperf PRIVATE OBJPERF_BUILD_TYPE="$<CONFIG>")
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_FOUND)
@@ -580,6 +586,13 @@ if(OBJSTORE_BUILD_PROBE)
                        $<TARGET_FILE:objperf>)
       set_tests_properties(objperf_cli PROPERTIES TIMEOUT 300
                            ENVIRONMENT "OBJPERF_SCHEMA=${CMAKE_CURRENT_SOURCE_DIR}/docs/objperf.schema.json")
+      if(OBJSTORE_WITH_S3 AND TARGET objstore_vfd_plugin AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME objperf_http_loopback
+                 COMMAND ${Python3_EXECUTABLE} -EB ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_objperf_http.py
+                         $<TARGET_FILE:objperf> $<TARGET_FILE:h5objstore> $<TARGET_FILE_DIR:objstore_vfd_plugin>
+                         ${CMAKE_CURRENT_SOURCE_DIR}/../tools/test/testfiles/bounds_latest_latest.h5)
+        set_tests_properties(objperf_http_loopback PROPERTIES TIMEOUT 60)
+      endif()
     endif()
   else()
     message(STATUS "HDF5 lacks a compatible ROS3 VFD; skipping objperf")

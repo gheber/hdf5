@@ -157,6 +157,75 @@
       },
       "description": "Seconds. null means the phase was not measured for this record (not zero)."
     },
+    "count": { "type": "integer", "minimum": 0 },
+    "optional_count": { "type": ["integer", "null"], "minimum": 0 },
+    "http_totals": {
+      "type": "object",
+      "required": [
+        "requests", "head", "get", "put", "ranged_get", "retries", "objects",
+        "request_body_bytes", "response_body_bytes", "acquire_total_ns", "stream_total_ns",
+        "ttfb_samples", "ttfb_total_ns", "peak_in_flight", "busy_ns", "overlap_ns",
+        "cache_hits", "cache_misses", "estimated_request_usd"
+      ],
+      "properties": {
+        "requests": { "$ref": "#/$defs/count" },
+        "head": { "$ref": "#/$defs/count" },
+        "get": { "$ref": "#/$defs/count" },
+        "put": { "$ref": "#/$defs/count" },
+        "ranged_get": { "$ref": "#/$defs/count" },
+        "retries": { "$ref": "#/$defs/count" },
+        "objects": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pack", "node", "commit", "ref", "slot", "external", "other"],
+          "properties": {
+            "pack": { "$ref": "#/$defs/count" },
+            "node": { "$ref": "#/$defs/count" },
+            "commit": { "$ref": "#/$defs/count" },
+            "ref": { "$ref": "#/$defs/count" },
+            "slot": { "$ref": "#/$defs/count" },
+            "external": { "$ref": "#/$defs/count" },
+            "other": { "$ref": "#/$defs/count" }
+          }
+        },
+        "request_body_bytes": { "$ref": "#/$defs/count" },
+        "response_body_bytes": { "$ref": "#/$defs/count" },
+        "acquire_total_ns": { "$ref": "#/$defs/count" },
+        "stream_total_ns": { "$ref": "#/$defs/count" },
+        "ttfb_samples": { "$ref": "#/$defs/count" },
+        "ttfb_total_ns": { "$ref": "#/$defs/optional_count" },
+        "peak_in_flight": { "$ref": "#/$defs/count" },
+        "busy_ns": { "$ref": "#/$defs/count" },
+        "overlap_ns": { "$ref": "#/$defs/count" },
+        "cache_hits": { "$ref": "#/$defs/count" },
+        "cache_misses": { "$ref": "#/$defs/count" },
+        "estimated_request_usd": { "type": ["number", "null"], "minimum": 0 }
+      },
+      "if": { "properties": { "ttfb_samples": { "const": 0 } } },
+      "then": { "properties": { "ttfb_total_ns": { "type": "null" } } },
+      "else": { "properties": { "ttfb_total_ns": { "type": "integer", "minimum": 1 } } }
+    },
+    "http_phase": {
+      "$ref": "#/$defs/http_totals",
+      "unevaluatedProperties": false
+    },
+    "http": {
+      "$ref": "#/$defs/http_totals",
+      "unevaluatedProperties": false,
+      "required": ["phases"],
+      "properties": {
+        "phases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["open", "read", "close"],
+          "properties": {
+            "open": { "$ref": "#/$defs/http_phase" },
+            "read": { "$ref": "#/$defs/http_phase" },
+            "close": { "$ref": "#/$defs/http_phase" }
+          }
+        }
+      }
+    },
     "counters": {
       "type": "object",
       "additionalProperties": false,
@@ -208,26 +277,14 @@
             "null"
           ]
         },
-        "requests": {
-          "type": "null"
-        },
-        "bytes_read": {
-          "type": "null"
-        },
-        "bytes_written": {
-          "type": "null"
-        },
-        "cache_hits": {
-          "type": "null"
-        },
-        "cache_misses": {
-          "type": "null"
-        },
-        "retries": {
-          "type": "null"
-        }
+        "requests": { "$ref": "#/$defs/optional_count" },
+        "bytes_read": { "$ref": "#/$defs/optional_count" },
+        "bytes_written": { "$ref": "#/$defs/optional_count" },
+        "cache_hits": { "$ref": "#/$defs/optional_count" },
+        "cache_misses": { "$ref": "#/$defs/optional_count" },
+        "retries": { "$ref": "#/$defs/optional_count" }
       },
-      "description": "Bytes. null means not observed (not zero). requests, bytes_read, bytes_written, cache_hits, cache_misses and retries are always null in objperf. Read rows of history and mixed set only logical_bytes."
+      "description": "Byte and event counts. null means not observed (not zero). Read rows of history and mixed set only logical_bytes."
     },
     "run_read": {
       "description": "Start of a paired read run.",
@@ -364,6 +421,9 @@
         },
         "verified": {
           "const": true
+        },
+        "http": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/http" }]
         },
         "timers_s": {
           "$ref": "#/$defs/timers_s"
@@ -621,6 +681,7 @@
           "type": "integer",
           "minimum": 0
         },
+        "http": { "type": "null" },
         "timers_s": {
           "$ref": "#/$defs/timers_s"
         },

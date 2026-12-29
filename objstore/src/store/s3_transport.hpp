@@ -9,6 +9,7 @@
 namespace m7_s3 {
 #ifdef OBJSTORE_WITH_S3
 enum class http_method_t { head, get, put };
+enum class http_object_t { pack, node, commit, ref, slot, external, other };
 struct http_exchange_t {
     http_method_t method = http_method_t::get;
     bool          ranged{}, ok{};
@@ -16,6 +17,8 @@ struct http_exchange_t {
     // Payload supplied to CRT and body chunks delivered by CRT, not wire traffic.
     std::uint64_t request_body_bytes{}, response_body_bytes{};
     std::uint64_t acquire_ns{}, ttfb_ns{}, stream_ns{};
+    http_object_t object = http_object_t::other;
+    bool          retry{};
 };
 struct http_sink_t {
     bool (*admit)(http_method_t, void *) noexcept;
@@ -40,11 +43,14 @@ struct response_t {
     std::vector<unsigned char> body;
 };
 
+enum class read_kind_t { lineage, external };
+
 class transport_t {
   public:
     virtual ~transport_t()                                             = default;
     virtual response_t request(bool head, const std::string &key, const std::string &version,
-                               const std::string &range, size_t limit) = 0;
+                               const std::string &range, size_t limit,
+                               read_kind_t kind = read_kind_t::lineage) = 0;
 
     virtual response_t bounded_get(const std::string &key, size_t limit) = 0;
 

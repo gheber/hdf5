@@ -72,6 +72,35 @@ encode(const std::string &raw, bool keep_slashes)
     return result;
 }
 
+#ifdef OBJSTORE_WITH_S3
+// A slot branch can itself be named packs, nodes, commits or refs.
+http_object_t
+object_class(std::string_view key)
+{
+    const auto slash = key.rfind('/');
+    if (slash == key.npos)
+        return http_object_t::other;
+    const auto dir = key.substr(0, slash);
+    if (dir.substr(0, dir.rfind('/')).ends_with("/slots")) {
+        const auto number = key.substr(slash + 1);
+        uint64_t   slot{};
+        const auto end = number.data() + number.size();
+        auto [ptr, ec] = std::from_chars(number.data(), end, slot);
+        if (ec == std::errc{} && ptr == end && slot && number.front() != '0')
+            return http_object_t::slot;
+    }
+    if (dir.ends_with("/packs"))
+        return http_object_t::pack;
+    if (dir.ends_with("/nodes"))
+        return http_object_t::node;
+    if (dir.ends_with("/commits"))
+        return http_object_t::commit;
+    if (dir.ends_with("/refs"))
+        return http_object_t::ref;
+    return http_object_t::other;
+}
+#endif
+
 bool
 immutable_path(std::string_view path)
 {
@@ -402,7 +431,8 @@ class s3_transport_t final : public transport_t {
             next.live_exchange   = state.live_exchange;
             next.ref_exchange    = state.ref_exchange;
 #ifdef OBJSTORE_WITH_S3
-            next.event = state.event;
+            next.event       = state.event;
+            next.event.retry = retries != 0;
 #endif
             auto reply = attempt(message, next);
             if (steady_clock_t::now() >= deadline)
@@ -599,7 +629,7 @@ class s3_transport_t final : public transport_t {
         if (!objstore::validate_external_key(std::string_view(relative).substr(external.size())) ||
             version.empty() || version == "null" || !objstore::format_detail::valid_version_text(version))
             return {};
-        return read_object(head, relative, version, range, limit);
+        return read_object(head, relative, version, range, limit, read_kind_t::external);
     }
 
     bool
@@ -631,11 +661,11 @@ class s3_transport_t final : public transport_t {
 
     response_t
     request(bool head, const std::string &key, const std::string &version, const std::string &range,
-            size_t limit) override
+            size_t limit, read_kind_t kind = read_kind_t::lineage) override
     {
         if (scoped && (!reserved || !immutable_path(key) || !version.empty()))
             return {};
-        return read_object(head, key, version, range, limit);
+        return read_object(head, key, version, range, limit, kind);
     }
 
     response_t
@@ -643,13 +673,13 @@ class s3_transport_t final : public transport_t {
     {
         if (scoped)
             return {};
-        return read_object(false, key, {}, {}, limit, true);
+        return read_object(false, key, {}, {}, limit, read_kind_t::lineage, true);
     }
 
   private:
     response_t
     read_object(bool head, const std::string &key, const std::string &version, const std::string &range,
-                size_t limit, bool bounded = false)
+                size_t limit, read_kind_t kind, bool bounded = false)
     {
         std::string path = prefix + encode(key, true);
         if (!version.empty())
@@ -681,6 +711,7 @@ class s3_transport_t final : public transport_t {
 #ifdef OBJSTORE_WITH_S3
         state.event.method = head ? http_method_t::head : http_method_t::get;
         state.event.ranged = !range.empty();
+        state.event.object = kind == read_kind_t::external ? http_object_t::external : object_class(key);
 #endif
         return exchange(message.get(), state, !head);
     }
@@ -766,6 +797,7 @@ class s3_transport_t final : public transport_t {
         state.live_exchange = scoped;
 #ifdef OBJSTORE_WITH_S3
         state.event.method             = method == "PUT" ? http_method_t::put : http_method_t::get;
+        state.event.object             = object_class(key);
         state.event.request_body_bytes = body.size();
 #endif
         auto reply = exchange(message.get(), state, method == "GET");
