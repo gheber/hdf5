@@ -180,6 +180,17 @@ struct s3_ref_emulator_t {
         fault_key  = std::move(key);
     }
 
+    // One-shot damage to the next 200 GET of key: short_body closes a byte early, bad_length sends a
+    // non-numeric Content-Length, oversize_length advertises more than any class cap.
+    enum class get_defect_t { none, short_body, bad_length, oversize_length };
+    void
+    defect_get(get_defect_t defect, std::string key)
+    {
+        std::lock_guard g(mu);
+        get_defect     = defect;
+        get_defect_key = std::move(key);
+    }
+
     void
     fault_get_503(unsigned count, std::string key = {})
     {
@@ -247,7 +258,8 @@ struct s3_ref_emulator_t {
     }
 
   private:
-    std::string               fault_key, get_503_key, stall_method, stall_key;
+    std::string               fault_key, get_503_key, stall_method, stall_key, get_defect_key;
+    get_defect_t              get_defect = get_defect_t::none;
     fault_t                   next_fault    = fault_t::none;
     unsigned                  get_503_count = 0, stall_count = 0;
     std::chrono::milliseconds stall_hold{0};
@@ -506,6 +518,16 @@ struct s3_ref_emulator_t {
                     history.emplace_back(served.body, served.token);
                     out        = reply(200, "OK", served.token, served.body);
                     obs.status = 200;
+                    if (method == "GET" && get_defect != get_defect_t::none && get_defect_key == key) {
+                        const auto defect = std::exchange(get_defect, get_defect_t::none);
+                        const auto field  = out.find("Content-Length: ") + 16;
+                        const auto end    = out.find("\r\n", field);
+                        if (defect == get_defect_t::short_body)
+                            out.pop_back();
+                        else
+                            out.replace(field, end - field,
+                                        defect == get_defect_t::bad_length ? "x" : "99999999");
+                    }
                 }
                 if (method == "HEAD")
                     out.resize(out.find("\r\n\r\n") + 4);

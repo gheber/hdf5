@@ -655,6 +655,24 @@ class s3_transport_t final : public transport_t {
     }
 
     bool
+    slot_bounded_get_admitted(const std::string &key) const override
+    {
+        if (!slots || !scoped || !reserved || loopback_root.empty() || !key.starts_with(loopback_root) ||
+            key.size() > 1024)
+            return false;
+        const auto relative = std::string_view(key).substr(loopback_root.size());
+        return !relative.starts_with("external/") && immutable_path(relative);
+    }
+
+    response_t
+    slot_bounded_get(const std::string &key, size_t limit) override
+    {
+        if (!slot_bounded_get_admitted(key))
+            return {};
+        return read_object(false, key.substr(loopback_root.size()), {}, {}, limit, read_kind_t::lineage, true);
+    }
+
+    bool
     init_slots(const live_write_config_t &config, const std::string &expected = "M7.8d", bool attach = false)
     {
         slots = true;

@@ -155,15 +155,15 @@ inline void
 commit_budget(server_t &server, os_s3_slot_config_t cfg, const std::string &base)
 {
     const auto key = server.run_prefix + "lineage/commits/" + base;
-    // Two admission GETs leave room for the commit HEAD alone, or for HEAD and GET.
-    for (unsigned budget : {3u, 4u}) {
+    // Two admission GETs exhaust the smaller budget. A third request reads the commit directly.
+    for (unsigned budget : {2u, 3u}) {
         const auto  mark  = log_cursor(server);
         os_store_t *store = nullptr;
         cfg.max_requests  = budget;
         CHECK(os_store_open_s3_slots(&cfg, &store) == OS_OK && store);
         os_txn_t  *txn = nullptr;
         const auto rc  = os_begin(store, OS_COMMIT, base.c_str(), nullptr, "native.h5", 1, &txn);
-        if (budget == 3)
+        if (budget == 2)
             CHECK(rc == OS_ERROR && !txn);
         else {
             CHECK(rc == OS_OK && txn);
@@ -175,9 +175,8 @@ commit_budget(server_t &server, os_s3_slot_config_t cfg, const std::string &base
         CHECK(tr.size() == budget);
         CHECK(tr[0].method == "GET" && tr[0].key == server.run_prefix + "_contract");
         CHECK(tr[1].method == "GET" && tr[1].key == server.run_prefix + "_reserved");
-        CHECK(tr[2].method == "HEAD" && tr[2].key == key && tr[2].status == 200);
-        if (budget == 4)
-            CHECK(tr[3].method == "GET" && tr[3].key == key && tr[3].status == 200);
+        if (budget == 3)
+            CHECK(tr[2].method == "GET" && tr[2].key == key && tr[2].status == 200);
         CHECK(os_store_free(&store) == OS_OK);
     }
 }
