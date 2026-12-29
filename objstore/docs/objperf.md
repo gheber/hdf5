@@ -101,14 +101,30 @@ base image and journal, a bucket name (not a URL) and a region are required. Any
 or request price selects this path. Choose exactly one target:
 
 - **Loopback:** `--s3-loopback-port=1..65535`, with neither live flag. The tool does not start a server.
-- **Live S3:** omit the port and supply both `--allow-live-s3-write` and `--retain-s3-objects`.
-  Use an authorized bucket and the default AWS credential chain. Requests and retained objects
-  can incur charges. The tool does not delete objects, even on failure.
+- **Live S3:** omit the port. Only bucket `gheber-hdf5-objstore-test` in region `us-east-2` is accepted, and
+  the run uses a fresh prefix `experiments/objperf/<epoch nanoseconds>`. Supply all of:
+  `--allow-live-s3-write` and `--retain-s3-objects` (explicit acknowledgment; the tool never deletes
+  objects, even on failure), `--cleanup-scheduled-by=YYYY-MM-DDTHH:MM:SSZ` (a cleanup deadline in the
+  future and at most seven days away), `--read-usd-per-1000=R`, `--put-usd-per-1000=P` and
+  `--campaign-remaining-usd=B`, `--transfer-usd-per-gb=T`, `--storage-usd-per-gb-month=S` and
+  `--reserve-usd=X` (cleanup and other costs). Each of these USD values must be positive, finite and `<= 10`, and
+  you supply them explicitly as conservative upper rates. Preflight requires
+  `max_requests * max(R, P) / 1000 + G * T + G * S * 7/28 + X <= B`, where `G` is `--max-s3-bytes` in decimal GB.
+  It is conservative: every request is priced at the higher rate, and the whole byte cap counts both as
+  transfer and as stored for seven days.
+  Optional caps: `--max-s3-requests=1..2048` (default 512) and `--max-s3-bytes=1..268435456` (default 64 MiB).
+  The default AWS credential chain is used. Loopback rejects every live-only option.
+- **Preflight:** add `--preflight-only` to run all gates offline. It prints one `preflight` JSON line, and
+  creates no directory and uses no network or credentials.
+- **Limits:** the whole run, reservation and verification included, shares one request and one
+  request-plus-response body byte budget. Each exchange reserves its worst case before it is sent, and the
+  transport refuses it when the budget cannot cover it. Retries are off, and the run has a 300 s deadline.
 
 Before attempting to reserve `experiments/publish/<epoch nanoseconds>`, the writer creates
 `<store>/s3-destination.json` exclusively (mode `0600`) and syncs the file and its parent
 directory. If saving fails, it does not attempt reservation. The file records `s3_bucket`,
-`s3_region`, `s3_prefix`, `s3_loopback`, `s3_loopback_port` (zero for live S3) and `lineage_id`.
+`s3_region`, `s3_prefix`, `s3_loopback`, `s3_loopback_port` (zero for live S3), `s3_max_requests`, `s3_max_bytes`,
+`s3_cleanup_by_unix` (zero for loopback) and `lineage_id`.
 It identifies the intended destination even if the reservation reply is lost and no `run` line
 appears. It does not prove that reservation succeeded. You cannot supply a prefix or resume a run.
 The `run` line adds `backend`=`s3` and the first four destination fields to the usual metadata.

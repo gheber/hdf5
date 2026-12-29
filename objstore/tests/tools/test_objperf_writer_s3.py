@@ -1,6 +1,7 @@
 """Check objperf's S3 writer against an anonymous, create-only loopback store."""
 
 from collections import Counter, namedtuple
+import datetime
 import hashlib
 from http.server import ThreadingHTTPServer
 import json
@@ -63,6 +64,36 @@ def check_gates(run, server, tmp, port):
                  [region, port], ['--s3-bucket=bad/name', region, port], [bucket, '--s3-region=-bad', port],
                  [*loopback, '--updates=1']):
         run('--mode=write', '--store=refused', '--format=jsonl', *args, expect=2, error='S3 needs')
+    # Live gates are checked before any directory or network use. Each refusal must be exit 2.
+    soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    late = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=8)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    past = '2020-01-01T00:00:00Z'
+    live_bucket = '--s3-bucket=gheber-hdf5-objstore-test'
+    live_region = '--s3-region=us-east-2'
+    base = [allow, retain, '--read-usd-per-1000=0.0004', '--put-usd-per-1000=0.005', '--campaign-remaining-usd=10',
+            '--cleanup-scheduled-by=' + soon,
+            '--transfer-usd-per-gb=0.09', '--storage-usd-per-gb-month=0.023', '--reserve-usd=1']
+    for args in ([bucket, region, *base], [live_bucket, '--s3-region=us-east-1', *base],
+                 [live_bucket, live_region, allow, retain],  # no cleanup, prices or budget
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--cleanup')], '--cleanup-scheduled-by=' + late],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--cleanup')], '--cleanup-scheduled-by=' + past],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--cleanup')], '--cleanup-scheduled-by=tomorrow'],
+                 [live_bucket, live_region, *base, '--campaign-remaining-usd=0.0001'],  # duplicate option
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--campaign')], '--campaign-remaining-usd=1.005'],  # insufficient
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--transfer')]],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--storage')]],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--reserve')]],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--reserve')], '--reserve-usd=nan'],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--reserve')], '--reserve-usd=0'],
+                 [live_bucket, live_region, *[a for a in base if not a.startswith('--campaign')], '--campaign-remaining-usd=11'],
+                 [live_bucket, live_region, *base, '--max-s3-requests=100000'] ):
+        p = run('--mode=write', '--store=refused', '--format=jsonl', *args, '--preflight-only', expect=2)
+    # Loopback must not carry live-only options.
+    run('--mode=write', '--store=refused', '--format=jsonl', *loopback, '--cleanup-scheduled-by=' + soon,
+        expect=2, error='S3 needs')
+    p = run('--mode=write', '--store=refused', '--format=jsonl', live_bucket, live_region, *base, '--preflight-only')
+    assert json.loads(p.stdout)['preflight'] == 'ok' and not (tmp / 'refused').exists()
+    assert not server.trace
     for mode in ('append', 'history', 'mixed'):
         run('--mode=' + mode, '--store=refused', '--format=jsonl', *loopback, expect=2, error='S3 needs')
     for mode in ('update', 'commit'):
@@ -107,7 +138,7 @@ def check_run(rows, mode, scratch, server, read_rate, put_rate):
     meta, tx, *verified, summary = rows
     assert meta['backend'] == 's3' and meta['s3_loopback'] is True, meta
     assert meta['s3_bucket'] == BUCKET and meta['s3_region'] == REGION, meta
-    assert re.fullmatch(r'experiments/publish/[1-9][0-9]*', meta['s3_prefix']), meta
+    assert re.fullmatch(r'experiments/objperf/[1-9][0-9]*', meta['s3_prefix']), meta
     assert {p.name for p in scratch.iterdir()} == {'external', 'journal', 's3-destination.json'}
     destination = scratch / 's3-destination.json'
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
@@ -115,7 +146,8 @@ def check_run(rows, mode, scratch, server, read_rate, put_rate):
     lineage = saved.pop('lineage_id')
     assert re.fullmatch(r'[0-9a-f]{32}', lineage) and int(lineage, 16) != 0, lineage
     assert saved == dict(s3_bucket=BUCKET, s3_region=REGION, s3_prefix=meta['s3_prefix'],
-                         s3_loopback=True, s3_loopback_port=server.server_port), saved
+                         s3_loopback=True, s3_loopback_port=server.server_port, s3_max_requests=512,
+                         s3_max_bytes=64 << 20, s3_cleanup_by_unix=0), saved
     root = f"/{BUCKET}/{meta['s3_prefix']}/"
     assert not server.unexpected, server.unexpected
     trace = server.trace

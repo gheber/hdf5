@@ -97,7 +97,16 @@ struct live_write_config_t {
     // Opt in to overlapping the metadata checks of two sibling nodes. Honoured only for a writer
     // with full readback; every other configuration keeps serial checks.
     bool concurrent_sibling_heads = false;
+    // objperf scope: a fresh child of experiments/objperf/ instead of experiments/publish/. Live S3 is
+    // then pinned to objperf_bucket/objperf_region and needs max_retries == 0, a request cap of
+    // 1..objperf_max_requests and a body byte cap of 1..objperf_max_bytes. Other scopes are unchanged.
+    bool               objperf   = false;
+    unsigned long long max_bytes = 0; // Request plus response body bytes; 0 means unlimited.
 };
+inline constexpr const char       *objperf_bucket       = "gheber-hdf5-objstore-test";
+inline constexpr const char       *objperf_region       = "us-east-2";
+inline constexpr unsigned          objperf_max_requests = 2048;
+inline constexpr unsigned long long objperf_max_bytes    = 256ull << 20;
 bool valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.
 std::unique_ptr<transport_t> connect_live_write(const live_write_config_t &config);

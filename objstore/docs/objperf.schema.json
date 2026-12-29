@@ -413,7 +413,10 @@
           "not": { "pattern": "[.][.-]|-[.]|^[0-9]+([.][0-9]+){3}$" }
         },
         "s3_region": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" },
-        "s3_prefix": { "type": "string", "pattern": "^experiments/publish/[1-9][0-9]*$" },
+        "s3_prefix": { "type": "string", "pattern": "^experiments/objperf/[1-9][0-9]*$" },
+        "s3_max_requests": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "s3_max_bytes": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+        "s3_cleanup_by_unix": { "type": "integer", "minimum": 0 },
         "s3_loopback": { "type": "boolean" },
         "metadata": {
           "$ref": "#/$defs/metadata"

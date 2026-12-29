@@ -2,7 +2,9 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -564,7 +566,10 @@ try {
     bool              updates_set = false, width_set = false;
     std::string       bucket, region, prefix;
     uint32_t          port = 0;
-    bool              allow_live = false, retain = false, duplicate = false;
+    bool              allow_live = false, retain = false, duplicate = false, preflight_only = false;
+    std::string       cleanup_text;
+    double            campaign_usd = -1, transfer_rate = -1, storage_rate = -1, reserve_usd = -1;
+    objperf::s3_limits_t limits;
     objperf::prices_t prices;
     std::set<std::string_view> options;
     if (argc < 2 || !std::string_view(argv[1]).starts_with("--mode=")) {
@@ -606,6 +611,44 @@ try {
             allow_live = true;
         else if (arg == "--retain-s3-objects")
             retain = true;
+        else if (arg == "--preflight-only")
+            preflight_only = true;
+        else if (arg.starts_with("--cleanup-scheduled-by="))
+            cleanup_text = arg.substr(23);
+        else if (arg.starts_with("--campaign-remaining-usd=") || arg.starts_with("--transfer-usd-per-gb=") ||
+                 arg.starts_with("--storage-usd-per-gb-month=") || arg.starts_with("--reserve-usd=")) {
+            const auto v = arg.substr(arg.find('=') + 1);
+            double     x = 0;
+            auto [stop, error] = std::from_chars(v.data(), v.data() + v.size(), x);
+            // Positive and finite; no value may exceed the campaign ceiling of 10 USD.
+            if (error != std::errc{} || stop != v.data() + v.size() || !std::isfinite(x) || x <= 0 || x > 10) {
+                std::fprintf(stderr, "need 0 < %.*s <= 10\n", (int)arg.find('='), arg.data());
+                return 2;
+            }
+            if (arg.starts_with("--campaign"))
+                campaign_usd = x;
+            else if (arg.starts_with("--transfer"))
+                transfer_rate = x;
+            else if (arg.starts_with("--storage"))
+                storage_rate = x;
+            else
+                reserve_usd = x;
+        }
+        else if (number("--max-s3-requests=", limits.max_requests)) {
+            if (!limits.max_requests || limits.max_requests > objperf::max_requests_cap) {
+                std::fprintf(stderr, "need --max-s3-requests=1..%u\n", objperf::max_requests_cap);
+                return 2;
+            }
+        }
+        else if (arg.starts_with("--max-s3-bytes=")) {
+            const auto v = arg.substr(15);
+            auto [stop, error] = std::from_chars(v.data(), v.data() + v.size(), limits.max_bytes);
+            if (error != std::errc{} || stop != v.data() + v.size() || !limits.max_bytes ||
+                limits.max_bytes > objperf::max_bytes_cap) {
+                std::fprintf(stderr, "need --max-s3-bytes=1..%llu\n", objperf::max_bytes_cap);
+                return 2;
+            }
+        }
         else if (arg.starts_with("--s3-loopback-port=")) {
             if (!number("--s3-loopback-port=", port) || !port || port > 65535) {
                 std::fprintf(stderr, "need --s3-loopback-port=1..65535\n");
@@ -636,16 +679,46 @@ try {
         return 2;
     }
     const bool s3 = options.contains("--s3-bucket") || options.contains("--s3-region") || port ||
-                    allow_live || retain || prices.read || prices.put;
+                    allow_live || retain || prices.read || prices.put || preflight_only ||
+                    options.contains("--cleanup-scheduled-by") ||
+                    options.contains("--campaign-remaining-usd") || options.contains("--transfer-usd-per-gb") ||
+                    options.contains("--storage-usd-per-gb-month") || options.contains("--reserve-usd") || options.contains("--max-s3-requests") ||
+                    options.contains("--max-s3-bytes");
     if (s3) {
-        const bool authorized = port ? !allow_live && !retain : allow_live && retain;
+        // Live S3 also needs a cleanup deadline within seven days, both request prices and a campaign
+        // budget that covers the worst case. Loopback accepts none of them.
+        const bool extra = !cleanup_text.empty() || campaign_usd > 0 || transfer_rate > 0 || storage_rate > 0 ||
+                           reserve_usd > 0;
+        bool       live_ok = true;
+        if (!port) {
+            std::tm tm{};
+            const char *end = strptime(cleanup_text.c_str(), "%Y-%m-%dT%H:%M:%SZ", &tm);
+            const auto  at  = end && !*end ? timegm(&tm) : time_t(-1);
+            const auto  now = std::time(nullptr);
+            limits.cleanup_by = at;
+            live_ok = bucket == "gheber-hdf5-objstore-test" && region == "us-east-2" && at > now && at <= now + 7 * 24 * 3600 && prices.read && prices.put && campaign_usd > 0 &&
+                      transfer_rate > 0 && storage_rate > 0 && reserve_usd > 0;
+            if (live_ok) {
+                // Worst case: every request at the higher price, the whole byte cap both transferred and
+                // stored for seven days (decimal GB and a 28 day month round up), plus the reserve.
+                const double gb = limits.max_bytes / 1e9;
+                const double total = limits.max_requests * std::max(*prices.read, *prices.put) / 1000 +
+                                     gb * transfer_rate + gb * storage_rate * (7.0 / 28.0) + reserve_usd;
+                live_ok = std::isfinite(total) && total <= campaign_usd;
+            }
+        }
+        const bool authorized = port ? !allow_live && !retain && !extra : allow_live && retain && live_ok;
         const bool one = w.mode == workload_t::mode_t::write ? w.updates == 0 : w.updates == 1;
         if (duplicate || !authorized || !out.jsonl || !one || w.mode >= workload_t::mode_t::append ||
             !valid_target(bucket, region)) {
             std::fprintf(stderr,
                          "S3 needs --mode=write|update|commit (one measured transaction), "
                          "--store=NEW_LOCAL_DIR --format=jsonl --s3-bucket=NAME --s3-region=REGION "
-                         "and either --s3-loopback-port=N or --allow-live-s3-write --retain-s3-objects; "
+                         "and either --s3-loopback-port=N or --allow-live-s3-write --retain-s3-objects "
+                         "--cleanup-scheduled-by=YYYY-MM-DDTHH:MM:SSZ (within 7 days) "
+                         "--campaign-remaining-usd=0..10 --read-usd-per-1000=R --put-usd-per-1000=P "
+                         "--transfer-usd-per-gb=T --storage-usd-per-gb-month=S --reserve-usd=X "
+                         "with requests, byte-cap transfer, 7 day storage and the reserve within the campaign budget; "
                          "do not repeat options\n");
             return 2;
         }
@@ -673,6 +746,13 @@ try {
         return 2;
     }
 #endif
+    if (preflight_only) {
+        // Offline gate only: no directory, no network, no credentials.
+        std::printf("{\"preflight\":\"ok\",\"s3_loopback\":%s,\"s3_max_requests\":%u,\"s3_max_bytes\":%llu,"
+                    "\"s3_cleanup_by_unix\":%lld}\n",
+                    port ? "true" : "false", limits.max_requests, limits.max_bytes, (long long)limits.cleanup_by);
+        return 0;
+    }
     auto root = fs::absolute(path);
     check(fs::create_directory(root), "refusing to reuse existing directory");
     objperf::writer_http_t http;
@@ -680,7 +760,7 @@ try {
     if (s3) {
         const auto bytes = base_image(root);
         http.start();
-        store.ptr = objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix);
+        store.ptr = objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits);
         if (!store.ptr && !prefix.empty())
             std::fprintf(stderr, "attempted S3 prefix: %s\n", prefix.c_str());
         check(store.ptr && !prefix.empty(), "open S3 writer");
