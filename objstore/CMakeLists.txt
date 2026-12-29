@@ -551,6 +551,43 @@ if(OBJSTORE_BUILD_PROBE)
   install(TARGETS objstore_vfd)
   install(FILES include/objstore_vfd.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+  # objperf: paired reads and native writes. Needs an HDF5 whose ROS3 VFD header and library are present.
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES ${HDF5_INCLUDE_DIRS} ${HDF5_INCLUDE_DIR})
+  set(CMAKE_REQUIRED_QUIET ON)
+  check_cxx_source_compiles("
+    #include <hdf5.h>
+    #ifndef H5_HAVE_ROS3_VFD
+    #error no ROS3
+    #endif
+    #include <H5FDros3.h>
+    #if H5FD_CURR_ROS3_FAPL_T_VERSION != 1
+    #error incompatible ROS3 fapl version
+    #endif
+    int main() { H5FD_ros3_fapl_t fa{}; fa.version = H5FD_CURR_ROS3_FAPL_T_VERSION; fa.authenticate = false; (void)fa.aws_region; return 0; }"
+    OBJSTORE_HDF5_HAS_ROS3)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_QUIET)
+  if(OBJSTORE_HDF5_HAS_ROS3)
+    add_executable(objperf tools/objperf.cpp tools/objperf_write.cpp)
+    target_link_libraries(objperf PRIVATE objstore_vfd objstore_engine ${OBJSTORE_HDF5_TARGET})
+    target_compile_options(objperf PRIVATE -Wall -Wextra)
+    target_compile_definitions(objperf PRIVATE OBJPERF_BUILD_TYPE="$<CONFIG>")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_FOUND)
+      add_test(NAME objperf_cli
+               COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_objperf.py
+                       $<TARGET_FILE:objperf>)
+      set_tests_properties(objperf_cli PROPERTIES TIMEOUT 300
+                           ENVIRONMENT "OBJPERF_SCHEMA=${CMAKE_CURRENT_SOURCE_DIR}/docs/objperf.schema.json")
+    endif()
+  else()
+    message(STATUS "HDF5 lacks a compatible ROS3 VFD; skipping objperf")
+  endif()
+
+  # Offline engine-level loopback writer control; built only with OBJSTORE_LIVE_S3_SLOTS.
+  include(bench/objperf_slots.cmake)
+
   add_executable(workload_child bench/workload_child.cpp)
   target_link_libraries(workload_child PRIVATE objstore_vfd objstore_store)
   target_compile_options(workload_child PRIVATE -Wall -Wextra)
