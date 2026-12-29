@@ -103,11 +103,11 @@ struct live_write_config_t {
     bool               objperf   = false;
     unsigned long long max_bytes = 0; // Request plus response body bytes; 0 means unlimited.
 };
-inline constexpr const char       *objperf_bucket       = "gheber-hdf5-objstore-test";
-inline constexpr const char       *objperf_region       = "us-east-2";
-inline constexpr unsigned          objperf_max_requests = 2048;
+inline constexpr const char        *objperf_bucket       = "gheber-hdf5-objstore-test";
+inline constexpr const char        *objperf_region       = "us-east-2";
+inline constexpr unsigned           objperf_max_requests = 2048;
 inline constexpr unsigned long long objperf_max_bytes    = 256ull << 20;
-bool valid_run(const live_write_config_t &config);
+bool                                valid_run(const live_write_config_t &config);
 // Returns a scoped client only after an exclusive marker PUT. Never retry an ambiguous reservation.
 std::unique_ptr<transport_t> connect_live_write(const live_write_config_t &config);
 // Separate test scope: create-only slots, never the ETag probe. With allow_write=false

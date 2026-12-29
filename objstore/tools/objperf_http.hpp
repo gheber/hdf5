@@ -28,7 +28,8 @@ struct prices_t {
 };
 
 inline void
-put_http_totals(json_t &j, const objstore::http_totals_t &t, const prices_t &prices, bool cache_available = true)
+put_http_totals(json_t &j, const objstore::http_totals_t &t, const prices_t &prices,
+                bool cache_available = true)
 {
     j.u64("requests", t.requests())
         .u64("head", t.head)

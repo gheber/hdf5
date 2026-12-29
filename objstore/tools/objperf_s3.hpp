@@ -56,7 +56,7 @@ save_destination(const std::filesystem::path &root, const m7_s3::live_write_conf
     if (dir < 0)
         return false;
     const int fd = ::openat(dir, "s3-destination.json", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    bool ok = false;
+    bool      ok = false;
     if (fd >= 0) {
         ok = ::write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()) && ::fsync(fd) == 0;
         if (::close(fd) != 0 || ::fsync(dir) != 0)
@@ -73,9 +73,9 @@ try {
     prefix.clear();
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     using namespace std::chrono;
-    const auto stamp = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
-    m7_s3::live_write_config_t run{
-        bucket, region, "experiments/objperf/" + std::to_string(stamp.count()), true, loopback_port};
+    const auto                 stamp = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+    m7_s3::live_write_config_t run{bucket, region, "experiments/objperf/" + std::to_string(stamp.count()),
+                                   true, loopback_port};
     // No retries, and the whole run (reservation included) shares one request and byte budget.
     run.max_requests = limits.max_requests;
     run.max_bytes    = limits.max_bytes;
@@ -98,7 +98,7 @@ try {
     }
 
     // Keep the attempted prefix even if the exclusive reservation loses its acknowledgement.
-    prefix = run.prefix;
+    prefix         = run.prefix;
     store->backend = m7_s3::s3_slot_store_t::open(run);
     return store->backend ? store.release() : nullptr;
 #else
