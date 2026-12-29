@@ -69,7 +69,7 @@ struct s3_store_t::impl_t {
         // open_impl rejects overlapping prefixes. Immutable external keys can have no version.
         const auto &prefix       = cfg.external_prefix;
         const bool  external_key = ref.key.starts_with(prefix) && ref.key[prefix.size()] == '/';
-        const auto  kind = external_key ? m7_s3::read_kind_t::external : m7_s3::read_kind_t::lineage;
+        const auto  kind         = external_key ? m7_s3::read_kind_t::external : m7_s3::read_kind_t::lineage;
         return transport->request(head, ref.key, ref.version, range, limit, kind);
     }
 

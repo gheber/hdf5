@@ -47,7 +47,7 @@ enum class read_kind_t { lineage, external };
 
 class transport_t {
   public:
-    virtual ~transport_t()                                             = default;
+    virtual ~transport_t()                                              = default;
     virtual response_t request(bool head, const std::string &key, const std::string &version,
                                const std::string &range, size_t limit,
                                read_kind_t kind = read_kind_t::lineage) = 0;

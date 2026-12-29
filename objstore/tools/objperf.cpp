@@ -37,21 +37,21 @@ struct source_t {
 
 struct options_t {
     objperf::prices_t prices;
-    source_t    src[2];
-    std::string dataset;
-    std::string region    = "us-east-2";
-    unsigned    repeats   = 3;
-    unsigned    blocks    = 1;
-    hsize_t     rows      = 1; // dim-0 rows per block
-    hsize_t     start     = 0; // first row of the first block
-    hsize_t     stride    = 0; // rows between block starts; 0 = contiguous
-    uint64_t    max_bytes = 64ull << 20;
-    bool        jsonl     = false;
+    source_t          src[2];
+    std::string       dataset;
+    std::string       region    = "us-east-2";
+    unsigned          repeats   = 3;
+    unsigned          blocks    = 1;
+    hsize_t           rows      = 1; // dim-0 rows per block
+    hsize_t           start     = 0; // first row of the first block
+    hsize_t           stride    = 0; // rows between block starts; 0 = contiguous
+    uint64_t          max_bytes = 64ull << 20;
+    bool              jsonl     = false;
 };
 
 struct sample_t {
     objstore::vfd_metrics_t metrics;
-    double open_s = 0, read_s = 0;
+    double                  open_s = 0, read_s = 0;
 };
 
 struct shape_t {
@@ -129,11 +129,14 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
 
     struct binding_t {
         objstore::vfd_metrics_t *previous = active_metrics;
-        ~binding_t() { active_metrics = previous; }
+        ~binding_t()
+        {
+            active_metrics = previous;
+        }
     } binding;
     active_metrics = o.jsonl && s.vfd == "objstore" ? &t.metrics : nullptr;
-    auto t0 = clock_t_::now();
-    file    = H5Fopen(s.file.c_str(), H5F_ACC_RDONLY, fapl);
+    auto t0        = clock_t_::now();
+    file           = H5Fopen(s.file.c_str(), H5F_ACC_RDONLY, fapl);
     if (file < 0) {
         fail_stack("H5Fopen failed", s.label);
         goto done;
@@ -218,7 +221,7 @@ run_source(const options_t &o, const source_t &s, std::vector<unsigned char> &ou
             goto done;
         }
         t.metrics.phase = &t.metrics.read;
-        double read_s = 0;
+        double read_s   = 0;
         for (unsigned b = 0; b < o.blocks; b++) {
             st[0] = o.start + (uint64_t)b * step;
             if (H5Sselect_hyperslab(space, H5S_SELECT_SET, st.data(), nullptr, cnt.data(), nullptr) < 0) {

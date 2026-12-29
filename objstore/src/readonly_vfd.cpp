@@ -545,7 +545,7 @@ read_file(H5FD_t *file, H5FD_mem_t, hid_t, haddr_t addr, size_t size, void *buf)
 try {
     if ((!buf && size) || addr > file->maxaddr || size > file->maxaddr - addr)
         return report(__func__, H5E_OVERFLOW, "invalid objstore read buffer or address range");
-    auto &f = *static_cast<file_t *>(file);
+    auto &f       = *static_cast<file_t *>(file);
     auto *metrics = current_metrics();
 #ifdef OBJSTORE_WITH_S3
     http_scope_t http_scope(f.http ? &*f.http : nullptr, f.concurrency, metrics);

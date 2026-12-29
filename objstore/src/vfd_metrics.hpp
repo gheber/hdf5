@@ -11,16 +11,21 @@ namespace objstore {
 
 // Private, versioned plugin/host interface. No keys, URLs or request buffers cross it.
 struct http_totals_t {
-    std::uint64_t head{}, get{}, put{}, ranged{}, retries{};
+    std::uint64_t                head{}, get{}, put{}, ranged{}, retries{};
     std::array<std::uint64_t, 7> objects{};
     std::uint64_t request_bytes{}, response_bytes{}, acquire_ns{}, stream_ns{}, ttfb_ns{}, ttfb_samples{};
     std::uint64_t peak{}, overlap_ns{}, busy_ns{};
     std::uint64_t hits{}, misses{};
 
-    std::uint64_t requests() const noexcept { return head + get + put; }
+    std::uint64_t
+    requests() const noexcept
+    {
+        return head + get + put;
+    }
 
 #ifdef OBJSTORE_WITH_S3
-    void record(const m7_s3::http_exchange_t &e) noexcept
+    void
+    record(const m7_s3::http_exchange_t &e) noexcept
     {
         head += e.method == m7_s3::http_method_t::head;
         get += e.method == m7_s3::http_method_t::get;
@@ -42,15 +47,16 @@ struct http_totals_t {
 // switches phases only between synchronous HDF5 calls, after all workers join.
 struct vfd_metrics_t {
     using clock = std::chrono::steady_clock;
-    http_totals_t total, open, read, close;
-    http_totals_t *phase = &open;
-    bool cache_observed{}, http_observed{};
+    http_totals_t     total, open, read, close;
+    http_totals_t    *phase = &open;
+    bool              cache_observed{}, http_observed{};
     clock::time_point last{};
 
-    vfd_metrics_t() = default;
+    vfd_metrics_t()                      = default;
     vfd_metrics_t(const vfd_metrics_t &) = delete;
 
-    void transition(std::uint64_t before, std::uint64_t after) noexcept
+    void
+    transition(std::uint64_t before, std::uint64_t after) noexcept
     {
         const auto now = clock::now();
         for (auto *p : {&total, phase}) {
