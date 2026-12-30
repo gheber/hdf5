@@ -90,6 +90,42 @@ class writer_http_t {
 #endif
     }
 
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    objstore::http_totals_t
+    snapshot()
+    {
+        std::lock_guard lock(mutex_);
+        if (!started_ || active_)
+            throw std::runtime_error("incomplete HTTP accounting");
+        return metrics_.total;
+    }
+
+    // The verifier starts after all writer exchanges complete. Durations add; peaks do not.
+    void
+    add_verification(const objstore::http_totals_t &v)
+    {
+        std::lock_guard lock(mutex_);
+        if (active_ || metrics_.phase != &phases_.back() || phases_.back().requests() || !v.get ||
+            v.put || v.retries || v.request_bytes)
+            throw std::runtime_error("invalid verifier HTTP accounting");
+        phases_.back() = v;
+        auto &t = metrics_.total;
+        t.head += v.head;
+        t.get += v.get;
+        t.ranged += v.ranged;
+        for (size_t i = 0; i < t.objects.size(); ++i)
+            t.objects[i] += v.objects[i];
+        t.response_bytes += v.response_bytes;
+        t.acquire_ns += v.acquire_ns;
+        t.stream_ns += v.stream_ns;
+        t.ttfb_ns += v.ttfb_ns;
+        t.ttfb_samples += v.ttfb_samples;
+        t.peak = std::max(t.peak, v.peak);
+        t.overlap_ns += v.overlap_ns;
+        t.busy_ns += v.busy_ns;
+    }
+#endif
+
     void
     emit(json_t &j, counters_t c, [[maybe_unused]] const prices_t &prices)
     {
