@@ -173,6 +173,12 @@ class observed_t final : public object_store_t, public stage_observer_t {
         return backend.capabilities();
     }
     bool
+    full_creation_readback() const noexcept override
+    {
+        // Keep the ledger stat visible in the trace. Fault injection still runs in put_immutable.
+        return !trace().enabled && backend.full_creation_readback();
+    }
+    bool
     accepts_recovery(const journal_binding_t &binding, const journal_intent_t &intent) override
     {
         return backend.accepts_recovery(binding, intent);

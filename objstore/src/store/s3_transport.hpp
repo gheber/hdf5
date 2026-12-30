@@ -54,6 +54,21 @@ class transport_t {
 
     virtual response_t bounded_get(const std::string &key, size_t limit) = 0;
 
+    // Whole-object GET without a sizing HEAD, for an admitted slot client only. Content-Length may be
+    // anything up to limit. Capability is decided before dispatch by slot_bounded_get_admitted;
+    // after dispatch an empty response (status 0) is a failed attempt, never a cue to fall back.
+    virtual bool
+    slot_bounded_get_admitted(const std::string &) const
+    {
+        return false;
+    }
+
+    virtual response_t
+    slot_bounded_get(const std::string &, size_t)
+    {
+        return {};
+    }
+
     // Bucket-relative object reads on an admitted, bounded loopback slot client only.
     virtual response_t
     slot_read(bool, const std::string &, const std::string &, const std::string &, size_t)

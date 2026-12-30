@@ -121,6 +121,12 @@ s3_slot_store_t::put_immutable(objstore::immutable_kind_t k, std::string_view id
     return upload_checked(*client_, k, id, d, readback_);
 }
 
+bool
+s3_slot_store_t::full_creation_readback() const noexcept
+{
+    return writer_ && readback_ == immutable_readback_t::full;
+}
+
 objstore::result_t<objstore::object_meta_t>
 s3_slot_store_t::stat_immutable(objstore::immutable_kind_t k, std::string_view id)
 {

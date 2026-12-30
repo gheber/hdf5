@@ -79,6 +79,85 @@ one_mode(mode_t mode, prefix_t new_prefix)
     CHECK(reuse && !reuse->created && reuse->size == raw.size());
     CHECK(c.put == 1 && c.put_412 == 1 && c.get == (both ? 0u : 1u) && !c.other);
 
+    // Only an untraced native writer may forward the full readback guarantee.
+    auto observed = native_test::observe(*store);
+    CHECK(observed->full_creation_readback() == full);
+    native_test::trace().enabled = true;
+    CHECK(!observed->full_creation_readback());
+    native_test::trace().enabled = false;
+    observed.reset();
+
+    // A public receipt cannot carry the optimization across calls.
+    constexpr auto node = immutable_kind_t::node;
+    std::array<std::byte, 64> bytes{};
+    const auto digest = sha256(bytes).value();
+    const auto hex    = format_hex64(digest);
+    const auto path   = server.run_prefix + "lineage/nodes/" + hex;
+    mark = cursor(server);
+    auto fresh = store->put_immutable(node, hex, bytes);
+    CHECK(fresh && fresh->created);
+    staged_ledger_t ledger;
+    CHECK(ledger.record(*store, node, digest, bytes.size(), *fresh));
+    c = since(server, mark, path);
+    CHECK(c.put == 1 && c.get == (full ? 2u : 0u) && c.other == (full ? 3u : 1u));
+    // A copy is no more authoritative. A changed version must fail and veto the ledger.
+    auto copy = *fresh;
+    mark = cursor(server);
+    CHECK(ledger.record(*store, node, digest, bytes.size(), copy));
+    c = since(server, mark, path);
+    CHECK(c.get == unsigned(full) && c.other == (full ? 3u : 1u));
+    copy.version = "wrong";
+    CHECK(!ledger.record(*store, node, digest, bytes.size(), copy));
+    mark = cursor(server);
+    CHECK(!ledger.record(*store, node, digest, bytes.size(), *fresh) && cursor(server) == mark);
+
+    // Even a trusted 412 must go through both stats and the ledger digest check. The independent
+    // M7 reader adds a sizing HEAD before its GET.
+    auto duplicate = store->put_immutable(node, hex, bytes);
+    CHECK(duplicate && !duplicate->created);
+    staged_ledger_t reused;
+    mark = cursor(server);
+    CHECK(reused.record(*store, node, digest, bytes.size(), *duplicate));
+    c = since(server, mark, path);
+    CHECK(!c.put && c.get == 1 && c.other == 3);
+    {
+        std::lock_guard lock(server.mu);
+        server.objects.at(path).body.front() ^= 1;
+    }
+    CHECK(!reused.record(*store, node, digest, bytes.size(), *duplicate));
+
+    if (full) {
+        // Same-size damage must fail both replay and first use after abandoning an upload.
+        staged_ledger_t replay;
+        mark = cursor(server);
+        CHECK(!replay.record(*store, node, digest, bytes.size(), *fresh));
+        CHECK(since(server, mark, path).get == 1);
+
+        bytes.front()        = std::byte{2};
+        const auto stale_id  = sha256(bytes).value();
+        const auto stale_key = format_hex64(stale_id);
+        auto abandoned       = store->put_immutable(node, stale_key, bytes);
+        CHECK(abandoned && abandoned->created);
+        const auto stale_path = server.run_prefix + "lineage/nodes/" + stale_key;
+        {
+            std::lock_guard lock(server.mu);
+            server.objects.at(stale_path).body.front() ^= 1;
+        }
+        staged_ledger_t retry;
+        mark = cursor(server);
+        CHECK(!retry.record(*store, node, stale_id, bytes.size(), *abandoned));
+        CHECK(since(server, mark, stale_path).get == 1);
+
+        bytes.front() = std::byte{1};
+        const auto bad = sha256_hex(bytes).value();
+        const auto bad_path = server.run_prefix + "lineage/nodes/" + bad;
+        server.defect_get(server_t::get_defect_t::short_body, bad_path);
+        mark = cursor(server);
+        CHECK(!store->put_immutable(node, bad, bytes));
+        c = since(server, mark, bad_path);
+        CHECK(c.put == 1 && c.get == 1 && !c.other);
+    }
+
     // A local ID mismatch never reaches the wire, in any mode.
     mark       = cursor(server);
     auto wrong = store->put_immutable(immutable_kind_t::pack, std::string(64, '0'), raw);

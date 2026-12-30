@@ -492,10 +492,10 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         return radix_root_t{};
     // The parent must not be recorded before its children.
     if (pending) {
-        auto staged = stage_upload(store_, ledger, immutable_kind_t::node, std::move(*pending));
-        pending.reset();
+        auto staged = ledger->record(store_, immutable_kind_t::node, pending->id, pending->encoded_size,
+                                     pending->receipt);
         if (!staged)
-            return std::unexpected(std::move(staged.error()));
+            return std::unexpected(staged_writer_t::upload_error(std::move(staged.error())));
     }
     // The early full-keep return above inherits a subtree without staging it.
     auto reuse = [&](const sha256_t &id, std::uint64_t size) -> eresult_t<radix_root_t> {
@@ -568,36 +568,37 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (error.code != errc_t::not_found)
             return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
     }
-    auto upload = write_node(store_, node);
-    if (observations_ && upload) {
-        ++observations_->stats.rewritten_nodes[node.level];
-        observations_->stats.serialized_bytes[node.level] += upload->encoded_size;
-    }
-    // Only a direct leaf child of a noncollapsing level-1 parent gets a slot. PUT and readback
-    // stay serial inside write_node; only the ledger verification of the pair is combined.
-    // A failed upload falls through: stage_upload vetoes the ledger and the parent drops its slot.
-    if (upload && pending_sibling) {
-        if (!*pending_sibling) {
-            const auto id = upload->id;
-            pending_sibling->emplace(std::move(*upload));
-            return radix_root_t{id, height};
-        }
-        auto first = std::move(**pending_sibling);
-        pending_sibling->reset();
-        // record_sibling_pair has already vetoed the ledger on failure.
-        auto recorded = ledger->record_sibling_pair(store_, first, *upload);
-        if (!recorded) {
-            auto &error = recorded.error();
-            return std::unexpected(engine_error_t{
-                error.code, error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed,
-                std::move(error.message)});
-        }
-        return radix_root_t{upload->id, height};
-    }
-    auto written = stage_upload(store_, ledger, immutable_kind_t::node, std::move(upload));
+    auto written = staged_writer_t::node(store_, ledger, node, pending_sibling,
+                                         observations_ ? &observations_->stats : nullptr);
     if (!written)
         return std::unexpected(std::move(written.error()));
     return radix_root_t{*written, height};
+}
+
+eresult_t<sha256_t>
+staged_writer_t::node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,
+                      std::optional<write_object_result_t> *pending_sibling, index_stats_t *stats)
+{
+    auto upload = write_node(store, node);
+    if (stats && upload) {
+        ++stats->rewritten_nodes[node.level];
+        stats->serialized_bytes[node.level] += upload->encoded_size;
+    }
+    // Never defer a verified creation. Only siblings that still need HEADs can form a pair.
+    if (upload && pending_sibling && !(upload->receipt.created && store.full_creation_readback())) {
+        if (!*pending_sibling) {
+            const auto id = upload->id;
+            pending_sibling->emplace(std::move(*upload));
+            return id;
+        }
+        auto first = std::move(**pending_sibling);
+        pending_sibling->reset();
+        auto recorded = ledger->record_sibling_pair(store, first, *upload);
+        if (!recorded)
+            return std::unexpected(upload_error(std::move(recorded.error())));
+        return upload->id;
+    }
+    return finish(store, ledger, immutable_kind_t::node, std::move(upload));
 }
 
 } // namespace objstore

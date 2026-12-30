@@ -43,13 +43,14 @@ class staged_ledger_t {
 
   private:
     friend class local_journal_t;
+    friend class staged_writer_t;
     result_t<void> verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
-                          std::uint64_t intended_size, const put_receipt_t *receipt);
+                          std::uint64_t intended_size, const put_receipt_t *receipt, bool immediate = false);
     // Pure with respect to the ledger and the store's state: no veto, no insertion, no cache.
     // `stat`, when given, is the already returned first stat_immutable result for this object.
     result_t<staged_object_t> validate(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                                        std::uint64_t intended_size, const put_receipt_t *receipt,
-                                       result_t<object_meta_t> *stat = nullptr) const;
+                                       result_t<object_meta_t> *stat = nullptr, bool immediate = false) const;
     result_t<void>            admit(const staged_object_t &object) const;
     result_t<void>            accept(staged_object_t object);
     std::map<std::pair<immutable_kind_t, sha256_t>, staged_object_t> objects_;

@@ -4,7 +4,7 @@
 // engine, through real loopback slot backends (s3_slot_store_t over the CRT client).
 //
 // Every case first runs the same write serially on a baseline emulator to learn the deterministic node
-// keys: the leaves come first in PUT order and the radix parent last. The measured run then
+// keys and bytes. Seed both siblings as duplicates in measured runs so they still require HEADs.
 //  - serial:      leaves the default transport alone and requires no overlap;
 //  - rendezvous:  sets concurrent_sibling_heads and holds the first two node HEADs at a bounded
 //                 rendezvous, which must see both HEADs in flight together;
@@ -31,6 +31,7 @@ enum class fault_mode_t { serial, rendezvous, fail_first, fail_second };
 
 struct observed_t {
     std::vector<std::string> node_puts; // Node keys relative to the run prefix, PUT after open, in order.
+    std::vector<std::string> node_bodies;
     std::size_t              commit_puts = 0;
     std::size_t              slot_puts   = 0;
     bool                     flushed     = false;
@@ -40,7 +41,7 @@ struct observed_t {
 
 // `leaves`: 2 writes pages 0 and 256, 3 also writes page 512.
 observed_t
-run_once(unsigned leaves, fault_mode_t mode, const std::vector<std::string> &baseline_nodes)
+run_once(unsigned leaves, fault_mode_t mode, const observed_t &baseline)
 {
     s3_ref_emulator_t   server;
     live_write_config_t run{"bucket", "us-east-1",
@@ -75,6 +76,12 @@ run_once(unsigned leaves, fault_mode_t mode, const std::vector<std::string> &bas
 
     std::string failed_key;
     if (mode != fault_mode_t::serial) {
+        const auto &baseline_nodes = baseline.node_puts;
+        {
+            std::lock_guard lock(server.mu);
+            for (unsigned i = 0; i < 2; ++i)
+                server.objects[server.run_prefix + baseline_nodes.at(i)] = {baseline.node_bodies.at(i), "\"t\""};
+        }
         std::set<std::string> fail;
         if (mode == fault_mode_t::fail_first || mode == fault_mode_t::fail_second) {
             CHECK(baseline_nodes.size() == leaves + 1u);
@@ -111,10 +118,14 @@ run_once(unsigned leaves, fault_mode_t mode, const std::vector<std::string> &bas
 
     for (std::size_t i = log_start; i < server.log.size(); ++i) {
         const auto &o = server.log[i];
+        if (mode == fault_mode_t::serial)
+            CHECK(o.method != "HEAD" || !o.key.starts_with(server.run_prefix + "lineage/nodes/"));
         if (o.method != "PUT")
             continue;
-        if (o.key.starts_with(server.run_prefix + "lineage/nodes/"))
+        if (o.key.starts_with(server.run_prefix + "lineage/nodes/")) {
             out.node_puts.push_back(o.key.substr(server.run_prefix.size()));
+            out.node_bodies.push_back(server.objects.at(o.key).body);
+        }
         else if (o.key.starts_with(server.run_prefix + "lineage/commits/"))
             ++out.commit_puts;
         else if (o.key.starts_with(server.run_prefix + "lineage/slots/"))
@@ -143,7 +154,7 @@ run_case(unsigned leaves, fault_mode_t mode)
     if (mode == fault_mode_t::serial)
         return;
 
-    const auto got = run_once(leaves, mode, base.node_puts);
+    const auto got = run_once(leaves, mode, base);
     if (mode == fault_mode_t::rendezvous) {
         CHECK(got.flushed && got.status == publish_status_t::published && got.ref_moved);
         CHECK(got.node_puts.size() == leaves + 1u && got.commit_puts >= 1 && got.slot_puts >= 1);

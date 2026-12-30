@@ -172,6 +172,12 @@ def check_run(rows, mode, scratch, server, read_rate, put_rate):
         commit = server.objects[root + 'lineage/commits/' + tip]
         assert commit[:8] == b'H5OSCOM1' and commit[16:48].hex() == (tips[-1] if tips else '0' * 64), tip
         tips.append(tip)
+    # Check native publication, not just direct backend calls in setup. Each fresh
+    # commit needs full readback but no redundant ledger HEAD before the slot PUT.
+    for slot, tip in zip(slots[2:], tips[2:]):
+        key = root + 'lineage/commits/' + tip
+        ops = [(r.method, r.ranged) for r in trace[:slot] if r.path == key]
+        assert ops == [('PUT', False), ('GET', False)], ops
     assert len(set(tips)) == len(tips), tips
     assert [v['version'] for v in verified] == list(range(versions)), verified
     assert [v['commit'] for v in verified] == tips[2:], verified
