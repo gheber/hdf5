@@ -404,7 +404,7 @@ decode_pack_header(bytes_t hdr64) noexcept
 }
 
 result_t<std::optional<leaf_pack_t>>
-leaf_pack_from_encoded(const sha256_t &id, bytes_t encoded)
+leaf_pack_from_encoded(const sha256_t &id, bytes_t encoded, bool scoped)
 {
     auto header = decode_pack_header(encoded);
     if (!header)
@@ -412,7 +412,7 @@ leaf_pack_from_encoded(const sha256_t &id, bytes_t encoded)
     const auto size = std::size_t{header->page_count} * 4;
     if (encoded.size() != k_pack_header_bytes + (std::size_t{header->page_count} << header->page_log2) + size)
         return codec_error(errc_t::invalid_argument, "invalid encoded pack length");
-    if (size > k_max_node_bytes - k_node_header_bytes - 4 - 40 - 8)
+    if (!scoped && size > k_max_node_bytes - k_node_header_bytes - 4 - 40 - 8)
         return std::nullopt;
     const auto table  = encoded.last(size);
     auto       digest = sha256(table);
@@ -703,6 +703,35 @@ decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
     return node;
 }
 
+result_t<std::vector<std::byte>>
+encode_scoped_leaf(const scoped_leaf_t &leaf)
+{
+    const auto count = std::ranges::count_if(leaf, [](const auto &m) { return m.has_value(); });
+    if (!count)
+        return codec_error(errc_t::invalid_argument, "empty scoped leaf");
+    std::vector<std::byte> bytes(k_node_header_bytes + count * k_node_slot_bytes);
+    write_prefix(bytes, "H5OSSCP1");
+    bytes[10] = std::byte{k_extent_page_log2};
+    write_le(bytes, 12, static_cast<std::uint16_t>(count));
+    write_crc(buffer_t(bytes).first(k_node_header_bytes));
+    auto pos = k_node_header_bytes;
+    for (std::uint32_t i = 0; i < leaf.size(); ++i) {
+        const auto &m = leaf[i];
+        if (!m)
+            continue;
+        if (is_all_zero(m->id) || m->pages > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
+            m->ordinal >= m->pages)
+            return codec_error(errc_t::invalid_argument, "invalid scoped mapping");
+        write_le(bytes, pos, i);
+        write_le(bytes, pos + 4, m->pages);
+        write_le(bytes, pos + 8, m->ordinal);
+        write_le(bytes, pos + 12, m->crc);
+        write_id(bytes, pos + 16, m->id);
+        pos += k_node_slot_bytes;
+    }
+    return bytes;
+}
+
 result_t<scoped_leaf_t>
 decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
 {
@@ -748,11 +777,9 @@ namespace {
 constexpr std::uint16_t scoped_version = 3;
 }
 
-result_t<std::vector<std::byte>>
-encode_commit(const commit_t &commit)
+static result_t<std::vector<std::byte>>
+encode_commit_fields(const commit_t &commit, std::uint16_t version)
 {
-    if (commit.scoped)
-        return codec_error(errc_t::unsupported, "read-only scoped commit");
     if (!valid_page_log2(commit.page_log2) || commit.height > k_max_tree_height ||
         commit.external_pack_count != commit.onion_v1.has_value() || !valid_operation(commit) ||
         !valid_root(commit) || !valid_base(commit) || !paired_digests(commit))
@@ -782,7 +809,7 @@ encode_commit(const commit_t &commit)
     for (auto field : fields)
         var_bytes += 2 + static_cast<std::uint32_t>(field.size());
     std::vector<std::byte> bytes(k_commit_header_bytes + var_bytes + k_commit_crc_bytes);
-    write_prefix(bytes, commit_magic, commit.onion_v1 ? k_format_version_v2 : k_format_version_v1);
+    write_prefix(bytes, commit_magic, version);
     bytes[10] = std::byte{commit.page_log2};
     bytes[11] = std::byte{commit.height};
     write_le(bytes, 12, flags);
@@ -811,6 +838,24 @@ encode_commit(const commit_t &commit)
     std::ranges::copy(descriptor, bytes.begin() + cursor);
     write_crc(bytes);
     return bytes;
+}
+
+result_t<std::vector<std::byte>>
+encode_commit(const commit_t &commit)
+{
+    if (commit.scoped)
+        return codec_error(errc_t::unsupported, "scoped commit requires scoped encoder");
+    return encode_commit_fields(commit, commit.onion_v1 ? k_format_version_v2 : k_format_version_v1);
+}
+
+result_t<std::vector<std::byte>>
+encode_scoped_commit(const commit_t &commit)
+{
+    if (!commit.scoped || commit.page_log2 != k_extent_page_log2 || commit.base || commit.onion_v1 ||
+        !commit.height || commit.height > k_max_scoped_height || !commit.eof ||
+        ((commit.eof - 1) >> k_extent_page_log2) >> (8 * commit.height))
+        return codec_error(errc_t::invalid_argument, "invalid scoped commit");
+    return encode_commit_fields(commit, scoped_version);
 }
 
 result_t<std::size_t>

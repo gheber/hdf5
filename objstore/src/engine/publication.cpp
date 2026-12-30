@@ -147,11 +147,14 @@ prepare_advance(session_impl_t &s)
         }
         edits.push_back({page, slot, slot.pack.get()});
     }
-    auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger, s.config.map_policy);
+    const bool scoped = s.config.map_policy == map_policy_t::scoped;
+    auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger, s.config.map_policy,
+                                scoped ? s.geometry.ceil_page(s.eof) : 0);
     if (!root)
         return std::unexpected(std::move(root.error()));
 
     commit_t commit;
+    commit.scoped    = scoped;
     commit.parent_id = s.pin;
     commit.branch    = s.branch;
     commit.page_log2 = s.geometry.log2();

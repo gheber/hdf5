@@ -628,6 +628,12 @@ read_bundle(object_store_t &store, const sha256_t &id)
 #endif
 
 result_t<write_object_result_t>
+write_scoped_leaf(object_store_t &store, const scoped_leaf_t &leaf)
+{
+    return write_object(store, immutable_kind_t::node, encode_scoped_leaf(leaf));
+}
+
+result_t<write_object_result_t>
 write_node(object_store_t &store, const node_t &node)
 {
     return write_object(store, immutable_kind_t::node, encode_node(node));
@@ -664,7 +670,8 @@ read_node_object(object_store_t &store, std::string_view node_id_hex, std::uint8
 result_t<write_object_result_t>
 write_commit(object_store_t &store, const commit_t &commit)
 {
-    return write_object(store, immutable_kind_t::commit, encode_commit(commit));
+    return write_object(store, immutable_kind_t::commit,
+                        commit.scoped ? encode_scoped_commit(commit) : encode_commit(commit));
 }
 
 result_t<commit_t>

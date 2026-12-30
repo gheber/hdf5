@@ -932,6 +932,112 @@ downgrade()
     }
 }
 
+// W1: opt-in scoped creation through the production writer, starting from an empty genesis.
+void
+scoped_writer()
+{
+    base_fixture_t f;
+    test_journal_t owner;
+    genesis_spec_t spec;
+    spec.branch = "scoped";
+    CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
+
+    engine_config_t scoped_cfg;
+    scoped_cfg.map_policy = map_policy_t::scoped;
+    auto writer           = session_t::open_branch_write(*f.store, *owner.journal, "scoped", scoped_cfg).value();
+
+    // Partial pages in three leaves: page 1 (leaf 0), page 300 (leaf 1) and page 66000 (leaf 257, height 3).
+    struct piece_t {
+        std::uint64_t page, offset;
+        std::size_t   len;
+        std::uint8_t  fill;
+    };
+    const std::array<piece_t, 4> pieces{{{1, 10, 100, 0x11},
+                                         {1, 4000, 96, 0x12},
+                                         {300, 0, 1, 0x21},
+                                         {66000, page - 7, 4, 0x31}}};
+    const std::uint64_t          eof = 66001 * page - 3;
+    CHECK(writer->set_eoa(eof));
+    for (const auto &p : pieces) {
+        const bytes_t data(p.len, std::byte{p.fill});
+        CHECK(writer->write(p.page * page + p.offset, data));
+    }
+    CHECK(writer->truncate());
+    CHECK(writer->flush());
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::published);
+    const auto head = read_commit(*f.store, format_hex64(result.commit_id)).value();
+    CHECK(head.scoped && head.height == 3 && head.eof == eof);
+    CHECK(!encode_commit(head)); // A scoped commit has no conventional encoding.
+
+    auto verify = [&](session_t &reader) {
+        CHECK(reader.set_eoa(66001 * page));
+        check_bytes(reader, eof, bytes_t(3));
+        for (const auto &p : pieces)
+            check_bytes(reader, p.page * page + p.offset, bytes_t(p.len, std::byte{p.fill}));
+        // Unwritten parts of partially written pages, and wholly unmapped pages, read as zero.
+        check_bytes(reader, 1 * page, bytes_t(10));
+        check_bytes(reader, 1 * page + 110, bytes_t(4000 - 110));
+        check_bytes(reader, 300 * page + 1, bytes_t(page - 1));
+        check_bytes(reader, 66000 * page, bytes_t(page - 7));
+        check_bytes(reader, 0, bytes_t(page));
+        check_bytes(reader, 2 * page, bytes_t(298 * page));
+        check_bytes(reader, 301 * page, bytes_t(page));
+        check_bytes(reader, 65999 * page, bytes_t(page));
+        // A read spanning a hole, the mapped byte and the next hole.
+        bytes_t span(3 * page, std::byte{77});
+        CHECK(reader.read(299 * page, span));
+        bytes_t expect(3 * page);
+        expect[page] = std::byte{0x21};
+        CHECK(span == expect);
+    };
+    auto by_commit = session_t::open_commit(*f.store, result.commit_id, {}).value();
+    verify(*by_commit);
+    engine_config_t cached;
+    cached.page_cache_max = 4;
+    cached.node_cache_max = 0;
+    auto uncached         = session_t::open_commit(*f.store, result.commit_id, cached).value();
+    verify(*uncached);
+    auto by_branch = session_t::open_branch_read(*f.store, "scoped", {}).value();
+    verify(*by_branch);
+}
+
+// W1 supports creation only. Even opt-in updates must wait for W2.
+void
+scoped_default_refusal()
+{
+    base_fixture_t f;
+    test_journal_t owner;
+    genesis_spec_t spec;
+    spec.branch = "scoped";
+    CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
+    engine_config_t scoped_cfg;
+    scoped_cfg.map_policy = map_policy_t::scoped;
+    {
+        auto writer = session_t::open_branch_write(*f.store, *owner.journal, "scoped", scoped_cfg).value();
+        CHECK(writer->set_eoa(page));
+        CHECK(writer->write(5, bytes_t(3, std::byte{9})));
+        CHECK(writer->truncate());
+        CHECK(writer->publish().status == publish_status_t::published);
+    }
+    const auto before = read_ref(*f.store, "scoped").value();
+    for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid, map_policy_t::scoped}) {
+        engine_config_t cfg;
+        cfg.map_policy = policy;
+        check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", cfg), errc_t::unsupported,
+                    reason_t::read_only);
+    }
+    check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", {}), errc_t::unsupported,
+                reason_t::read_only);
+    CHECK(read_ref(*f.store, "scoped").value() == before); // Refusal changed nothing.
+
+    auto reader = session_t::open_branch_read(*f.store, "scoped", {}).value();
+    CHECK(reader->set_eoa(page));
+    bytes_t expect(12);
+    std::fill_n(expect.begin() + 5, 3, std::byte{9});
+    check_bytes(*reader, 0, expect);
+}
+
 void
 rewrite()
 {
@@ -976,6 +1082,8 @@ main()
         import_layout();
         same_id_overwrite();
         downgrade();
+        scoped_writer();
+        scoped_default_refusal();
         rewrite();
     });
 }

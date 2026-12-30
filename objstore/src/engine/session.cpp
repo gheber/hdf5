@@ -121,6 +121,10 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     if (s.snapshot.scoped)
         return std::unexpected(
             engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
+    if (config.map_policy == map_policy_t::scoped &&
+        (s.geometry.log2() != k_extent_page_log2 || s.snapshot.parent_id || s.snapshot.eof ||
+         s.snapshot.height || s.snapshot.base || s.snapshot.onion_v1))
+        return std::unexpected(argument_error(reason_t::bad_config));
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
         return std::unexpected(argument_error(capacity.error()));
@@ -1227,7 +1231,7 @@ namespace {
 // or compute a second set of page checksums to construct a leaf.
 result_t<write_object_result_t>
 upload_pack(object_store_t &store, std::uint8_t log2, std::span<const std::byte> payload,
-            std::shared_ptr<const leaf_pack_t> &pack)
+            std::shared_ptr<const leaf_pack_t> &pack, bool scoped)
 {
     auto encoded = encode_pack(log2, payload);
     if (!encoded)
@@ -1235,7 +1239,7 @@ upload_pack(object_store_t &store, std::uint8_t log2, std::span<const std::byte>
     auto digest = sha256(*encoded);
     if (!digest)
         return std::unexpected(std::move(digest.error()));
-    auto metadata = leaf_pack_from_encoded(*digest, *encoded);
+    auto metadata = leaf_pack_from_encoded(*digest, *encoded, scoped);
     if (!metadata)
         return std::unexpected(std::move(metadata.error()));
     if (*metadata)
@@ -1252,9 +1256,10 @@ upload_pack(object_store_t &store, std::uint8_t log2, std::span<const std::byte>
 
 eresult_t<sha256_t>
 staged_writer_t::pack(object_store_t &store, staged_ledger_t &ledger, std::uint8_t log2,
-                      std::span<const std::byte> payload, std::shared_ptr<const leaf_pack_t> &metadata)
+                      std::span<const std::byte> payload, std::shared_ptr<const leaf_pack_t> &metadata,
+                      bool scoped)
 {
-    return finish(store, &ledger, immutable_kind_t::pack, upload_pack(store, log2, payload, metadata));
+    return finish(store, &ledger, immutable_kind_t::pack, upload_pack(store, log2, payload, metadata, scoped));
 }
 
 eresult_t<void>
@@ -1289,7 +1294,8 @@ session_impl_t::stage_packs()
         std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t                    discarded;
         auto                               written =
-            staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack);
+            staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack,
+                                  s.config.map_policy == map_policy_t::scoped);
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

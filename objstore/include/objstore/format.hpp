@@ -118,7 +118,7 @@ struct commit_t {
     std::uint8_t                         height              = 0;
     std::string                          provenance;
     std::optional<commit_base_binding_t> onion_v1;
-    bool                                 scoped = false; // Read-only version 3.
+    bool                                 scoped = false; // Version 3 uses a separate encoder.
 };
 
 struct ref_head_t {
@@ -135,6 +135,8 @@ struct scoped_mapping_t {
     std::uint32_t pages, ordinal, crc;
 };
 using scoped_leaf_t = std::array<std::optional<scoped_mapping_t>, k_node_fanout_m1>;
+result_t<std::vector<std::byte>> encode_scoped_leaf(const scoped_leaf_t &leaf);
+result_t<std::vector<std::byte>> encode_scoped_commit(const commit_t &commit);
 // When supplied, verify the object ID after checking the header and length, before decoding mappings.
 result_t<scoped_leaf_t> decode_scoped_leaf(std::span<const std::byte> bytes,
                                            const sha256_t            *expected_id = nullptr) noexcept;
@@ -146,9 +148,10 @@ result_t<std::vector<std::byte>> encode_pack(std::uint8_t               page_log
 // Only the first 64 bytes are inspected, not the payload or checksum table.
 result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noexcept;
 
-// Capture the complete table from a freshly encoded pack if it can fit a leaf.
+// Scoped staging also needs tables too large for a conventional compact leaf.
 result_t<std::optional<leaf_pack_t>> leaf_pack_from_encoded(const sha256_t            &id,
-                                                            std::span<const std::byte> encoded);
+                                                            std::span<const std::byte> encoded,
+                                                            bool scoped = false);
 result_t<std::vector<std::byte>>     encode_node(const node_t &node);
 // Legacy walkers must not mistake extents for child nodes.
 result_t<node_t> decode_node(std::span<const std::byte> bytes) noexcept;

@@ -442,7 +442,7 @@ radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &
 
 eresult_t<radix_root_t>
 radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
-                 staged_ledger_t *ledger, map_policy_t policy)
+                 staged_ledger_t *ledger, map_policy_t policy, std::uint64_t scoped_pages)
 {
     if (!valid_root(root))
         return corrupt("invalid radix root");
@@ -467,7 +467,14 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     }
 #endif
     auto height = root.height;
-    if (!edits.empty()) {
+    if (policy == map_policy_t::scoped) {
+        if (root.height || binding_ || geometry_.log2() != k_extent_page_log2 || !ledger ||
+            edits.empty() || scoped_pages > geometry_.page_limit() || edits.back().page >= scoped_pages)
+            return invalid("scoped creation requires a nonempty native 4 KiB mapping within EOF");
+        // Even trailing holes must be addressable by the v3 root.
+        height = (std::bit_width((scoped_pages - 1) | 1ULL) + 7) / 8;
+    }
+    else if (!edits.empty()) {
         const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
         height          = std::max<std::uint8_t>(height, (bits + 7) / 8);
     }
@@ -505,6 +512,27 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     if (edits.empty() && old.height == height && (!at_root || height == 1) && height < k_max_tree_height &&
         mask_from - base >= (1ULL << (8 * height)))
         return old;
+
+    if (height == 1 && policy == map_policy_t::scoped) {
+        scoped_leaf_t leaf{};
+        for (const auto &edit : edits) {
+            const auto *pack    = edit.pack;
+            const auto  ordinal = (edit.slot.byte_offset - k_pack_header_bytes) / geometry_.size();
+            if (!pack || pack->id != edit.slot.object_id || pack->header.page_log2 != geometry_.log2() ||
+                ordinal >= pack->header.page_count || pack->crcs.size() != 4ULL * pack->header.page_count)
+                return invalid("invalid staged scoped pack metadata");
+            std::uint32_t crc = 0;
+            for (unsigned j = 0; j < 4; ++j)
+                crc |= std::to_integer<std::uint32_t>(pack->crcs[4 * ordinal + j]) << (8 * j);
+            leaf[edit.page - base] = scoped_mapping_t{pack->id, pack->header.page_count,
+                                                       static_cast<std::uint32_t>(ordinal), crc};
+        }
+        auto written = staged_writer_t::scoped_leaf(store_, *ledger, leaf,
+                                                    observations_ ? &observations_->stats : nullptr);
+        if (!written)
+            return std::unexpected(std::move(written.error()));
+        return radix_root_t{*written, height};
+    }
 
     node_t node;
     // At most one uploaded direct leaf child of this level-1 node waits here for its sibling.
@@ -576,7 +604,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             const auto *source = is_extent(slot.kind) ? &slot : nullptr;
             if (!child.height && group.empty() && !source)
                 continue;
-            const bool collapse = at_root && i == 0 && !occupied;
+            const bool collapse = at_root && i == 0 && !occupied && policy != map_policy_t::scoped;
             const bool pair     = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
             auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
                                     replacing, source, pair ? &pending : nullptr);
@@ -789,6 +817,18 @@ staged_writer_t::bundle(object_store_t &store, staged_ledger_t &ledger, const no
     return finish(store, &ledger, immutable_kind_t::node, std::move(upload));
 }
 #endif
+
+eresult_t<sha256_t>
+staged_writer_t::scoped_leaf(object_store_t &store, staged_ledger_t &ledger, const scoped_leaf_t &leaf,
+                             index_stats_t *stats)
+{
+    auto upload = write_scoped_leaf(store, leaf);
+    if (stats && upload) {
+        ++stats->rewritten_nodes[0];
+        stats->serialized_bytes[0] += upload->encoded_size;
+    }
+    return finish(store, &ledger, immutable_kind_t::node, std::move(upload));
+}
 
 eresult_t<sha256_t>
 staged_writer_t::node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,
