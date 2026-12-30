@@ -1,11 +1,11 @@
 #!/bin/sh
-# Standalone build of append.cpp outside git. Uses the existing Release libraries of merge-adaptive-576ee7f and
+# Standalone build of append.cpp outside git. Uses the existing Release libraries of shaw-002846 and
 # the matching HDF5 prefix. Run from anywhere: sh append_build.sh   (compile is single-threaded; max -j4 rule)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OBJ=$(cd "$HERE/../.." && pwd)
 WS=${WORKSPACE:-$(cd "$HERE" && while [ "$(basename "$PWD")" != worktrees ] && [ "$PWD" != / ]; do cd ..; done; cd ..; pwd)}
-LIBS=${LIBS:-$WS/build/objstore/release/merge-adaptive-576ee7f}
+LIBS=${LIBS:-$WS/build/objstore/release/shaw-002846}
 OUT=${OUT:-$WS/build/objstore/release/shaw-002846-native}
 H5=${H5:-$HOME/.local}
 mkdir -p "$OUT"
