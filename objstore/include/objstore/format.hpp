@@ -13,13 +13,13 @@
 
 namespace objstore {
 
-inline constexpr std::uint16_t k_format_version_v1   = 1;
-inline constexpr std::uint16_t k_format_version_v2   = 2;
-inline constexpr std::uint8_t  k_min_page_log2       = 5;
-inline constexpr std::uint8_t  k_max_page_log2       = 16;
-inline constexpr std::uint8_t  k_max_tree_height     = 8;
+inline constexpr std::uint16_t k_format_version_v1 = 1;
+inline constexpr std::uint16_t k_format_version_v2 = 2;
+inline constexpr std::uint8_t  k_min_page_log2     = 5;
+inline constexpr std::uint8_t  k_max_page_log2     = 16;
+inline constexpr std::uint8_t  k_max_tree_height   = 8;
 // 52 page-index bits at 4 KiB: seven levels already cover them, the top one only partially.
-inline constexpr std::uint8_t  k_max_scoped_height    = 7;
+inline constexpr std::uint8_t  k_max_scoped_height   = 7;
 inline constexpr std::uint16_t k_node_fanout_m1      = 256;
 inline constexpr std::uint8_t  k_extent_page_log2    = 12;
 inline constexpr std::uint64_t k_extent_bytes        = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
@@ -137,7 +137,7 @@ struct scoped_mapping_t {
 using scoped_leaf_t = std::array<std::optional<scoped_mapping_t>, k_node_fanout_m1>;
 // When supplied, verify the object ID after checking the header and length, before decoding mappings.
 result_t<scoped_leaf_t> decode_scoped_leaf(std::span<const std::byte> bytes,
-                                         const sha256_t *expected_id = nullptr) noexcept;
+                                           const sha256_t            *expected_id = nullptr) noexcept;
 
 // Pure byte codecs. Invalid encoder inputs return invalid_argument. Decoders
 // distinguish truncated records (short_object) from malformed ones (corrupt).

@@ -208,7 +208,7 @@ void
 scoped_reads()
 {
     fixture_t f;
-    auto leaf = [&](unsigned ordinal) {
+    auto      leaf = [&](unsigned ordinal) {
         bytes_t data(80);
         std::memcpy(data.data(), "H5OSSCP1", 8);
         put(data, 8, 1, 2);
@@ -228,7 +228,7 @@ scoped_reads()
         c.height       = height;
         c.eof          = height == 1 ? page : 256 * page + 1;
         c.root_node_id = root;
-        auto wire = encode_commit(c).value();
+        auto wire      = encode_commit(c).value();
         put(wire, 8, 3, 2);
         put(wire, 172, crc32c(std::span(wire).first(172)));
         put(wire, wire.size() - 4, crc32c(std::span(wire).first(wire.size() - 4)));
@@ -245,33 +245,33 @@ scoped_reads()
     };
     const auto good = pin(leaf(2));
     traffic_t  calls(*f.store);
-    auto open = [&](sha256_t id, unsigned capacity, unsigned nodes = 2) {
+    auto       open = [&](sha256_t id, unsigned capacity, unsigned nodes = 2) {
         engine_config_t cfg;
         cfg.page_cache_max = capacity;
         cfg.node_cache_max = nodes;
-        auto reader = session_t::open_commit(calls, id, cfg).value();
+        auto reader        = session_t::open_commit(calls, id, cfg).value();
         CHECK(reader->set_eoa(257 * page));
         return reader;
     };
     bytes_t out(2, std::byte{77});
     // The generic codec permits a zero-population bitmap, but a committed root cannot be empty.
     node_t empty;
-    empty.level = 1;
+    empty.level       = 1;
     auto empty_reader = open(pin_root(write_node(*f.store, empty).value().id, 2), 1);
     check_error(empty_reader->read(0, out), errc_t::corrupt);
     CHECK(out == bytes_t(2, std::byte{77}) && calls.gets == 0);
 
     // Keep the original ID so a digest-first reader would misclassify both truncations.
-    const auto victim = f.save_node(leaf(0));
+    const auto victim       = f.save_node(leaf(0));
     const auto path_to_leaf = f.dir.lineage_root() / "nodes" / format_hex64(victim);
-    auto truncated = open(pin_root(victim, 1), 1);
+    auto       truncated    = open(pin_root(victim, 1), 1);
     std::filesystem::resize_file(path_to_leaf, leaf(0).size() - 1);
     check_error(truncated->read(0, out), errc_t::short_object);
     std::filesystem::resize_file(path_to_leaf, k_node_header_bytes - 1);
     check_error(truncated->read(0, out), errc_t::short_object);
     CHECK(out == bytes_t(2, std::byte{77}) && calls.gets == 0);
 
-    auto reader = open(good, 1);
+    auto reader       = open(good, 1);
     calls.damage_node = true;
     check_error(reader->read(0, out), errc_t::corrupt);
     CHECK(calls.gets == 0);
@@ -287,8 +287,8 @@ scoped_reads()
     check_bytes(*reader, 256 * page, bytes_t{std::byte{43}, std::byte{}});
     // At one node only the leaf survives. At zero, even a warm page needs both nodes again.
     for (unsigned nodes : {0, 1, 2}) {
-        auto limited = open(good, 1, nodes);
-        const auto before = calls.nodes_read;
+        auto       limited = open(good, 1, nodes);
+        const auto before  = calls.nodes_read;
         check_bytes(*limited, 0, std::span(f.payload).subspan(page, 1));
         CHECK(calls.nodes_read == before + 2);
         check_bytes(*limited, 0, std::span(f.payload).subspan(page, 1));
@@ -312,13 +312,14 @@ scoped_reads()
     // The physical checksum table would not fit even in an otherwise empty node.
     bytes_t large(4096 * page);
     large[4095 * page] = std::byte{123};
-    const auto pack = write_pack(*f.store, 12, large).value();
-    auto one = leaf(1);
+    const auto pack    = write_pack(*f.store, 12, large).value();
+    auto       one     = leaf(1);
     put(one, 36, 4096);
     put(one, 40, 4095);
     put(one, 44, crc32c(std::span(large).last(page)));
     std::memcpy(one.data() + 48, pack.id.data(), 32);
-    auto single = session_t::open_commit(*f.store, pin_root(f.save_node(one), 1), {.page_cache_max = 0}).value();
+    auto single =
+        session_t::open_commit(*f.store, pin_root(f.save_node(one), 1), {.page_cache_max = 0}).value();
     CHECK(single->set_eoa(page));
     check_bytes(*single, 0, std::span(large).last(page));
     for (std::size_t n = 0; n < one.size(); ++n)
@@ -378,7 +379,7 @@ scoped_depth()
         if (!level)
             return in.front().second;
         node_t node;
-        node.level = level;
+        node.level       = level;
         const auto shift = 8 * (level - 1);
         for (std::size_t i = 0; i < in.size();) {
             const auto digit = (in[i].first >> shift) & 255;
@@ -451,12 +452,14 @@ scoped_depth()
         // Sparse reads spanning a hole, a mapped page and the next hole.
         const auto eof  = UINT64_MAX;
         const auto last = (1ULL << 52) - 1;
-        const auto id   = pin_root(tree(7, {{0, f.save_node(leaf(1, 1))}, {last / 256, f.save_node(leaf(255, 2))}}), 7, eof);
-        auto       r    = open(id, eof, 0, 0);
-        bytes_t    span(3 * page, std::byte{77});
+        const auto id   = pin_root(
+            tree(7, {{0, f.save_node(leaf(1, 1))}, {last / 256, f.save_node(leaf(255, 2))}}), 7, eof);
+        auto    r = open(id, eof, 0, 0);
+        bytes_t span(3 * page, std::byte{77});
         CHECK(r->read(0, span));
         CHECK(std::ranges::equal(std::span(span).first(page), bytes_t(page)));
-        CHECK(std::ranges::equal(std::span(span).subspan(page, page), std::span(f.payload).subspan(page, page)));
+        CHECK(std::ranges::equal(std::span(span).subspan(page, page),
+                                 std::span(f.payload).subspan(page, page)));
         CHECK(std::ranges::equal(std::span(span).last(page), bytes_t(page)));
         // Only 4095 bytes of the last page are logical; the 4096th would overflow the address space.
         bytes_t final_page(page - 1, std::byte{77});
@@ -471,13 +474,17 @@ scoped_depth()
     const auto one       = tree(1, {{0, good_leaf}});
     const auto three     = tree(3, {{0, good_leaf}});
     for (auto [root, height, eof] : std::vector<std::tuple<sha256_t, unsigned, std::uint64_t>>{
-             {one, 8, page}, {one, 1, 0}, {one, 1, (1ULL << 20) + 1}, {tree(2, {{0, good_leaf}}), 2, (1ULL << 28) + 1},
-             {three, 3, (1ULL << 36) + 1}, {three, 3, 0}}) {
+             {one, 8, page},
+             {one, 1, 0},
+             {one, 1, (1ULL << 20) + 1},
+             {tree(2, {{0, good_leaf}}), 2, (1ULL << 28) + 1},
+             {three, 3, (1ULL << 36) + 1},
+             {three, 3, 0}}) {
         commit_t c;
-        c.branch = "main";
-        c.op_id  = mint_id128().value();
-        c.height = height;
-        c.eof    = eof ? eof : 1;
+        c.branch       = "main";
+        c.op_id        = mint_id128().value();
+        c.height       = height;
+        c.eof          = eof ? eof : 1;
         c.root_node_id = root;
         auto wire      = encode_commit(c).value();
         put(wire, 8, 3, 2);
@@ -493,9 +500,9 @@ scoped_depth()
     {
         // Height zero: a scoped commit without a tree is illegal.
         commit_t c;
-        c.branch = "main";
-        c.op_id  = mint_id128().value();
-        c.eof    = page;
+        c.branch  = "main";
+        c.op_id   = mint_id128().value();
+        c.eof     = page;
         auto wire = encode_commit(c).value();
         put(wire, 8, 3, 2);
         put(wire, 172, crc32c(std::span(wire).first(172)));
@@ -506,7 +513,8 @@ scoped_depth()
     }
 
     // Damaged or illegal interior structure fails on first use and never touches a pack.
-    auto child_node = [&](unsigned level, unsigned slot, const sha256_t &child, slot_kind_t kind = slot_kind_t::child) {
+    auto child_node = [&](unsigned level, unsigned slot, const sha256_t &child,
+                          slot_kind_t kind = slot_kind_t::child) {
         node_t n;
         n.level       = level;
         n.slots[slot] = {kind, child, 0};
@@ -514,12 +522,13 @@ scoped_depth()
     };
     const auto wrong_level = child_node(1, 0, good_leaf); // Level 1 where the root must be level 2.
     const auto mid_level   = child_node(2, 0, child_node(2, 0, good_leaf)); // Level 2 below a level 2 root.
-    node_t empty;
+    node_t     empty;
     empty.level = 2;
     node_t extent;
     extent.level    = 1;
     extent.slots[0] = {slot_kind_t::native_extent, f.pack.id, 64};
-    const auto beyond = child_node(2, 3, child_node(1, 0, good_leaf)); // Child at group 768 with EOF below it.
+    const auto beyond =
+        child_node(2, 3, child_node(1, 0, good_leaf)); // Child at group 768 with EOF below it.
     for (auto [root, height, eof] : std::vector<std::tuple<sha256_t, unsigned, std::uint64_t>>{
              {child_node(6, 16, tree(6, {{0, good_leaf}})), 7, UINT64_MAX}, // First illegal root digit.
              {wrong_level, 3, 2ULL << 24},
@@ -535,7 +544,7 @@ scoped_depth()
         }
     }
     {
-        const auto eof = 2ULL << 24;
+        const auto eof    = 2ULL << 24;
         auto       reader = open(pin_root(three, 3, eof), eof, 1, 3);
         calls.damage_node = true;
         check_error(reader->read(0, out), errc_t::corrupt);
@@ -548,7 +557,7 @@ scoped_depth()
         auto       r   = open(pin_root(tree(3, {{0, f.save_node(leaf(100, 1))}}), 3, eof), eof, 1, 1);
         check_bytes(*r, 100 * page, std::span(f.payload).subspan(page, 1));
         const auto short_eof = 100 * page;
-        auto       bad       = open(pin_root(tree(3, {{0, f.save_node(leaf(100, 1))}}), 3, short_eof), short_eof, 1, 1);
+        auto bad = open(pin_root(tree(3, {{0, f.save_node(leaf(100, 1))}}), 3, short_eof), short_eof, 1, 1);
         check_error(bad->read(0, out), errc_t::corrupt);
     }
 
@@ -556,11 +565,13 @@ scoped_depth()
     {
         const auto eof  = 600 * page;
         const auto root = tree(3, {{0, f.save_node(leaf(1, 1))}, {1, f.save_node(leaf(1, 2))}});
-        for (auto [nodes, expected] : std::vector<std::pair<unsigned, unsigned>>{{0, 9}, {1, 9}, {2, 9}, {3, 5}}) {
+        for (auto [nodes, expected] :
+             std::vector<std::pair<unsigned, unsigned>>{{0, 9}, {1, 9}, {2, 9}, {3, 5}}) {
             auto       r      = open(pin_root(root, 3, eof), eof, 0, nodes);
             const auto before = calls.nodes_read;
             for (unsigned i = 0; i < 3; ++i)
-                check_bytes(*r, (i % 2 ? 257 : 1) * page, std::span(f.payload).subspan((i % 2 ? 2 : 1) * page, 1));
+                check_bytes(*r, (i % 2 ? 257 : 1) * page,
+                            std::span(f.payload).subspan((i % 2 ? 2 : 1) * page, 1));
             CHECK(calls.nodes_read - before == expected);
         }
     }
@@ -568,14 +579,14 @@ scoped_depth()
     // Claims survive eviction at every height: conflicting checksums in a distant leaf are corrupt.
     for (unsigned height : {2u, 3u, 7u}) {
         for (unsigned nodes : {0u, 1u, 2u}) {
-            auto       bad = leaf(1, 1);
+            auto bad = leaf(1, 1);
             bad[44] ^= std::byte{2};
             const auto last = height == 7 ? (1ULL << 44) - 1 : (1ULL << (8 * (height - 1))) - 1;
             const auto eof  = height == 7 ? UINT64_MAX : ((last + 1) << 20);
             const auto root = tree(height, {{0, f.save_node(leaf(1, 1))}, {last, f.save_node(bad)}});
             auto       r    = open(pin_root(root, height, eof), eof, 1, nodes);
             check_bytes(*r, page, std::span(f.payload).subspan(page, 1));
-            bytes_t one_byte(1);
+            bytes_t    one_byte(1);
             const auto before = calls.pack_stats;
             check_error(r->read((last << 20) + page, one_byte), errc_t::corrupt);
             CHECK(calls.pack_stats == before);

@@ -710,8 +710,8 @@ decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
         return codec_error(errc_t::short_object, "short scoped header");
     const auto count = read_le<std::uint16_t>(bytes, 12);
     if (!valid_header(bytes.first(k_node_header_bytes), "H5OSSCP1") ||
-        bytes[10] != std::byte{k_extent_page_log2} || bytes[11] != std::byte{} ||
-        !count || count > k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
+        bytes[10] != std::byte{k_extent_page_log2} || bytes[11] != std::byte{} || !count ||
+        count > k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
         return codec_error(errc_t::corrupt, "invalid scoped header");
     const auto size = k_node_header_bytes + count * k_node_slot_bytes;
     if (bytes.size() != size)
@@ -726,7 +726,8 @@ decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
     }
     scoped_leaf_t leaf{};
     unsigned      next = 0;
-    for (auto tail = bytes.subspan(k_node_header_bytes); !tail.empty(); tail = tail.subspan(k_node_slot_bytes)) {
+    for (auto tail = bytes.subspan(k_node_header_bytes); !tail.empty();
+         tail      = tail.subspan(k_node_slot_bytes)) {
         const auto slot = read_le<std::uint32_t>(tail, 0);
         if (slot < next || slot >= leaf.size())
             return codec_error(errc_t::corrupt, "invalid scoped slot");
@@ -866,8 +867,8 @@ try {
     if (!valid_root(commit))
         return codec_error(errc_t::corrupt, "inconsistent commit root");
 
-    commit.scoped     = read_le<std::uint16_t>(bytes, 8) == scoped_version;
-    commit.eof        = read_le<std::uint64_t>(bytes, 64);
+    commit.scoped = read_le<std::uint16_t>(bytes, 8) == scoped_version;
+    commit.eof    = read_le<std::uint64_t>(bytes, 64);
     // Height 7 and above span the whole 64-bit address space; never form the shift then.
     if (commit.scoped &&
         (!commit.eof || (commit.height < 7 && commit.eof > (1ULL << (12 + 8 * commit.height)))))

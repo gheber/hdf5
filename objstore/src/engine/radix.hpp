@@ -61,7 +61,7 @@ class radix_t {
     // The caller loads and verifies the scoped leaf itself, so no leaf is cached here.
     eresult_t<std::optional<sha256_t>> scoped_leaf(radix_root_t root, std::uint64_t page,
                                                    std::uint64_t mask_from, unsigned &depth);
-    void scoped_read(std::size_t decoded_bytes) noexcept;
+    void                               scoped_read(std::size_t decoded_bytes) noexcept;
     void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf,
                        std::size_t admitted_bytes = 0) noexcept;
 
@@ -78,8 +78,8 @@ class radix_t {
         index_stats_t           stats;
         std::set<std::uint64_t> regions;
         std::size_t             scoped_cache_bytes = 0;
-        void finish(std::uint64_t page, unsigned depth, const node_t *terminal,
-                    const scoped_leaf_t *scoped = nullptr) noexcept;
+        void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal,
+                                       const scoped_leaf_t *scoped = nullptr) noexcept;
     };
     bool            valid_page(const node_slot_t &slot) const;
     eresult_t<void> merge_packs(node_t &node, std::span<const radix_edit_t> leaf_edits);

@@ -24,8 +24,7 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
       radix(store, geometry,
             snapshot.scoped ? (config.node_cache_max ? config.node_cache_max - 1 : 0) : config.node_cache_max,
             binding, config.index_stats),
-      eof(snapshot.eof),
-      base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
+      eof(snapshot.eof), base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
 
@@ -105,9 +104,10 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
-    auto      &s        = *(*session)->impl_;
+    auto &s = *(*session)->impl_;
     if (s.snapshot.scoped)
-        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
+        return std::unexpected(
+            engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
         return std::unexpected(argument_error(capacity.error()));
@@ -371,13 +371,13 @@ session_impl_t::locate_scoped(std::uint64_t page)
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
     };
     unsigned depth = 0;
-    auto found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
+    auto     found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
     if (!found)
         return std::unexpected(std::move(found.error()));
     if (!*found)
         return std::nullopt;
-    const auto id = **found;
-    auto wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
+    const auto id   = **found;
+    auto       wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
     if (!wire) {
         radix.scoped_read(0);
         return std::unexpected(store_error(std::move(wire.error())));
@@ -394,7 +394,8 @@ session_impl_t::locate_scoped(std::uint64_t page)
         if (group * k_node_fanout_m1 + i >= mask_from)
             return corrupt("scoped mapping beyond EOF");
         auto &claim = scoped_claims.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+        if (claim.pages != m->pages ||
+            claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
             return corrupt("conflicting scoped pack claims");
     }
     if (!config.node_cache_max) {
@@ -410,8 +411,8 @@ session_impl_t::locate_scoped(std::uint64_t page)
 eresult_t<bool>
 session_impl_t::copy_scoped(std::uint64_t addr, std::span<std::byte> out)
 {
-    const auto page = geometry.page_of(addr);
-    auto located = locate_scoped(page);
+    const auto page    = geometry.page_of(addr);
+    auto       located = locate_scoped(page);
     if (!located)
         return std::unexpected(std::move(located.error()));
     const auto &m = *located;
@@ -420,7 +421,7 @@ session_impl_t::copy_scoped(std::uint64_t addr, std::span<std::byte> out)
     const auto id     = format_hex64(m->id);
     const auto size   = k_pack_header_bytes + m->pages * (geometry.size() + 4);
     const auto offset = k_pack_header_bytes + m->ordinal * geometry.size();
-    auto actual = store.stat_immutable(immutable_kind_t::pack, id);
+    auto       actual = store.stat_immutable(immutable_kind_t::pack, id);
     if (!actual || actual->size != size) {
         drop_pack(m->id);
         if (!actual)
@@ -429,12 +430,12 @@ session_impl_t::copy_scoped(std::uint64_t addr, std::span<std::byte> out)
                                               reason_t::none, "wrong scoped pack length"});
     }
     const auto cacheable = config.page_cache_max != 0;
-    const auto key = cacheable ? cache_key(page) : 0;
-    auto emit = [&](const bytes_t &bytes) {
+    const auto key       = cacheable ? cache_key(page) : 0;
+    auto       emit      = [&](const bytes_t &bytes) {
         std::ranges::copy(std::span(bytes).subspan(geometry.offset_of(addr), out.size()), out.begin());
     };
-    if (auto hit = clean.find(key); hit != clean.end() && hit->second.pack == m->id &&
-        hit->second.byte_offset == offset) {
+    if (auto hit = clean.find(key);
+        hit != clean.end() && hit->second.pack == m->id && hit->second.byte_offset == offset) {
         count_warm_check(false);
         count_pages(true, 1);
         touch_page(page);
@@ -442,12 +443,13 @@ session_impl_t::copy_scoped(std::uint64_t addr, std::span<std::byte> out)
         return true;
     }
     bytes_t bytes(geometry.size());
-    auto read = store.get_checked_pack_range(id, size, offset, bytes);
+    auto    read = store.get_checked_pack_range(id, size, offset, bytes);
     if (!read || crc32c(bytes) != m->crc) {
         drop_pack(m->id);
         if (!read)
             return std::unexpected(store_error(std::move(read.error())));
-        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "scoped page checksum mismatch"});
+        return std::unexpected(
+            engine_error_t{errc_t::corrupt, reason_t::none, "scoped page checksum mismatch"});
     }
     emit(bytes);
     if (cacheable) {
