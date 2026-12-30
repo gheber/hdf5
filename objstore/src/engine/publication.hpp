@@ -5,25 +5,43 @@
 
 namespace objstore {
 
-// M1 computes the digest and length from the same encoded bytes sent to the store.
-// A failed put has no receipt, but must still poison the publication ledger.
-inline eresult_t<sha256_t>
-stage_upload(object_store_t &store, staged_ledger_t *ledger, immutable_kind_t kind,
-             result_t<write_object_result_t> written)
-{
-    if (written && ledger) {
-        auto recorded = ledger->record(store, kind, written->id, written->encoded_size, written->receipt);
-        if (!recorded)
-            written = std::unexpected(std::move(recorded.error()));
+// Only these write-and-stage operations can use the store's immediate readback. Their inputs
+// are the intended objects, never receipts from an earlier upload or another store.
+class staged_writer_t {
+  public:
+    static eresult_t<sha256_t> pack(object_store_t &store, staged_ledger_t &ledger, std::uint8_t log2,
+                                    std::span<const std::byte> payload,
+                                    std::shared_ptr<const leaf_pack_t> &metadata);
+    static eresult_t<sha256_t> node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,
+                                    std::optional<write_object_result_t> *pending_sibling, index_stats_t *stats);
+    static eresult_t<sha256_t> commit(object_store_t &store, staged_ledger_t &ledger, const commit_t &value);
+
+    static engine_error_t
+    upload_error(error_t error)
+    {
+        const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
+        return {error.code, reason, std::move(error.message)};
     }
-    else if (!written && ledger)
-        ledger->veto(written.error());
-    if (written)
+
+  private:
+    static eresult_t<sha256_t>
+    finish(object_store_t &store, staged_ledger_t *ledger, immutable_kind_t kind,
+           result_t<write_object_result_t> written)
+    {
+        if (!written) {
+            if (ledger)
+                ledger->veto(written.error());
+            return std::unexpected(upload_error(std::move(written.error())));
+        }
+        if (ledger) {
+            auto recorded = ledger->verify(store, kind, written->id, written->encoded_size, &written->receipt,
+                                           true);
+            if (!recorded)
+                return std::unexpected(upload_error(std::move(recorded.error())));
+        }
         return written->id;
-    auto      &error  = written.error();
-    const auto reason = error.code == errc_t::conflict ? reason_t::conflict : reason_t::upload_failed;
-    return std::unexpected(engine_error_t{error.code, reason, std::move(error.message)});
-}
+    }
+};
 
 struct prepared_publication_t {
     id128_t              op;

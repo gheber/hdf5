@@ -64,11 +64,7 @@ store_commit(object_store_t &store, commit_t &commit, staged_ledger_t &ledger)
     if (!op)
         return std::unexpected(store_error(std::move(op.error())));
     commit.op_id = *op;
-    auto written = write_commit(store, commit);
-    // M1 rejects malformed commit fields before issuing an immutable put.
-    if (!written && written.error().code == errc_t::invalid_argument)
-        return std::unexpected(store_error(std::move(written.error())));
-    return stage_upload(store, &ledger, immutable_kind_t::commit, std::move(written));
+    return staged_writer_t::commit(store, ledger, commit);
 }
 
 preparation_t
@@ -239,6 +235,16 @@ submit(object_store_t &store, local_journal_t &journal, const prepared_publicati
 }
 
 } // namespace
+
+eresult_t<sha256_t>
+staged_writer_t::commit(object_store_t &store, staged_ledger_t &ledger, const commit_t &value)
+{
+    auto written = write_commit(store, value);
+    // M1 rejects malformed commit fields before issuing an immutable put.
+    if (!written && written.error().code == errc_t::invalid_argument)
+        return std::unexpected(store_error(std::move(written.error())));
+    return finish(store, &ledger, immutable_kind_t::commit, std::move(written));
+}
 
 publish_result_t
 create_genesis(object_store_t &store, local_journal_t &journal, const genesis_spec_t &spec)

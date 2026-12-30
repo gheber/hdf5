@@ -397,11 +397,11 @@ staged_ledger_t::record_reuse(object_store_t &store, immutable_kind_t kind, cons
 
 result_t<void>
 staged_ledger_t::verify(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
-                        std::uint64_t intended_size, const put_receipt_t *receipt)
+                        std::uint64_t intended_size, const put_receipt_t *receipt, bool immediate)
 {
     if (error_)
         return std::unexpected(*error_);
-    auto object = validate(store, kind, id, intended_size, receipt);
+    auto object = validate(store, kind, id, intended_size, receipt, nullptr, immediate);
     if (!object) {
         veto(std::move(object.error()));
         return std::unexpected(*error_);
@@ -434,13 +434,18 @@ staged_ledger_t::accept(staged_object_t object)
 result_t<staged_object_t>
 staged_ledger_t::validate(object_store_t &store, immutable_kind_t kind, const sha256_t &id,
                           std::uint64_t intended_size, const put_receipt_t *receipt,
-                          result_t<object_meta_t> *stat) const
+                          result_t<object_meta_t> *stat, bool immediate) const
 {
     staged_object_t object{kind, id, intended_size, {}};
     const auto      hex = format_hex64(id);
     if (!valid_staged(object) || (receipt && (receipt->key != std::string(kind_prefix(kind)) + '/' + hex ||
                                               receipt->sha256 != id || receipt->size != intended_size)))
         return fail(errc_t::corrupt, "staged receipt does not match intended object");
+    // A caller-supplied creation receipt can outlive its attempt. On full-readback stores
+    // treat it as reuse, even on its first presentation. Only the writer knows it just PUT.
+    const bool readback = receipt && receipt->created && store.full_creation_readback();
+    if (immediate && readback && receipt->version.empty())
+        return object; // accept() still checks ledger conflicts and capacity.
     auto meta = stat ? std::move(*stat) : store.stat_immutable(kind, hex);
     if (!meta)
         return std::unexpected(std::move(meta.error()));
@@ -450,7 +455,7 @@ staged_ledger_t::validate(object_store_t &store, immutable_kind_t kind, const sh
     object.version = std::move(meta->version);
     if (auto admitted = admit(object); !admitted)
         return std::unexpected(std::move(admitted.error()));
-    if (!receipt || !receipt->created) {
+    if (!receipt || !receipt->created || readback) {
         auto bytes = store.get_immutable(kind, hex, intended_size);
         if (!bytes)
             return std::unexpected(std::move(bytes.error()));

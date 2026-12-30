@@ -1081,6 +1081,13 @@ upload_pack(object_store_t &store, std::uint8_t log2, std::span<const std::byte>
 }
 } // namespace
 
+eresult_t<sha256_t>
+staged_writer_t::pack(object_store_t &store, staged_ledger_t &ledger, std::uint8_t log2,
+                      std::span<const std::byte> payload, std::shared_ptr<const leaf_pack_t> &metadata)
+{
+    return finish(store, &ledger, immutable_kind_t::pack, upload_pack(store, log2, payload, metadata));
+}
+
 eresult_t<void>
 session_impl_t::stage_packs()
 {
@@ -1112,8 +1119,8 @@ session_impl_t::stage_packs()
         // them independently; never clear or reuse a vetoed publication ledger.
         std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t                    discarded;
-        auto written = stage_upload(s.store, s.sticky ? &discarded : &s.ledger, immutable_kind_t::pack,
-                                    upload_pack(s.store, s.geometry.log2(), payload, pack));
+        auto written = staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(),
+                                             payload, pack);
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

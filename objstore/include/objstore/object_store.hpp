@@ -101,6 +101,14 @@ class object_store_t {
     virtual result_t<put_receipt_t> put_immutable(immutable_kind_t kind, std::string_view id,
                                                   std::span<const std::byte> data) = 0;
 
+    // A successful create includes a full byte and digest readback of the unversioned object.
+    // Only the caller performing the PUT can use this guarantee, never a saved receipt.
+    virtual bool
+    full_creation_readback() const noexcept
+    {
+        return false;
+    }
+
     // Report the raw size without applying the class limit, or not_found.
     virtual result_t<object_meta_t> stat_immutable(immutable_kind_t kind, std::string_view id) = 0;
 

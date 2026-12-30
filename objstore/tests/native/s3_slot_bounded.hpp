@@ -70,6 +70,22 @@ exercise(server_t &server, const run_t &run, auto new_prefix)
     auto store = s3_slot_store_t::loopback(run, access_t::attach, identity);
     CHECK(store);
 
+    // Neither a different store nor the issuing writer can treat a public receipt as fresh.
+    std::array<std::byte, 64> raw{};
+    const auto digest = sha256(raw).value();
+    const auto hex = format_hex64(digest);
+    auto receipt = writer->put_immutable(node, hex, raw);
+    CHECK(receipt && receipt->created);
+    staged_ledger_t ledger;
+    auto start = cursor(server);
+    CHECK(ledger.record(*store, node, digest, raw.size(), *receipt));
+    auto checked = since(server, start);
+    CHECK(checked.head == 2 && checked.get == 1 && !checked.other);
+    start = cursor(server);
+    CHECK(ledger.record(*writer, node, digest, raw.size(), *receipt));
+    checked = since(server, start);
+    CHECK(checked.head == 2 && checked.get == 1 && !checked.other);
+
     // Success: exactly one GET and no HEAD for a node and for a commit; the bytes are the stored bytes.
     auto mark = cursor(server);
     auto got  = store->get_immutable(node, node_id, k_max_node_bytes);
