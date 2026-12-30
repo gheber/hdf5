@@ -178,7 +178,7 @@ genesis(const fs::path &root, uint8_t page_log2)
     genesis_spec_t spec;
     spec.branch    = "main";
     spec.page_log2 = page_log2;
-    spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
+    spec.base      = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
     check_setup(create_genesis(*store, *journal, spec), root, "create genesis");
 }
 
@@ -702,11 +702,12 @@ try {
     const bool map_options = options.contains("--map") || options.contains("--page-log2");
     // Live S3 qualifies exactly two single-option cases, --map=hybrid or --page-log2=15 alone, at the
     // default 1048576 elements and 1024 update elements. Every other combination stays loopback-only.
-    const bool live_map = options.contains("--map") != options.contains("--page-log2") &&
-                          (options.contains("--map") ? w.map == OS_MAP_HYBRID && !w.bundle : w.page_log2 == 15) &&
-                          w.elements == 1048576 && w.width == 1024;
-    if (map_options && ((!port && !live_map) || duplicate ||
-                        ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
+    const bool live_map =
+        options.contains("--map") != options.contains("--page-log2") &&
+        (options.contains("--map") ? w.map == OS_MAP_HYBRID && !w.bundle : w.page_log2 == 15) &&
+        w.elements == 1048576 && w.width == 1024;
+    if (map_options &&
+        ((!port && !live_map) || duplicate || ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
         std::fprintf(stderr,
                      "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
                      "with --page-log2=12; live S3 accepts only --map=hybrid or --page-log2=15 alone "
@@ -717,12 +718,13 @@ try {
         std::fprintf(stderr, "--map=bundle supports at most 1048576 elements\n");
         return 2;
     }
-    const bool s3 =
-        map_options || options.contains("--s3-bucket") || options.contains("--s3-region") || port || allow_live || retain ||
-        prices.read || prices.put || preflight_only || options.contains("--cleanup-scheduled-by") ||
-        options.contains("--campaign-remaining-usd") || options.contains("--transfer-usd-per-gb") ||
-        options.contains("--storage-usd-per-gb-month") || options.contains("--reserve-usd") ||
-        options.contains("--max-s3-requests") || options.contains("--max-s3-bytes");
+    const bool s3 = map_options || options.contains("--s3-bucket") || options.contains("--s3-region") ||
+                    port || allow_live || retain || prices.read || prices.put || preflight_only ||
+                    options.contains("--cleanup-scheduled-by") ||
+                    options.contains("--campaign-remaining-usd") ||
+                    options.contains("--transfer-usd-per-gb") ||
+                    options.contains("--storage-usd-per-gb-month") || options.contains("--reserve-usd") ||
+                    options.contains("--max-s3-requests") || options.contains("--max-s3-bytes");
     if (s3) {
         // Live S3 also needs a cleanup deadline within seven days, both request prices and a campaign
         // budget that covers the worst case. Loopback accepts none of them.
@@ -802,8 +804,8 @@ try {
     if (s3) {
         const auto bytes = base_image(root);
         http.start();
-        store.ptr =
-            objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits, w.bundle);
+        store.ptr = objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits,
+                                            w.bundle);
         if (!store.ptr && !prefix.empty())
             std::fprintf(stderr, "attempted S3 prefix: %s\n", prefix.c_str());
         check(store.ptr && !prefix.empty(), "open S3 writer");

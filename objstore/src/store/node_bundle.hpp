@@ -19,7 +19,7 @@ struct node_bundle_t {
 
 // Private capability, forwarded by the native transaction observer. No public store ABI change.
 struct bundle_store_t {
-    virtual ~bundle_store_t() = default;
+    virtual ~bundle_store_t()                 = default;
     virtual bool uses_bundle() const noexcept = 0;
     // Physical verification, independent of permission to skip a ledger stat.
     virtual bool bundle_readback() const noexcept = 0;

@@ -34,8 +34,16 @@ class s3_slot_store_t final : public objstore::object_store_t, public objstore::
     bool                           concurrent_sibling_heads() const noexcept override;
     objstore::result_t<objstore::put_receipt_t>
     put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override;
-    bool                                        uses_bundle() const noexcept override { return bundle_; }
-    bool bundle_readback() const noexcept override { return full_creation_readback(); }
+    bool
+    uses_bundle() const noexcept override
+    {
+        return bundle_;
+    }
+    bool
+    bundle_readback() const noexcept override
+    {
+        return full_creation_readback();
+    }
     bool                                        full_creation_readback() const noexcept override;
     objstore::result_t<objstore::object_meta_t> stat_immutable(objstore::immutable_kind_t k,
                                                                std::string_view           id) override;

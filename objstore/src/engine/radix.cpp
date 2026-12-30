@@ -325,20 +325,20 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
     if (root.height && uses_node_bundle(store_)) {
         if (shared)
             return invalid("shared bundle cache unsupported");
-        depth = !bundle_ || bundle_id_ != root.root_node_id;
+        depth       = !bundle_ || bundle_id_ != root.root_node_id;
         auto loaded = load_bundle(root, false);
         if (!loaded)
             return std::unexpected(std::move(loaded.error()));
         const auto &leaves = (*loaded)->leaves;
-        const auto region = page / k_node_fanout_m1;
-        auto it = region < k_bundle_leaves ? leaves.find(region) : leaves.end();
-        const auto *leaf = it == leaves.end() ? nullptr : &it->second.node;
+        const auto  region = page / k_node_fanout_m1;
+        auto        it     = region < k_bundle_leaves ? leaves.find(region) : leaves.end();
+        const auto *leaf   = it == leaves.end() ? nullptr : &it->second.node;
         if (observations_)
             observations_->finish(page, depth, leaf);
         if (!leaf || leaf->slots[page % k_node_fanout_m1].kind == slot_kind_t::empty)
             return std::nullopt;
         const auto &slot = leaf->slots[page % k_node_fanout_m1];
-        auto pack = std::ranges::find(leaf->packs, slot.object_id, &leaf_pack_t::id);
+        auto        pack = std::ranges::find(leaf->packs, slot.object_id, &leaf_pack_t::id);
         if (pack == leaf->packs.end())
             return corrupt("missing bundle pack");
         return radix_slot_t{slot, std::shared_ptr<const leaf_pack_t>(*loaded, &*pack)};
@@ -637,7 +637,7 @@ radix_t::load_bundle(radix_root_t root, bool rebuilding)
         return bundle_;
     auto object = read_bundle(store_, root.root_node_id);
     if (observations_) {
-        auto &stats = observations_->stats;
+        auto      &stats = observations_->stats;
         const auto bytes = object ? object->encoded_size : 0;
         ++stats.misses[1];
         ++stats.store_reads[1];
@@ -654,7 +654,7 @@ radix_t::load_bundle(radix_root_t root, bool rebuilding)
             return std::unexpected(std::move(checked.error()));
     auto ptr = std::make_shared<const node_bundle_t>(std::move(*object));
     if (capacity_) {
-        bundle_ = ptr;
+        bundle_    = ptr;
         bundle_id_ = root.root_node_id;
     }
     return ptr;
@@ -675,10 +675,10 @@ radix_t::rebuild_bundle(radix_root_t root, std::uint64_t mask_from, std::span<co
     }
     for (unsigned index = 0; index < k_bundle_leaves; ++index) {
         const auto start = index * k_node_fanout_m1;
-        const auto end = start + k_node_fanout_m1;
+        const auto end   = start + k_node_fanout_m1;
         const auto split = std::ranges::lower_bound(edits, end, {}, &radix_edit_t::page);
         const auto group = edits.first(split - edits.begin());
-        edits = edits.subspan(group.size());
+        edits            = edits.subspan(group.size());
         if (group.empty() && (mask_from >= end || !next.leaves.contains(index)))
             continue; // Keep the inherited wire record exactly as verified.
         auto &leaf = next.leaves[index];
@@ -701,12 +701,14 @@ radix_t::rebuild_bundle(radix_root_t root, std::uint64_t mask_from, std::span<co
             return invalid("bundle requires compact leaves");
         auto encoded = encode_node(node);
         if (!encoded)
-            return std::unexpected(engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
+            return std::unexpected(
+                engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
         leaf.wire = std::move(*encoded);
     }
     if (next.leaves.empty())
         return radix_root_t{};
-    auto written = staged_writer_t::bundle(store_, ledger, next, observations_ ? &observations_->stats : nullptr);
+    auto written =
+        staged_writer_t::bundle(store_, ledger, next, observations_ ? &observations_->stats : nullptr);
     if (!written)
         return std::unexpected(std::move(written.error()));
     return radix_root_t{*written, 2};

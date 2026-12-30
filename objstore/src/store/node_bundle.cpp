@@ -13,9 +13,9 @@ using bytes_t = std::span<const std::byte>;
 // The stream holds u16-length-prefixed M1 nodes: root, then one exact compact leaf per
 // occupied slot in slot order. Repeated pack tables compress together. No external IDs
 // are followed: child IDs authenticate records, not separately staged objects.
-constexpr std::string_view magic = "OSBNDL01";
-constexpr auto header_bytes = magic.size() + 2;
-constexpr auto max_raw = (1 + k_bundle_leaves) * (2 + k_max_node_bytes);
+constexpr std::string_view magic        = "OSBNDL01";
+constexpr auto             header_bytes = magic.size() + 2;
+constexpr auto             max_raw      = (1 + k_bundle_leaves) * (2 + k_max_node_bytes);
 static_assert(k_max_node_bytes <= UINT16_MAX);
 
 std::size_t
@@ -39,7 +39,7 @@ take_record(bytes_t &bytes)
     if (!valid_node_size(n) || n > bytes.size() - 2)
         return {};
     const auto record = bytes.subspan(2, n);
-    bytes = bytes.subspan(2 + n);
+    bytes             = bytes.subspan(2 + n);
     return record;
 }
 
@@ -58,18 +58,19 @@ decode_bundle(bytes_t bytes)
         return corrupt("invalid node bundle header");
     const auto compressed = length(bytes.subspan(magic.size()));
     if (!compressed || aligned_size(compressed) != bytes.size() ||
-        std::ranges::any_of(bytes.subspan(header_bytes + compressed), [](auto b) { return b != std::byte{}; }))
+        std::ranges::any_of(bytes.subspan(header_bytes + compressed),
+                            [](auto b) { return b != std::byte{}; }))
         return corrupt("invalid node bundle length or padding");
 
     std::vector<std::byte> raw(max_raw);
-    uLongf                 size = raw.size();
+    uLongf                 size     = raw.size();
     uLong                  consumed = compressed;
     if (uncompress2(reinterpret_cast<Bytef *>(raw.data()), &size,
                     reinterpret_cast<const Bytef *>(bytes.data() + header_bytes), &consumed) != Z_OK ||
         consumed != compressed)
         return corrupt("invalid or oversized node bundle stream");
     auto records = bytes_t(raw).first(size);
-    auto root = decode_node(take_record(records));
+    auto root    = decode_node(take_record(records));
     if (!root || root->level != 1)
         return corrupt("invalid bundle root");
 
@@ -82,8 +83,8 @@ decode_bundle(bytes_t bytes)
             continue;
         if (slot.kind != slot_kind_t::child || i >= k_bundle_leaves)
             return corrupt("unsupported bundle root slot");
-        const auto wire = take_record(records);
-        auto digest = sha256(wire);
+        const auto wire   = take_record(records);
+        auto       digest = sha256(wire);
         if (wire.empty() || !digest || *digest != slot.object_id)
             return corrupt("missing or mismatched bundle leaf");
         auto leaf = decode_node_with_extents(wire, k_extent_page_log2);
@@ -118,7 +119,7 @@ encode_bundle(const node_bundle_t &bundle)
     if (!encoded)
         return std::unexpected(std::move(encoded.error()));
     std::vector<std::byte> raw;
-    auto append = [&](bytes_t wire) {
+    auto                   append = [&](bytes_t wire) {
         raw.push_back(static_cast<std::byte>(wire.size() & 255));
         raw.push_back(static_cast<std::byte>(wire.size() >> 8));
         raw.insert(raw.end(), wire.begin(), wire.end());
