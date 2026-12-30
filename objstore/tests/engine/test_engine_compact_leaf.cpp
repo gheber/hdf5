@@ -7,6 +7,7 @@
 #include "counted_store.hpp"
 #include "engine_fixture.hpp"
 #include "../../src/engine/radix.hpp"
+#include "../../src/store/node_bundle.hpp"
 
 using namespace objstore;
 using namespace objstore_test;
@@ -1002,9 +1003,9 @@ scoped_writer()
     verify(*by_branch);
 }
 
-// Only explicit scoped writers may update a scoped head.
+// Only explicit scoped writers may update a scoped head, and bundle stores cannot use that policy.
 void
-scoped_default_refusal()
+scoped_writer_refusals()
 {
     base_fixture_t f;
     test_journal_t owner;
@@ -1013,6 +1014,17 @@ scoped_default_refusal()
     CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
     engine_config_t scoped_cfg;
     scoped_cfg.map_policy = map_policy_t::scoped;
+    struct bundle_store_test_t : counted_store_t, bundle_store_t {
+        using counted_store_t::counted_store_t;
+        bool uses_bundle() const noexcept override { return true; }
+        bool bundle_readback() const noexcept override { return false; }
+    } bundled(*f.store);
+    auto reject_bundle = [&] {
+        check_error(session_t::open_branch_write(bundled, *owner.journal, "scoped", scoped_cfg),
+                    errc_t::invalid_argument, reason_t::bad_config);
+        CHECK(bundled.reads == 0 && bundled.writes() == 0);
+    };
+    reject_bundle(); // Also reject when starting from an empty native map.
     {
         auto writer = session_t::open_branch_write(*f.store, *owner.journal, "scoped", scoped_cfg).value();
         CHECK(writer->set_eoa(page));
@@ -1021,6 +1033,7 @@ scoped_default_refusal()
         CHECK(writer->publish().status == publish_status_t::published);
     }
     const auto before = read_ref(*f.store, "scoped").value();
+    reject_bundle();
     for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid}) {
         engine_config_t cfg;
         cfg.map_policy = policy;
@@ -1085,7 +1098,7 @@ scoped_updates()
         CHECK(writer->set_eoa(size));
         return writer;
     };
-    auto publish = [&](session_t &writer) {
+    auto publish = [&](session_t &writer, bool mapped = true) {
         const auto parent = writer.pinned_commit();
         const auto size   = writer.eof();
         const auto result = writer.publish();
@@ -1093,8 +1106,9 @@ scoped_updates()
         CHECK(read_ref(*f.store, spec.branch).value().head.tip_commit_id == result.commit_id);
         const auto head = read_commit(*f.store, format_hex64(result.commit_id)).value();
         CHECK(head.parent_id == parent && head.eof == size);
-        if (size)
-            CHECK(head.scoped);
+        CHECK(head.scoped == mapped);
+        if (!mapped)
+            CHECK(head.height == 0 && head.root_node_id == sha256_t{});
         return result.commit_id;
     };
     constexpr auto near_leaf = 256 * page;
@@ -1134,10 +1148,19 @@ scoped_updates()
         auto writer = open(calls, eof);
         std::ranges::fill(expected, fill);
         CHECK(writer->write(0, expected) && writer->flush());
-        history.emplace_back(publish(*writer), expected);
+        const auto id = publish(*writer);
+        history.emplace_back(id, expected);
         CHECK(calls.inherited_pack_reads == 0 && calls.external_reads == 0);
-        const auto after = path(history.back().first);
+        const auto after = path(id);
+        // Re-uploading an unchanged object keeps the same digest, so check the PUTs directly.
+        auto put_count = [&](immutable_kind_t kind, const sha256_t &digest) {
+            const auto hex = format_hex64(digest);
+            return std::ranges::count_if(calls.puts, [&](const auto &p) { return p.kind == kind && p.id == hex; });
+        };
+        CHECK(calls.puts.size() == 5 && calls.pack_sizes == std::vector<std::size_t>{k_pack_header_bytes + page + 4});
+        CHECK(put_count(immutable_kind_t::commit, id) == 1);
         for (unsigned i = 0; i < 3; ++i) {
+            CHECK(put_count(immutable_kind_t::node, after[i]) == 1);
             CHECK(before[i] != after[i]);
             CHECK(std::ranges::find(calls.inherited_nodes, format_hex64(before[i])) != calls.inherited_nodes.end());
         }
@@ -1157,10 +1180,10 @@ scoped_updates()
     }
 
     constexpr auto cut = page + 37;
-    auto resize = [&](std::uint64_t size) {
+    auto resize = [&](std::uint64_t size, bool mapped = true) {
         auto writer = open(*f.store, size);
         CHECK(writer->truncate() && writer->eof() == size);
-        return publish(*writer);
+        return publish(*writer, mapped);
     };
     const auto shortened = resize(cut);
     const auto restored  = resize(eof);
@@ -1183,7 +1206,7 @@ scoped_updates()
         CHECK(writer->write(sparse + 17, std::span(sparse_page).subspan(17, 1)));
         sparse_id = publish(*writer);
     }
-    const auto empty = resize(0);
+    const auto empty = resize(0, false);
     {
         auto writer = open(*f.store, eof);
         CHECK(writer->truncate());
@@ -1197,6 +1220,13 @@ scoped_updates()
     bytes_t tail(page);
     tail[7] = std::byte{88};
     check_bytes(*latest, far_leaf, tail);
+
+    // Trimming the only mapped page leaves a conventional empty root with a nonzero EOF.
+    const auto holes = resize(cut, false);
+    auto reopened = session_t::open_branch_read(*f.store, spec.branch, {}).value();
+    CHECK(reopened->pinned_commit() == holes && reopened->eof() == cut && reopened->set_eoa(cut));
+    check_bytes(*reopened, 0, bytes_t(cut));
+
     auto zero = snapshot(empty, 0);
     check_bytes(*zero, 0, bytes_t(2 * page));
     check_bytes(*zero, sparse, bytes_t(page));
@@ -1260,7 +1290,7 @@ main()
         same_id_overwrite();
         downgrade();
         scoped_writer();
-        scoped_default_refusal();
+        scoped_writer_refusals();
         scoped_updates();
         rewrite();
     });

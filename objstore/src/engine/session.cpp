@@ -11,6 +11,7 @@
 #include "objstore/s3_store.hpp"
 #include "../store/s3_transport.hpp"
 #endif
+#include "../store/node_bundle.hpp"
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
 
@@ -109,6 +110,8 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     if (journal.fenced())
         return std::unexpected(
             engine_error_t{errc_t::uncertain, reason_t::journal_failed, "journal requires recovery"});
+    if (config.map_policy == map_policy_t::scoped && uses_node_bundle(store))
+        return std::unexpected(argument_error(reason_t::bad_config));
     auto ref = read_ref(store, branch);
     if (!ref)
         return std::unexpected(store_error(std::move(ref.error())));
