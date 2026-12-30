@@ -119,7 +119,8 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
         return session;
     auto      &s        = *(*session)->impl_;
     if (s.snapshot.scoped)
-        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
+        return std::unexpected(
+            engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
         return std::unexpected(argument_error(capacity.error()));
@@ -1062,10 +1063,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         else {
             const auto fetched = count + ahead;
             bytes_t    buffer(fetched * psize);
-            auto read = snapshot.scoped
-                            ? read_scoped_run(hs.object_id, id, *head_off, buffer)
-                            : read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required,
-                                              hs.pack.get());
+            auto       read = snapshot.scoped ? read_scoped_run(hs.object_id, id, *head_off, buffer)
+                                              : read_pack_pages(store, id, *head_off, psize, fetched, buffer,
+                                                                &headers, required, hs.pack.get());
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));
