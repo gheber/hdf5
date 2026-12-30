@@ -80,7 +80,8 @@ run_once(unsigned leaves, fault_mode_t mode, const observed_t &baseline)
         {
             std::lock_guard lock(server.mu);
             for (unsigned i = 0; i < 2; ++i)
-                server.objects[server.run_prefix + baseline_nodes.at(i)] = {baseline.node_bodies.at(i), "\"t\""};
+                server.objects[server.run_prefix + baseline_nodes.at(i)] = {baseline.node_bodies.at(i),
+                                                                            "\"t\""};
         }
         std::set<std::string> fail;
         if (mode == fault_mode_t::fail_first || mode == fault_mode_t::fail_second) {

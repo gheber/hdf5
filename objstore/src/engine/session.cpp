@@ -1119,8 +1119,8 @@ session_impl_t::stage_packs()
         // them independently; never clear or reuse a vetoed publication ledger.
         std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t                    discarded;
-        auto written = staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(),
-                                             payload, pack);
+        auto                               written =
+            staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack);
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

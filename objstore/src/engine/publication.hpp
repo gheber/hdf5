@@ -12,10 +12,11 @@ struct node_bundle_t;
 class staged_writer_t {
   public:
     static eresult_t<sha256_t> pack(object_store_t &store, staged_ledger_t &ledger, std::uint8_t log2,
-                                    std::span<const std::byte> payload,
+                                    std::span<const std::byte>          payload,
                                     std::shared_ptr<const leaf_pack_t> &metadata);
     static eresult_t<sha256_t> node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,
-                                    std::optional<write_object_result_t> *pending_sibling, index_stats_t *stats);
+                                    std::optional<write_object_result_t> *pending_sibling,
+                                    index_stats_t                        *stats);
     static eresult_t<sha256_t> bundle(object_store_t &store, staged_ledger_t &ledger,
                                       const node_bundle_t &bundle, index_stats_t *stats);
     static eresult_t<sha256_t> commit(object_store_t &store, staged_ledger_t &ledger, const commit_t &value);
@@ -38,8 +39,8 @@ class staged_writer_t {
             return std::unexpected(upload_error(std::move(written.error())));
         }
         if (ledger) {
-            auto recorded = ledger->verify(store, kind, written->id, written->encoded_size, &written->receipt,
-                                           true);
+            auto recorded =
+                ledger->verify(store, kind, written->id, written->encoded_size, &written->receipt, true);
             if (!recorded)
                 return std::unexpected(upload_error(std::move(recorded.error())));
         }
