@@ -15,17 +15,29 @@
 #include "stage_observer.hpp"
 
 namespace objstore {
+namespace {
+
+std::size_t
+scoped_leaf_capacity(const commit_t &snapshot, std::size_t budget)
+{
+    if (!snapshot.scoped || !budget)
+        return 0;
+    // Keep one leaf even if the path does not fit. For deeper trees reserve room for other
+    // directory paths too, so alternating between subtrees need not reload every ancestor.
+    const std::size_t path      = snapshot.height - 1;
+    const auto        interiors = path > 1 ? std::max(path, budget / 4) : path;
+    return budget - std::min(interiors, budget - 1);
+}
+
+} // namespace
 
 session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &config, const sha256_t &id,
                                commit_t commit, page_geometry_t geometry,
                                std::optional<radix_binding_t> binding)
     : store(store), config(config), pin(id), snapshot(std::move(commit)), geometry(geometry),
-      // A scoped session keeps its newest leaf outside radix; that leaf takes one unit of node_cache_max.
-      radix(store, geometry,
-            snapshot.scoped ? (config.node_cache_max ? config.node_cache_max - 1 : 0) : config.node_cache_max,
-            binding, config.index_stats),
-      eof(snapshot.eof),
-      base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
+      scoped_capacity(scoped_leaf_capacity(snapshot, config.node_cache_max)),
+      radix(store, geometry, config.node_cache_max - scoped_capacity, binding, config.index_stats),
+      eof(snapshot.eof), base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
 
@@ -165,7 +177,7 @@ session_t::stats() const
 const index_stats_t *
 session_t::index_stats() const noexcept
 {
-    return impl_->radix.index_stats();
+    return impl_->radix.index_stats(impl_->scoped_leaves.size(), impl_->scoped_bytes);
 }
 
 session_t::read_stats_t
@@ -356,22 +368,55 @@ session_impl_t::locate_page(std::uint64_t page)
     return slot;
 }
 
-// Return the selected mapping by value so an uncached leaf need not outlive the lookup.
+// Stage only new claims. A late conflict or out-of-range slot must not poison another lookup.
+eresult_t<void>
+session_impl_t::validate_scoped(std::uint64_t group, const scoped_leaf_t &leaf)
+{
+    auto corrupt = [](const char *message) {
+        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
+    };
+    decltype(scoped_claims) pending;
+    for (std::size_t i = 0; i < leaf.size(); ++i) {
+        const auto &m = leaf[i];
+        if (!m)
+            continue;
+        if (group * k_node_fanout_m1 + i >= mask_from)
+            return corrupt("scoped mapping beyond EOF");
+        if (auto it = scoped_claims.find(m->id); it != scoped_claims.end()) {
+            const auto &known = it->second;
+            if (known.pages != m->pages)
+                return corrupt("conflicting scoped pack claims");
+            if (auto crc = known.checksums.find(m->ordinal); crc != known.checksums.end()) {
+                if (crc->second != m->crc)
+                    return corrupt("conflicting scoped pack claims");
+                continue;
+            }
+        }
+        auto &claim = pending.try_emplace(m->id, m->pages).first->second;
+        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+            return corrupt("conflicting scoped pack claims");
+    }
+    scoped_claims.merge(pending);
+    for (auto &[id, claim] : pending) // Additional ordinals in previously encountered packs.
+        scoped_claims.at(id).checksums.merge(claim.checksums);
+    return {};
+}
+
+// Return the selected mapping by value so lookahead can evict the leaf.
 eresult_t<std::optional<scoped_mapping_t>>
 session_impl_t::locate_scoped(std::uint64_t page)
 {
     const auto group = page / k_node_fanout_m1;
     const auto slot  = page % k_node_fanout_m1;
-    if (scoped_leaf && scoped_group == group) {
-        radix.finish_scoped(page, 0, *scoped_leaf);
-        return (*scoped_leaf)[slot];
+    if (auto it = scoped_leaves.find(group); it != scoped_leaves.end()) {
+        const auto &entry = it->second;
+        scoped_lru.splice(scoped_lru.begin(), scoped_lru, entry.recency);
+        radix.finish_scoped(page, 0, entry.leaf);
+        return entry.leaf[slot];
     }
 
-    auto corrupt = [](const char *message) {
-        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
-    };
     unsigned depth = 0;
-    auto found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
+    auto found = radix.scoped_leaf(root(), page, mask_from, depth);
     if (!found)
         return std::unexpected(std::move(found.error()));
     if (!*found)
@@ -387,24 +432,30 @@ session_impl_t::locate_scoped(std::uint64_t page)
     ++depth;
     if (!leaf)
         return std::unexpected(store_error(std::move(leaf.error())));
-    for (std::size_t i = 0; i < leaf->size(); ++i) {
-        const auto &m = (*leaf)[i];
-        if (!m)
-            continue;
-        if (group * k_node_fanout_m1 + i >= mask_from)
-            return corrupt("scoped mapping beyond EOF");
-        auto &claim = scoped_claims.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
-            return corrupt("conflicting scoped pack claims");
-    }
-    if (!config.node_cache_max) {
+    if (auto checked = validate_scoped(group, *leaf); !checked)
+        return std::unexpected(std::move(checked.error()));
+    if (!scoped_capacity) {
         radix.finish_scoped(page, depth, *leaf);
         return (*leaf)[slot];
     }
-    scoped_leaf  = std::make_unique<scoped_leaf_t>(std::move(*leaf));
-    scoped_group = group;
-    radix.finish_scoped(page, depth, *scoped_leaf, wire->size());
-    return (*scoped_leaf)[slot];
+    const auto it = scoped_leaves.try_emplace(group, std::move(*leaf), wire->size()).first;
+    try {
+        scoped_lru.push_front(group);
+    }
+    catch (...) {
+        scoped_leaves.erase(it);
+        throw;
+    }
+    it->second.recency = scoped_lru.begin();
+    scoped_bytes += wire->size();
+    if (scoped_leaves.size() > scoped_capacity) {
+        const auto victim = scoped_leaves.find(scoped_lru.back());
+        scoped_bytes -= victim->second.encoded_size;
+        scoped_leaves.erase(victim);
+        scoped_lru.pop_back();
+    }
+    radix.finish_scoped(page, depth, it->second.leaf);
+    return it->second.leaf[slot];
 }
 
 // Each logical slot was resolved independently. Its verified claim survives leaf replacement;

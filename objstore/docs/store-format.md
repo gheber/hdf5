@@ -850,13 +850,24 @@ Repeating the ID avoids a dictionary and fits even 256 distinct packs.
 
 The session checks the commit, directory and leaf digests on demand. A short
 leaf header or a body shorter than its validated header declares returns
-`short_object` before digest verification. The private node cache retains no
-nodes when `node_cache_max` is zero. The most recent scoped leaf takes one unit
-of `node_cache_max`; the remainder is the FIFO capacity for interior nodes.
-At one the session retains only that leaf. It checks every record on leaf load,
-not just the requested slot. Pack geometry and ordinal checksum claims survive
-node eviction, even with caching disabled. They do not replace logical mappings.
-There is no shared node cache for scoped trees.
+`short_object` before digest verification. Before admitting a leaf the reader
+checks **all** mappings against the logical end of file and checks pack geometry
+and ordinal checksums for conflicts within the leaf and with prior claims.
+Rejected leaves contribute no claims. Claims survive eviction, even with caching
+disabled. They do not replace logical mappings or count toward the node limit.
+
+`node_cache_max` bounds the total number of decoded nodes per session. Zero
+disables node reuse. One retains only the most recent leaf. For larger budgets
+the interior FIFO gets up to `height - 1` slots for a path, always leaving at
+least one leaf slot. At heights above two, the FIFO gets at least one quarter
+of the budget (rounded down) to accommodate other paths. The remaining slots
+hold scoped leaves in least recently used order. Level zero cache statistics
+report the resident leaf count and their combined encoded size, not heap usage.
+
+A leaf hit skips the directory walk. Its key is the logical group of 256 pages
+within the pinned session, not just the leaf digest: identical bytes under a
+different prefix need a separate EOF check. Scoped trees never use the shared
+node cache.
 
 Within one read, the session resolves each logical page independently. It joins
 adjacent pages across leaf boundaries only if they map to consecutive ordinals
