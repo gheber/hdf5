@@ -18,6 +18,8 @@ inline constexpr std::uint16_t k_format_version_v2   = 2;
 inline constexpr std::uint8_t  k_min_page_log2       = 5;
 inline constexpr std::uint8_t  k_max_page_log2       = 16;
 inline constexpr std::uint8_t  k_max_tree_height     = 8;
+// 52 page-index bits at 4 KiB: seven levels already cover them, the top one only partially.
+inline constexpr std::uint8_t  k_max_scoped_height    = 7;
 inline constexpr std::uint16_t k_node_fanout_m1      = 256;
 inline constexpr std::uint8_t  k_extent_page_log2    = 12;
 inline constexpr std::uint64_t k_extent_bytes        = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
@@ -51,7 +53,8 @@ constexpr bool
 valid_node_size(std::uint64_t size) noexcept
 {
     constexpr auto prefix = k_node_header_bytes + k_node_bitmap_bytes;
-    return (size >= k_node_header_bytes + 4 + 40 + 4 + 8 && size <= k_max_node_bytes && size % 4 == 0) ||
+    return size == k_node_header_bytes + k_node_slot_bytes || // Single scoped mapping.
+           (size >= k_node_header_bytes + 4 + 40 + 4 + 8 && size <= k_max_node_bytes && size % 4 == 0) ||
            (size >= prefix && size < k_node_total_bytes_m1 && (size - prefix) % k_node_slot_bytes == 0);
 }
 
@@ -115,6 +118,7 @@ struct commit_t {
     std::uint8_t                         height              = 0;
     std::string                          provenance;
     std::optional<commit_base_binding_t> onion_v1;
+    bool                                 scoped = false; // Read-only version 3.
 };
 
 struct ref_head_t {
@@ -124,6 +128,16 @@ struct ref_head_t {
 
     bool operator==(const ref_head_t &) const noexcept = default;
 };
+
+// Separate from node_t: legacy walkers cannot discard the verification source.
+struct scoped_mapping_t {
+    sha256_t      id;
+    std::uint32_t pages, ordinal, crc;
+};
+using scoped_leaf_t = std::array<std::optional<scoped_mapping_t>, k_node_fanout_m1>;
+// When supplied, verify the object ID after checking the header and length, before decoding mappings.
+result_t<scoped_leaf_t> decode_scoped_leaf(std::span<const std::byte> bytes,
+                                         const sha256_t *expected_id = nullptr) noexcept;
 
 // Pure byte codecs. Invalid encoder inputs return invalid_argument. Decoders
 // distinguish truncated records (short_object) from malformed ones (corrupt).

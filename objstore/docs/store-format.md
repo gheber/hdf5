@@ -3,7 +3,7 @@
 This is the current reference for the experimental object formats, the
 `object_store_t` contract, the local directory backend and the typed integrity
 checks under `objstore/`. The [next experimental format](#next-experimental-format-subtree-local-checksums)
-section records a design decision, not support in the current codecs.
+section describes the read-only subset and the proposed writer.
 The original milestone-era text is archived as
 [archived store format design](history/store-format.md) and is not maintained.
 
@@ -283,7 +283,7 @@ Header:
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
 | 0 | 8 | magic | `H5OSCOM1` |
-| 8 | 2 | version | `1`, or `2` when an Onion descriptor is present |
+| 8 | 2 | version | `1`, `2` with Onion, or `3` for read-only scoped trees |
 | 10 | 1 | `page_log2` | `5..16` |
 | 11 | 1 | `height` | `0..8`; `0` is the empty map |
 | 12 | 4 | flags | bit 0 parent, bit 1 base, bit 2 base digest; other bits zero; a digest needs a base |
@@ -826,6 +826,42 @@ that pack. The remaining space holds the pack identities and page mappings.
   were complete tables. Reject conflicts as `corrupt`. Never retry a failed
   integrity check with a different checksum source or base data.
 
+### Read-only session subset
+
+Commit version 3 uses the version 1 layout and string limits, with only the
+optional parent flag. It requires 4 KiB pages, no external bindings, height 1
+to 7 and nonzero EOF within tree capacity (`2^(12+8h)` bytes, for example 1 or
+256 MiB at heights 1 and 2). Height 7 is the maximal partial top: only the
+low 52 page bits exist, so its root digit is below 16, and any nonzero EOF up
+to 2^64-1 is legal. Height 8 is illegal. At height 1 the root is a scoped
+leaf. Above that, levels 1 to h-1 are conventional version 1 nodes, each with
+at least one child, only child slots, a node level equal to its depth and no
+child starting at or beyond the final logical page. The lowest interior level
+selects scoped leaves, each covering the 256 pages of its directory slot. No mixed leaves or
+extents. Empty slots are holes. Reject child starts and mappings beyond the final logical
+page. A partial final page still requires verification of all 4096 bytes.
+
+A scoped leaf uses a 32-byte header: `H5OSSCP1`, uint16 version 1, byte 12
+(page size exponent), byte 0 (level), uint16 count (1..256), fourteen zero
+bytes and CRC-32C of the first 28 bytes. Exactly `count` 48-byte records follow:
+uint32 logical slot (strictly increasing, 0..255), uint32 physical page count
+(1..65536), uint32 ordinal, uint32 page CRC-32C and nonzero 32-byte pack ID.
+Repeating the ID avoids a dictionary and fits even 256 distinct packs.
+
+The session checks the commit, directory and leaf digests on demand. A short
+leaf header or a body shorter than its validated header declares returns
+`short_object` before digest verification. The private node cache retains no
+nodes when `node_cache_max` is zero. The most recent scoped leaf takes one unit
+of `node_cache_max`; the remainder is the FIFO capacity for interior nodes.
+At one the session retains only that leaf. The session checks every record on leaf load, not
+just the requested slot. Pack geometry and ordinal checksum claims survive
+node eviction, even with caching disabled. The session uses its page cache but always
+stats the pack, even on hits. Cold reads fetch just one full page; there is no
+coalescing, speculative fetch, shared node cache or physical metadata reuse.
+The general node codec rejects scoped leaves. Commit encoding and opening a
+branch for update reject version 3 as unsupported. Existing writers emit only
+legacy formats. The following replacement policy is not implemented.
+
 ### Replacement and splitting
 
 Start with aligned groups of four leaves. Copy only changed children and their
@@ -859,12 +895,11 @@ pack this is 8,236 bytes, excluding the directory. A single dense leaf with
 in this prototype. The benchmark checks its mappings against previously
 verified packs in memory. It does not implement a remote reader.
 
-**No persistent version or slot tag is assigned here.** `CRC1` and the
+**The prototype has no persistent version or slot tag.** `CRC1` and the
 benchmark directory are not encodings accepted by ordinary readers or by the
 [private objperf bundle](objperf.md) (`OSBNDL01`). Existing compact leaves
-still require complete tables. Before storing scoped subtrees in a lineage,
-define a versioned directory and child encoding, including sparse ranges and
-partial final leaves. Readers must reject unknown encodings rather than
+still require complete tables. The read-only subset above does not implement
+multi-leaf groups. Readers must reject unknown encodings rather than
 interpret them as holes. No existing object needs conversion.
 
 ---
@@ -875,8 +910,9 @@ interpret them as holes. No existing object needs conversion.
   versions listed. An unknown version, magic or tag is `corrupt`.
 - **Versions in use.** Packs and refs use version 1 only. Nodes use version 1
   (native pages and children) and version 2 (external pages and extents).
-  Commits use version 1 and version 2 (version 2 adds the Onion descriptor). The
-  version comes from the object's own content, never from its ancestry.
+  Commits use version 1, version 2 with Onion, or read-only version 3 as
+  described above. The version comes from the object's own content, never
+  from its ancestry.
 - **Mixed trees.** Dense, bitmap and compact nodes, and version 1 and version 2
   nodes, can coexist in one tree. Existing objects are never rewritten.
 - **Legacy dense nodes** with empty slots remain readable. Rewriting one
@@ -909,7 +945,7 @@ section of [`CMakeLists.txt`](../CMakeLists.txt), so they build without HDF5.
   `store_integrity` and `store_reopen`.
 - With `OBJSTORE_ENABLE_TEST_HOOKS`, also `store_ref_race` and
   `store_lineage_hooks`.
-- Compact leaf engine coverage: `engine_compact_leaf`.
+- Compact and scoped leaf engine coverage: `engine_compact_leaf`.
 
 Sources are in [`tests/store/`](../tests/store/).
 

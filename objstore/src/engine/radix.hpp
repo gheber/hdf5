@@ -56,6 +56,15 @@ class radix_t {
     eresult_t<std::optional<radix_slot_t>> lookup(radix_root_t root, std::uint64_t page,
                                                   node_cache_t *shared = nullptr);
 
+    // Scoped (read-only version 3) trees: descend the conventional interior levels to the leaf
+    // object for `page`. Interior nodes must hold only children below mask_from. nullopt is a hole.
+    // The caller loads and verifies the scoped leaf itself, so no leaf is cached here.
+    eresult_t<std::optional<sha256_t>> scoped_leaf(radix_root_t root, std::uint64_t page,
+                                                   std::uint64_t mask_from, unsigned &depth);
+    void scoped_read(std::size_t decoded_bytes) noexcept;
+    void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf,
+                       std::size_t admitted_bytes = 0) noexcept;
+
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
     eresult_t<radix_root_t> rebuild(radix_root_t root, std::uint64_t mask_from,
@@ -68,7 +77,9 @@ class radix_t {
     struct observations_t {
         index_stats_t           stats;
         std::set<std::uint64_t> regions;
-        void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept;
+        std::size_t             scoped_cache_bytes = 0;
+        void finish(std::uint64_t page, unsigned depth, const node_t *terminal,
+                    const scoped_leaf_t *scoped = nullptr) noexcept;
     };
     bool            valid_page(const node_slot_t &slot) const;
     eresult_t<void> merge_packs(node_t &node, std::span<const radix_edit_t> leaf_edits);

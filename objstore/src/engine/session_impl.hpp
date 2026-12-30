@@ -138,6 +138,17 @@ struct session_impl_t {
     pack_header_cache_t   headers;
     base_verify_state_t   base_verification, sidecar_verification;
 
+    // Claims survive leaf replacement. Never use them to fill a physical pack cache.
+    struct scoped_claims_t {
+        std::uint32_t pages;
+        std::map<std::uint32_t, std::uint32_t> checksums;
+    };
+    std::map<sha256_t, scoped_claims_t> scoped_claims;
+    std::unique_ptr<scoped_leaf_t>      scoped_leaf;
+    std::uint64_t                       scoped_group = 0;
+    eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
+    eresult_t<bool> copy_scoped(std::uint64_t addr, std::span<std::byte> out);
+
     // Only writers have a conditional token. The target branch need not be snapshot.branch.
     std::optional<loaded_ref_t>   prior;
     local_journal_t              *journal = nullptr; // Borrowed; set for writers only.
