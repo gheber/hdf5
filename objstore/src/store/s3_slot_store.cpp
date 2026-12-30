@@ -30,8 +30,8 @@ valid_readback(const live_write_config_t &run)
 std::unique_ptr<s3_slot_store_t>
 s3_slot_store_t::open(const live_write_config_t &run, bool bundle)
 {
-    if (!valid_readback(run) || (bundle && (!run.objperf ||
-                                            run.immutable_readback != immutable_readback_t::full)))
+    if (!valid_readback(run) ||
+        (bundle && (!run.objperf || run.immutable_readback != immutable_readback_t::full)))
         return {};
     auto store = make(run, connect_slots(run), {});
     if (store)
