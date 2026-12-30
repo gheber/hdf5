@@ -38,6 +38,7 @@ No remote backend or plugin is needed for writes.
 
 An empty sec2 base seeds `main`. In `write`, `update` and `commit`, version 0 writes `/data` through the transactional driver as a
 one-dimensional array of little-endian unsigned 32-bit integers, initially equal to their indices.
+
 Each update writes a contiguous range of `--update-elements` values, starting at zero and
 advancing by that width modulo the number of valid starts. Version v sets index i to i + v
 modulo 2^32. The dataset has at most 16,777,216 elements. The width must be positive and smaller
@@ -141,6 +142,51 @@ The writer publishes the empty HDF5 image as native pages and checks every datas
 by exact commit ID. It then reads the `main` ref and requires its tip to match the final commit ID.
 Only after both checks pass does it emit `transaction`, one `verified` per version and a `summary`.
 If a snapshot check fails or `main` is unreadable or points elsewhere, published objects may remain.
+
+### Map experiments on anonymous loopback
+
+```sh
+objperf --mode=update --store=/tmp/objperf-bundle --format=jsonl \
+  --s3-bucket=test-bucket --s3-region=us-east-2 --s3-loopback-port=9000 \
+  --elements=1048576 --update-elements=1024 --map=bundle
+```
+
+Use a fresh directory for each run. Omit `--map=bundle` for the fixed baseline.
+`--page-log2=12..16` sets the initial page size (default 12, or 4 KiB). `--map=fixed|hybrid|bundle`
+defaults to fixed. Hybrid and bundle require 4 KiB pages. Both options require `--s3-loopback-port`, with one
+exception: live S3 accepts exactly `--map=hybrid` alone or `--page-log2=15` alone, only at the default
+`--elements=1048576` and `--update-elements=1024`, and only through the full live path below (both
+acknowledgements, cleanup deadline, prices and campaign budget, request and byte caps, `write`, `update` or
+`commit`, JSONL). Live `--map=fixed`, `--map=bundle`, other page sizes, both options together, other
+sizes, local stores, duplicate options and invalid values fail with exit 2 before directory or network use.
+Use `--preflight-only` to check a live command line offline.
+
+Bundle is a private format for this run, including the base and seed. It keeps fixed page mappings
+but stores the root and up to eight compact leaves in one compressed node (`OSBNDL01`). The slot
+build needs zlib 1.2.9 or later. Ordinary readers cannot follow these embedded leaves. The CLI caps
+bundle runs at 1,048,576 elements. If the compressed map cannot fit in one node, publication fails
+rather than switching layouts. The writer reads the entire new node back from the same key before
+writing the branch slot. A mismatch prevents the slot write.
+
+Verification covers exact commits and the final branch tip within the same run. The bundle
+setting is not persisted for restart. The prototype does not support resuming a run or recovering
+a bundled snapshot with ordinary readers. Preserve the journal and destination file on `OS_UNKNOWN`
+as described above; do not retry automatically.
+
+Example loopback measurements from `tests/tools/test_objperf_nodepack.py` for 4 MiB of data and a
+4 KiB edit, in **write / update / commit** order. Whole runs include setup and snapshot verification.
+PUT bytes include prepare and publish only. Compressed sizes vary between runs.
+
+| Map | Node PUTs | Publish requests | Whole requests | Node PUT bytes | Pack PUT bytes |
+|---|---|---|---|---|---|
+| Fixed | 6 / 2 / 2 | 21 / 19 / 19 | 94 / 177 / 177 | 29428 / 6620 / 6620 | 4206728 / 12428 / 12428 |
+| Bundle | 1 / 1 / 1 | 11 / 12 / 12 | 79 / 149 / 149 | 8380 / 8432 / 8428 | 4206728 / 12428 / 12428 |
+
+Bundle reduces requests without increasing pack bytes, but even a small edit rewrites the entire
+map and uploads more node bytes than fixed. Hybrid uses 3 / 2 / 2 node PUTs and 15 / 19 / 19 publish
+requests, with 12428 pack bytes for the update. Larger pages (`--page-log2=15`) use 1 / 1 / 1 node
+PUTs and 11 / 16 / 16 publish requests but increase update pack bytes to 65672. These counts do not
+predict live S3 latency.
 
 ## Paired reads
 

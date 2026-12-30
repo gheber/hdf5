@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include "native.hpp"
 #include "../engine/stage_observer.hpp"
+#include "../store/node_bundle.hpp"
 
 namespace objstore::native_test {
 #if defined(OBJSTORE_ENABLE_TEST_HOOKS) && defined(OBJSTORE_WITH_S3)
@@ -97,7 +98,7 @@ event_scope_t::~event_scope_t()
 }
 
 namespace {
-class observed_t final : public object_store_t, public stage_observer_t {
+class observed_t final : public object_store_t, public stage_observer_t, public bundle_store_t {
     object_store_t      &backend;
     uint64_t             serial;
     os_txn              *txn;
@@ -171,6 +172,16 @@ class observed_t final : public object_store_t, public stage_observer_t {
     capabilities() const noexcept override
     {
         return backend.capabilities();
+    }
+    bool
+    uses_bundle() const noexcept override
+    {
+        return uses_node_bundle(backend);
+    }
+    bool
+    bundle_readback() const noexcept override
+    {
+        return backend.full_creation_readback();
     }
     bool
     full_creation_readback() const noexcept override

@@ -15,6 +15,7 @@
 namespace objstore {
 
 class staged_ledger_t;
+struct node_bundle_t;
 
 struct radix_root_t {
     sha256_t     root_node_id = {};
@@ -70,6 +71,10 @@ class radix_t {
         void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept;
     };
     bool valid_page(const node_slot_t &slot) const;
+    eresult_t<void> merge_packs(node_t &node, std::span<const radix_edit_t> leaf_edits);
+    eresult_t<std::shared_ptr<const node_bundle_t>> load_bundle(radix_root_t root, bool rebuilding);
+    eresult_t<radix_root_t> rebuild_bundle(radix_root_t root, std::uint64_t mask_from,
+                                          std::span<const radix_edit_t> edits, staged_ledger_t &ledger);
     using node_ptr_t = std::shared_ptr<const node_object_t>;
     eresult_t<void>         validate(const node_t &node, std::uint8_t level) const;
     result_t<node_object_t> fetch(const sha256_t &id, std::uint8_t level, unsigned *depth);
@@ -88,6 +93,8 @@ class radix_t {
     std::map<sha256_t, node_ptr_t>       cache_;
     std::deque<sha256_t>                 fifo_;
     std::unique_ptr<observations_t>      observations_;
+    std::shared_ptr<const node_bundle_t> bundle_;
+    sha256_t                             bundle_id_ = {};
 };
 
 } // namespace objstore

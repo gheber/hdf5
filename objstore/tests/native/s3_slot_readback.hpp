@@ -84,6 +84,8 @@ one_mode(mode_t mode, prefix_t new_prefix)
     CHECK(observed->full_creation_readback() == full);
     native_test::trace().enabled = true;
     CHECK(!observed->full_creation_readback());
+    const auto *provider = dynamic_cast<const bundle_store_t *>(observed.get());
+    CHECK(provider && provider->bundle_readback() == full);
     native_test::trace().enabled = false;
     observed.reset();
 

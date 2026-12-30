@@ -42,7 +42,9 @@ if(OBJSTORE_LIVE_S3_SLOTS)
   if(NOT OBJSTORE_LIVE_S3_WRITE)
     message(FATAL_ERROR "OBJSTORE_LIVE_S3_SLOTS requires the OBJSTORE_LIVE_S3_WRITE test transport")
   endif()
-  target_sources(objstore_store PRIVATE src/store/s3_slot_store.cpp)
+  find_package(ZLIB 1.2.9 REQUIRED) # Bounded uncompress2 for the objperf loopback node bundle.
+  target_sources(objstore_store PRIVATE src/store/s3_slot_store.cpp src/store/node_bundle.cpp)
+  target_link_libraries(objstore_store PRIVATE ZLIB::ZLIB)
   target_compile_definitions(objstore_store PRIVATE OBJSTORE_LIVE_S3_SLOTS=1)
 endif()
 if(OBJSTORE_LIVE_S3_WRITE)
@@ -117,6 +119,9 @@ add_library(objstore_engine STATIC
 )
 target_link_libraries(objstore_engine PUBLIC objstore_store)
 target_compile_options(objstore_engine PRIVATE -Wall -Wextra)
+if(OBJSTORE_LIVE_S3_SLOTS)
+  target_compile_definitions(objstore_engine PRIVATE OBJSTORE_LIVE_S3_SLOTS=1)
+endif()
 
 foreach(t engine_address engine_radix engine_index_stats engine_session engine_extents engine_map_comparison
           engine_model_t1 engine_replay
@@ -595,6 +600,10 @@ if(OBJSTORE_BUILD_PROBE)
                          $<TARGET_FILE:objperf>)
         set_tests_properties(objperf_writer_s3_loopback PROPERTIES TIMEOUT 90
                              ENVIRONMENT "OBJPERF_SCHEMA=${CMAKE_CURRENT_SOURCE_DIR}/docs/objperf.schema.json")
+        add_test(NAME objperf_nodepack_loopback
+                 COMMAND ${Python3_EXECUTABLE} -EB ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_objperf_nodepack.py
+                         $<TARGET_FILE:objperf>)
+        set_tests_properties(objperf_nodepack_loopback PROPERTIES TIMEOUT 300)
       endif()
       if(OBJSTORE_WITH_S3 AND TARGET objstore_vfd_plugin AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME objperf_http_loopback

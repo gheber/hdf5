@@ -6,6 +6,9 @@
 #include <utility>
 
 #include "publication.hpp"
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+#include "../store/node_bundle.hpp"
+#endif
 
 namespace objstore {
 namespace {
@@ -176,6 +179,12 @@ radix_t::index_stats() const noexcept
         ++stats.cache_nodes[entry->node.level];
         stats.cache_bytes[entry->node.level] += entry->encoded_size;
     }
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    if (bundle_) {
+        ++stats.cache_nodes[1];
+        stats.cache_bytes[1] += bundle_->encoded_size;
+    }
+#endif
     return &stats;
 }
 
@@ -212,7 +221,7 @@ radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t
     ++stats.mapped_pages[mapped];
 }
 
-// Only this path reads a node body. Rebuild also probes replacement ids outside load().
+// Only this path reads a standalone node. Rebuild also probes replacement ids outside load().
 result_t<node_object_t>
 radix_t::fetch(const sha256_t &id, std::uint8_t level, unsigned *depth)
 {
@@ -312,6 +321,29 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
     if (page >= geometry_.page_limit())
         return invalid("page outside radix domain");
     unsigned depth = 0;
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    if (root.height && uses_node_bundle(store_)) {
+        if (shared)
+            return invalid("shared bundle cache unsupported");
+        depth = !bundle_ || bundle_id_ != root.root_node_id;
+        auto loaded = load_bundle(root, false);
+        if (!loaded)
+            return std::unexpected(std::move(loaded.error()));
+        const auto &leaves = (*loaded)->leaves;
+        const auto region = page / k_node_fanout_m1;
+        auto it = region < k_bundle_leaves ? leaves.find(region) : leaves.end();
+        const auto *leaf = it == leaves.end() ? nullptr : &it->second.node;
+        if (observations_)
+            observations_->finish(page, depth, leaf);
+        if (!leaf || leaf->slots[page % k_node_fanout_m1].kind == slot_kind_t::empty)
+            return std::nullopt;
+        const auto &slot = leaf->slots[page % k_node_fanout_m1];
+        auto pack = std::ranges::find(leaf->packs, slot.object_id, &leaf_pack_t::id);
+        if (pack == leaf->packs.end())
+            return corrupt("missing bundle pack");
+        return radix_slot_t{slot, std::shared_ptr<const leaf_pack_t>(*loaded, &*pack)};
+    }
+#endif
     if (!root.height || (root.height < k_max_tree_height && (page >> (8 * root.height)))) {
         if (observations_)
             observations_->finish(page, depth, nullptr);
@@ -364,6 +396,13 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
         }
     }
 
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    if (uses_node_bundle(store_)) {
+        if (!ledger || policy != map_policy_t::fixed || binding_ || geometry_.log2() != k_extent_page_log2)
+            return invalid("bundle requires journaled native fixed 4 KiB pages");
+        return rebuild_bundle(root, mask_from, edits, *ledger);
+    }
+#endif
     auto height = root.height;
     if (!edits.empty()) {
         const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
@@ -509,6 +548,38 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
     };
 
     if (!node.level) {
+        if (auto merged = merge_packs(node, leaf_edits); !merged)
+            return std::unexpected(std::move(merged.error()));
+    }
+    // Identical mappings still require agreement with staged pack metadata.
+    if (!changed)
+        return reuse(old.root_node_id, inherited_size);
+    if (replacing) {
+        auto bytes = encode_node(node);
+        if (!bytes)
+            return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
+        auto id = sha256(*bytes);
+        if (!id)
+            return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
+        // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
+        auto existing = fetch(*id, node.level, nullptr);
+        if (existing)
+            return reuse(*id, existing->encoded_size);
+        const auto &error = existing.error();
+        if (error.code != errc_t::not_found)
+            return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
+    }
+    auto written = staged_writer_t::node(store_, ledger, node, pending_sibling,
+                                         observations_ ? &observations_->stats : nullptr);
+    if (!written)
+        return std::unexpected(std::move(written.error()));
+    return radix_root_t{*written, height};
+}
+
+eresult_t<void>
+radix_t::merge_packs(node_t &node, std::span<const radix_edit_t> leaf_edits)
+{
+    {
         // Inherited entries came from the verified node. Drop dead packs before
         // merging staged tables, including after a suffix trim or full overwrite.
         std::erase_if(node.packs, [&](const leaf_pack_t &pack) {
@@ -550,30 +621,109 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             node.packs.clear();
         }
     }
-    // Identical mappings still require agreement with staged pack metadata.
-    if (!changed)
-        return reuse(old.root_node_id, inherited_size);
-    if (replacing) {
-        auto bytes = encode_node(node);
-        if (!bytes)
-            return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
-        auto id = sha256(*bytes);
-        if (!id)
-            return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
-        // M1 verifies the stored bytes against the candidate digest. A cache hit cannot.
-        auto existing = fetch(*id, node.level, nullptr);
-        if (existing)
-            return reuse(*id, existing->encoded_size);
-        const auto &error = existing.error();
-        if (error.code != errc_t::not_found)
-            return std::unexpected(engine_error_t{error.code, reason_t::none, error.message});
+    return {};
+}
+
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+eresult_t<std::shared_ptr<const node_bundle_t>>
+radix_t::load_bundle(radix_root_t root, bool rebuilding)
+{
+    if (root.height != 2 || geometry_.log2() != k_extent_page_log2 || binding_)
+        return corrupt("invalid bundle root geometry");
+    if (observations_)
+        ++observations_->stats.lookups[1];
+    // As in copy_path, re-verify inherited bytes during the rebuild, even after a cache hit.
+    if (!rebuilding && bundle_ && bundle_id_ == root.root_node_id)
+        return bundle_;
+    auto object = read_bundle(store_, root.root_node_id);
+    if (observations_) {
+        auto &stats = observations_->stats;
+        const auto bytes = object ? object->encoded_size : 0;
+        ++stats.misses[1];
+        ++stats.store_reads[1];
+        stats.store_bytes[1] += bytes;
+        if (rebuilding) {
+            ++stats.rebuild_reads[1];
+            stats.rebuild_bytes[1] += bytes;
+        }
     }
-    auto written = staged_writer_t::node(store_, ledger, node, pending_sibling,
-                                         observations_ ? &observations_->stats : nullptr);
+    if (!object)
+        return std::unexpected(engine_error_t{object.error().code, reason_t::none, object.error().message});
+    for (const auto &[index, leaf] : object->leaves)
+        if (auto checked = validate(leaf.node, 0); !checked)
+            return std::unexpected(std::move(checked.error()));
+    auto ptr = std::make_shared<const node_bundle_t>(std::move(*object));
+    if (capacity_) {
+        bundle_ = ptr;
+        bundle_id_ = root.root_node_id;
+    }
+    return ptr;
+}
+
+eresult_t<radix_root_t>
+radix_t::rebuild_bundle(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
+                        staged_ledger_t &ledger)
+{
+    if (!edits.empty() && edits.back().page >= k_bundle_leaves * k_node_fanout_m1)
+        return invalid("edit outside bundle domain");
+    node_bundle_t next;
+    if (root.height) {
+        auto inherited = load_bundle(root, true);
+        if (!inherited)
+            return std::unexpected(std::move(inherited.error()));
+        next = **inherited;
+    }
+    for (unsigned index = 0; index < k_bundle_leaves; ++index) {
+        const auto start = index * k_node_fanout_m1;
+        const auto end = start + k_node_fanout_m1;
+        const auto split = std::ranges::lower_bound(edits, end, {}, &radix_edit_t::page);
+        const auto group = edits.first(split - edits.begin());
+        edits = edits.subspan(group.size());
+        if (group.empty() && (mask_from >= end || !next.leaves.contains(index)))
+            continue; // Keep the inherited wire record exactly as verified.
+        auto &leaf = next.leaves[index];
+        auto &node = leaf.node;
+        for (unsigned i = 0; i < node.slots.size(); ++i)
+            if (start + i >= mask_from)
+                node.slots[i] = {};
+        for (const auto &edit : group) {
+            if (!edit.pack)
+                return invalid("bundle requires staged compact pack metadata");
+            node.slots[edit.page - start] = edit.slot;
+        }
+        if (std::ranges::all_of(node.slots, [](const auto &s) { return s.kind == slot_kind_t::empty; })) {
+            next.leaves.erase(index);
+            continue;
+        }
+        if (auto merged = merge_packs(node, group); !merged)
+            return std::unexpected(std::move(merged.error()));
+        if (node.packs.empty())
+            return invalid("bundle requires compact leaves");
+        auto encoded = encode_node(node);
+        if (!encoded)
+            return std::unexpected(engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
+        leaf.wire = std::move(*encoded);
+    }
+    if (next.leaves.empty())
+        return radix_root_t{};
+    auto written = staged_writer_t::bundle(store_, ledger, next, observations_ ? &observations_->stats : nullptr);
     if (!written)
         return std::unexpected(std::move(written.error()));
-    return radix_root_t{*written, height};
+    return radix_root_t{*written, 2};
 }
+
+eresult_t<sha256_t>
+staged_writer_t::bundle(object_store_t &store, staged_ledger_t &ledger, const node_bundle_t &bundle,
+                        index_stats_t *stats)
+{
+    auto upload = write_bundle(store, bundle);
+    if (stats && upload) {
+        ++stats->rewritten_nodes[1];
+        stats->serialized_bytes[1] += upload->encoded_size;
+    }
+    return finish(store, &ledger, immutable_kind_t::node, std::move(upload));
+}
+#endif
 
 eresult_t<sha256_t>
 staged_writer_t::node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,

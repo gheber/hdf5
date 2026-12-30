@@ -5,6 +5,8 @@
 
 namespace objstore {
 
+struct node_bundle_t;
+
 // Only these write-and-stage operations can use the store's immediate readback. Their inputs
 // are the intended objects, never receipts from an earlier upload or another store.
 class staged_writer_t {
@@ -14,6 +16,8 @@ class staged_writer_t {
                                     std::shared_ptr<const leaf_pack_t> &metadata);
     static eresult_t<sha256_t> node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,
                                     std::optional<write_object_result_t> *pending_sibling, index_stats_t *stats);
+    static eresult_t<sha256_t> bundle(object_store_t &store, staged_ledger_t &ledger,
+                                      const node_bundle_t &bundle, index_stats_t *stats);
     static eresult_t<sha256_t> commit(object_store_t &store, staged_ledger_t &ledger, const commit_t &value);
 
     static engine_error_t

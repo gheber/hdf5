@@ -12,6 +12,9 @@
 #include <openssl/evp.h>
 
 #include "format_internal.hpp"
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+#include "node_bundle.hpp"
+#endif
 #include "objstore/store_io.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
@@ -595,6 +598,34 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
         hdr_cache->save_crc(pack_id_hex, std::move(fetched));
     return {};
 }
+
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+result_t<write_object_result_t>
+write_bundle(object_store_t &store, const node_bundle_t &bundle)
+{
+    const auto *provider = dynamic_cast<const bundle_store_t *>(&store);
+    if (!provider || !provider->uses_bundle() || !provider->bundle_readback())
+        return fail(errc_t::unsupported, "bundle requires objperf loopback with full readback");
+    return write_object(store, immutable_kind_t::node, encode_bundle(bundle));
+}
+
+result_t<node_bundle_t>
+read_bundle(object_store_t &store, const sha256_t &id)
+{
+    if (!uses_node_bundle(store))
+        return fail(errc_t::unsupported, "bundle requires objperf loopback");
+    // Authenticate the complete bounded envelope before invoking the decompressor.
+    auto bytes = read_object(store, immutable_kind_t::node, format_hex64(id), k_max_node_bytes,
+                             [](bytes_t body) -> result_t<std::size_t> {
+                                 if (!valid_node_size(body.size()))
+                                     return fail(errc_t::corrupt, "invalid bundle size");
+                                 return body.size();
+                             });
+    if (!bytes)
+        return std::unexpected(std::move(bytes.error()));
+    return decode_bundle(*bytes);
+}
+#endif
 
 result_t<write_object_result_t>
 write_node(object_store_t &store, const node_t &node)

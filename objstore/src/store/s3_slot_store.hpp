@@ -14,15 +14,16 @@
 #include "objstore/object_store.hpp"
 #include "objstore/publication_journal.hpp"
 #include "objstore/s3_store.hpp"
+#include "node_bundle.hpp"
 #include "s3_transport.hpp"
 
 namespace m7_s3 {
 
 std::string slot_namespace(const live_write_config_t &run);
 
-class s3_slot_store_t final : public objstore::object_store_t {
+class s3_slot_store_t final : public objstore::object_store_t, public objstore::bundle_store_t {
   public:
-    static std::unique_ptr<s3_slot_store_t> open(const live_write_config_t &run);
+    static std::unique_ptr<s3_slot_store_t> open(const live_write_config_t &run, bool bundle = false);
     static std::unique_ptr<s3_slot_store_t> loopback(const live_write_config_t &run, slot_access_t access,
                                                      const std::string &identity);
 
@@ -33,6 +34,8 @@ class s3_slot_store_t final : public objstore::object_store_t {
     bool                           concurrent_sibling_heads() const noexcept override;
     objstore::result_t<objstore::put_receipt_t>
     put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override;
+    bool uses_bundle() const noexcept override { return bundle_; }
+    bool bundle_readback() const noexcept override { return full_creation_readback(); }
     bool full_creation_readback() const noexcept override;
     objstore::result_t<objstore::object_meta_t> stat_immutable(objstore::immutable_kind_t k,
                                                                std::string_view           id) override;
@@ -77,6 +80,7 @@ class s3_slot_store_t final : public objstore::object_store_t {
     bool                                  writer_;
     immutable_readback_t                  readback_;
     bool                                  sibling_heads_;
+    bool                                  bundle_ = false;
     std::mutex                            mu_;
     std::map<std::string, std::uint64_t>  seen_;
 };

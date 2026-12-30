@@ -106,10 +106,10 @@ struct transaction_t {
         return info;
     }
     hid_t
-    open(os_store_t *store, const char *commit = nullptr)
+    open(os_store_t *store, const char *commit = nullptr, int policy = OS_MAP_FIXED)
     {
-        check(os_begin(store, commit ? OS_COMMIT : OS_UPDATE, commit ? commit : "main", nullptr, "objperf.h5",
-                       1, &ptr) == OS_OK,
+        check(os_begin_with_map(store, commit ? OS_COMMIT : OS_UPDATE, commit ? commit : "main", nullptr,
+                                "objperf.h5", 1, policy, &ptr) == OS_OK,
               "os_begin");
         handle_t p(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
         hid_t    file;
@@ -169,26 +169,28 @@ check_setup(const objstore::publish_result_t &result, const fs::path &root, cons
 }
 
 void
-genesis(const fs::path &root)
+genesis(const fs::path &root, uint8_t page_log2)
 {
     using namespace objstore;
     const auto     bytes   = base_image(root);
     auto           store   = local_store_t::open({root / "store", root / "external", true}).value();
     auto           journal = local_journal_t::open(root / "journal", {"objperf", {1}}).value();
     genesis_spec_t spec;
-    spec.branch = "main";
+    spec.branch    = "main";
+    spec.page_log2 = page_log2;
     spec.base   = commit_base_binding_t{"base.h5", {}, bytes.size(), sha256(bytes).value()};
     check_setup(create_genesis(*store, *journal, spec), root, "create genesis");
 }
 
 #ifdef OBJSTORE_LIVE_S3_SLOTS
 void
-s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::path &root)
+s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::path &root, uint8_t page_log2)
 {
     using namespace objstore;
     // A remote reader cannot resolve the local base. Publish the empty HDF5 image as native pages.
     genesis_spec_t spec;
-    spec.branch = "main";
+    spec.branch    = "main";
+    spec.page_log2 = page_log2;
     check_setup(create_genesis(*store.backend, *store.journal, spec), root, "create S3 genesis");
     auto writer = session_t::open_branch_write(*store.backend, *store.journal, spec.branch, {}).value();
     check(writer->set_eoa(bytes.size()) && writer->write(0, bytes), "stage S3 base image");
@@ -212,6 +214,10 @@ valid_target(std::string_view bucket, std::string_view region)
 
 struct workload_t {
     uint32_t elements = 1048576, updates = 0, width = 1024;
+    // Opt-in map experiments. The defaults are the established 4 KiB pages with the fixed map policy.
+    uint32_t page_log2 = 12;
+    int      map       = OS_MAP_FIXED;
+    bool     bundle    = false; // Physical layout of the whole loopback lineage, including the base image.
     enum class mode_t { write, update, commit, append, history, mixed } mode = mode_t::write;
 };
 
@@ -260,7 +266,7 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         objperf::timers_t t;
         transaction_t     tx;
         auto              t0   = timer_t_::now();
-        hid_t             file = tx.open(store);
+        hid_t             file = tx.open(store, nullptr, w.map);
         t.open                 = secs(t0, timer_t_::now());
         handle_t mem(H5Screate_simple(1, &count, nullptr), H5Sclose);
         handle_t d(
@@ -421,7 +427,7 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
         objperf::timers_t t;
         transaction_t     tx;
         auto              t0   = timer_t_::now();
-        hid_t             file = tx.open(store);
+        hid_t             file = tx.open(store, nullptr, w.map);
         t.open                 = secs(t0, timer_t_::now());
         handle_t mem(H5Screate_simple(1, &count, nullptr), H5Sclose);
         auto     begin = timer_t_::now();
@@ -668,6 +674,18 @@ try {
             updates_set = true;
         else if (number("--update-elements=", w.width))
             width_set = true;
+        else if (arg == "--map=fixed")
+            w.map = OS_MAP_FIXED;
+        else if (arg == "--map=bundle")
+            w.bundle = true;
+        else if (arg == "--map=hybrid")
+            w.map = OS_MAP_HYBRID;
+        else if (number("--page-log2=", w.page_log2)) {
+            if (w.page_log2 < 12 || w.page_log2 > 16) {
+                std::fprintf(stderr, "need --page-log2=12..16\n");
+                return 2;
+            }
+        }
         else if (!number("--elements=", w.elements)) {
             std::fprintf(stderr, "bad write argument: %s\n", argv[i]);
             return 2;
@@ -679,8 +697,28 @@ try {
         std::fprintf(stderr, "this mode needs --updates >= 1\n");
         return 2;
     }
+    // The map experiments exist only for the anonymous loopback store. Routing them through the S3 gate
+    // rejects live S3, local stores, non-JSONL output and duplicates before any directory or network use.
+    const bool map_options = options.contains("--map") || options.contains("--page-log2");
+    // Live S3 qualifies exactly two single-option cases, --map=hybrid or --page-log2=15 alone, at the
+    // default 1048576 elements and 1024 update elements. Every other combination stays loopback-only.
+    const bool live_map = options.contains("--map") != options.contains("--page-log2") &&
+                          (options.contains("--map") ? w.map == OS_MAP_HYBRID && !w.bundle : w.page_log2 == 15) &&
+                          w.elements == 1048576 && w.width == 1024;
+    if (map_options && ((!port && !live_map) || duplicate ||
+                        ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
+        std::fprintf(stderr,
+                     "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
+                     "with --page-log2=12; live S3 accepts only --map=hybrid or --page-log2=15 alone "
+                     "with --elements=1048576 --update-elements=1024\n");
+        return 2;
+    }
+    if (w.bundle && w.elements > (1u << 20)) {
+        std::fprintf(stderr, "--map=bundle supports at most 1048576 elements\n");
+        return 2;
+    }
     const bool s3 =
-        options.contains("--s3-bucket") || options.contains("--s3-region") || port || allow_live || retain ||
+        map_options || options.contains("--s3-bucket") || options.contains("--s3-region") || port || allow_live || retain ||
         prices.read || prices.put || preflight_only || options.contains("--cleanup-scheduled-by") ||
         options.contains("--campaign-remaining-usd") || options.contains("--transfer-usd-per-gb") ||
         options.contains("--storage-usd-per-gb-month") || options.contains("--reserve-usd") ||
@@ -765,7 +803,7 @@ try {
         const auto bytes = base_image(root);
         http.start();
         store.ptr =
-            objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits);
+            objperf::open_writer_s3(bucket, region, port, (root / "journal").string(), prefix, limits, w.bundle);
         if (!store.ptr && !prefix.empty())
             std::fprintf(stderr, "attempted S3 prefix: %s\n", prefix.c_str());
         check(store.ptr && !prefix.empty(), "open S3 writer");
@@ -779,11 +817,11 @@ try {
             .boolean("s3_loopback", port != 0);
         out.emit(j);
 #ifdef OBJSTORE_LIVE_S3_SLOTS
-        s3_genesis(*store.ptr, bytes, root);
+        s3_genesis(*store.ptr, bytes, root, uint8_t(w.page_log2));
 #endif
     }
     else {
-        genesis(root);
+        genesis(root, uint8_t(w.page_log2));
         if (out.jsonl) {
             out.run_id = objperf::make_run_id();
             auto j     = out.record("run");

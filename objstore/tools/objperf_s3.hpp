@@ -68,7 +68,7 @@ save_destination(const std::filesystem::path &root, const m7_s3::live_write_conf
 
 inline os_store_t *
 open_writer_s3(const std::string &bucket, const std::string &region, unsigned loopback_port,
-               const std::string &journal, std::string &prefix, const s3_limits_t &limits)
+               const std::string &journal, std::string &prefix, const s3_limits_t &limits, bool bundle)
 try {
     prefix.clear();
 #ifdef OBJSTORE_LIVE_S3_SLOTS
@@ -99,7 +99,7 @@ try {
 
     // Keep the attempted prefix even if the exclusive reservation loses its acknowledgement.
     prefix         = run.prefix;
-    store->backend = m7_s3::s3_slot_store_t::open(run);
+    store->backend = m7_s3::s3_slot_store_t::open(run, bundle);
     return store->backend ? store.release() : nullptr;
 #else
     (void)bucket;
@@ -107,6 +107,7 @@ try {
     (void)loopback_port;
     (void)journal;
     (void)limits;
+    (void)bundle;
     return nullptr;
 #endif
 }

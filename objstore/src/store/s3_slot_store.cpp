@@ -28,11 +28,15 @@ valid_readback(const live_write_config_t &run)
 } // namespace
 
 std::unique_ptr<s3_slot_store_t>
-s3_slot_store_t::open(const live_write_config_t &run)
+s3_slot_store_t::open(const live_write_config_t &run, bool bundle)
 {
-    if (!valid_readback(run))
+    if (!valid_readback(run) || (bundle && (!run.objperf || !run.loopback_port || !run.allow_write ||
+                                            run.immutable_readback != immutable_readback_t::full)))
         return {};
-    return make(run, connect_slots(run), {});
+    auto store = make(run, connect_slots(run), {});
+    if (store)
+        store->bundle_ = bundle;
+    return store;
 }
 
 std::unique_ptr<s3_slot_store_t>
