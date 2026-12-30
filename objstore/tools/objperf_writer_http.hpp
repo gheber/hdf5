@@ -105,11 +105,11 @@ class writer_http_t {
     add_verification(const objstore::http_totals_t &v)
     {
         std::lock_guard lock(mutex_);
-        if (active_ || metrics_.phase != &phases_.back() || phases_.back().requests() || !v.get ||
-            v.put || v.retries || v.request_bytes)
+        if (active_ || metrics_.phase != &phases_.back() || phases_.back().requests() || !v.get || v.put ||
+            v.retries || v.request_bytes)
             throw std::runtime_error("invalid verifier HTTP accounting");
         phases_.back() = v;
-        auto &t = metrics_.total;
+        auto &t        = metrics_.total;
         t.head += v.head;
         t.get += v.get;
         t.ranged += v.ranged;

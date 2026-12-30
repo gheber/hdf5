@@ -245,8 +245,8 @@ secs(timer_t_::time_point a, timer_t_::time_point b)
 }
 
 struct target_t {
-    std::string bucket, region, prefix;
-    unsigned port;
+    std::string          bucket, region, prefix;
+    unsigned             port;
     objperf::s3_limits_t limits;
     timer_t_::time_point deadline;
 };
@@ -751,10 +751,11 @@ try {
         w.elements == 1048576 && w.width == 1024;
     if (map_options &&
         ((!port && !live_map) || duplicate || ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
-        std::fprintf(stderr,
-                     "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
-                     "with --page-log2=12; live S3 accepts only --map=hybrid, --map=bundle or --page-log2=15 alone "
-                     "with --elements=1048576 --update-elements=1024\n");
+        std::fprintf(
+            stderr,
+            "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
+            "with --page-log2=12; live S3 accepts only --map=hybrid, --map=bundle or --page-log2=15 alone "
+            "with --elements=1048576 --update-elements=1024\n");
         return 2;
     }
     if (w.bundle && w.elements > (1u << 20)) {
@@ -841,7 +842,7 @@ try {
         return 0;
     }
     const auto deadline = timer_t_::now() + std::chrono::seconds(300);
-    auto root = fs::absolute(path);
+    auto       root     = fs::absolute(path);
     check(fs::create_directory(root), "refusing to reuse existing directory");
     objperf::writer_http_t http;
     store_t                store;
