@@ -383,7 +383,7 @@ struct session_impl_t {
     radix_root_t
     root() const
     {
-        return {snapshot.root_node_id, snapshot.height};
+        return {snapshot.root_node_id, snapshot.height, snapshot.dense_root};
     }
     eresult_t<void>            inspectable() const;
     eresult_t<void>            writable() const;

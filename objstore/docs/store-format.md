@@ -3,7 +3,7 @@
 This is the current reference for the experimental object formats, the
 `object_store_t` contract, the local directory backend and the typed integrity
 checks under `objstore/`. The [next experimental format](#next-experimental-format-subtree-local-checksums)
-section describes version 3 reads and opt-in writes.
+section describes version 3 and 4 reads and opt-in writes.
 The original milestone-era text is archived as
 [archived store format design](history/store-format.md) and is not maintained.
 
@@ -47,7 +47,7 @@ A lineage holds four kinds of key:
 | Key | Mutability | Contents |
 | --- | --- | --- |
 | `packs/<id>` | immutable | 64-byte header, page payloads, one CRC-32C per page |
-| `nodes/<id>` | immutable | one 256-way radix node mapping logical pages |
+| `nodes/<id>` | immutable | one radix node or a scoped dense root |
 | `commits/<id>` | immutable | EOF, geometry, radix root, parent, optional base and Onion bindings |
 | `refs/<branch>` | mutable, conditional | 80-byte branch head `(tip commit, generation, incarnation)` |
 
@@ -283,7 +283,7 @@ Header:
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
 | 0 | 8 | magic | `H5OSCOM1` |
-| 8 | 2 | version | `1`, `2` with Onion, or `3` for scoped trees |
+| 8 | 2 | version | `1`, `2` with Onion, `3` for scoped trees, or `4` for scoped dense roots |
 | 10 | 1 | `page_log2` | `5..16` |
 | 11 | 1 | `height` | `0..8`; `0` is the empty map |
 | 12 | 4 | flags | bit 0 parent, bit 1 base, bit 2 base digest; other bits zero; a digest needs a base |
@@ -897,7 +897,7 @@ session read leaves the caller's buffer unchanged.
 
 `map_policy_t::scoped` opts a branch writer into version 3. It can start from
 an empty native 4 KiB map (including genesis) or update a version 3 tree.
-Other policies refuse version 3 at writer open. The general node codec rejects
+Fixed and hybrid policies refuse version 3 at writer open. The general node codec rejects
 scoped leaves. `encode_commit` rejects a scoped commit; `write_commit` selects
 `encode_scoped_commit` for it. The pack, ref and journal formats do not change.
 
@@ -915,6 +915,54 @@ conventional leaves. The writer prunes empty children. If no mapping remains,
 it publishes an ordinary version 1 commit with height zero, zero root ID and
 the requested EOF. This covers both truncation to zero and an all-hole file.
 A later scoped write can populate it again. See [the engine procedure](storage-engine.md#scoped-creation-and-updates).
+
+### Version 4 scoped dense root
+
+Select `map_policy_t::scoped_adaptive` in `engine_config_t`, or pass
+`OS_MAP_SCOPED_ADAPTIVE` to `os_begin_with_map`. The default remains fixed.
+Readers select the format from each pinned commit, not its parent or the writer
+policy. Only the adaptive writer can update version 4. It requires native 4 KiB
+pages, no base, Onion binding or node bundle, and starts from an empty map or a
+scoped snapshot. Version 4 has the same commit layout and flag restrictions as
+version 3, but height must be 1. The root maps exactly `P = ceil(EOF / 4096)`
+pages starting at zero. No holes, directory or child objects are allowed.
+
+The single `nodes/<id>` object uses this little-endian encoding:
+
+| Offset | Size | Field |
+| --- | ---: | --- |
+| 0 | 8 | `H5OSDRR1` |
+| 8 | 2 | root encoding version 1 |
+| 10 | 2 | page exponent 12, then a zero byte |
+| 12 | 12 | three uint32 counts: pages P, packs D, runs R |
+| 24 | 4 | reserved, zero |
+| 28 | 4 | CRC-32C of the first 28 bytes |
+| 32 | 36 D | distinct nonzero 32-byte pack IDs, each followed by its uint32 physical page count (1..65536) |
+| 32 + 36 D | 8 R | uint16 length, uint16 dictionary index, uint32 first physical ordinal |
+| 32 + 36 D + 8 R | 4 P | CRC-32C of each complete physical page, in logical order, including the final partial page |
+
+Require `1 <= D <= R <= P <= 3061` and exactly `32 + 36 D + 8 R + 4 P`
+bytes, at most 12,320. One pack and one run for 1,025 pages take 4,176 bytes.
+The dictionary is in first-use order with no unused entries. Each nonempty run
+starts at the sum of the previous lengths and advances physical ordinals by one.
+Runs must be maximal, cover P pages exactly, stay within their pack and never
+repeat an ordinal of that pack. A zero CRC is data, not a sentinel.
+
+The reader checks the size ceiling, fixed header and declared length first.
+A short header or a body shorter than the validated declaration returns
+`short_object`. The reader verifies SHA-256 before decoding the dictionary,
+runs or checksums. It checks the entire root against the pinned span before
+serving a page. `write_dense_root` validates the encoded root before upload.
+The root uses one private node cache slot when enabled. Version 3 pack size,
+range and page verification rules apply. A writer re-reads and verifies the
+pinned root before applying its truncation mask and staged edits. New and reused
+roots pass through the ordinary publication ledger. Conflicting claims, invalid
+metadata and failed verification stop publication; none trigger fallback.
+
+A hole, repeated identical physical mapping or oversized encoding sends the
+retained mappings and edits to the version 3 tree writer without repacking.
+A populated version 3 tree stays a tree even if it later fits. A map with no
+mappings uses the ordinary version 1 empty root and can start dense again.
 
 ### Dense prototype and compatibility boundary
 
@@ -949,7 +997,7 @@ interpret them as holes. No existing object needs conversion.
   versions listed. An unknown version, magic or tag is `corrupt`.
 - **Versions in use.** Packs and refs use version 1 only. Nodes use version 1
   (native pages and children) and version 2 (external pages and extents).
-  Commits use version 1, version 2 with Onion, or scoped version 3 as
+  Commits use version 1, version 2 with Onion, or scoped versions 3 and 4 as
   described above. The version comes from the object's own content, never
   from its ancestry.
 - **Mixed trees.** In conventional trees, dense, bitmap and compact nodes, and version 1 and version 2
@@ -984,7 +1032,7 @@ section of [`CMakeLists.txt`](../CMakeLists.txt), so they build without HDF5.
   `store_integrity` and `store_reopen`.
 - With `OBJSTORE_ENABLE_TEST_HOOKS`, also `store_ref_race` and
   `store_lineage_hooks`.
-- Compact and scoped leaf engine coverage: `engine_compact_leaf`.
+- Compact and scoped leaf engine coverage: `engine_compact_leaf` and `engine_dense_root`.
 
 Sources are in [`tests/store/`](../tests/store/).
 

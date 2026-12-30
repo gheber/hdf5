@@ -21,6 +21,8 @@ struct radix_root_t {
     sha256_t     root_node_id = {};
     std::uint8_t height       = 0;
 
+    bool         dense_root   = false;
+
     bool operator==(const radix_root_t &) const noexcept = default;
 };
 
@@ -51,6 +53,7 @@ using scoped_claims_t = std::map<sha256_t, scoped_pack_claim_t>;
 struct scoped_rebuild_t {
     std::uint64_t    pinned_pages, final_pages;
     scoped_claims_t &claims;
+    std::span<const scoped_mapping_t> prefix{}; // Only when expanding a dense root into a v3 tree.
 };
 
 // One per session. The store outlives the index; roots are values, not mutable index state.
@@ -74,6 +77,8 @@ class radix_t {
                                                    std::uint64_t pinned_pages, unsigned &depth);
     eresult_t<scoped_leaf_t> fetch_scoped(const sha256_t &id, std::uint64_t base, std::uint64_t pages,
                                           scoped_claims_t &claims, std::size_t &size, bool rebuilding);
+    eresult_t<scoped_mapping_t> lookup_dense(const sha256_t &id, std::uint64_t page,
+                                              std::uint64_t pages, scoped_claims_t &claims);
     void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf) noexcept;
 
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
@@ -91,8 +96,16 @@ class radix_t {
         index_stats_t           stats;
         std::set<std::uint64_t> regions;
         void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal,
-                                       const scoped_leaf_t *scoped = nullptr) noexcept;
+                                       const scoped_leaf_t *scoped = nullptr, std::size_t dense_pages = 0) noexcept;
     };
+    eresult_t<dense_root_t> fetch_dense(const sha256_t &id, std::uint64_t pages, scoped_claims_t &claims,
+                                        std::size_t &size, bool rebuilding);
+    eresult_t<radix_root_t> rebuild_dense(radix_root_t root, std::uint64_t mask_from,
+                                          std::span<const radix_edit_t> edits, staged_ledger_t &ledger,
+                                          const scoped_rebuild_t &bounds);
+    dense_root_t dense_;
+    std::size_t  dense_bytes_ = 0;
+    sha256_t     dense_id_    = {};
     bool            valid_page(const node_slot_t &slot) const;
     eresult_t<void> merge_packs(node_t &node, std::span<const radix_edit_t> leaf_edits);
     eresult_t<std::shared_ptr<const node_bundle_t>> load_bundle(radix_root_t root, bool rebuilding);

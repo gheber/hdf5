@@ -628,6 +628,14 @@ read_bundle(object_store_t &store, const sha256_t &id)
 #endif
 
 result_t<write_object_result_t>
+write_dense_root(object_store_t &store, std::vector<std::byte> encoded)
+{
+    if (!format_detail::valid_dense_root(encoded))
+        return fail(errc_t::invalid_argument, "invalid encoded dense root");
+    return write_object(store, immutable_kind_t::node, std::move(encoded));
+}
+
+result_t<write_object_result_t>
 write_scoped_leaf(object_store_t &store, const scoped_leaf_t &leaf)
 {
     return write_object(store, immutable_kind_t::node, encode_scoped_leaf(leaf));

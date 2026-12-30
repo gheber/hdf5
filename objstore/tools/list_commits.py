@@ -95,7 +95,7 @@ def decode_commit(cid, data):
     page_log2, height, flags = data[10], data[11], struct.unpack_from('<I', data, 12)[0]
     ext_count, var_bytes = struct.unpack_from('<II', data, 152)
     v2 = version == 2
-    if version not in (1, 2) or not 5 <= page_log2 <= 16 or height > 8 or flags & ~7 \
+    if version not in (1, 2, 3, 4) or not 5 <= page_log2 <= 16 or height > 8 or flags & ~7 \
             or any(data[160:172]) or ext_count != (1 if v2 else 0) \
             or not (58 if v2 else 9) <= var_bytes <= (MAX_VAR_V2 if v2 else MAX_VAR_V1):
         raise ValueError('invalid commit header fields')
@@ -121,6 +121,13 @@ def decode_commit(cid, data):
     if (height == 0) != (data[80:112] == zero32):
         raise ValueError('inconsistent commit root')
     eof, base_limit = struct.unpack_from('<QQ', data, 64)
+    if version >= 3:
+        if page_log2 != 12 or flags & ~1 or not eof or not 1 <= height <= 7:
+            raise ValueError('invalid scoped commit')
+        if version == 3 and eof > 1 << (12 + 8 * height):
+            raise ValueError('invalid scoped tree span')
+        if version == 4 and (height != 1 or eof > 3061 * 4096):
+            raise ValueError('invalid dense root span')
     base_size, = struct.unpack_from('<Q', data, 112)
     has_base, has_digest = bool(flags & 2), bool(flags & 4)
     digest = data[120:152]

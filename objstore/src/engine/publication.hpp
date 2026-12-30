@@ -14,6 +14,8 @@ class staged_writer_t {
     static eresult_t<sha256_t> pack(object_store_t &store, staged_ledger_t &ledger, std::uint8_t log2,
                                     std::span<const std::byte>          payload,
                                     std::shared_ptr<const leaf_pack_t> &metadata, bool scoped = false);
+    static eresult_t<sha256_t> dense_root(object_store_t &store, staged_ledger_t &ledger,
+                                           std::vector<std::byte> bytes, index_stats_t *stats);
     static eresult_t<sha256_t> scoped_leaf(object_store_t &store, staged_ledger_t &ledger,
                                            const scoped_leaf_t &leaf, index_stats_t *stats);
     static eresult_t<sha256_t> node(object_store_t &store, staged_ledger_t *ledger, const node_t &node,

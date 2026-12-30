@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 #include "publication.hpp"
@@ -66,11 +67,16 @@ validate_directory(const node_t &node, std::uint64_t prefix, std::uint64_t pages
 
 // Stage only new claims. A late conflict or out-of-range slot must not poison another lookup.
 eresult_t<void>
-validate_scoped(scoped_claims_t &claims, std::uint64_t base, std::uint64_t pages, const scoped_leaf_t &leaf)
+validate_scoped(scoped_claims_t &claims, std::uint64_t base, std::uint64_t pages, const auto &leaf)
 {
     scoped_claims_t pending;
     for (std::size_t i = 0; i < leaf.size(); ++i) {
-        const auto &m = leaf[i];
+        const auto *m = [&]() -> const scoped_mapping_t * {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(leaf[i])>, scoped_mapping_t>)
+                return &leaf[i];
+            else
+                return leaf[i] ? &*leaf[i] : nullptr;
+        }();
         if (!m)
             continue;
         if (base + i >= pages)
@@ -222,8 +228,8 @@ radix_t::index_stats(std::size_t scoped_nodes, std::uint64_t scoped_bytes) const
     auto &stats = observations_->stats;
     stats.cache_nodes.fill(0);
     stats.cache_bytes.fill(0);
-    stats.cache_nodes[0] = scoped_nodes;
-    stats.cache_bytes[0] = scoped_bytes;
+    stats.cache_nodes[0] = scoped_nodes + !dense_.empty();
+    stats.cache_bytes[0] = scoped_bytes + dense_bytes_;
     for (const auto &[id, entry] : cache_) {
         ++stats.cache_nodes[entry->node.level];
         stats.cache_bytes[entry->node.level] += entry->encoded_size;
@@ -239,7 +245,7 @@ radix_t::index_stats(std::size_t scoped_nodes, std::uint64_t scoped_bytes) const
 
 void
 radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t *terminal,
-                                const scoped_leaf_t *scoped) noexcept
+                                const scoped_leaf_t *scoped, std::size_t dense_pages) noexcept
 {
     ++stats.fetch_depth[depth];
     const auto region = page / k_node_fanout_m1;
@@ -261,7 +267,9 @@ radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t
     // A hole in a leaf still tells us the occupancy of the entire leaf. An absent
     // ancestor proves zero occupancy without descending or probing any sibling.
     std::size_t mapped = 0;
-    if (scoped)
+    if (dense_pages)
+        mapped = std::min<std::size_t>(k_node_fanout_m1, dense_pages - region * k_node_fanout_m1);
+    else if (scoped)
         mapped = std::ranges::count_if(*scoped, [](const auto &slot) { return slot.has_value(); });
     else if (terminal && !terminal->level)
         mapped = std::ranges::count_if(terminal->slots,
@@ -495,6 +503,134 @@ radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &
     observations_->finish(page, depth, nullptr, &leaf);
 }
 
+eresult_t<dense_root_t>
+radix_t::fetch_dense(const sha256_t &id, std::uint64_t pages, scoped_claims_t &claims,
+                     std::size_t &size, bool rebuilding)
+{
+    auto wire = store_.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
+    auto root = wire ? decode_dense_root(*wire, id, pages) : result_t<dense_root_t>{std::unexpected(wire.error())};
+    size = root ? wire->size() : 0;
+    if (observations_) {
+        auto &stats = observations_->stats;
+        ++stats.lookups[0];
+        ++stats.misses[0];
+        ++stats.store_reads[0];
+        stats.store_bytes[0] += size;
+        if (rebuilding) {
+            ++stats.rebuild_reads[0];
+            stats.rebuild_bytes[0] += size;
+        }
+    }
+    if (!root)
+        return std::unexpected(engine_error_t{root.error().code, reason_t::none, root.error().message});
+    if (auto checked = validate_scoped(claims, 0, pages, *root); !checked)
+        return std::unexpected(std::move(checked.error()));
+    return std::move(*root);
+}
+
+eresult_t<scoped_mapping_t>
+radix_t::lookup_dense(const sha256_t &id, std::uint64_t page, std::uint64_t pages, scoped_claims_t &claims)
+{
+    if (page >= pages)
+        return invalid("page outside dense root");
+    if (dense_id_ == id && dense_.size() == pages) {
+        if (observations_) {
+            ++observations_->stats.lookups[0];
+            observations_->finish(page, 0, nullptr, nullptr, pages);
+        }
+        return dense_[page];
+    }
+    std::size_t size;
+    auto loaded = fetch_dense(id, pages, claims, size, false);
+    if (!loaded)
+        return std::unexpected(std::move(loaded.error()));
+    if (observations_)
+        observations_->finish(page, 1, nullptr, nullptr, pages);
+    auto mapping = (*loaded)[page];
+    if (capacity_) {
+        dense_ = std::move(*loaded);
+        dense_id_ = id;
+        dense_bytes_ = size;
+    }
+    return mapping;
+}
+
+// Rebuild has already checked alignment and the native page geometry.
+static eresult_t<scoped_mapping_t>
+staged_mapping(const radix_edit_t &edit)
+{
+    const auto *pack = edit.pack;
+    const auto ordinal = (edit.slot.byte_offset - k_pack_header_bytes) >> k_extent_page_log2;
+    if (!pack || pack->id != edit.slot.object_id || pack->header.page_log2 != k_extent_page_log2 ||
+        pack->header.page_count > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
+        ordinal >= pack->header.page_count || pack->crcs.size() != 4ULL * pack->header.page_count)
+        return invalid("invalid staged scoped pack metadata");
+    std::uint32_t crc = 0;
+    for (unsigned j = 0; j < 4; ++j)
+        crc |= std::to_integer<std::uint32_t>(pack->crcs[4 * ordinal + j]) << (8 * j);
+    return scoped_mapping_t{pack->id, pack->header.page_count, static_cast<std::uint32_t>(ordinal), crc};
+}
+
+eresult_t<radix_root_t>
+radix_t::rebuild_dense(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
+                       staged_ledger_t &ledger, const scoped_rebuild_t &bounds)
+{
+    dense_root_t inherited;
+    std::size_t size = 0;
+    if (root.dense_root) {
+        // A warm lookup is not proof of the stored bytes at publication time.
+        auto old = fetch_dense(root.root_node_id, bounds.pinned_pages, bounds.claims, size, true);
+        if (!old)
+            return std::unexpected(std::move(old.error()));
+        inherited = std::move(*old);
+        inherited.resize(mask_from);
+    }
+    const auto pages = bounds.final_pages;
+    if (!pages)
+        return radix_root_t{};
+    if (pages <= k_max_dense_pages) {
+        auto candidate = inherited;
+        for (const auto &edit : edits) {
+            if (edit.page > candidate.size())
+                break; // Sorted edits cannot fill this gap later.
+            auto mapping = staged_mapping(edit);
+            if (!mapping)
+                return std::unexpected(std::move(mapping.error()));
+            if (edit.page == candidate.size())
+                candidate.push_back(*mapping);
+            else
+                candidate[edit.page] = *mapping;
+        }
+        if (candidate.size() == pages) {
+            if (auto checked = validate_scoped(bounds.claims, 0, pages, candidate); !checked)
+                return std::unexpected(std::move(checked.error()));
+            auto encoded = encode_dense_root(candidate);
+            if (!encoded)
+                return std::unexpected(engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
+            if (*encoded) {
+                auto digest = sha256(**encoded);
+                if (!digest)
+                    return std::unexpected(engine_error_t{digest.error().code, reason_t::none, digest.error().message});
+                if (root.dense_root && *digest == root.root_node_id) {
+                    auto kept = ledger.record_reuse(store_, immutable_kind_t::node, *digest, size);
+                    if (!kept)
+                        return std::unexpected(staged_writer_t::upload_error(std::move(kept.error())));
+                    return root;
+                }
+                auto written = staged_writer_t::dense_root(store_, ledger, std::move(**encoded),
+                                                           observations_ ? &observations_->stats : nullptr);
+                if (!written)
+                    return std::unexpected(std::move(written.error()));
+                return radix_root_t{*written, 1, true};
+            }
+        }
+    }
+    // Expand just the retained prefix as virtual leaves; edits overlay it in the ordinary v3 writer.
+    const scoped_rebuild_t fallback{bounds.pinned_pages, pages, bounds.claims, inherited};
+    const auto height = static_cast<std::uint8_t>((std::bit_width((pages - 1) | 1ULL) + 7) / 8);
+    return copy_path({}, height, 0, mask_from, edits, &ledger, map_policy_t::scoped, true, &fallback);
+}
+
 eresult_t<radix_root_t>
 radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                  staged_ledger_t *ledger, map_policy_t policy, const scoped_rebuild_t *scoped)
@@ -522,7 +658,8 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     }
 #endif
     auto height = root.height;
-    if ((policy == map_policy_t::scoped) != (scoped != nullptr))
+    if (is_scoped(policy) != (scoped != nullptr) ||
+        (root.dense_root && (policy != map_policy_t::scoped_adaptive || root.height != 1)))
         return invalid("missing or unexpected scoped rebuild bounds");
     if (scoped) {
         const auto pages = scoped->final_pages;
@@ -531,6 +668,9 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
             pages > geometry_.page_limit() || mask_from > std::min(pages, scoped->pinned_pages) ||
             (!edits.empty() && edits.back().page >= pages))
             return invalid("invalid scoped mapping bounds");
+        // A populated v3 tree stays a tree, even if later edits would fit one object.
+        if (policy == map_policy_t::scoped_adaptive && (!root.height || root.dense_root))
+            return rebuild_dense(root, mask_from, edits, *ledger, *scoped);
         if (!pages)
             return radix_root_t{};
         // Even trailing holes must be addressable by the v3 root. Shrink on the way down.
@@ -559,7 +699,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
                    bool at_root, const scoped_rebuild_t *scoped, bool replacing, const node_slot_t *extent,
                    std::optional<write_object_result_t> *pending_sibling)
 {
-    if (edits.empty() && ((!old.height && !extent) || base >= mask_from))
+    const bool prefix = scoped && base < scoped->prefix.size();
+    if (!prefix && edits.empty() && ((!old.height && !extent) || base >= mask_from))
         return radix_root_t{};
 
     // Rebuild a fully masked subtree from edits alone. Propagate the integrity check to
@@ -589,6 +730,10 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
 
     if (height == 1 && scoped) {
         scoped_leaf_t leaf{};
+        if (prefix) {
+            const auto count = std::min<std::size_t>(leaf.size(), scoped->prefix.size() - base);
+            std::copy_n(scoped->prefix.begin() + base, count, leaf.begin());
+        }
         std::size_t   size    = 0;
         bool          changed = !old.height;
         if (old.height) {
@@ -603,17 +748,11 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             }
         }
         for (const auto &edit : edits) {
-            const auto *pack    = edit.pack;
-            const auto  ordinal = (edit.slot.byte_offset - k_pack_header_bytes) / geometry_.size();
-            if (!pack || pack->id != edit.slot.object_id || pack->header.page_log2 != geometry_.log2() ||
-                ordinal >= pack->header.page_count || pack->crcs.size() != 4ULL * pack->header.page_count)
-                return invalid("invalid staged scoped pack metadata");
-            std::uint32_t crc = 0;
-            for (unsigned j = 0; j < 4; ++j)
-                crc |= std::to_integer<std::uint32_t>(pack->crcs[4 * ordinal + j]) << (8 * j);
-            auto                  &slot = leaf[edit.page - base];
-            const scoped_mapping_t next{pack->id, pack->header.page_count,
-                                        static_cast<std::uint32_t>(ordinal), crc};
+            auto mapping = staged_mapping(edit);
+            if (!mapping)
+                return std::unexpected(std::move(mapping.error()));
+            auto &slot = leaf[edit.page - base];
+            const auto &next = *mapping;
             changed |= slot != next;
             slot = next;
         }
@@ -716,7 +855,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             else if (i == 0 && !inherited)
                 child = old; // Virtual growth: a shorter old tree lives under digit zero.
             const auto *source = is_extent(slot.kind) ? &slot : nullptr;
-            if (!child.height && group.empty() && !source)
+            if (!child.height && group.empty() && !source && !(prefix && start < scoped->prefix.size()))
                 continue;
             const bool collapse =
                 at_root && i == 0 && !occupied && (!scoped || scoped->final_pages <= (1ULL << shift));
@@ -921,6 +1060,18 @@ staged_writer_t::bundle(object_store_t &store, staged_ledger_t &ledger, const no
     return finish(store, &ledger, immutable_kind_t::node, std::move(upload));
 }
 #endif
+
+eresult_t<sha256_t>
+staged_writer_t::dense_root(object_store_t &store, staged_ledger_t &ledger, std::vector<std::byte> bytes,
+                            index_stats_t *stats)
+{
+    auto upload = write_dense_root(store, std::move(bytes));
+    if (stats && upload) {
+        ++stats->rewritten_nodes[0];
+        stats->serialized_bytes[0] += upload->encoded_size;
+    }
+    return finish(store, &ledger, immutable_kind_t::node, std::move(upload));
+}
 
 eresult_t<sha256_t>
 staged_writer_t::scoped_leaf(object_store_t &store, staged_ledger_t &ledger, const scoped_leaf_t &leaf,
