@@ -139,7 +139,7 @@ struct scoped_mapping_t {
 };
 // A dense root needs at least one dictionary entry and one run.
 inline constexpr std::size_t k_max_dense_pages = (k_max_node_bytes - k_node_header_bytes - 36 - 8) / 4;
-using dense_root_t = std::vector<scoped_mapping_t>;
+using dense_root_t                             = std::vector<scoped_mapping_t>;
 // nullopt means the mapping needs a tree (size limit or identical physical aliases).
 result_t<std::optional<std::vector<std::byte>>> encode_dense_root(std::span<const scoped_mapping_t> pages);
 result_t<dense_root_t> decode_dense_root(std::span<const std::byte> bytes, const sha256_t &expected_id,

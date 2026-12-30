@@ -100,7 +100,8 @@ smoke_run(const char *root, const char *external, const char *path, const char *
     CHECK(os_store_bind_journal(s, journal, "native", "01000000000000000000000000000000") == OS_OK);
     CHECK(os_begin_with_map(s, OS_UPDATE, "main", NULL, "logical.h5", 1, -1, &t) == OS_INVALID && !t);
     CHECK(os_begin_with_map(s, OS_UPDATE, "main", NULL, "logical.h5", 1, OS_MAP_SCOPED_ADAPTIVE + 1, &t) ==
-              OS_INVALID && !t);
+              OS_INVALID &&
+          !t);
     CHECK(test_begin(s, 4, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
     CHECK(test_begin(s, -1, "main", NULL, "logical.h5", 1, &t) == OS_INVALID && !t);
     CHECK(test_begin(s, OS_UPDATE, "empty", NULL, "logical.h5", 0, &t) == OS_OK);

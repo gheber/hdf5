@@ -356,16 +356,16 @@ try {
     else {
         t->name = name;
         engine_config_t cfg;
-        cfg.index_stats    = index_stats_enabled();
-        cfg.page_cache_max = max_pages;
+        cfg.index_stats                   = index_stats_enabled();
+        cfg.page_cache_max                = max_pages;
         constexpr map_policy_t policies[] = {map_policy_t::fixed, map_policy_t::hybrid, map_policy_t::scoped,
                                              map_policy_t::scoped_adaptive};
-        cfg.map_policy     = policies[policy];
-        cfg.base_verify    = verify ? base_verify_t::on : base_verify_t::off;
-        auto opened        = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
-                             : mode == OS_BRANCH
-                                 ? session_t::open_branch_read(backend, selector, cfg)
-                                 : session_t::open_branch_write(backend, *store->journal, selector, cfg);
+        cfg.map_policy                    = policies[policy];
+        cfg.base_verify                   = verify ? base_verify_t::on : base_verify_t::off;
+        auto opened                       = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
+                                            : mode == OS_BRANCH
+                                                ? session_t::open_branch_read(backend, selector, cfg)
+                                                : session_t::open_branch_write(backend, *store->journal, selector, cfg);
         if (!opened)
             return OS_ERROR;
         t->session = std::move(*opened);

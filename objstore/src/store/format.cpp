@@ -776,9 +776,9 @@ decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
 }
 
 namespace {
-constexpr std::string_view dense_magic = "H5OSDRR1";
-constexpr std::uint16_t dense_version = 4;
-constexpr std::uint16_t scoped_version = 3;
+constexpr std::string_view dense_magic    = "H5OSDRR1";
+constexpr std::uint16_t    dense_version  = 4;
+constexpr std::uint16_t    scoped_version = 3;
 
 bool
 valid_scoped_span(const commit_t &commit)
@@ -802,17 +802,17 @@ encode_dense_root(std::span<const scoped_mapping_t> pages)
         std::uint16_t count, index;
         std::uint32_t ordinal;
     };
-    std::vector<run_t> runs;
-    std::map<sha256_t, std::uint16_t> indices;
-    std::vector<const scoped_mapping_t *> dictionary;
+    std::vector<run_t>                                               runs;
+    std::map<sha256_t, std::uint16_t>                                indices;
+    std::vector<const scoped_mapping_t *>                            dictionary;
     std::map<std::pair<std::uint16_t, std::uint32_t>, std::uint32_t> claims;
-    bool alias = false;
+    bool                                                             alias = false;
     for (const auto &m : pages) {
         if (is_all_zero(m.id) || m.pages > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
             m.ordinal >= m.pages)
             return codec_error(errc_t::invalid_argument, "invalid dense mapping");
         auto [entry, fresh] = indices.try_emplace(m.id, dictionary.size());
-        const auto index = entry->second;
+        const auto index    = entry->second;
         if (fresh)
             dictionary.push_back(&m);
         else if (dictionary[index]->pages != m.pages)
@@ -821,7 +821,8 @@ encode_dense_root(std::span<const scoped_mapping_t> pages)
         if (claim->second != m.crc)
             return codec_error(errc_t::invalid_argument, "conflicting dense checksum");
         alias |= !unique;
-        if (!runs.empty() && runs.back().index == index && runs.back().ordinal + runs.back().count == m.ordinal)
+        if (!runs.empty() && runs.back().index == index &&
+            runs.back().ordinal + runs.back().count == m.ordinal)
             ++runs.back().count;
         else
             runs.push_back({1, index, m.ordinal});
@@ -874,7 +875,8 @@ parse_dense_root(bytes_t bytes, const sha256_t *expected_id, std::uint64_t expec
     if (size > k_max_node_bytes)
         return codec_error(errc_t::corrupt, "oversized dense declaration");
     if (bytes.size() != size)
-        return codec_error(bytes.size() < size ? errc_t::short_object : errc_t::corrupt, "invalid dense size");
+        return codec_error(bytes.size() < size ? errc_t::short_object : errc_t::corrupt,
+                           "invalid dense size");
     if (expected_id) {
         auto digest = sha256(bytes);
         if (!digest)
@@ -882,9 +884,9 @@ parse_dense_root(bytes_t bytes, const sha256_t *expected_id, std::uint64_t expec
         if (*digest != *expected_id)
             return codec_error(errc_t::corrupt, "dense root digest mismatch");
     }
-    auto pos = k_node_header_bytes;
+    auto                          pos = k_node_header_bytes;
     std::vector<scoped_mapping_t> dictionary(packs);
-    std::set<sha256_t> ids;
+    std::set<sha256_t>            ids;
     for (auto &m : dictionary) {
         read_id(bytes, pos, m.id);
         m.pages = read_le<std::uint32_t>(bytes, pos + 32);
@@ -896,8 +898,8 @@ parse_dense_root(bytes_t bytes, const sha256_t *expected_id, std::uint64_t expec
     dense_root_t result;
     result.reserve(pages);
     std::set<std::pair<std::uint16_t, std::uint32_t>> used;
-    unsigned next = 0;
-    const auto checksums = bytes.last(4 * pages);
+    unsigned                                          next      = 0;
+    const auto                                        checksums = bytes.last(4 * pages);
     for (unsigned i = 0; i < runs; ++i, pos += 8) {
         const auto count = read_le<std::uint16_t>(bytes, pos);
         const auto index = read_le<std::uint16_t>(bytes, pos + 2);
@@ -912,7 +914,8 @@ parse_dense_root(bytes_t bytes, const sha256_t *expected_id, std::uint64_t expec
         for (unsigned j = 0; j < count; ++j) {
             if (!used.emplace(index, first + j).second)
                 return codec_error(errc_t::corrupt, "overlapping dense runs");
-            result.push_back({pack.id, pack.pages, first + j, read_le<std::uint32_t>(checksums, 4 * result.size())});
+            result.push_back(
+                {pack.id, pack.pages, first + j, read_le<std::uint32_t>(checksums, 4 * result.size())});
         }
     }
     if (next != packs || result.size() != pages)
@@ -1066,8 +1069,8 @@ try {
     if (!valid_root(commit))
         return codec_error(errc_t::corrupt, "inconsistent commit root");
 
-    commit.scoped = read_le<std::uint16_t>(bytes, 8) >= scoped_version;
-    commit.eof    = read_le<std::uint64_t>(bytes, 64);
+    commit.scoped     = read_le<std::uint16_t>(bytes, 8) >= scoped_version;
+    commit.eof        = read_le<std::uint64_t>(bytes, 64);
     commit.dense_root = read_le<std::uint16_t>(bytes, 8) == dense_version;
     if (commit.scoped && !valid_scoped_span(commit))
         return codec_error(errc_t::corrupt, "invalid scoped EOF");

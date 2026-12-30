@@ -759,7 +759,8 @@ try {
         ((!port && !live_map) || duplicate || ((w.map != OS_MAP_FIXED || w.bundle) && w.page_log2 != 12))) {
         std::fprintf(
             stderr,
-            "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid, scoped-adaptive or bundle only "
+            "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid, scoped-adaptive or "
+            "bundle only "
             "with --page-log2=12; live S3 accepts only --map=hybrid, --map=bundle or --page-log2=15 alone "
             "with --elements=1048576 --update-elements=1024\n");
         return 2;

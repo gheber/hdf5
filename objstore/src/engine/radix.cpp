@@ -504,11 +504,12 @@ radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &
 }
 
 eresult_t<dense_root_t>
-radix_t::fetch_dense(const sha256_t &id, std::uint64_t pages, scoped_claims_t &claims,
-                     std::size_t &size, bool rebuilding)
+radix_t::fetch_dense(const sha256_t &id, std::uint64_t pages, scoped_claims_t &claims, std::size_t &size,
+                     bool rebuilding)
 {
     auto wire = store_.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
-    auto root = wire ? decode_dense_root(*wire, id, pages) : result_t<dense_root_t>{std::unexpected(wire.error())};
+    auto root =
+        wire ? decode_dense_root(*wire, id, pages) : result_t<dense_root_t>{std::unexpected(wire.error())};
     size = root ? wire->size() : 0;
     if (observations_) {
         auto &stats = observations_->stats;
@@ -541,15 +542,15 @@ radix_t::lookup_dense(const sha256_t &id, std::uint64_t page, std::uint64_t page
         return dense_[page];
     }
     std::size_t size;
-    auto loaded = fetch_dense(id, pages, claims, size, false);
+    auto        loaded = fetch_dense(id, pages, claims, size, false);
     if (!loaded)
         return std::unexpected(std::move(loaded.error()));
     if (observations_)
         observations_->finish(page, 1, nullptr, nullptr, pages);
     auto mapping = (*loaded)[page];
     if (capacity_) {
-        dense_ = std::move(*loaded);
-        dense_id_ = id;
+        dense_       = std::move(*loaded);
+        dense_id_    = id;
         dense_bytes_ = size;
     }
     return mapping;
@@ -559,8 +560,8 @@ radix_t::lookup_dense(const sha256_t &id, std::uint64_t page, std::uint64_t page
 static eresult_t<scoped_mapping_t>
 staged_mapping(const radix_edit_t &edit)
 {
-    const auto *pack = edit.pack;
-    const auto ordinal = (edit.slot.byte_offset - k_pack_header_bytes) >> k_extent_page_log2;
+    const auto *pack    = edit.pack;
+    const auto  ordinal = (edit.slot.byte_offset - k_pack_header_bytes) >> k_extent_page_log2;
     if (!pack || pack->id != edit.slot.object_id || pack->header.page_log2 != k_extent_page_log2 ||
         pack->header.page_count > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
         ordinal >= pack->header.page_count || pack->crcs.size() != 4ULL * pack->header.page_count)
@@ -576,7 +577,7 @@ radix_t::rebuild_dense(radix_root_t root, std::uint64_t mask_from, std::span<con
                        staged_ledger_t &ledger, const scoped_rebuild_t &bounds)
 {
     dense_root_t inherited;
-    std::size_t size = 0;
+    std::size_t  size = 0;
     if (root.dense_root) {
         // A warm lookup is not proof of the stored bytes at publication time.
         auto old = fetch_dense(root.root_node_id, bounds.pinned_pages, bounds.claims, size, true);
@@ -606,11 +607,13 @@ radix_t::rebuild_dense(radix_root_t root, std::uint64_t mask_from, std::span<con
                 return std::unexpected(std::move(checked.error()));
             auto encoded = encode_dense_root(candidate);
             if (!encoded)
-                return std::unexpected(engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
+                return std::unexpected(
+                    engine_error_t{encoded.error().code, reason_t::none, encoded.error().message});
             if (*encoded) {
                 auto digest = sha256(**encoded);
                 if (!digest)
-                    return std::unexpected(engine_error_t{digest.error().code, reason_t::none, digest.error().message});
+                    return std::unexpected(
+                        engine_error_t{digest.error().code, reason_t::none, digest.error().message});
                 if (root.dense_root && *digest == root.root_node_id) {
                     auto kept = ledger.record_reuse(store_, immutable_kind_t::node, *digest, size);
                     if (!kept)
@@ -627,7 +630,7 @@ radix_t::rebuild_dense(radix_root_t root, std::uint64_t mask_from, std::span<con
     }
     // Expand just the retained prefix as virtual leaves; edits overlay it in the ordinary v3 writer.
     const scoped_rebuild_t fallback{bounds.pinned_pages, pages, bounds.claims, inherited};
-    const auto height = static_cast<std::uint8_t>((std::bit_width((pages - 1) | 1ULL) + 7) / 8);
+    const auto             height = static_cast<std::uint8_t>((std::bit_width((pages - 1) | 1ULL) + 7) / 8);
     return copy_path({}, height, 0, mask_from, edits, &ledger, map_policy_t::scoped, true, &fallback);
 }
 
@@ -734,8 +737,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             const auto count = std::min<std::size_t>(leaf.size(), scoped->prefix.size() - base);
             std::copy_n(scoped->prefix.begin() + base, count, leaf.begin());
         }
-        std::size_t   size    = 0;
-        bool          changed = !old.height;
+        std::size_t size    = 0;
+        bool        changed = !old.height;
         if (old.height) {
             auto loaded =
                 fetch_scoped(old.root_node_id, base, scoped->pinned_pages, scoped->claims, size, true);
@@ -751,7 +754,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             auto mapping = staged_mapping(edit);
             if (!mapping)
                 return std::unexpected(std::move(mapping.error()));
-            auto &slot = leaf[edit.page - base];
+            auto       &slot = leaf[edit.page - base];
             const auto &next = *mapping;
             changed |= slot != next;
             slot = next;

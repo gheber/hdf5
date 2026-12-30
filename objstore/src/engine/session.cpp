@@ -120,11 +120,11 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
-    auto      &s        = *(*session)->impl_;
+    auto &s = *(*session)->impl_;
     if ((s.snapshot.scoped && !is_scoped(config.map_policy)) ||
         (s.snapshot.dense_root && config.map_policy != map_policy_t::scoped_adaptive))
-        return std::unexpected(
-            engine_error_t{errc_t::unsupported, reason_t::read_only, "scoped snapshot requires scoped writer"});
+        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::read_only,
+                                              "scoped snapshot requires scoped writer"});
     // A height-zero native map has nothing to convert, including after a trim to holes.
     if (is_scoped(config.map_policy) &&
         (s.geometry.log2() != k_extent_page_log2 || (!s.snapshot.scoped && s.snapshot.height) ||
@@ -393,8 +393,8 @@ eresult_t<std::optional<scoped_mapping_t>>
 session_impl_t::locate_scoped(std::uint64_t page)
 {
     if (snapshot.dense_root) {
-        auto mapping = radix.lookup_dense(snapshot.root_node_id, page, geometry.ceil_page(snapshot.eof),
-                                          scoped_claims);
+        auto mapping =
+            radix.lookup_dense(snapshot.root_node_id, page, geometry.ceil_page(snapshot.eof), scoped_claims);
         if (!mapping)
             return std::unexpected(std::move(mapping.error()));
         return *mapping;
@@ -1273,9 +1273,8 @@ session_impl_t::stage_packs()
         // them independently; never clear or reuse a vetoed publication ledger.
         std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t                    discarded;
-        auto                               written =
-            staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack,
-                                  is_scoped(s.config.map_policy));
+        auto written = staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(),
+                                             payload, pack, is_scoped(s.config.map_policy));
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

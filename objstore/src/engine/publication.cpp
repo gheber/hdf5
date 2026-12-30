@@ -126,7 +126,7 @@ prepare_advance(session_impl_t &s)
     if (auto staged = s.stage_packs(); !staged)
         return std::unexpected(std::move(staged.error()));
 
-    const bool scoped = is_scoped(s.config.map_policy);
+    const bool                scoped = is_scoped(s.config.map_policy);
     std::vector<radix_edit_t> edits;
     if (s.staged.size() > edits.max_size())
         return std::unexpected(argument_error(reason_t::overflow));
@@ -160,10 +160,10 @@ prepare_advance(session_impl_t &s)
     // Version 3 has no empty tree. A conventional empty map can be reopened with either policy.
     commit.dense_root = root->dense_root;
     commit.scoped     = scoped && root->height;
-    commit.parent_id = s.pin;
-    commit.branch    = s.branch;
-    commit.page_log2 = s.geometry.log2();
-    commit.base      = s.snapshot.base;
+    commit.parent_id  = s.pin;
+    commit.branch     = s.branch;
+    commit.page_log2  = s.geometry.log2();
+    commit.base       = s.snapshot.base;
     if (s.snapshot.onion_v1) {
         commit.onion_v1            = s.snapshot.onion_v1;
         commit.external_pack_count = 1;
