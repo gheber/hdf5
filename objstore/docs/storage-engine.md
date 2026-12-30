@@ -18,7 +18,7 @@ Related pages:
   `retry_exact` and `detach`.
 - [Verified pages in a pinned reader](verified-page-cache.md) and
   [concurrent cold pack reads](history/concurrent-cold-pack-reads.md): measurements of the reader caches.
-- [Native VFD](native-vfd.md) and [read-only VFD](readonly-vfd.md): the HDF5 adapters that sit on
+- [Transactional VFD](transactional-vfd.md) and [read-only VFD](readonly-vfd.md): the HDF5 adapters that sit on
   top of this engine.
 
 ## 1. Scope and invariants
@@ -26,7 +26,7 @@ Related pages:
 The engine is C++23 and links to `objstore_store`, not to HDF5. It uses `object_store_t` and the
 typed I/O of the store format. It never opens backend paths and never edits store files directly.
 The engine has no garbage collection and no general write cache. A session accepts one call at a
-time. The HDF5 close protocol belongs to the native VFD. The build target is `objstore_engine`.
+time. The HDF5 close protocol belongs to the transactional VFD. The build target is `objstore_engine`.
 
 Each session keeps these values:
 

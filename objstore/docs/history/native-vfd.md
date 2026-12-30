@@ -2,7 +2,7 @@
 
 > **Historical archive.** This is the original `native-vfd.md` as it stood before the
 > documentation was rewritten. It is kept for the record and is not maintained.
-> For current information, read [the current native-vfd.md](../native-vfd.md).
+> For current information, read [the current transactional-vfd.md](../transactional-vfd.md).
 > Links to the other archived guides stay inside this `history/` directory.
 
 **Close never publishes.** The caller must approve a clean final close and publish explicitly.

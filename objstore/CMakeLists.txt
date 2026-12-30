@@ -15,7 +15,7 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 option(OBJSTORE_ENABLE_TEST_HOOKS
-  "Enable test hooks and additional store and native VFD tests" OFF)
+  "Enable test hooks and additional store and transactional VFD tests" OFF)
 
 # Grown step by step in section 8 (Step 1 starts with src/store/error.cpp only).
 set(OBJSTORE_STORE_SOURCES
@@ -330,7 +330,7 @@ target_link_libraries(test_onion_corpus PRIVATE objstore_onion objstore_onion_fi
 # ---------------------------------------------------------------------------
 # Optional HDF5 integration (AUTO | ON | OFF)
 # ---------------------------------------------------------------------------
-set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build the M0 probe, M3 native VFD and M4 stock comparison: AUTO, ON, or OFF")
+set(OBJSTORE_WITH_HDF5 "AUTO" CACHE STRING "Build the M0 probe, M3 transactional VFD and M4 stock comparison: AUTO, ON, or OFF")
 set_property(CACHE OBJSTORE_WITH_HDF5 PROPERTY STRINGS AUTO ON OFF)
 
 if(NOT OBJSTORE_WITH_HDF5 MATCHES "^(AUTO|ON|OFF)$")
@@ -351,7 +351,7 @@ if(NOT OBJSTORE_WITH_HDF5 STREQUAL "OFF")
     if(HDF5_FOUND)
       set(OBJSTORE_BUILD_PROBE ON)
     else()
-      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping the M0 probe, M3 native VFD and M4 stock comparison")
+      message(STATUS "HDF5 not found (OBJSTORE_WITH_HDF5=AUTO); skipping the M0 probe, M3 transactional VFD and M4 stock comparison")
     endif()
   endif()
 endif()
@@ -551,7 +551,7 @@ if(OBJSTORE_BUILD_PROBE)
   install(TARGETS objstore_vfd)
   install(FILES include/objstore_vfd.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
-  # objperf: paired reads and native writes. Needs an HDF5 whose ROS3 VFD header and library are present.
+  # objperf: paired reads and transactional writes. Needs an HDF5 whose ROS3 VFD header and library are present.
   include(CheckCXXSourceCompiles)
   set(CMAKE_REQUIRED_INCLUDES ${HDF5_INCLUDE_DIRS} ${HDF5_INCLUDE_DIR})
   set(CMAKE_REQUIRED_QUIET ON)

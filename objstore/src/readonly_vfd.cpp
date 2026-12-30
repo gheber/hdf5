@@ -612,7 +612,7 @@ delete_file(const char *, hid_t) noexcept
 const H5FD_class_t driver = [] {
     H5FD_class_t cls{};
     cls.version   = H5FD_CLASS_VERSION;
-    cls.value     = static_cast<H5FD_class_value_t>(515); // Experimental; the native adapter uses 514.
+    cls.value     = static_cast<H5FD_class_value_t>(515); // Experimental; the transactional adapter uses 514.
     cls.name      = "objstore";
     cls.maxaddr   = max_address;
     cls.fc_degree = H5F_CLOSE_WEAK;

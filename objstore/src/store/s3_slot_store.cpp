@@ -52,8 +52,9 @@ s3_slot_store_t::make(const live_write_config_t &run, std::unique_ptr<transport_
     // Only M8 loopback has a lineage identity. Borrow its already admitted client;
     // the manual M7 qualifier keeps its independent read-only connection. An objperf run also
     // borrows it, so reads share the request and byte budget instead of bypassing it.
-    auto reader = identity.empty() && !run.objperf ? objstore::s3_store_t::open(run_reader(run))
-                                   : objstore::s3_store_t::open_impl(run_reader(run), client.get());
+    auto reader = identity.empty() && !run.objperf
+                      ? objstore::s3_store_t::open(run_reader(run))
+                      : objstore::s3_store_t::open_impl(run_reader(run), client.get());
     if (!reader)
         return {};
     return std::unique_ptr<s3_slot_store_t>(

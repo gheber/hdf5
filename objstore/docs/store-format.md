@@ -839,7 +839,7 @@ Sources are in [`tests/store/`](../tests/store/).
 | --- | --- |
 | `OBJSTORE_ENABLE_TEST_HOOKS` | Compiles the hooks and the two hook tests. |
 | `OBJSTORE_WITH_S3` | Builds `s3_store_t` and the S3 tests. |
-| `OBJSTORE_WITH_HDF5` (`AUTO`, `ON`, `OFF`) | Builds the probe, native VFD and stock comparison. The store does not need it. |
+| `OBJSTORE_WITH_HDF5` (`AUTO`, `ON`, `OFF`) | Builds the probe, transactional VFD and stock comparison. The store does not need it. |
 
 ---
 

@@ -13,8 +13,8 @@ Sources: [engine publication](../src/engine/publication.cpp),
 [typed store interface](../include/objstore/store_io.hpp),
 [journal](../include/objstore/publication_journal.hpp),
 [recovery API](../include/objstore/publication_recovery.hpp),
-[engine API](../include/objstore/engine.hpp), [native C header](../include/objstore_vfd.h) and
-[native adapter](native-vfd.md).
+[engine API](../include/objstore/engine.hpp), [transactional C header](../include/objstore_vfd.h) and
+[transactional adapter](transactional-vfd.md).
 
 ## Store requirements
 
@@ -83,7 +83,7 @@ journal. Discovery never sends. File and directory durability are re-established
 | Staged objects per record | 4096 | `max_objects` |
 | Text field (namespace, version, token) | 4096 bytes | `max_text` |
 | Pack and commit sizes | `k_max_pack_bytes`, `k_max_commit_bytes` | same file |
-| Ancestry walk | caller `walk_limit`; tip counts; last permitted commit is tested; zero is invalid in the native API | `observe` in `src/store/publication_recovery.cpp` |
+| Ancestry walk | caller `walk_limit`; tip counts; last permitted commit is tested; zero is invalid in the transactional API | `observe` in `src/store/publication_recovery.cpp` |
 
 Truncation, overflow, trailing bytes and unknown versions are rejected.
 
@@ -117,7 +117,7 @@ Engine results (`create_genesis`, `fork_branch`, `session_t::open_branch_write` 
 * Installed, then a sender failure before the conditional write: `unknown`, replayable.
 * `publish_result_t::op` carries the operation id. The engine never retires a record.
 
-Native: bind the journal with `os_store_bind_journal` before update or fork. `os_info` reports
+Transactional VFD: bind the journal with `os_store_bind_journal` before update or fork. `os_info` reports
 `operation` and `reason`. Uncertain installation and unknown delivery both return `OS_UNKNOWN` and
 leave the handle `OS_UNRESOLVED`. Publish, release, abort and free stay busy.
 
@@ -163,9 +163,9 @@ Success marks the session `detached` or the transaction `OS_DETACHED` and permit
 
 ## E4: live recovery
 
-After an unknown delivery, use `session_t::reconcile(limit)` (writer) or `os_reconcile` (native
+After an unknown delivery, use `session_t::reconcile(limit)` (writer) or `os_reconcile` (transactional VFD
 update or fork). A positive limit bounds the read-only walk. Apply the decision table. Only proof
-of success or loss changes state. Native callers get `OS_OK` (now `OS_PUBLISHED`) or `OS_LOST` (now
+of success or loss changes state. Transactional callers get `OS_OK` (now `OS_PUBLISHED`) or `OS_LOST` (now
 `OS_DEFEATED`). Otherwise `OS_UNKNOWN` keeps the diagnostics and permits later reconciliation or E3
 detach if the evidence still matches.
 
@@ -178,7 +178,7 @@ Both load the record once, freshly synced, and require the checksum saved at ins
 including the staged list. A changed or unreadable record gives no proof and no retry. Uncertain
 installation never arms live recovery. Publication, recovery and detach are serialized, and
 nested calls (for example from a callback during publication) cannot start another operation.
-Native results: `OS_BUSY` means not recoverable now (no intent digest) or recovery in progress;
+Transactional VFD results: `OS_BUSY` means not recoverable now (no intent digest) or recovery in progress;
 `OS_REFUSED` means the handle is not `OS_UNRESOLVED`. Once detached or resolved, use the store
 interface.
 

@@ -349,7 +349,7 @@ class s3_transport_t final : public transport_t {
     std::atomic<unsigned> remaining{0};
     unsigned              max_retries = 0;
     // Budget of request plus response body bytes. Each exchange reserves its worst case up front.
-    bool                       byte_limited = false;
+    bool                            byte_limited = false;
     std::atomic<unsigned long long> bytes_left{0};
 
     bool
@@ -429,7 +429,8 @@ class s3_transport_t final : public transport_t {
             if (byte_limited) {
                 reserved_bytes = state.sent + (state.head ? 0 : state.limit);
                 auto room      = bytes_left.load();
-                while (room >= reserved_bytes && !bytes_left.compare_exchange_weak(room, room - reserved_bytes)) {
+                while (room >= reserved_bytes &&
+                       !bytes_left.compare_exchange_weak(room, room - reserved_bytes)) {
                 }
                 if (room < reserved_bytes)
                     return {};

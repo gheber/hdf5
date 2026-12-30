@@ -22,18 +22,20 @@ class writer_http_t {
     m7_s3::http_sink_t      previous_{};
     bool                    started_{};
 
-    static bool admit(m7_s3::http_method_t, void *user) noexcept
+    static bool
+    admit(m7_s3::http_method_t, void *user) noexcept
     {
-        auto &self = *static_cast<writer_http_t *>(user);
+        auto           &self = *static_cast<writer_http_t *>(user);
         std::lock_guard lock(self.mutex_);
         self.metrics_.transition(self.active_, self.active_ + 1);
         ++self.active_;
         return true;
     }
 
-    static void record(const m7_s3::http_exchange_t &e, void *user) noexcept
+    static void
+    record(const m7_s3::http_exchange_t &e, void *user) noexcept
     {
-        auto &self = *static_cast<writer_http_t *>(user);
+        auto           &self = *static_cast<writer_http_t *>(user);
         std::lock_guard lock(self.mutex_);
         self.metrics_.transition(self.active_, self.active_ - 1);
         --self.active_;
@@ -43,21 +45,22 @@ class writer_http_t {
 #endif
 
   public:
-    writer_http_t() = default;
-    writer_http_t(const writer_http_t &) = delete;
+    writer_http_t()                                 = default;
+    writer_http_t(const writer_http_t &)            = delete;
     writer_http_t &operator=(const writer_http_t &) = delete;
 
-    void start() noexcept
+    void
+    start() noexcept
     {
 #ifdef OBJSTORE_WITH_S3
         if (started_)
             return;
         metrics_.phase = &phases_.front();
         m7_s3::http_sink_t sink{admit, record, this};
-        sink.parallel_ranges = true;
+        sink.parallel_ranges  = true;
         sink.concurrent_heads = true;
-        previous_ = m7_s3::set_http_sink(sink);
-        started_ = true;
+        previous_             = m7_s3::set_http_sink(sink);
+        started_              = true;
 #endif
     }
 
@@ -69,7 +72,8 @@ class writer_http_t {
 #endif
     }
 
-    void phase([[maybe_unused]] std::string_view name)
+    void
+    phase([[maybe_unused]] std::string_view name)
     {
 #ifdef OBJSTORE_WITH_S3
         for (size_t i = 0; i < names.size(); ++i) {
@@ -77,7 +81,7 @@ class writer_http_t {
                 std::lock_guard lock(mutex_);
                 // Split busy time at the boundary; exchanges count on completion.
                 metrics_.transition(active_, active_);
-                metrics_.phase = &phases_[i];
+                metrics_.phase       = &phases_[i];
                 metrics_.phase->peak = std::max(metrics_.phase->peak, active_);
                 return;
             }
@@ -86,28 +90,29 @@ class writer_http_t {
 #endif
     }
 
-    void emit(json_t &j, counters_t c, [[maybe_unused]] const prices_t &prices)
+    void
+    emit(json_t &j, counters_t c, [[maybe_unused]] const prices_t &prices)
     {
         c.cache_hits.reset();
         c.cache_misses.reset();
 #ifdef OBJSTORE_WITH_S3
         if (started_) {
             objstore::http_totals_t total;
-            phases_t phases;
+            phases_t                phases;
             {
                 std::lock_guard lock(mutex_);
                 metrics_.transition(active_, active_);
-                total = metrics_.total;
-                phases = phases_;
-                metrics_.total = {};
-                phases_ = {};
-                metrics_.phase = &phases_.front();
+                total               = metrics_.total;
+                phases              = phases_;
+                metrics_.total      = {};
+                phases_             = {};
+                metrics_.phase      = &phases_.front();
                 metrics_.total.peak = metrics_.phase->peak = active_;
             }
-            c.requests = total.requests();
-            c.bytes_read = total.response_bytes;
+            c.requests      = total.requests();
+            c.bytes_read    = total.response_bytes;
             c.bytes_written = total.request_bytes;
-            c.retries = total.retries;
+            c.retries       = total.retries;
             put_counters(j, c);
             j.begin_object("http");
             put_http_totals(j, total, prices, false);

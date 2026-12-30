@@ -1,9 +1,8 @@
 # Getting started with the object store VFD
 
 This guide takes you from a clean checkout to five tasks: import a local HDF5 file, read it back
-with stock HDF5 tools, export it, publish a native update, and know where S3 stops. It is an
-experiment, not a release feature. Read the [branch README](../README.md) for its status, rules and
-milestone list. For the other programs in this directory see [tools and scripts](tools.md).
+with stock HDF5 tools, export it, publish a transactional update, and know where S3 stops. It is an
+experiment, not a release feature. Read the [branch README](../README.md) for its status and rules. For the other programs in this directory see [tools and scripts](tools.md).
 
 The default path is local: it needs no network or credentials. The S3 section describes optional
 behavior; it does not ask you to run against a live bucket.
@@ -14,7 +13,7 @@ behavior; it does not ask you to run against a live bucket.
 | --- | --- | --- | --- |
 | Copy a closed `.h5` file into a store and get it back byte for byte | `h5objstore import` and `export` | `h5objstore` | [Import and export](#import-and-export-a-local-file) |
 | Read a stored commit with `h5dump`, `h5stat` or your own C program | `objstore` driver plug-in | `libh5fd_objstore.so`, HDF5 2.4.0 | [Read with the plug-in](#read-a-commit-with-the-plug-in) |
-| Write new versions of a dataset and keep all of them | C adapter `objstore_vfd` | `libobjstore_vfd.so`, a lineage with a branch | [Native update](#native-update-lifecycle) |
+| Write new versions of a dataset and keep all of them | C adapter `objstore_vfd` | `libobjstore_vfd.so`, a lineage with a branch | [Transactional update](#transactional-update-lifecycle) |
 | Use S3 | Same tools, with limits | S3 build, AWS CRT | [S3 boundaries](#s3-boundaries) |
 
 ## Build
@@ -52,7 +51,7 @@ What you get:
 | --- | --- | --- |
 | `h5objstore` | `h5objstore` | Import and export CLI. Installed by `cmake --install`. |
 | Read-only plug-in | `plugins/libh5fd_objstore.so` | Driver `objstore` for stock tools. Not installed by `cmake --install`. |
-| Native adapter | `libobjstore_vfd.so`, header [objstore_vfd.h](../include/objstore_vfd.h) | C API with writes. Installed by `cmake --install`. |
+| Transactional adapter | `libobjstore_vfd.so`, header [objstore_vfd.h](../include/objstore_vfd.h) | C API with writes. Installed by `cmake --install`. |
 
 The examples use the build outputs directly.
 
@@ -68,7 +67,7 @@ ctest --test-dir "$b" -R '^(h5objstore_local|readonly_vfd_(api|local)|native_smo
 ```
 
 These checks need neither S3 nor test hooks. For the instrumented tests, use a separate build as
-described in the [README](../README.md#building-and-testing-the-m3-native-vfd).
+described in the [testing guide](testing.md#build-and-test-the-transactional-vfd).
 
 ## Import and export a local file
 
@@ -101,7 +100,7 @@ Facts to keep in mind:
   `temp_directory_path` error.
 - **Local export is serial.** `--width N` (1 to 64, default 32) matters only for S3. `--width 0`
   fails with `invalid width`.
-- **Only self-contained commits export.** A commit made by the native adapter on a base file fails
+- **Only self-contained commits export.** A commit made by the transactional adapter on a base file fails
   with `export requires a self-contained commit`. Read such a commit with the plug-in instead.
 
 ## Read a commit with the plug-in
@@ -144,9 +143,9 @@ command in [tools and scripts](tools.md#objperf) with the current `$h5`, `$b` an
 
 On success the last line is `result errors=0 mismatches=0 ok`. Timings vary. See [objperf](objperf.md).
 
-## Native update lifecycle
+## Transactional update lifecycle
 
-The native adapter keeps versions by publishing commits to a branch. `OS_UPDATE` needs an existing
+The transactional adapter keeps versions by publishing commits to a branch. `OS_UPDATE` needs an existing
 branch, so it cannot open `main` in a freshly imported store. A local import can still seed a
 writable lineage: use `OS_FORK` to publish a branch pointing at the imported commit, then use
 `OS_UPDATE` on that branch. See [Fork an imported commit](#fork-an-imported-commit) below.
@@ -234,7 +233,7 @@ The last `h5dump` command should show `(98): 98, 99, 7, 7, 7, 7, 104, 105`.
 `objperf` uses namespace `objperf` and lineage ID `01000000000000000000000000000000`. Use the same
 pair for every writer of one lineage. The adapter does not enforce a common pair across writers.
 
-Rules from [native VFD](native-vfd.md) and the header:
+Rules from [transactional VFD](transactional-vfd.md) and the header:
 
 - `OS_UPDATE` and `OS_FORK` need `os_store_bind_journal` first. The journal directory must be private,
   durable and outside the store. The store holds its lock until `os_store_free`. Readers need no
@@ -273,7 +272,7 @@ What the branch does and does not do with S3 today:
 | `h5objstore export s3://bucket/prefix ID OUT --region R [--width N]` | Reads with HTTPS GET and HEAD. | Same. |
 | Plug-in read, `commit=ID;region=R` with an `s3://` name | Read-only, exact commit only. | Optional `readonly_vfd_loopback` test. |
 | `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [S3 reads](history/m7-s3.md). |
-| Native update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [writable qualification](history/m7-writable-qualification.md). |
+| Transactional update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [writable qualification](history/m7-writable-qualification.md). |
 | Qualifiers and slot experiment | Test only, loopback emulator in CTest. Live runs need a separate build flag, an explicit command-line opt-in and separate authorization. | Same page, including the live ETag-reuse result and the eight open gates. |
 
 CLI argument rules:
@@ -307,7 +306,7 @@ and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contra
 
 - [h5objstore](h5objstore.md): limits, S3 permissions, resource use.
 - [Read an object-store commit with stock HDF5 tools](readonly-vfd.md): every driver option.
-- [Native VFD](native-vfd.md) and [publication and recovery](publication-recovery.md): the full contract.
+- [Transactional VFD](transactional-vfd.md) and [publication and recovery](publication-recovery.md): the full contract.
 - [Read an exact commit from S3](history/m7-s3.md) and [writable qualification](history/m7-writable-qualification.md).
 - [tools and scripts](tools.md): every program, script and benchmark.
-- [README](../README.md): status, rules and milestones.
+- [README](../README.md): status and rules.

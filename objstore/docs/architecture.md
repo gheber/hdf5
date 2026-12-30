@@ -7,7 +7,7 @@ against the public HDF5 interface; its store format is not stable.
 
 ## Layers
 
-- The [native VFD](native-vfd.md) adapts HDF5 calls to a byte session. It can
+- The [transactional VFD](transactional-vfd.md) adapts HDF5 calls to a byte session. It can
   open a pinned commit or branch and stage a local update. The separate
   [read-only plug-in](readonly-vfd.md) lets stock HDF5 tools open an exact
   commit on a local filesystem or S3.
@@ -59,7 +59,7 @@ sees the original byte. Neither reader needs to walk the parent chain.
 
 ## Publication and limits
 
-For a native update, flush only stages data. The caller must complete checked
+For a transactional update, flush only stages data. The caller must complete checked
 close (`os_close`), approve it (`os_decide`), then call `os_publish`. The engine
 stages the immutable graph and records the exact conditional update and object
 receipts in a durable, caller-owned local journal before sending the request.
@@ -72,10 +72,10 @@ original request. See [publication and recovery](publication-recovery.md).
 The public [S3 store](history/m7-s3.md) is read-only and opens exact commits.
 `h5objstore import` can create immutable S3 objects and sends the requested
 commit last; it publishes no branch. The separate [slot experiment](history/m87-live-slots.md)
-uses append-only publication slots; public native slot attachment is loopback
+uses append-only publication slots; public transactional VFD slot attachment is loopback
 only, not a supported live S3 writer.
 
-The public native API opens existing images; it does not support `H5Fcreate`.
+The public transactional API opens existing images; it does not support `H5Fcreate`.
 There is no garbage collection or pack compaction. The CLI caps imports at
 16 GiB and does not collect files referenced by HDF5 external links or storage.
 See the [engine limits](storage-engine.md#11-limits),
