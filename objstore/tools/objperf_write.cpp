@@ -16,6 +16,12 @@
 #include <vector>
 
 #include <sys/stat.h>
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+#include <cerrno>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#endif
 #include "objstore/engine.hpp"
 #include "objstore/local_store.hpp"
 #include "objstore/publication_journal.hpp"
@@ -217,7 +223,7 @@ struct workload_t {
     // Opt-in map experiments. The defaults are the established 4 KiB pages with the fixed map policy.
     uint32_t page_log2 = 12;
     int      map       = OS_MAP_FIXED;
-    bool     bundle    = false; // Physical layout of the whole loopback lineage, including the base image.
+    bool     bundle    = false; // Physical layout of the whole S3 lineage, including the base image.
     enum class mode_t { write, update, commit, append, history, mixed } mode = mode_t::write;
 };
 
@@ -238,9 +244,62 @@ secs(timer_t_::time_point a, timer_t_::time_point b)
     return std::chrono::duration<double>(b - a).count();
 }
 
+struct target_t {
+    std::string bucket, region, prefix;
+    unsigned port;
+    objperf::s3_limits_t limits;
+    timer_t_::time_point deadline;
+};
+
+void
+verify_versions(os_store_t *store, workload_t w, const std::vector<std::string> &commits, const auto &report)
+{
+    std::vector<uint32_t> data(w.elements);
+    // Replay the expected changes only after all commits exist, including overlapping updates.
+    std::vector<uint32_t> expected(w.elements);
+    size_t                offset = 0;
+    for (size_t v = 0; v < commits.size(); ++v) {
+        for (size_t i = offset; i < offset + (v ? w.width : w.elements); ++i)
+            expected[i] = uint32_t(i + v);
+        if (v)
+            offset = (offset + w.width) % (w.elements - w.width + 1);
+        transaction_t tx;
+        hid_t         file = tx.open_cached(store, commits[v].c_str(), verify_cache_pages);
+        handle_t      d(H5Dopen2(file, "/data", H5P_DEFAULT), H5Dclose);
+        handle_t      space(H5Dget_space(d.id), H5Sclose);
+        handle_t      type(H5Dget_type(d.id), H5Tclose);
+        check(H5Sget_simple_extent_ndims(space.id) == 1 &&
+                  H5Sget_simple_extent_npoints(space.id) == w.elements &&
+                  H5Tequal(type.id, H5T_STD_U32LE) > 0,
+              "unexpected dataset shape or type");
+        check(H5Dread(d.id, H5T_NATIVE_UINT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data()) >= 0, "H5Dread");
+        type.close();
+        space.close();
+        d.close();
+        check(os_close(tx.ptr) == OS_OK && os_abort(tx.ptr) == OS_OK && os_free(&tx.ptr) == OS_OK,
+              "close reader");
+        if (data != expected)
+            throw std::runtime_error("dataset mismatch at commit " + commits[v]);
+        report(v);
+    }
+}
+
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+void
+verify_tip(os_store_t *store, const std::string &tip)
+{
+    const auto ref = objstore::read_ref(*store->backend, "main");
+    check(ref && objstore::format_hex64(ref->head.tip_commit_id) == tip,
+          "main does not resolve to the final commit");
+}
+
+#include "objperf_bundle.inc"
+#endif
+
 void
 history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::path &root,
-        objperf::writer_http_t *http, const objperf::prices_t &prices)
+        objperf::writer_http_t *http, const objperf::prices_t &prices,
+        [[maybe_unused]] const target_t &target)
 {
     // S3 has one measured transaction. Keep its row open until all pinned reads have completed.
     std::optional<objperf::json_t> pending;
@@ -360,41 +419,24 @@ history(os_store_t *store, workload_t w, const objperf::output_t &out, const fs:
         else
             std::printf("verified version=%zu commit=%s elements=%u\n", v, commits[v].c_str(), w.elements);
     };
-    // Replay the expected changes only after all commits exist, including overlapping updates.
-    std::vector<uint32_t> expected(w.elements);
-    size_t                offset = 0;
-    for (size_t v = 0; v < commits.size(); ++v) {
-        for (size_t i = offset; i < offset + (v ? w.width : w.elements); ++i)
-            expected[i] = uint32_t(i + v);
-        if (v)
-            offset = (offset + w.width) % (w.elements - w.width + 1);
-        transaction_t tx;
-        hid_t         file = tx.open_cached(store, commits[v].c_str(), verify_cache_pages);
-        handle_t      d(H5Dopen2(file, "/data", H5P_DEFAULT), H5Dclose);
-        handle_t      space(H5Dget_space(d.id), H5Sclose);
-        handle_t      type(H5Dget_type(d.id), H5Tclose);
-        check(H5Sget_simple_extent_ndims(space.id) == 1 &&
-                  H5Sget_simple_extent_npoints(space.id) == w.elements &&
-                  H5Tequal(type.id, H5T_STD_U32LE) > 0,
-              "unexpected dataset shape or type");
-        check(H5Dread(d.id, H5T_NATIVE_UINT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data()) >= 0, "H5Dread");
-        type.close();
-        space.close();
-        d.close();
-        check(os_close(tx.ptr) == OS_OK && os_abort(tx.ptr) == OS_OK && os_free(&tx.ptr) == OS_OK,
-              "close reader");
-        if (data != expected)
-            throw std::runtime_error("dataset mismatch at commit " + commits[v]);
-        if (!http)
-            report_verified(v);
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    if (w.bundle) {
+        check(http != nullptr, "bundle verifier needs S3");
+        verify_bundle(target, w, commits, *http);
+    }
+    else
+#endif
+    {
+        verify_versions(store, w, commits, [&](size_t v) {
+            if (!http)
+                report_verified(v);
+        });
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+        if (http)
+            verify_tip(store, commits.back());
+#endif
     }
     if (http) {
-#ifdef OBJSTORE_LIVE_S3_SLOTS
-        // Exact snapshots prove the data, not that the final publication is visible on main.
-        const auto ref = objstore::read_ref(*store->backend, "main");
-        check(ref && objstore::format_hex64(ref->head.tip_commit_id) == commits.back(),
-              "main does not resolve to the final commit");
-#endif
         http->emit(pending.value(), counters, prices);
         out.emit(*pending);
         for (size_t v = 0; v < commits.size(); ++v)
@@ -566,6 +608,10 @@ series(os_store_t *store, workload_t w, const objperf::output_t &out, const fs::
 int
 run_write(int argc, char **argv)
 try {
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    if (argc == 3 && std::string_view(argv[2]) == "--internal-bundle-reader")
+        return bundle_child();
+#endif
     workload_t                 w;
     std::string                path;
     objperf::output_t          out;
@@ -697,20 +743,17 @@ try {
         std::fprintf(stderr, "this mode needs --updates >= 1\n");
         return 2;
     }
-    // The map experiments exist only for the anonymous loopback store. Routing them through the S3 gate
-    // rejects live S3, local stores, non-JSONL output and duplicates before any directory or network use.
+    // Live experiments require one qualified option alone at default geometry.
     const bool map_options = options.contains("--map") || options.contains("--page-log2");
-    // Live S3 qualifies exactly two single-option cases, --map=hybrid or --page-log2=15 alone, at the
-    // default 1048576 elements and 1024 update elements. Every other combination stays loopback-only.
     const bool live_map =
         options.contains("--map") != options.contains("--page-log2") &&
-        (options.contains("--map") ? w.map == OS_MAP_HYBRID && !w.bundle : w.page_log2 == 15) &&
+        (options.contains("--map") ? w.map == OS_MAP_HYBRID || w.bundle : w.page_log2 == 15) &&
         w.elements == 1048576 && w.width == 1024;
     if (map_options &&
         ((!port && !live_map) || duplicate || ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
         std::fprintf(stderr,
                      "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
-                     "with --page-log2=12; live S3 accepts only --map=hybrid or --page-log2=15 alone "
+                     "with --page-log2=12; live S3 accepts only --map=hybrid, --map=bundle or --page-log2=15 alone "
                      "with --elements=1048576 --update-elements=1024\n");
         return 2;
     }
@@ -797,6 +840,7 @@ try {
                     (long long)limits.cleanup_by);
         return 0;
     }
+    const auto deadline = timer_t_::now() + std::chrono::seconds(300);
     auto root = fs::absolute(path);
     check(fs::create_directory(root), "refusing to reuse existing directory");
     objperf::writer_http_t http;
@@ -838,7 +882,8 @@ try {
     if (w.mode >= workload_t::mode_t::append)
         series(store.ptr, w, out, root);
     else
-        history(store.ptr, w, out, root, s3 ? &http : nullptr, prices);
+        history(store.ptr, w, out, root, s3 ? &http : nullptr, prices,
+                {bucket, region, prefix, port, limits, deadline});
     check(os_store_free(&store.ptr) == OS_OK, "free store");
     if (out.jsonl) {
         auto j = out.record("summary");

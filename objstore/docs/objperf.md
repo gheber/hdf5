@@ -121,7 +121,7 @@ or request price selects this path. Choose exactly one target:
   request-plus-response body byte budget. Each exchange reserves its worst case before it is sent, and the
   transport refuses it when the budget cannot cover it. Retries are off, and the run has a 300 s deadline.
 
-Before attempting to reserve `experiments/publish/<epoch nanoseconds>`, the writer creates
+Before attempting to reserve `experiments/objperf/<epoch nanoseconds>`, the writer creates
 `<store>/s3-destination.json` exclusively (mode `0600`) and syncs the file and its parent
 directory. If saving fails, it does not attempt reservation. The file records `s3_bucket`,
 `s3_region`, `s3_prefix`, `s3_loopback`, `s3_loopback_port` (zero for live S3), `s3_max_requests`, `s3_max_bytes`,
@@ -143,7 +143,7 @@ by exact commit ID. It then reads the `main` ref and requires its tip to match t
 Only after both checks pass does it emit `transaction`, one `verified` per version and a `summary`.
 If a snapshot check fails or `main` is unreadable or points elsewhere, published objects may remain.
 
-### Map experiments on anonymous loopback
+### Map experiments
 
 ```sh
 objperf --mode=update --store=/tmp/objperf-bundle --format=jsonl \
@@ -153,11 +153,11 @@ objperf --mode=update --store=/tmp/objperf-bundle --format=jsonl \
 
 Use a fresh directory for each run. Omit `--map=bundle` for the fixed baseline.
 `--page-log2=12..16` sets the initial page size (default 12, or 4 KiB). `--map=fixed|hybrid|bundle`
-defaults to fixed. Hybrid and bundle require 4 KiB pages. Both options require `--s3-loopback-port`, with one
-exception: live S3 accepts exactly `--map=hybrid` alone or `--page-log2=15` alone, only at the default
+defaults to fixed. Hybrid and bundle require 4 KiB pages. Live S3 accepts just one
+of `--map=hybrid`, `--map=bundle` or `--page-log2=15`, only at the default
 `--elements=1048576` and `--update-elements=1024`, and only through the full live path below (both
 acknowledgements, cleanup deadline, prices and campaign budget, request and byte caps, `write`, `update` or
-`commit`, JSONL). Live `--map=fixed`, `--map=bundle`, other page sizes, both options together, other
+`commit`, JSONL). Live `--map=fixed`, other page sizes, both options together, other
 sizes, local stores, duplicate options and invalid values fail with exit 2 before directory or network use.
 Use `--preflight-only` to check a live command line offline.
 
@@ -168,8 +168,14 @@ bundle runs at 1,048,576 elements. If the compressed map cannot fit in one node,
 rather than switching layouts. The writer reads the entire new node back from the same key before
 writing the branch slot. A mismatch prevents the slot write.
 
-Verification covers exact commits and the final branch tip within the same run. The bundle
-setting is not persisted for restart. The prototype does not support resuming a run or recovering
+Bundle verification requires a fresh Linux process. After publication the writer spawns
+`/proc/self/exe` with a private socket. The reader attaches read-only with a GET of `_reserved`.
+It receives the exact commit IDs and workload dimensions, reconstructs the expected values,
+reads every dataset snapshot through the bundle decoder and checks the final `main` tip.
+The reader has no journal. It uses only the remaining requests, body bytes and time. Its traffic
+counts in `verify`. A missing result, abnormal exit or failed check suppresses all success rows.
+There is no fallback to the writer. Offline preflight checks the gates, not remote objects.
+ The prototype does not support resuming a run or recovering
 a bundled snapshot with ordinary readers. Preserve the journal and destination file on `OS_UNKNOWN`
 as described above; do not retry automatically.
 
@@ -180,7 +186,7 @@ PUT bytes include prepare and publish only. Compressed sizes vary between runs.
 | Map | Node PUTs | Publish requests | Whole requests | Node PUT bytes | Pack PUT bytes |
 |---|---|---|---|---|---|
 | Fixed | 6 / 2 / 2 | 21 / 19 / 19 | 94 / 177 / 177 | 29428 / 6620 / 6620 | 4206728 / 12428 / 12428 |
-| Bundle | 1 / 1 / 1 | 11 / 12 / 12 | 79 / 149 / 149 | 8380 / 8432 / 8428 | 4206728 / 12428 / 12428 |
+| Bundle | 1 / 1 / 1 | 11 / 12 / 12 | 80 / 150 / 150 | 8380 / 8432 / 8428 | 4206728 / 12428 / 12428 |
 
 Bundle reduces requests without increasing pack bytes, but even a small edit rewrites the entire
 map and uploads more node bytes than fixed. Hybrid uses 3 / 2 / 2 node PUTs and 15 / 19 / 19 publish

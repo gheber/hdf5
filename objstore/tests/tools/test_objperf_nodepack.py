@@ -41,7 +41,20 @@ def slot_puts(trace):
 class BundleS3(WriterS3):
     def reply(self, status, data=b'', interval=None):
         # Damage only the new map's readback, not the seed or inherited data.
-        if self.server.damage and self.command == 'GET' and data.startswith(b'OSBNDL01'):
+        if self.command == 'GET' and self.server.damage in ('seed', 'final', 'tip'):
+            with self.server.lock:
+                trace = self.server.trace
+                slots = slot_puts(trace)
+                if len(slots) == 4:
+                    maps = [r.path for r in trace if r.method == 'PUT' and '/nodes/' in r.path]
+                    target = {'seed': maps[-2], 'final': maps[-1], 'tip': trace[slots[-1]].path}
+                    if self.path == target[self.server.damage]:
+                        if self.server.damage == 'tip':
+                            data = self.server.objects[trace[slots[-2]].path]
+                        else:
+                            data = data[:-1] + bytes([data[-1] ^ 1])
+                        self.server.damaged = self.path
+        if self.server.damage == 'creation' and self.command == 'GET' and data.startswith(b'OSBNDL01'):
             with self.server.lock:
                 trace = self.server.trace
                 slots = slot_puts(trace)
@@ -74,15 +87,15 @@ def main(objperf):
             for bad in REFUSED:
                 run('--mode=write', '--store=refused', '--format=jsonl', '--s3-bucket=' + BUCKET,
                     '--s3-region=' + REGION, port, *bad, expect=2)
-            # Not anonymous loopback: no port is refused. Only the two qualified live cases reach the
+            # Not anonymous loopback: no port is refused. Only the qualified live cases reach the
             # live S3 gates, which then refuse them without authorization.
-            for bad in (('--page-log2=13',), ('--page-log2=16',), ('--map=bundle',), ('--map=fixed',),
+            for bad in (('--page-log2=13',), ('--page-log2=16',), ('--map=bundle', '--page-log2=12'), ('--map=fixed',),
                         ('--map=hybrid', '--page-log2=15')):
                 run('--mode=write', '--store=refused', '--format=jsonl', *bad, expect=2)
                 p = run('--mode=write', '--store=refused', '--format=jsonl', '--s3-bucket=gheber-hdf5-objstore-test',
                         '--s3-region=us-east-2', *bad, expect=2)
                 assert '--map and --page-log2 need --s3-loopback-port' in p.stderr, p
-            for ok in (('--page-log2=15',), ('--map=hybrid',)):
+            for ok in (BUNDLE, ('--page-log2=15',), ('--map=hybrid',)):
                 p = run('--mode=write', '--store=refused', '--format=jsonl', '--s3-bucket=gheber-hdf5-objstore-test',
                         '--s3-region=us-east-2', *ok, expect=2)
                 assert 'S3 needs' in p.stderr, p
@@ -92,7 +105,7 @@ def main(objperf):
                     '--retain-s3-objects', '--read-usd-per-1000=0.0004', '--put-usd-per-1000=0.005',
                     '--campaign-remaining-usd=10', '--cleanup-scheduled-by=' + soon, '--transfer-usd-per-gb=0.09',
                     '--storage-usd-per-gb-month=0.023', '--reserve-usd=1', '--preflight-only']
-            for opts in (('--map=hybrid',), ('--page-log2=15',)):
+            for opts in (BUNDLE, ('--map=hybrid',), ('--page-log2=15',)):
                 for mode in ('write', 'update', 'commit'):
                     p = run(f'--mode={mode}', '--store=refused', '--format=jsonl', *live, *opts)
                     assert json.loads(p.stdout)['preflight'] == 'ok' and json.loads(p.stdout)['s3_loopback'] is False, p
@@ -114,7 +127,7 @@ def main(objperf):
                 # Repeats, the other option, and unqualified values are refused.
                 run('--mode=write', '--store=refused', '--format=jsonl', *live, *opts, *opts, expect=2)
             for bad in (('--map=hybrid', '--page-log2=12'), ('--map=hybrid', '--page-log2=15'), ('--map=fixed',),
-                        ('--map=bundle',), ('--page-log2=12',), ('--page-log2=13',), ('--page-log2=14',),
+                        ('--map=bundle', '--page-log2=12'), ('--page-log2=12',), ('--page-log2=13',), ('--page-log2=14',),
                         ('--page-log2=16',), ('--map=hybrid', '--map=hybrid')):
                 p = run('--mode=write', '--store=refused', '--format=jsonl', *live, *bad, expect=2)
                 assert '--map and --page-log2 need --s3-loopback-port' in p.stderr, p
@@ -165,6 +178,20 @@ def main(objperf):
                     if not opts:
                         fixed_pack[mode] = pack
                     if opts == BUNDLE:
+                        verify = server.trace[slots[-1] + 1:]
+                        assert verify[0].path.endswith('/_reserved') and verify[0].method == 'GET'
+                        assert all(r.method in ('GET', 'HEAD') for r in verify)
+                        assert int(p.stderr.split('read-only process pid=')[1].split()[0]) != rows[0]['metadata']['pid']
+                        assert [r.path.split('/')[-1] for r in verify if '/commits/' in r.path and r.method == 'GET'] == [
+                            v['commit'] for v in verified]
+                        assert [r.path.split('/')[-1] for r in verify if SLOTS in r.path] == [
+                            str(i) for i in range(1, len(slots) + 2)]
+                        for report, trace in ((tx['http'], server.trace), (tx['http']['phases']['verify'], verify)):
+                            assert report['requests'] == len(trace)
+                            assert report['response_body_bytes'] == sum(r.received for r in trace)
+                            assert report['request_body_bytes'] == sum(r.sent for r in trace)
+                        if mode == 'update':
+                            cap = len(server.trace) - 1
                         assert pack == fixed_pack[mode] > 0, (name, pack, fixed_pack)
                         maps = [r.path for r in server.trace if r.method == 'PUT' and kind(r) == 'nodes']
                         assert all(server.objects[path].startswith(b'OSBNDL01') for path in maps)
@@ -174,9 +201,19 @@ def main(objperf):
                     elif mode == 'update':
                         assert pack == PACK_BYTES[opts], (opts, pack)
 
+            for fault in ('seed', 'final', 'tip', 'cap'):
+                with server.lock:
+                    server.trace.clear()
+                    server.damage, server.damaged = fault, None
+                extra = [f'--max-s3-requests={cap}'] if fault == 'cap' else []
+                p = run('--mode=update', '--store=' + fault, *workload, *BUNDLE, *extra, expect=1)
+                assert 'fresh-process bundle verification failed' in p.stderr, p
+                assert len(slot_puts(server.trace)) == 4 and not server.unexpected
+                assert len(server.trace) == cap if fault == 'cap' else server.damaged
+                assert [json.loads(line)['record'] for line in p.stdout.splitlines()] == ['run'], p
             with server.lock:
                 server.trace.clear()
-                server.damage = True
+                server.damage, server.damaged = 'creation', None
             p = run('--mode=update', '--store=damaged', *workload, *BUNDLE, expect=1)
             assert server.damaged and not server.unexpected, (server.trace, server.unexpected)
             assert len(slot_puts(server.trace)) == 3, server.trace  # genesis, base and seed only
