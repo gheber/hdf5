@@ -703,9 +703,55 @@ decode_node_with_extents(bytes_t bytes, std::uint8_t page_log2) noexcept
     return node;
 }
 
+result_t<scoped_leaf_t>
+decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
+{
+    if (bytes.size() < k_node_header_bytes)
+        return codec_error(errc_t::short_object, "short scoped header");
+    const auto count = read_le<std::uint16_t>(bytes, 12);
+    if (!valid_header(bytes.first(k_node_header_bytes), "H5OSSCP1") ||
+        bytes[10] != std::byte{k_extent_page_log2} || bytes[11] != std::byte{} ||
+        !count || count > k_node_fanout_m1 || !reserved_zero(bytes.subspan(14, 14)))
+        return codec_error(errc_t::corrupt, "invalid scoped header");
+    const auto size = k_node_header_bytes + count * k_node_slot_bytes;
+    if (bytes.size() != size)
+        return codec_error(bytes.size() < size ? errc_t::short_object : errc_t::corrupt,
+                           "invalid scoped length");
+    if (expected_id) {
+        auto digest = sha256(bytes);
+        if (!digest)
+            return std::unexpected(std::move(digest.error()));
+        if (*digest != *expected_id)
+            return codec_error(errc_t::corrupt, "scoped leaf digest mismatch");
+    }
+    scoped_leaf_t leaf{};
+    unsigned      next = 0;
+    for (auto tail = bytes.subspan(k_node_header_bytes); !tail.empty(); tail = tail.subspan(k_node_slot_bytes)) {
+        const auto slot = read_le<std::uint32_t>(tail, 0);
+        if (slot < next || slot >= leaf.size())
+            return codec_error(errc_t::corrupt, "invalid scoped slot");
+        auto &m   = leaf[slot].emplace();
+        m.pages   = read_le<std::uint32_t>(tail, 4);
+        m.ordinal = read_le<std::uint32_t>(tail, 8);
+        m.crc     = read_le<std::uint32_t>(tail, 12);
+        read_id(tail, 16, m.id);
+        if (is_all_zero(m.id) || m.pages > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
+            m.ordinal >= m.pages)
+            return codec_error(errc_t::corrupt, "invalid scoped mapping");
+        next = slot + 1;
+    }
+    return leaf;
+}
+
+namespace {
+constexpr std::uint16_t scoped_version = 3;
+}
+
 result_t<std::vector<std::byte>>
 encode_commit(const commit_t &commit)
 {
+    if (commit.scoped)
+        return codec_error(errc_t::unsupported, "read-only scoped commit");
     if (!valid_page_log2(commit.page_log2) || commit.height > k_max_tree_height ||
         commit.external_pack_count != commit.onion_v1.has_value() || !valid_operation(commit) ||
         !valid_root(commit) || !valid_base(commit) || !paired_digests(commit))
@@ -771,7 +817,7 @@ format_detail::commit_size(bytes_t bytes) noexcept
 {
     if (bytes.size() < k_commit_header_bytes)
         return codec_error(errc_t::short_object, "short commit header");
-    if (!valid_header(bytes.first(k_commit_header_bytes), commit_magic, k_format_version_v2))
+    if (!valid_header(bytes.first(k_commit_header_bytes), commit_magic, scoped_version))
         return codec_error(errc_t::corrupt, "invalid commit header");
 
     const bool     v2          = read_le<std::uint16_t>(bytes, 8) == k_format_version_v2;
@@ -784,6 +830,10 @@ format_detail::commit_size(bytes_t bytes) noexcept
         var_bytes < (v2 ? k_min_commit_var_bytes_v2 : k_min_commit_var_bytes) ||
         var_bytes > (v2 ? k_max_commit_var_bytes_v2 : k_max_commit_var_bytes))
         return codec_error(errc_t::corrupt, "invalid commit header fields");
+    if (read_le<std::uint16_t>(bytes, 8) == scoped_version &&
+        (bytes[10] != std::byte{k_extent_page_log2} || bytes[11] < std::byte{1} ||
+         bytes[11] > std::byte{2} || (flags & ~k_commit_has_parent)))
+        return codec_error(errc_t::corrupt, "invalid scoped commit");
     return k_commit_header_bytes + var_bytes + k_commit_crc_bytes;
 }
 
@@ -816,7 +866,10 @@ try {
     if (!valid_root(commit))
         return codec_error(errc_t::corrupt, "inconsistent commit root");
 
+    commit.scoped     = read_le<std::uint16_t>(bytes, 8) == scoped_version;
     commit.eof        = read_le<std::uint64_t>(bytes, 64);
+    if (commit.scoped && (!commit.eof || commit.eof > (1ULL << (12 + 8 * commit.height))))
+        return codec_error(errc_t::corrupt, "invalid scoped EOF");
     commit.base_limit = read_le<std::uint64_t>(bytes, 72);
     if (flags & k_commit_has_base)
         commit.base.emplace().size = read_le<std::uint64_t>(bytes, 112);

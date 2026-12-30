@@ -205,6 +205,139 @@ reads()
 }
 
 void
+scoped_reads()
+{
+    fixture_t f;
+    auto leaf = [&](unsigned ordinal) {
+        bytes_t data(80);
+        std::memcpy(data.data(), "H5OSSCP1", 8);
+        put(data, 8, 1, 2);
+        put(data, 10, 12, 1);
+        put(data, 12, 1, 2);
+        put(data, 28, crc32c(std::span(data).first(28)));
+        put(data, 36, 3);
+        put(data, 40, ordinal);
+        put(data, 44, crc32c(std::span(f.payload).subspan(ordinal * page, page)));
+        std::memcpy(data.data() + 48, f.pack.id.data(), 32);
+        return data;
+    };
+    auto pin_root = [&](const sha256_t &root, std::uint8_t height) {
+        commit_t c;
+        c.branch       = "main";
+        c.op_id        = mint_id128().value();
+        c.height       = height;
+        c.eof          = height == 1 ? page : 256 * page + 1;
+        c.root_node_id = root;
+        auto wire = encode_commit(c).value();
+        put(wire, 8, 3, 2);
+        put(wire, 172, crc32c(std::span(wire).first(172)));
+        put(wire, wire.size() - 4, crc32c(std::span(wire).first(wire.size() - 4)));
+        const auto id = sha256(wire).value();
+        CHECK(f.store->put_immutable(immutable_kind_t::commit, format_hex64(id), wire));
+        return id;
+    };
+    auto pin = [&](const bytes_t &second) {
+        node_t root;
+        root.level    = 1;
+        root.slots[0] = {slot_kind_t::child, f.save_node(leaf(1)), 0};
+        root.slots[1] = {slot_kind_t::child, f.save_node(second), 0};
+        return pin_root(write_node(*f.store, root).value().id, 2);
+    };
+    const auto good = pin(leaf(2));
+    traffic_t  calls(*f.store);
+    auto open = [&](sha256_t id, unsigned capacity, unsigned nodes = 2) {
+        engine_config_t cfg;
+        cfg.page_cache_max = capacity;
+        cfg.node_cache_max = nodes;
+        auto reader = session_t::open_commit(calls, id, cfg).value();
+        CHECK(reader->set_eoa(257 * page));
+        return reader;
+    };
+    bytes_t out(2, std::byte{77});
+    // The generic codec permits a zero-population bitmap, but a committed root cannot be empty.
+    node_t empty;
+    empty.level = 1;
+    auto empty_reader = open(pin_root(write_node(*f.store, empty).value().id, 2), 1);
+    check_error(empty_reader->read(0, out), errc_t::corrupt);
+    CHECK(out == bytes_t(2, std::byte{77}) && calls.gets == 0);
+
+    // Keep the original ID so a digest-first reader would misclassify both truncations.
+    const auto victim = f.save_node(leaf(0));
+    const auto path_to_leaf = f.dir.lineage_root() / "nodes" / format_hex64(victim);
+    auto truncated = open(pin_root(victim, 1), 1);
+    std::filesystem::resize_file(path_to_leaf, leaf(0).size() - 1);
+    check_error(truncated->read(0, out), errc_t::short_object);
+    std::filesystem::resize_file(path_to_leaf, k_node_header_bytes - 1);
+    check_error(truncated->read(0, out), errc_t::short_object);
+    CHECK(out == bytes_t(2, std::byte{77}) && calls.gets == 0);
+
+    auto reader = open(good, 1);
+    calls.damage_node = true;
+    check_error(reader->read(0, out), errc_t::corrupt);
+    CHECK(calls.gets == 0);
+    calls.damage_node = false;
+    check_bytes(*reader, 0, std::span(f.payload).subspan(page, 2));
+    check_bytes(*reader, 0, std::span(f.payload).subspan(page, 2));
+    CHECK(calls.gets == 1);
+    check_bytes(*reader, page, bytes_t(2));
+    calls.damage = true; // Last physical byte, outside the logical EOF.
+    check_error(reader->read(256 * page, out), errc_t::corrupt);
+    CHECK(out == bytes_t(2, std::byte{77}));
+    calls.damage = false;
+    check_bytes(*reader, 256 * page, bytes_t{std::byte{43}, std::byte{}});
+    // At one node only the leaf survives. At zero, even a warm page needs both nodes again.
+    for (unsigned nodes : {0, 1, 2}) {
+        auto limited = open(good, 1, nodes);
+        const auto before = calls.nodes_read;
+        check_bytes(*limited, 0, std::span(f.payload).subspan(page, 1));
+        CHECK(calls.nodes_read == before + 2);
+        check_bytes(*limited, 0, std::span(f.payload).subspan(page, 1));
+        CHECK(calls.nodes_read == before + (nodes == 0 ? 4 : 2));
+        const auto warm = calls.nodes_read;
+        check_bytes(*limited, 256 * page, std::span(f.payload).subspan(2 * page, 1));
+        CHECK(calls.nodes_read == warm + (nodes == 2 ? 1 : 2));
+    }
+    for (unsigned field : {32, 36, 40, 44}) {
+        auto bad = leaf(1);
+        if (field == 36)
+            put(bad, field, 4); // Valid geometry, inconsistent with the earlier leaf.
+        else
+            bad[field] ^= std::byte{2};
+        auto conflict = open(pin(bad), 1, 0); // Claims must survive without any cached nodes.
+        check_bytes(*conflict, 0, std::span(f.payload).subspan(page, 1));
+        const auto before = calls.pack_stats;
+        check_error(conflict->read(256 * page, out), errc_t::corrupt);
+        CHECK(calls.pack_stats == before);
+    }
+    // The physical checksum table would not fit even in an otherwise empty node.
+    bytes_t large(4096 * page);
+    large[4095 * page] = std::byte{123};
+    const auto pack = write_pack(*f.store, 12, large).value();
+    auto one = leaf(1);
+    put(one, 36, 4096);
+    put(one, 40, 4095);
+    put(one, 44, crc32c(std::span(large).last(page)));
+    std::memcpy(one.data() + 48, pack.id.data(), 32);
+    auto single = session_t::open_commit(*f.store, pin_root(f.save_node(one), 1), {.page_cache_max = 0}).value();
+    CHECK(single->set_eoa(page));
+    check_bytes(*single, 0, std::span(large).last(page));
+    for (std::size_t n = 0; n < one.size(); ++n)
+        CHECK(!decode_scoped_leaf(std::span(one).first(n)));
+    one.push_back(std::byte{});
+    CHECK(!decode_scoped_leaf(one));
+    check_error(open(pin(f.wire), 0)->read(256 * page, out), errc_t::corrupt);
+    auto prior = read_ref(*f.store, "main").value();
+    CHECK(advance_ref(*f.store, "main", prior, good).outcome == cas_outcome_t::ok);
+    test_journal_t owner;
+    check_error(session_t::open_branch_write(*f.store, *owner.journal, "main", {}), errc_t::unsupported,
+                reason_t::read_only);
+    CHECK(!encode_commit(read_commit(*f.store, format_hex64(good)).value()));
+    const auto path = f.dir.lineage_root() / "packs" / f.pack.id_hex;
+    std::filesystem::resize_file(path, 64 + 3 * (page + 4) - 1);
+    check_error(reader->read(256 * page, out), errc_t::short_object);
+}
+
+void
 conflicting_tables()
 {
     fixture_t f;
@@ -370,6 +503,7 @@ main()
     return run_test_main([] {
         codec();
         reads();
+        scoped_reads();
         conflicting_tables();
         size_limit();
         import_layout();
