@@ -175,6 +175,10 @@ radix_t::index_stats() const noexcept
     auto &stats = observations_->stats;
     stats.cache_nodes.fill(0);
     stats.cache_bytes.fill(0);
+    if (observations_->scoped_cache_bytes) {
+        ++stats.cache_nodes[0];
+        stats.cache_bytes[0] += observations_->scoped_cache_bytes;
+    }
     for (const auto &[id, entry] : cache_) {
         ++stats.cache_nodes[entry->node.level];
         stats.cache_bytes[entry->node.level] += entry->encoded_size;
@@ -189,7 +193,8 @@ radix_t::index_stats() const noexcept
 }
 
 void
-radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t *terminal) noexcept
+radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t *terminal,
+                                const scoped_leaf_t *scoped) noexcept
 {
     ++stats.fetch_depth[depth];
     const auto region = page / k_node_fanout_m1;
@@ -211,7 +216,9 @@ radix_t::observations_t::finish(std::uint64_t page, unsigned depth, const node_t
     // A hole in a leaf still tells us the occupancy of the entire leaf. An absent
     // ancestor proves zero occupancy without descending or probing any sibling.
     std::size_t mapped = 0;
-    if (terminal && !terminal->level)
+    if (scoped)
+        mapped = std::ranges::count_if(*scoped, [](const auto &slot) { return slot.has_value(); });
+    else if (terminal && !terminal->level)
         mapped = std::ranges::count_if(terminal->slots,
                                        [](const auto &slot) { return slot.kind != slot_kind_t::empty; });
     else if (terminal && terminal->level == 1 && is_extent(terminal->slots[region % k_node_fanout_m1].kind)) {
@@ -375,6 +382,67 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
         }
         id = slot.object_id;
     }
+}
+
+eresult_t<std::optional<sha256_t>>
+radix_t::scoped_leaf(radix_root_t root, std::uint64_t page, std::uint64_t mask_from, unsigned &depth)
+{
+    if (!valid_root(root) || !root.height || root.height > k_max_scoped_height ||
+        geometry_.log2() != k_extent_page_log2 || binding_)
+        return corrupt("invalid scoped root");
+    if (mask_from > geometry_.page_limit() || page >= mask_from || (page >> (8 * root.height)))
+        return invalid("page outside scoped domain");
+    auto id    = root.root_node_id;
+    auto level = root.height;
+    while (level > 1) {
+        --level;
+        auto object = load(id, level, nullptr, &depth);
+        if (!object)
+            return std::unexpected(object.error());
+        const auto &node   = (*object)->node;
+        const auto  prefix = (page >> (8 * (level + 1))) << (8 * (level + 1));
+        for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
+            if (node.slots[i].kind == slot_kind_t::empty)
+                continue;
+            if (node.slots[i].kind != slot_kind_t::child)
+                return corrupt("invalid scoped child");
+            if ((prefix | (i << (8 * level))) >= mask_from)
+                return corrupt("scoped child beyond EOF");
+        }
+        const auto &slot = node.slots[(page >> (8 * level)) & 255];
+        if (slot.kind == slot_kind_t::empty) {
+            if (observations_)
+                observations_->finish(page, depth, nullptr);
+            return std::nullopt;
+        }
+        id = slot.object_id;
+    }
+    return id;
+}
+
+void
+radix_t::scoped_read(std::size_t decoded_bytes) noexcept
+{
+    if (!observations_)
+        return;
+    auto &stats = observations_->stats;
+    ++stats.lookups[0];
+    ++stats.misses[0];
+    ++stats.store_reads[0];
+    stats.store_bytes[0] += decoded_bytes;
+}
+
+void
+radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf,
+                       std::size_t admitted_bytes) noexcept
+{
+    if (!observations_)
+        return;
+    if (!depth) // A cached leaf bypasses the directory and the store.
+        ++observations_->stats.lookups[0];
+    if (admitted_bytes)
+        observations_->scoped_cache_bytes = admitted_bytes;
+    observations_->finish(page, depth, nullptr, &leaf);
 }
 
 eresult_t<radix_root_t>

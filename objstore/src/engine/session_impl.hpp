@@ -144,7 +144,6 @@ struct session_impl_t {
         std::map<std::uint32_t, std::uint32_t> checksums;
     };
     std::map<sha256_t, scoped_claims_t> scoped_claims;
-    std::unique_ptr<node_t>             scoped_directory;
     std::unique_ptr<scoped_leaf_t>      scoped_leaf;
     std::uint64_t                       scoped_group = 0;
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);

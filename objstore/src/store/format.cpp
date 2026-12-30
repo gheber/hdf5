@@ -832,7 +832,7 @@ format_detail::commit_size(bytes_t bytes) noexcept
         return codec_error(errc_t::corrupt, "invalid commit header fields");
     if (read_le<std::uint16_t>(bytes, 8) == scoped_version &&
         (bytes[10] != std::byte{k_extent_page_log2} || bytes[11] < std::byte{1} ||
-         bytes[11] > std::byte{2} || (flags & ~k_commit_has_parent)))
+         bytes[11] > std::byte{k_max_scoped_height} || (flags & ~k_commit_has_parent)))
         return codec_error(errc_t::corrupt, "invalid scoped commit");
     return k_commit_header_bytes + var_bytes + k_commit_crc_bytes;
 }
@@ -868,7 +868,9 @@ try {
 
     commit.scoped     = read_le<std::uint16_t>(bytes, 8) == scoped_version;
     commit.eof        = read_le<std::uint64_t>(bytes, 64);
-    if (commit.scoped && (!commit.eof || commit.eof > (1ULL << (12 + 8 * commit.height))))
+    // Height 7 and above span the whole 64-bit address space; never form the shift then.
+    if (commit.scoped &&
+        (!commit.eof || (commit.height < 7 && commit.eof > (1ULL << (12 + 8 * commit.height)))))
         return codec_error(errc_t::corrupt, "invalid scoped EOF");
     commit.base_limit = read_le<std::uint64_t>(bytes, 72);
     if (flags & k_commit_has_base)

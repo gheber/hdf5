@@ -20,7 +20,11 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
                                commit_t commit, page_geometry_t geometry,
                                std::optional<radix_binding_t> binding)
     : store(store), config(config), pin(id), snapshot(std::move(commit)), geometry(geometry),
-      radix(store, geometry, config.node_cache_max, binding, config.index_stats), eof(snapshot.eof),
+      // A scoped session keeps its newest leaf outside radix; that leaf takes one unit of node_cache_max.
+      radix(store, geometry,
+            snapshot.scoped ? (config.node_cache_max ? config.node_cache_max - 1 : 0) : config.node_cache_max,
+            binding, config.index_stats),
+      eof(snapshot.eof),
       base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
@@ -358,46 +362,29 @@ session_impl_t::locate_scoped(std::uint64_t page)
 {
     const auto group = page / k_node_fanout_m1;
     const auto slot  = page % k_node_fanout_m1;
-    if (scoped_leaf && scoped_group == group)
+    if (scoped_leaf && scoped_group == group) {
+        radix.finish_scoped(page, 0, *scoped_leaf);
         return (*scoped_leaf)[slot];
+    }
 
     auto corrupt = [](const char *message) {
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
     };
-    auto id = snapshot.root_node_id;
-    if (snapshot.height == 2) {
-        node_slot_t child;
-        if (scoped_directory)
-            child = scoped_directory->slots[group];
-        else {
-            auto root_node = read_node(store, format_hex64(id));
-            if (!root_node)
-                return std::unexpected(store_error(std::move(root_node.error())));
-            if (root_node->level != 1)
-                return corrupt("invalid scoped directory level");
-            bool occupied = false;
-            for (std::size_t i = 0; i < root_node->slots.size(); ++i) {
-                const auto kind = root_node->slots[i].kind;
-                if (kind == slot_kind_t::empty)
-                    continue;
-                if (kind != slot_kind_t::child || i * k_node_fanout_m1 >= mask_from)
-                    return corrupt("invalid scoped child");
-                occupied = true;
-            }
-            if (!occupied)
-                return corrupt("empty scoped directory");
-            child = root_node->slots[group];
-            if (config.node_cache_max >= 2)
-                scoped_directory = std::make_unique<node_t>(std::move(*root_node));
-        }
-        if (child.kind == slot_kind_t::empty)
-            return std::nullopt;
-        id = child.object_id;
-    }
+    unsigned depth = 0;
+    auto found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
+    if (!found)
+        return std::unexpected(std::move(found.error()));
+    if (!*found)
+        return std::nullopt;
+    const auto id = **found;
     auto wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
-    if (!wire)
+    if (!wire) {
+        radix.scoped_read(0);
         return std::unexpected(store_error(std::move(wire.error())));
+    }
     auto leaf = decode_scoped_leaf(*wire, &id);
+    radix.scoped_read(leaf ? wire->size() : 0);
+    ++depth;
     if (!leaf)
         return std::unexpected(store_error(std::move(leaf.error())));
     for (std::size_t i = 0; i < leaf->size(); ++i) {
@@ -410,10 +397,13 @@ session_impl_t::locate_scoped(std::uint64_t page)
         if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
             return corrupt("conflicting scoped pack claims");
     }
-    if (!config.node_cache_max)
+    if (!config.node_cache_max) {
+        radix.finish_scoped(page, depth, *leaf);
         return (*leaf)[slot];
+    }
     scoped_leaf  = std::make_unique<scoped_leaf_t>(std::move(*leaf));
     scoped_group = group;
+    radix.finish_scoped(page, depth, *scoped_leaf, wire->size());
     return (*scoped_leaf)[slot];
 }
 

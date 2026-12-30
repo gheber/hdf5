@@ -830,10 +830,14 @@ that pack. The remaining space holds the pack identities and page mappings.
 
 Commit version 3 uses the version 1 layout and string limits, with only the
 optional parent flag. It requires 4 KiB pages, no external bindings, height 1
-or 2 and nonzero EOF within tree capacity (1 or 256 MiB respectively). At
-height 1 the root is a scoped leaf. At height 2 the root is a conventional
-version 1 level 1 node with at least one child. Each child is a scoped leaf
-covering the 256 pages selected by its directory slot. No mixed leaves or
+to 7 and nonzero EOF within tree capacity (`2^(12+8h)` bytes, for example 1 or
+256 MiB at heights 1 and 2). Height 7 is the maximal partial top: only the
+low 52 page bits exist, so its root digit is below 16, and any nonzero EOF up
+to 2^64-1 is legal. Height 8 is illegal. At height 1 the root is a scoped
+leaf. Above that, levels 1 to h-1 are conventional version 1 nodes, each with
+at least one child, only child slots, a node level equal to its depth and no
+child starting at or beyond the final logical page. The lowest interior level
+selects scoped leaves, each covering the 256 pages of its directory slot. No mixed leaves or
 extents. Empty slots are holes. Reject child starts and mappings beyond the final logical
 page. A partial final page still requires verification of all 4096 bytes.
 
@@ -847,8 +851,9 @@ Repeating the ID avoids a dictionary and fits even 256 distinct packs.
 The session checks the commit, directory and leaf digests on demand. A short
 leaf header or a body shorter than its validated header declares returns
 `short_object` before digest verification. The private node cache retains no
-nodes when `node_cache_max` is zero, the most recent leaf at one, and also the
-directory at two or more. The session checks every record on leaf load, not
+nodes when `node_cache_max` is zero. The most recent scoped leaf takes one unit
+of `node_cache_max`; the remainder is the FIFO capacity for interior nodes.
+At one the session retains only that leaf. The session checks every record on leaf load, not
 just the requested slot. Pack geometry and ordinal checksum claims survive
 node eviction, even with caching disabled. The session uses its page cache but always
 stats the pack, even on hits. Cold reads fetch just one full page; there is no

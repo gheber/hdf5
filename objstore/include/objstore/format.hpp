@@ -18,6 +18,8 @@ inline constexpr std::uint16_t k_format_version_v2   = 2;
 inline constexpr std::uint8_t  k_min_page_log2       = 5;
 inline constexpr std::uint8_t  k_max_page_log2       = 16;
 inline constexpr std::uint8_t  k_max_tree_height     = 8;
+// 52 page-index bits at 4 KiB: seven levels already cover them, the top one only partially.
+inline constexpr std::uint8_t  k_max_scoped_height    = 7;
 inline constexpr std::uint16_t k_node_fanout_m1      = 256;
 inline constexpr std::uint8_t  k_extent_page_log2    = 12;
 inline constexpr std::uint64_t k_extent_bytes        = std::uint64_t{k_node_fanout_m1} << k_extent_page_log2;
