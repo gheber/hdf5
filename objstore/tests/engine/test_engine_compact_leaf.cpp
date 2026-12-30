@@ -73,9 +73,9 @@ struct fixture_t : base_fixture_t {
 struct traffic_t : counted_store_t {
     using counted_store_t::counted_store_t;
     std::vector<std::size_t> lengths;
-    std::size_t pack_pages = 3;
-    unsigned gets = 0, nodes_read = 0;
-    bool     damage = false, damage_node = false;
+    std::size_t              pack_pages = 3;
+    unsigned                 gets = 0, nodes_read = 0;
+    bool                     damage = false, damage_node = false;
     result_t<bytes_t>
     get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t limit) override
     {
@@ -418,14 +418,14 @@ scoped_depth()
 
     // Adjacent pack ordinals within a leaf, across leaves, and separated by a logical hole.
     {
-        const auto pair = pair_leaf(leaf(0, 1), leaf(1, 2));
-        const auto same = pin_root(f.save_node(pair), 1, 2 * page);
-        const auto next = f.save_node(leaf(0, 2));
-        auto across = [&](unsigned slot) {
+        const auto pair   = pair_leaf(leaf(0, 1), leaf(1, 2));
+        const auto same   = pin_root(f.save_node(pair), 1, 2 * page);
+        const auto next   = f.save_node(leaf(0, 2));
+        auto       across = [&](unsigned slot) {
             return pin_root(tree(2, {{0, f.save_node(leaf(slot, 1))}, {1, next}}), 2, 257 * page);
         };
-        const auto both = std::span(f.payload).subspan(page);
-        auto expect = [&](unsigned stats, std::vector<std::size_t> lengths) {
+        const auto both   = std::span(f.payload).subspan(page);
+        auto       expect = [&](unsigned stats, std::vector<std::size_t> lengths) {
             CHECK(calls.pack_stats == stats && calls.lengths == lengths);
             calls.pack_stats = 0;
             calls.lengths.clear();
@@ -441,14 +441,14 @@ scoped_depth()
             check_bytes(*uncached, 256 * page - 1, both.subspan(page - 1, 2));
             expect(1, {2 * page});
         }
-        auto sparse = open(across(254), 257 * page, 0, 0);
+        auto    sparse = open(across(254), 257 * page, 0, 0);
         bytes_t gap(page + 2);
         gap.front() = both[page - 1];
         gap.back()  = both[page];
         check_bytes(*sparse, 255 * page - 1, gap);
         expect(2, {page, page});
 
-        auto retry = open(same, 2 * page, 2, 1);
+        auto    retry = open(same, 2 * page, 2, 1);
         bytes_t untouched(2 * page, std::byte{77});
         calls.damage = true;
         check_error(retry->read(0, untouched), errc_t::corrupt);
@@ -462,11 +462,11 @@ scoped_depth()
     // The 1 MiB demand limit, not the leaf boundary after 255 pages, splits this run.
     {
         constexpr unsigned pages = 258;
-        bytes_t payload(pages * page);
+        bytes_t            payload(pages * page);
         for (unsigned i = 1; i < pages; ++i)
             payload[i * page] = static_cast<std::byte>(i & 255);
-        const auto pack = write_pack(*f.store, 12, payload).value();
-        auto dense = [&](unsigned first, unsigned end) {
+        const auto pack  = write_pack(*f.store, 12, payload).value();
+        auto       dense = [&](unsigned first, unsigned end) {
             auto data = leaf(0, 1);
             data.resize(k_node_header_bytes);
             put(data, 12, end - first, 2);
@@ -483,11 +483,11 @@ scoped_depth()
             return f.save_node(data);
         };
         const auto root = tree(2, {{0, dense(1, 256)}, {1, dense(256, pages)}});
-        traffic_t limited(*f.store);
+        traffic_t  limited(*f.store);
         limited.pack_pages = pages;
         engine_config_t cfg;
         cfg.page_locality = page_locality_t::probe;
-        auto reader = session_t::open_commit(limited, pin_root(root, 2, payload.size()), cfg).value();
+        auto reader       = session_t::open_commit(limited, pin_root(root, 2, payload.size()), cfg).value();
         CHECK(reader->set_eoa(payload.size()));
         check_bytes(*reader, page, std::span(payload).subspan(page));
         CHECK(limited.pack_stats == 2 && limited.lengths == std::vector<std::size_t>({256 * page, page}));
@@ -710,7 +710,7 @@ scoped_depth()
         CHECK(stats->cache_nodes[1] == 1 && stats->cache_nodes[0] == 2 && stats->cache_bytes[0] == 208);
 
         calls.damage_node = true; // The directory is warm, so this damages the incoming leaf.
-        const auto packs = calls.pack_stats;
+        const auto packs  = calls.pack_stats;
         check_error(r->read(513 * page, out), errc_t::corrupt);
         CHECK(calls.pack_stats == packs && out == bytes_t(2, std::byte{77}));
         CHECK(r->index_stats()->cache_bytes[0] == 208);
@@ -737,7 +737,7 @@ scoped_depth()
         cfg.node_cache_max    = 3;
         cfg.shared_node_cache = &shared;
         cfg.index_stats       = true;
-        auto full = session_t::open_commit(calls, pin_root(root, 2, 258 * page), cfg).value();
+        auto full             = session_t::open_commit(calls, pin_root(root, 2, 258 * page), cfg).value();
         CHECK(full->set_eoa(258 * page));
         check_bytes(*full, 257 * page, std::span(f.payload).subspan(2 * page, 1));
         auto r = session_t::open_commit(calls, pin_root(root, 2, 257 * page), cfg).value();

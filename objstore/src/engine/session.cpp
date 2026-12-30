@@ -117,7 +117,7 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
-    auto      &s        = *(*session)->impl_;
+    auto &s = *(*session)->impl_;
     if (s.snapshot.scoped)
         return std::unexpected(
             engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
@@ -394,7 +394,8 @@ session_impl_t::validate_scoped(std::uint64_t group, const scoped_leaf_t &leaf)
             }
         }
         auto &claim = pending.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+        if (claim.pages != m->pages ||
+            claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
             return corrupt("conflicting scoped pack claims");
     }
     scoped_claims.merge(pending);
@@ -417,13 +418,13 @@ session_impl_t::locate_scoped(std::uint64_t page)
     }
 
     unsigned depth = 0;
-    auto found = radix.scoped_leaf(root(), page, mask_from, depth);
+    auto     found = radix.scoped_leaf(root(), page, mask_from, depth);
     if (!found)
         return std::unexpected(std::move(found.error()));
     if (!*found)
         return std::nullopt;
-    const auto id = **found;
-    auto wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
+    const auto id   = **found;
+    auto       wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
     if (!wire) {
         radix.scoped_read(0);
         return std::unexpected(store_error(std::move(wire.error())));
@@ -465,9 +466,9 @@ result_t<void>
 session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
                                 std::span<std::byte> payload)
 {
-    const auto &claim = scoped_claims.at(pack);
-    const auto  size  = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
-    const bool  warm  = payload.empty();
+    const auto &claim        = scoped_claims.at(pack);
+    const auto  size         = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
+    const bool  warm         = payload.empty();
     bool        check_on_get = false;
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
@@ -647,8 +648,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             return std::unexpected(std::move(mapping.error()));
         if (!*mapping)
             return located_t{};
-        const auto &m = **mapping;
-        const auto off = k_pack_header_bytes + m.ordinal * geometry.size();
+        const auto &m   = **mapping;
+        const auto  off = k_pack_header_bytes + m.ordinal * geometry.size();
         return located_t{radix_slot_t{{slot_kind_t::page, m.id, off}, {}}};
     };
     auto native = [](const located_t &l) {

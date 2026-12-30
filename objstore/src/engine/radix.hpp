@@ -70,7 +70,7 @@ class radix_t {
                                     std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr,
                                     map_policy_t policy = map_policy_t::fixed);
 
-    const index_stats_t *index_stats(std::size_t scoped_nodes = 0,
+    const index_stats_t *index_stats(std::size_t   scoped_nodes = 0,
                                      std::uint64_t scoped_bytes = 0) const noexcept;
 
   private:
