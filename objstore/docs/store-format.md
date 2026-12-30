@@ -2,7 +2,8 @@
 
 This is the current reference for the experimental object formats, the
 `object_store_t` contract, the local directory backend and the typed integrity
-checks under `objstore/`. It describes the code, not the history of its design.
+checks under `objstore/`. The [next experimental format](#next-experimental-format-subtree-local-checksums)
+section records a design decision, not support in the current codecs.
 The original milestone-era text is archived as
 [archived store format design](history/store-format.md) and is not maintained.
 
@@ -32,9 +33,10 @@ Related guides: [architecture](architecture.md), [byte engine](storage-engine.md
 6. [Local directory backend](#local-directory-backend)
 7. [Typed I/O and verification](#typed-io-and-verification)
 8. [Compact leaf read contract](#compact-leaf-read-contract-experimental-extension)
-9. [Compatibility](#compatibility)
-10. [Tests and build switches](#tests-and-build-switches)
-11. [References](#references)
+9. [Next experimental format: subtree-local checksums](#next-experimental-format-subtree-local-checksums)
+10. [Compatibility](#compatibility)
+11. [Tests and build switches](#tests-and-build-switches)
+12. [References](#references)
 
 ---
 
@@ -788,6 +790,82 @@ detect later deletion or truncation. A mismatch between the leaf entry and the
 pack ID, or a checksum table whose length is not `4 * page_count`, is `corrupt`.
 Compact slices do not inspect the physical header or trailer and do not verify
 the whole-pack digest. Full pack reads still do.
+
+---
+
+## Next experimental format: subtree-local checksums
+
+**Decision.** Store one CRC-32C per mapped page in an independently replaceable
+radix subtree. Do not copy the complete checksum table of each referenced pack
+into the subtree. Keep the [pack layout](#pack), including its full physical
+checksum table, unchanged. This decision applies to native 4 KiB pages and a
+16 MiB pack target. It does not change the pack size ceiling.
+
+A full 16 MiB pack has 4,096 pages. Its 16,384-byte checksum table alone exceeds
+the 12,320-byte node limit. A dense subtree of four 256-page leaves covers
+4 MiB and needs only 4,096 checksum bytes, even when all its pages come from
+that pack. The remaining space holds the pack identities and page mappings.
+
+### Mapping and verification requirements
+
+- The parent directory binds each child's logical range, encoding and object
+  ID. Verify the directory and child against their content IDs before using a
+  mapping. The child digest covers both the dictionary and the page records.
+- Each mapping binds a logical page to a pack ID, physical page count `N`,
+  zero-based physical ordinal `k` and CRC-32C of the entire physical page.
+  Require `0 <= k < N`. The payload starts at `64 + 4096*k`, not at an offset
+  derived from the logical page number.
+- On a cold read, check the exact pack size `64 + N*(4096 + 4)` and verify
+  every fetched page against its mapping before returning or caching it.
+  A scoped mapping supplies no checksum for an unmapped ordinal. Do not use
+  it to populate a conventional header or checksum cache. Whole-pack reads
+  still check the pack digest and every physical checksum.
+- Two subtrees can refer to different parts of the same pack. Require matching
+  geometry for the same pack ID and matching checksums for the same `(ID, k)`
+  wherever encountered. Do not compare digests of disjoint subsets as if they
+  were complete tables. Reject conflicts as `corrupt`. Never retry a failed
+  integrity check with a different checksum source or base data.
+
+### Replacement and splitting
+
+Start with aligned groups of four leaves. Copy only changed children and their
+ancestor paths. Reuse untouched child IDs and retain existing split boundaries
+on later edits. Apply the 12,320-byte ceiling to **each encoded object**, not
+to the sum of the objects written by one update.
+
+If a valid child exceeds the ceiling, split that group into two aligned halves.
+Repeat for an oversized pair. If a single leaf still cannot fit, the writer may
+use a conventional leaf only after verifying the inherited pack data and
+checking retained mappings against the physical checksums. Only capacity
+exhaustion permits this fallback. A read, validation or upload failure must
+stop publication. Keep the existing immutable upload checks and conditional
+branch update.
+
+### Dense prototype and compatibility boundary
+
+The [offline prototype](../bench/subtree_prototype.cpp) uses this private
+little-endian layout. The directory supplies the span of `P` logical pages
+(256, 512 or 1,024). Position in the record array gives the logical offset.
+
+| Part | Bytes | Fields in order |
+| --- | ---: | --- |
+| Prefix | 8 | `uint32` tag `0x31435243` (`CRC1`), `uint32` dictionary count `D` |
+| Each of `D` distinct packs, in first-use order | 36 | 32-byte pack ID, `uint32` physical page count |
+| Each of `P` pages, in logical order | 8 | `uint16` zero-based dictionary index, `uint16` physical ordinal, `uint32` CRC-32C |
+
+The exact child size is `8 + 36*D + 8*P` bytes. For four leaves backed by one
+pack this is 8,236 bytes, excluding the directory. A single dense leaf with
+256 distinct packs takes 11,272 bytes, so it never needs conventional fallback
+in this prototype. The benchmark checks its mappings against previously
+verified packs in memory. It does not implement a remote reader.
+
+**No persistent version or slot tag is assigned here.** `CRC1` and the
+benchmark directory are not encodings accepted by ordinary readers or by the
+[private objperf bundle](objperf.md) (`OSBNDL01`). Existing compact leaves
+still require complete tables. Before storing scoped subtrees in a lineage,
+define a versioned directory and child encoding, including sparse ranges and
+partial final leaves. Readers must reject unknown encodings rather than
+interpret them as holes. No existing object needs conversion.
 
 ---
 

@@ -97,15 +97,20 @@ const char *drivernames[] = {
  *           Effect of any h5tools function called before this has been called is
  *           undetermined.
  *
- * Return    None
+ * Return    None. Terminates the tool if library startup fails.
  *-------------------------------------------------------------------------
  */
 void
 h5tools_init(void)
 {
-    /* Disable error reporting */
-    H5Eget_auto2(H5E_DEFAULT, &lib_func, &lib_edata);
-    H5Eset_auto2(H5E_DEFAULT, NULL, NULL);
+    /* The first API call initializes HDF5. If it fails (e.g., a missing
+     * default VFD), the default VOL connector may not have been installed.
+     * Do not suppress the diagnostic or proceed to file operations.
+     */
+    if (H5Eget_auto2(H5E_DEFAULT, &lib_func, &lib_edata) < 0 || H5Eset_auto2(H5E_DEFAULT, NULL, NULL) < 0) {
+        fprintf(stderr, "Unable to initialize HDF5 tools\n");
+        exit(EXIT_FAILURE);
+    }
 
     if (!h5tools_init_g) {
         H5TOOLS_INIT_ERROR();
