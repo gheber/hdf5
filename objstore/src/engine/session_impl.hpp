@@ -140,14 +140,15 @@ struct session_impl_t {
 
     // Claims survive leaf replacement. Never use them to fill a physical pack cache.
     struct scoped_claims_t {
-        std::uint32_t                          pages;
+        std::uint32_t pages;
         std::map<std::uint32_t, std::uint32_t> checksums;
     };
-    std::map<sha256_t, scoped_claims_t>        scoped_claims;
-    std::unique_ptr<scoped_leaf_t>             scoped_leaf;
-    std::uint64_t                              scoped_group = 0;
+    std::map<sha256_t, scoped_claims_t> scoped_claims;
+    std::unique_ptr<scoped_leaf_t>      scoped_leaf;
+    std::uint64_t                       scoped_group = 0;
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
-    eresult_t<bool>                            copy_scoped(std::uint64_t addr, std::span<std::byte> out);
+    result_t<void> read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
+                                   std::span<std::byte> payload);
 
     // Only writers have a conditional token. The target branch need not be snapshot.branch.
     std::optional<loaded_ref_t>   prior;
@@ -391,7 +392,7 @@ struct session_impl_t {
     eresult_t<bool>      copy_mapped(std::uint64_t addr, std::span<std::byte> out,
                                      const located_t *located = nullptr);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr);
-    // Cached readers only. Fills out from addr, coalescing adjacent native pages inside this one read.
+    // Pinned readers, including scoped snapshots even when page caching is disabled.
     eresult_t<void> read_cached(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> prepare_boundary(std::uint64_t end, pages_t &pending);
     eresult_t<void> stage_packs();

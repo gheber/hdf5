@@ -72,6 +72,8 @@ struct fixture_t : base_fixture_t {
 
 struct traffic_t : counted_store_t {
     using counted_store_t::counted_store_t;
+    std::vector<std::size_t> lengths;
+    std::size_t pack_pages = 3;
     unsigned gets = 0, nodes_read = 0;
     bool     damage = false, damage_node = false;
     result_t<bytes_t>
@@ -89,9 +91,10 @@ struct traffic_t : counted_store_t {
     get_checked_pack_range(std::string_view id, std::uint64_t total, std::uint64_t offset,
                            std::span<std::byte> out) override
     {
-        CHECK(total == 64 + 3 * (page + 4));
-        CHECK(offset >= 64 + page && offset + out.size() <= 64 + 3 * page);
+        CHECK(total == 64 + pack_pages * (page + 4));
+        CHECK(offset >= 64 + page && offset + out.size() <= 64 + pack_pages * page);
         ++gets;
+        lengths.push_back(out.size());
         auto read = counted_store_t::get_immutable_range(immutable_kind_t::pack, id, offset, out);
         if (read && damage)
             out.back() ^= std::byte{1};
@@ -406,6 +409,91 @@ scoped_depth()
         return reader;
     };
     bytes_t out(2, std::byte{77});
+
+    // Adjacent pack ordinals within a leaf, across leaves, and separated by a logical hole.
+    {
+        auto pair = leaf(0, 1);
+        const auto second = leaf(1, 2);
+        pair.insert(pair.end(), second.begin() + k_node_header_bytes, second.end());
+        put(pair, 12, 2, 2);
+        put(pair, 28, crc32c(std::span(pair).first(28)));
+        const auto same = pin_root(f.save_node(pair), 1, 2 * page);
+        const auto next = f.save_node(leaf(0, 2));
+        auto across = [&](unsigned slot) {
+            return pin_root(tree(2, {{0, f.save_node(leaf(slot, 1))}, {1, next}}), 2, 257 * page);
+        };
+        const auto both = std::span(f.payload).subspan(page);
+        auto expect = [&](unsigned stats, std::vector<std::size_t> lengths) {
+            CHECK(calls.pack_stats == stats && calls.lengths == lengths);
+            calls.pack_stats = 0;
+            calls.lengths.clear();
+        };
+        auto cached = open(same, 2 * page, 2, 1);
+        check_bytes(*cached, 0, both);
+        expect(1, {2 * page});
+        check_bytes(*cached, 0, both);
+        expect(1, {});
+
+        auto uncached = open(across(255), 257 * page, 0, 0);
+        for (unsigned i = 0; i < 2; ++i) {
+            check_bytes(*uncached, 256 * page - 1, both.subspan(page - 1, 2));
+            expect(1, {2 * page});
+        }
+        auto sparse = open(across(254), 257 * page, 0, 0);
+        bytes_t gap(page + 2);
+        gap.front() = both[page - 1];
+        gap.back()  = both[page];
+        check_bytes(*sparse, 255 * page - 1, gap);
+        expect(2, {page, page});
+
+        auto retry = open(same, 2 * page, 2, 1);
+        bytes_t untouched(2 * page, std::byte{77});
+        calls.damage = true;
+        check_error(retry->read(0, untouched), errc_t::corrupt);
+        CHECK(untouched == bytes_t(2 * page, std::byte{77}));
+        expect(1, {2 * page});
+        calls.damage = false;
+        check_bytes(*retry, 0, both);
+        expect(1, {2 * page}); // Neither page from the failed run was admitted.
+    }
+
+    // The 1 MiB demand limit, not the leaf boundary after 255 pages, splits this run.
+    {
+        constexpr unsigned pages = 258;
+        bytes_t payload(pages * page);
+        for (unsigned i = 1; i < pages; ++i)
+            payload[i * page] = static_cast<std::byte>(i & 255);
+        const auto pack = write_pack(*f.store, 12, payload).value();
+        auto dense = [&](unsigned first, unsigned end) {
+            auto data = leaf(0, 1);
+            data.resize(k_node_header_bytes);
+            put(data, 12, end - first, 2);
+            put(data, 28, crc32c(std::span(data).first(28)));
+            for (unsigned i = first; i < end; ++i) {
+                const auto at = data.size();
+                data.resize(at + k_node_slot_bytes);
+                put(data, at, i % 256);
+                put(data, at + 4, pages);
+                put(data, at + 8, i);
+                put(data, at + 12, crc32c(std::span(payload).subspan(i * page, page)));
+                std::memcpy(data.data() + at + 16, pack.id.data(), 32);
+            }
+            return f.save_node(data);
+        };
+        const auto root = tree(2, {{0, dense(1, 256)}, {1, dense(256, pages)}});
+        traffic_t limited(*f.store);
+        limited.pack_pages = pages;
+        engine_config_t cfg;
+        cfg.page_locality = page_locality_t::probe;
+        auto reader = session_t::open_commit(limited, pin_root(root, 2, payload.size()), cfg).value();
+        CHECK(reader->set_eoa(payload.size()));
+        check_bytes(*reader, page, std::span(payload).subspan(page));
+        CHECK(limited.pack_stats == 2 && limited.lengths == std::vector<std::size_t>({256 * page, page}));
+        limited.lengths.clear();
+        reader->set_prefetching(true);
+        check_bytes(*reader, page, std::span(payload).subspan(page));
+        CHECK(limited.pack_stats == 3 && limited.lengths == std::vector<std::size_t>{257 * page});
+    }
 
     // Highest page of each height. Height 7 is the partial top: only digits 0..15 of 256 exist.
     for (unsigned height = 1; height <= 7; ++height) {

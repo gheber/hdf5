@@ -853,11 +853,35 @@ leaf header or a body shorter than its validated header declares returns
 `short_object` before digest verification. The private node cache retains no
 nodes when `node_cache_max` is zero. The most recent scoped leaf takes one unit
 of `node_cache_max`; the remainder is the FIFO capacity for interior nodes.
-At one the session retains only that leaf. The session checks every record on leaf load, not
-just the requested slot. Pack geometry and ordinal checksum claims survive
-node eviction, even with caching disabled. The session uses its page cache but always
-stats the pack, even on hits. Cold reads fetch just one full page; there is no
-coalescing, speculative fetch, shared node cache or physical metadata reuse.
+At one the session retains only that leaf. It checks every record on leaf load,
+not just the requested slot. Pack geometry and ordinal checksum claims survive
+node eviction, even with caching disabled. They do not replace logical mappings.
+There is no shared node cache for scoped trees.
+
+Within one read, the session resolves each logical page independently. It joins
+adjacent pages across leaf boundaries only if they map to consecutive ordinals
+in one pack and are all cache hits or all misses. Holes break a run. Setting
+`page_cache_max` to zero disables page reuse, not coalescing.
+
+- The normal limit is 1 MiB (256 pages). Explicit prefetch with `probe`
+  locality raises it to 8 MiB (2,048 pages).
+- With `hot_readahead`, a cold demand run can grow beyond 1 MiB up to the
+  smaller of the page cache capacity and 8 MiB. Only the final cold demand
+  run can add speculative pages after nearby demand. Those pages must fit
+  the available cache budget and stay in the last requested leaf.
+
+A cold run fetches one payload range. A fresh stat checks the exact pack length
+unless a direct S3 store checks it on the range response. The reader verifies
+all full pages, including speculative pages, against their scoped CRC-32C claims
+before admitting any to the page cache. It does not read the physical header or
+trailer, use whole-pack prefetch or issue parallel S3 ranges.
+
+A cache hit requires the mapped pack ID and byte offset. A warm run checks the
+pack length once by stat without fetching payload. With `page_validation` set
+to `reuse`, it skips that stat and cannot detect later deletion or truncation.
+A failed pack check or range read evicts the pack's cached pages. A failed
+session read leaves the caller's buffer unchanged.
+
 The general node codec rejects scoped leaves. Commit encoding and opening a
 branch for update reject version 3 as unsupported. Existing writers emit only
 legacy formats. The following replacement policy is not implemented.
