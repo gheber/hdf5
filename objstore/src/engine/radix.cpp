@@ -49,6 +49,52 @@ corrupt(const char *message)
     return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
 }
 
+// An immutable directory can occur at different prefixes. Check each path, even on cache hits.
+eresult_t<void>
+validate_directory(const node_t &node, std::uint64_t prefix, std::uint64_t pages)
+{
+    for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
+        if (node.slots[i].kind == slot_kind_t::empty)
+            continue;
+        if (node.slots[i].kind != slot_kind_t::child)
+            return corrupt("invalid scoped child");
+        if ((prefix | (i << (8 * node.level))) >= pages)
+            return corrupt("scoped child beyond EOF");
+    }
+    return {};
+}
+
+// Stage only new claims. A late conflict or out-of-range slot must not poison another lookup.
+eresult_t<void>
+validate_scoped(scoped_claims_t &claims, std::uint64_t base, std::uint64_t pages, const scoped_leaf_t &leaf)
+{
+    scoped_claims_t pending;
+    for (std::size_t i = 0; i < leaf.size(); ++i) {
+        const auto &m = leaf[i];
+        if (!m)
+            continue;
+        if (base + i >= pages)
+            return corrupt("scoped mapping beyond EOF");
+        if (auto it = claims.find(m->id); it != claims.end()) {
+            const auto &known = it->second;
+            if (known.pages != m->pages)
+                return corrupt("conflicting scoped pack claims");
+            if (auto crc = known.checksums.find(m->ordinal); crc != known.checksums.end()) {
+                if (crc->second != m->crc)
+                    return corrupt("conflicting scoped pack claims");
+                continue;
+            }
+        }
+        auto &claim = pending.try_emplace(m->id, m->pages).first->second;
+        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+            return corrupt("conflicting scoped pack claims");
+    }
+    claims.merge(pending);
+    for (auto &[id, claim] : pending) // Additional ordinals in previously encountered packs.
+        claims.at(id).checksums.merge(claim.checksums);
+    return {};
+}
+
 // read_pack verifies the content ID and physical CRCs. Compare every ordinal,
 // including unmapped pages, before switching authority to physical metadata.
 eresult_t<void>
@@ -383,12 +429,12 @@ radix_t::lookup(radix_root_t root, std::uint64_t page, node_cache_t *shared)
 }
 
 eresult_t<std::optional<sha256_t>>
-radix_t::scoped_leaf(radix_root_t root, std::uint64_t page, std::uint64_t mask_from, unsigned &depth)
+radix_t::scoped_leaf(radix_root_t root, std::uint64_t page, std::uint64_t pinned_pages, unsigned &depth)
 {
     if (!valid_root(root) || !root.height || root.height > k_max_scoped_height ||
         geometry_.log2() != k_extent_page_log2 || binding_)
         return corrupt("invalid scoped root");
-    if (mask_from > geometry_.page_limit() || page >= mask_from || (page >> (8 * root.height)))
+    if (pinned_pages > geometry_.page_limit() || page >= pinned_pages || (page >> (8 * root.height)))
         return invalid("page outside scoped domain");
     auto id    = root.root_node_id;
     auto level = root.height;
@@ -399,14 +445,8 @@ radix_t::scoped_leaf(radix_root_t root, std::uint64_t page, std::uint64_t mask_f
             return std::unexpected(object.error());
         const auto &node   = (*object)->node;
         const auto  prefix = (page >> (8 * (level + 1))) << (8 * (level + 1));
-        for (std::uint64_t i = 0; i < node.slots.size(); ++i) {
-            if (node.slots[i].kind == slot_kind_t::empty)
-                continue;
-            if (node.slots[i].kind != slot_kind_t::child)
-                return corrupt("invalid scoped child");
-            if ((prefix | (i << (8 * level))) >= mask_from)
-                return corrupt("scoped child beyond EOF");
-        }
+        if (auto checked = validate_directory(node, prefix, pinned_pages); !checked)
+            return std::unexpected(std::move(checked.error()));
         const auto &slot = node.slots[(page >> (8 * level)) & 255];
         if (slot.kind == slot_kind_t::empty) {
             if (observations_)
@@ -418,16 +458,29 @@ radix_t::scoped_leaf(radix_root_t root, std::uint64_t page, std::uint64_t mask_f
     return id;
 }
 
-void
-radix_t::scoped_read(std::size_t decoded_bytes) noexcept
+eresult_t<scoped_leaf_t>
+radix_t::fetch_scoped(const sha256_t &id, std::uint64_t base, std::uint64_t pages, scoped_claims_t &claims,
+                      std::size_t &size, bool rebuilding)
 {
-    if (!observations_)
-        return;
-    auto &stats = observations_->stats;
-    ++stats.lookups[0];
-    ++stats.misses[0];
-    ++stats.store_reads[0];
-    stats.store_bytes[0] += decoded_bytes;
+    auto wire = store_.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
+    auto leaf = wire ? decode_scoped_leaf(*wire, &id) : result_t<scoped_leaf_t>{std::unexpected(wire.error())};
+    size      = leaf ? wire->size() : 0;
+    if (observations_) {
+        auto &stats = observations_->stats;
+        ++stats.lookups[0];
+        ++stats.misses[0];
+        ++stats.store_reads[0];
+        stats.store_bytes[0] += size;
+        if (rebuilding) {
+            ++stats.rebuild_reads[0];
+            stats.rebuild_bytes[0] += size;
+        }
+    }
+    if (!leaf)
+        return std::unexpected(engine_error_t{leaf.error().code, reason_t::none, leaf.error().message});
+    if (auto checked = validate_scoped(claims, base, pages, *leaf); !checked)
+        return std::unexpected(std::move(checked.error()));
+    return std::move(*leaf);
 }
 
 void
@@ -442,7 +495,7 @@ radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &
 
 eresult_t<radix_root_t>
 radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const radix_edit_t> edits,
-                 staged_ledger_t *ledger, map_policy_t policy, std::uint64_t scoped_pages)
+                 staged_ledger_t *ledger, map_policy_t policy, const scoped_rebuild_t *scoped)
 {
     if (!valid_root(root))
         return corrupt("invalid radix root");
@@ -467,12 +520,19 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     }
 #endif
     auto height = root.height;
-    if (policy == map_policy_t::scoped) {
-        if (root.height || binding_ || geometry_.log2() != k_extent_page_log2 || !ledger ||
-            edits.empty() || scoped_pages > geometry_.page_limit() || edits.back().page >= scoped_pages)
-            return invalid("scoped creation requires a nonempty native 4 KiB mapping within EOF");
-        // Even trailing holes must be addressable by the v3 root.
-        height = (std::bit_width((scoped_pages - 1) | 1ULL) + 7) / 8;
+    if ((policy == map_policy_t::scoped) != (scoped != nullptr))
+        return invalid("missing or unexpected scoped rebuild bounds");
+    if (scoped) {
+        const auto pages = scoped->final_pages;
+        if (binding_ || geometry_.log2() != k_extent_page_log2 || !ledger ||
+            root.height > k_max_scoped_height || scoped->pinned_pages > geometry_.page_limit() ||
+            pages > geometry_.page_limit() || mask_from > std::min(pages, scoped->pinned_pages) ||
+            (!edits.empty() && edits.back().page >= pages))
+            return invalid("invalid scoped mapping bounds");
+        if (!pages)
+            return radix_root_t{};
+        // Even trailing holes must be addressable by the v3 root. Shrink on the way down.
+        height = std::max<std::uint8_t>(height, (std::bit_width((pages - 1) | 1ULL) + 7) / 8);
     }
     else if (!edits.empty()) {
         const auto bits = std::bit_width(edits.back().page | 1ULL); // Page zero also needs one leaf.
@@ -488,13 +548,13 @@ radix_t::rebuild(radix_root_t root, std::uint64_t mask_from, std::span<const rad
     // Start cold; copy_path still skips untouched and discarded subtrees.
     cache_.clear();
     fifo_.clear();
-    return copy_path(root, height, 0, mask_from, edits, ledger, policy, true);
+    return copy_path(root, height, 0, mask_from, edits, ledger, policy, true, scoped);
 }
 
 eresult_t<radix_root_t>
 radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, std::uint64_t mask_from,
                    std::span<const radix_edit_t> edits, staged_ledger_t *ledger, map_policy_t policy,
-                   bool at_root, bool replacing, const node_slot_t *extent,
+                   bool at_root, const scoped_rebuild_t *scoped, bool replacing, const node_slot_t *extent,
                    std::optional<write_object_result_t> *pending_sibling)
 {
     if (edits.empty() && ((!old.height && !extent) || base >= mask_from))
@@ -507,14 +567,38 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         old       = {};
     }
 
-    // Only the boundary subtree straddles the cutoff. Equality at its exclusive end is a full
-    // keep, not a reason to descend. An interior root may still need to collapse.
-    if (edits.empty() && old.height == height && (!at_root || height == 1) && height < k_max_tree_height &&
-        mask_from - base >= (1ULL << (8 * height)))
+    // With unchanged EOF the last partial subtree needs no trim. On growth, check the old
+    // boundary against the pinned EOF before any previously hidden slots can become visible.
+    if (edits.empty() && old.height == height && (scoped || !at_root || height == 1) &&
+        ((scoped && mask_from == scoped->pinned_pages && mask_from == scoped->final_pages) ||
+         (height < k_max_tree_height && mask_from - base >= (1ULL << (8 * height)))))
         return old;
 
-    if (height == 1 && policy == map_policy_t::scoped) {
+    // The early full-keep return above inherits a subtree without staging it.
+    auto reuse = [&](const sha256_t &id, std::uint64_t size) -> eresult_t<radix_root_t> {
+        if (ledger) {
+            auto recorded = ledger->record_reuse(store_, immutable_kind_t::node, id, size);
+            if (!recorded)
+                return std::unexpected(engine_error_t{recorded.error().code, reason_t::none,
+                                                      std::move(recorded.error().message)});
+        }
+        return radix_root_t{id, height};
+    };
+
+    if (height == 1 && scoped) {
         scoped_leaf_t leaf{};
+        std::size_t   size    = 0;
+        bool          changed = !old.height;
+        if (old.height) {
+            auto loaded = fetch_scoped(old.root_node_id, base, scoped->pinned_pages, scoped->claims, size, true);
+            if (!loaded)
+                return std::unexpected(std::move(loaded.error()));
+            leaf = std::move(*loaded);
+            for (auto i = mask_from - base; i < leaf.size(); ++i) {
+                changed |= leaf[i].has_value();
+                leaf[i].reset();
+            }
+        }
         for (const auto &edit : edits) {
             const auto *pack    = edit.pack;
             const auto  ordinal = (edit.slot.byte_offset - k_pack_header_bytes) / geometry_.size();
@@ -524,8 +608,30 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             std::uint32_t crc = 0;
             for (unsigned j = 0; j < 4; ++j)
                 crc |= std::to_integer<std::uint32_t>(pack->crcs[4 * ordinal + j]) << (8 * j);
-            leaf[edit.page - base] = scoped_mapping_t{pack->id, pack->header.page_count,
-                                                       static_cast<std::uint32_t>(ordinal), crc};
+            auto &slot = leaf[edit.page - base];
+            const scoped_mapping_t next{pack->id, pack->header.page_count,
+                                        static_cast<std::uint32_t>(ordinal), crc};
+            changed |= slot != next;
+            slot = next;
+        }
+        if (!changed)
+            return reuse(old.root_node_id, size);
+        if (std::ranges::none_of(leaf, [](const auto &m) { return m.has_value(); }))
+            return radix_root_t{};
+        if (auto checked = validate_scoped(scoped->claims, base, scoped->final_pages, leaf); !checked)
+            return std::unexpected(std::move(checked.error()));
+        if (replacing) {
+            auto bytes = encode_scoped_leaf(leaf);
+            if (!bytes)
+                return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
+            auto id = sha256(*bytes);
+            if (!id)
+                return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
+            auto existing = fetch_scoped(*id, base, scoped->final_pages, scoped->claims, size, true);
+            if (existing)
+                return reuse(*id, size);
+            if (existing.error().code != errc_t::not_found)
+                return std::unexpected(std::move(existing.error()));
         }
         auto written = staged_writer_t::scoped_leaf(store_, *ledger, leaf,
                                                     observations_ ? &observations_->stats : nullptr);
@@ -548,6 +654,10 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             return std::unexpected(loaded.error());
         node           = (*loaded)->node;
         inherited_size = (*loaded)->encoded_size;
+        if (scoped) {
+            if (auto checked = validate_directory(node, base, scoped->pinned_pages); !checked)
+                return std::unexpected(std::move(checked.error()));
+        }
     }
 
     // Visit high digits first. When zero is the only surviving root digit, its child becomes
@@ -604,10 +714,11 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             const auto *source = is_extent(slot.kind) ? &slot : nullptr;
             if (!child.height && group.empty() && !source)
                 continue;
-            const bool collapse = at_root && i == 0 && !occupied && policy != map_policy_t::scoped;
+            const bool collapse = at_root && i == 0 && !occupied &&
+                                  (!scoped || scoped->final_pages <= (1ULL << shift));
             const bool pair     = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
             auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
-                                    replacing, source, pair ? &pending : nullptr);
+                                    scoped, replacing, source, pair ? &pending : nullptr);
             if (!result || collapse)
                 return result;
             if (result->height)
@@ -627,17 +738,6 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (!staged)
             return std::unexpected(staged_writer_t::upload_error(std::move(staged.error())));
     }
-    // The early full-keep return above inherits a subtree without staging it.
-    auto reuse = [&](const sha256_t &id, std::uint64_t size) -> eresult_t<radix_root_t> {
-        if (ledger) {
-            auto recorded = ledger->record_reuse(store_, immutable_kind_t::node, id, size);
-            if (!recorded)
-                return std::unexpected(engine_error_t{recorded.error().code, reason_t::none,
-                                                      std::move(recorded.error().message)});
-        }
-        return radix_root_t{id, height};
-    };
-
     if (!node.level) {
         if (auto merged = merge_packs(node, leaf_edits); !merged)
             return std::unexpected(std::move(merged.error()));

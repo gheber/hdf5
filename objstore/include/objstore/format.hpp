@@ -133,6 +133,8 @@ struct ref_head_t {
 struct scoped_mapping_t {
     sha256_t      id;
     std::uint32_t pages, ordinal, crc;
+
+    bool operator==(const scoped_mapping_t &) const noexcept = default;
 };
 using scoped_leaf_t = std::array<std::optional<scoped_mapping_t>, k_node_fanout_m1>;
 result_t<std::vector<std::byte>> encode_scoped_leaf(const scoped_leaf_t &leaf);

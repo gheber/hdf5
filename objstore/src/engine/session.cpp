@@ -118,12 +118,13 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     if (!session)
         return session;
     auto      &s        = *(*session)->impl_;
-    if (s.snapshot.scoped)
+    if (s.snapshot.scoped && config.map_policy != map_policy_t::scoped)
         return std::unexpected(
-            engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
+            engine_error_t{errc_t::unsupported, reason_t::read_only, "scoped snapshot requires scoped writer"});
+    // A height-zero native map has nothing to convert, including after a trim to holes.
     if (config.map_policy == map_policy_t::scoped &&
-        (s.geometry.log2() != k_extent_page_log2 || s.snapshot.parent_id || s.snapshot.eof ||
-         s.snapshot.height || s.snapshot.base || s.snapshot.onion_v1))
+        (s.geometry.log2() != k_extent_page_log2 || (!s.snapshot.scoped && s.snapshot.height) ||
+         s.snapshot.base || s.snapshot.onion_v1))
         return std::unexpected(argument_error(reason_t::bad_config));
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
@@ -357,6 +358,16 @@ session_t::set_eoa(std::uint64_t eoa)
 eresult_t<session_impl_t::located_t>
 session_impl_t::locate_page(std::uint64_t page)
 {
+    if (snapshot.scoped) {
+        auto mapping = locate_scoped(page);
+        if (!mapping)
+            return std::unexpected(std::move(mapping.error()));
+        if (!*mapping)
+            return located_t{};
+        const auto &m   = **mapping;
+        const auto  off = k_pack_header_bytes + m.ordinal * geometry.size();
+        return located_t{radix_slot_t{{slot_kind_t::page, m.id, off}, {}}};
+    }
     auto slot = radix.lookup(root(), page, config.shared_node_cache);
     if (!slot || !*slot || !(**slot).pack)
         return slot;
@@ -373,40 +384,6 @@ session_impl_t::locate_page(std::uint64_t page)
     return slot;
 }
 
-// Stage only new claims. A late conflict or out-of-range slot must not poison another lookup.
-eresult_t<void>
-session_impl_t::validate_scoped(std::uint64_t group, const scoped_leaf_t &leaf)
-{
-    auto corrupt = [](const char *message) {
-        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
-    };
-    decltype(scoped_claims) pending;
-    for (std::size_t i = 0; i < leaf.size(); ++i) {
-        const auto &m = leaf[i];
-        if (!m)
-            continue;
-        if (group * k_node_fanout_m1 + i >= mask_from)
-            return corrupt("scoped mapping beyond EOF");
-        if (auto it = scoped_claims.find(m->id); it != scoped_claims.end()) {
-            const auto &known = it->second;
-            if (known.pages != m->pages)
-                return corrupt("conflicting scoped pack claims");
-            if (auto crc = known.checksums.find(m->ordinal); crc != known.checksums.end()) {
-                if (crc->second != m->crc)
-                    return corrupt("conflicting scoped pack claims");
-                continue;
-            }
-        }
-        auto &claim = pending.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
-            return corrupt("conflicting scoped pack claims");
-    }
-    scoped_claims.merge(pending);
-    for (auto &[id, claim] : pending) // Additional ordinals in previously encountered packs.
-        scoped_claims.at(id).checksums.merge(claim.checksums);
-    return {};
-}
-
 // Return the selected mapping by value so lookahead can evict the leaf.
 eresult_t<std::optional<scoped_mapping_t>>
 session_impl_t::locate_scoped(std::uint64_t page)
@@ -420,30 +397,23 @@ session_impl_t::locate_scoped(std::uint64_t page)
         return entry.leaf[slot];
     }
 
-    unsigned depth = 0;
-    auto found = radix.scoped_leaf(root(), page, mask_from, depth);
+    unsigned   depth = 0;
+    const auto pages = geometry.ceil_page(snapshot.eof);
+    auto       found = radix.scoped_leaf(root(), page, pages, depth);
     if (!found)
         return std::unexpected(std::move(found.error()));
     if (!*found)
         return std::nullopt;
-    const auto id = **found;
-    auto wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
-    if (!wire) {
-        radix.scoped_read(0);
-        return std::unexpected(store_error(std::move(wire.error())));
-    }
-    auto leaf = decode_scoped_leaf(*wire, &id);
-    radix.scoped_read(leaf ? wire->size() : 0);
-    ++depth;
+    std::size_t size = 0;
+    auto leaf = radix.fetch_scoped(**found, page - slot, pages, scoped_claims, size, false);
     if (!leaf)
-        return std::unexpected(store_error(std::move(leaf.error())));
-    if (auto checked = validate_scoped(group, *leaf); !checked)
-        return std::unexpected(std::move(checked.error()));
+        return std::unexpected(std::move(leaf.error()));
+    ++depth;
     if (!scoped_capacity) {
         radix.finish_scoped(page, depth, *leaf);
         return (*leaf)[slot];
     }
-    const auto it = scoped_leaves.try_emplace(group, std::move(*leaf), wire->size()).first;
+    const auto it = scoped_leaves.try_emplace(group, std::move(*leaf), size).first;
     try {
         scoped_lru.push_front(group);
     }
@@ -452,7 +422,7 @@ session_impl_t::locate_scoped(std::uint64_t page)
         throw;
     }
     it->second.recency = scoped_lru.begin();
-    scoped_bytes += wire->size();
+    scoped_bytes += size;
     if (scoped_leaves.size() > scoped_capacity) {
         const auto victim = scoped_leaves.find(scoped_lru.back());
         scoped_bytes -= victim->second.encoded_size;
@@ -509,8 +479,13 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         return true;
     }
     radix_slot_t slot;
-    if (auto current = staged.find(page); current != staged.end())
-        slot = {current->second, {}};
+    bool         scoped = false;
+    if (auto current = staged.find(page); current != staged.end()) {
+        // Scoped packs retain the exact encoded trailer, even when too large for a compact leaf.
+        slot = current->second;
+        if (config.map_policy != map_policy_t::scoped)
+            slot.pack.reset();
+    }
     else if (located) {
         if (!*located)
             return false;
@@ -524,7 +499,8 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             return std::unexpected(std::move(inherited.error()));
         if (!*inherited)
             return false;
-        slot = **inherited;
+        slot   = **inherited;
+        scoped = snapshot.scoped;
     }
     std::size_t required_pages = 1;
     if (slot.kind == slot_kind_t::native_extent || slot.kind == slot_kind_t::external_extent) {
@@ -577,8 +553,9 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (cacheable || out.size() != geometry.size())
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
-    auto read = read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers, required_pages,
-                               slot.pack.get());
+    auto read = scoped ? read_scoped_run(slot.object_id, id, slot.byte_offset, target)
+                       : read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers,
+                                        required_pages, slot.pack.get());
     if (!read)
         return pack_error(std::move(read.error()));
     if (!partial.empty())
@@ -644,16 +621,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         if (pg >= mask_from)
             return located_t{};
-        if (!snapshot.scoped)
-            return locate_page(pg);
-        auto mapping = locate_scoped(pg);
-        if (!mapping)
-            return std::unexpected(std::move(mapping.error()));
-        if (!*mapping)
-            return located_t{};
-        const auto &m = **mapping;
-        const auto off = k_pack_header_bytes + m.ordinal * geometry.size();
-        return located_t{radix_slot_t{{slot_kind_t::page, m.id, off}, {}}};
+        return locate_page(pg);
     };
     auto native = [](const located_t &l) {
         return l && (l->kind == slot_kind_t::page || l->kind == slot_kind_t::native_extent);

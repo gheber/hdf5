@@ -93,7 +93,7 @@ operation id and, after an unknown delivery, the digest of the journaled intent.
 | `pack_target_bytes` | 16 MiB | Target size of a pack object. Writers only. See section 6. |
 | `base_verify` | `off` | `on` also checks a recorded base digest. See section 10. |
 | `node_cache_max` | 1024 | Decoded nodes in the private node cache. Zero disables it. |
-| `map_policy` | `fixed` | `hybrid` lets a writer store full 256-page runs as extents. Readers follow the stored slots. |
+| `map_policy` | `fixed` | `hybrid` lets a writer store full 256-page runs as extents. `scoped` creates or updates version 3 maps. Readers follow the pinned commit. |
 | `page_cache_max`, `page_cache_bytes`, `page_validation`, `page_locality` | 0, 0, `strict`, `normal` | Reader page cache. Both sizes are zero, so the cache is off. See section 10. |
 | `pack_read_concurrency`, `hot_readahead` | 1, false | Optional S3 read optimizations. See section 10. |
 | `shared_node_cache` | null | Second-level node cache shared by readers. See section 10. |
@@ -153,6 +153,20 @@ against the pinned page size and gives `bad_config` when one page does not fit. 
 the writer publishes to can differ from the branch named in the pinned commit, for example after
 a fork.
 
+### Scoped creation and updates
+
+For a new branch, call `create_genesis` with 4 KiB pages and no base. Set
+`config.map_policy = map_policy_t::scoped` on **each** `open_branch_write`, including the first.
+Set EOA, write the data and call `truncate` if EOF must include a trailing hole. `flush` is optional
+and may be repeated. Call `publish` with EOA equal to EOF. The first nonempty map is version 3.
+Reopen the branch with the same policy to edit that map. Readers need no special option.
+
+The default `fixed` policy and `hybrid` refuse a version 3 tip at open (`unsupported`, `read_only`).
+A scoped writer accepts a version 3 tip or an empty native 4 KiB map, not a populated conventional
+map, another page size, a base or an Onion binding (`bad_config`). If no mapping survives, even
+with a nonzero EOF consisting entirely of holes, the writer publishes a version 1 empty map.
+That tip does not encode a policy. Either a scoped or a conventional writer can start from it.
+
 ## 3. Geometry and checked ranges
 
 Let `L` be `commit.page_log2` and `S = 1 << L`. For an absolute offset `x`, `p = x >> L` and
@@ -198,7 +212,7 @@ can check a page without reading the pack header or trailer. The first time a pa
 session remembers its dictionary fingerprint. A later leaf that disagrees is `corrupt`. See the
 [compact leaf read contract](store-format.md#compact-leaf-read-contract-experimental-extension).
 
-**Rebuild.** Publication calls `radix_t::rebuild(root, mask_from, edits, ledger, policy)` with the
+**Rebuild.** Publication supplies `radix_t::rebuild` with the pinned root, cutoff, policy, ledger and
 sorted staged slots as edits. Rebuild applies the suffix trim at `mask_from` and the edits in one
 pass:
 
@@ -220,7 +234,7 @@ pass:
   new parents. Empty children are pruned.
 - The engine writes changed nodes bottom-up, once for each affected path prefix.
 
-**Canonical root.** A root whose only child is in slot zero collapses until that no longer holds.
+**Conventional root.** A root whose only child is in slot zero collapses until that no longer holds.
 For the highest mapped index `m`, the height is `max(1, (bit_width(m) + 7) / 8)`. The same page
 slots give the same root id, in any edit order. Equal file bytes alone do not give equal ids,
 because the packing can differ. Changing one leaf slot at height 4 writes four nodes. All sibling
@@ -236,6 +250,15 @@ slot uses and merges the entries of the staged packs. Two entries for one pack t
 `corrupt`. If the dictionary would exceed the node size limit, or a page slot has no dictionary
 entry, the engine writes a conventional leaf. First it reads every inherited pack in full and
 compares its checksums with the dictionary, so that the physical pack becomes the authority.
+
+**Scoped map.** A version 3 tree uses only child pointers above its [scoped leaves](store-format.md#version-3-trees).
+Its height must cover the final EOF, including trailing holes. Rebuild verifies each touched directory
+and leaf against the **pinned** EOF before applying the cutoff and the staged edits. It also checks
+the old boundary on extension so that an invalid mapping past the old EOF cannot become visible.
+An unchanged sibling keeps its id. The engine copies retained mappings, including their physical
+ordinals and checksums, without reading those packs. It reads a mapped page for a partial write
+or to clear hidden bytes at an unaligned boundary, not for a full page replacement. Publication
+uses the same ledger, journal and conditional ref update as a conventional writer.
 
 ## 5. Session states and errors
 
@@ -372,7 +395,8 @@ pages of 4096 bytes. For each group the engine:
    computes its SHA-256.
 2. Builds the leaf dictionary entry (header and checksum table) from the exact bytes it sends,
    when the pack qualifies for one. It does not fetch the pack again. Each staged slot keeps a
-   reference to this entry.
+   reference to this entry. Scoped staging keeps even tables too large for a compact leaf. The
+   scoped writer copies only the checksum of each mapped ordinal into the new leaf.
 3. Calls `put_immutable` and checks the receipt: key, size and digest.
 4. Records the object in the publication ledger, which asks the store for the stored size and
    version.
@@ -561,7 +585,8 @@ first divergence, the lengths and the first differing byte.
 | Source | What the engine checks before it returns bytes |
 | --- | --- |
 | Node | Object size, SHA-256 of the object, node level, slot validity (section 4). |
-| Native page whose slot has a dictionary entry (a staged slot of this session, or a compact leaf) | Pack id binding, header bounds from the dictionary entry, the object size, the whole remaining extent for an extent slot, and the CRC-32C of each page against the dictionary checksums. The object size comes from a fresh `stat`. On a direct S3 store it comes from the `Content-Range` total of each ranged GET. |
+| Scoped leaf | Node digest, all slot bounds and consistency of encountered pack claims, exact pack size and full page CRC-32C from the mapping. No physical header or trailer read. |
+| Native page with a dictionary entry (a scoped writer's staged slot, or a compact leaf) | Pack id binding, header bounds from the dictionary entry, the object size, the whole remaining extent for an extent slot, and the CRC-32C of each page against the dictionary checksums. The object size comes from a fresh `stat`. On a direct S3 store it comes from the `Content-Range` total of each ranged GET. |
 | Native page without a dictionary entry (a conventional leaf) | The same checks, using the physical 64-byte pack header and the checksum table stored in the pack. |
 | Base | Key and version, the bound size (`short_object` or `corrupt`), the range, and with `base_verify = on` and a recorded digest, the SHA-256 of the whole object. |
 | Onion sidecar page | The same base checks, against the sidecar binding. |
@@ -583,7 +608,9 @@ never uses the page cache. It reaches the store on every read of staged or inher
 ### Node caches
 
 - **Private cache.** Each session has a FIFO cache of decoded nodes, keyed by node id. Its size is
-  `node_cache_max`. Every rebuild starts with the cache empty.
+  `node_cache_max`. Every rebuild starts with a cold lookup. For version 3 the private budget is
+  shared between directories and scoped leaves; the shared cache is not used. See the
+  [scoped cache rules](store-format.md#version-3-trees).
 - **Shared cache.** A `node_cache_t` is a thread-safe second level. Readers of one store can share
   it, so that a decoded node is kept once. Its key is the node id and the page size. A hit still
   checks, through the store, that the node exists and has the expected size. It checks the level

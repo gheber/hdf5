@@ -1002,7 +1002,7 @@ scoped_writer()
     verify(*by_branch);
 }
 
-// W1 supports creation only. Even opt-in updates must wait for W2.
+// Only explicit scoped writers may update a scoped head.
 void
 scoped_default_refusal()
 {
@@ -1021,7 +1021,7 @@ scoped_default_refusal()
         CHECK(writer->publish().status == publish_status_t::published);
     }
     const auto before = read_ref(*f.store, "scoped").value();
-    for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid, map_policy_t::scoped}) {
+    for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid}) {
         engine_config_t cfg;
         cfg.map_policy = policy;
         check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", cfg), errc_t::unsupported,
@@ -1036,6 +1036,183 @@ scoped_default_refusal()
     bytes_t expect(12);
     std::fill_n(expect.begin() + 5, 3, std::byte{9});
     check_bytes(*reader, 0, expect);
+}
+
+// Exclude publication readback of newly staged objects from inherited traffic.
+struct update_store_t : counted_store_t {
+    using counted_store_t::counted_store_t;
+    std::vector<std::string> inherited_nodes;
+    unsigned                 inherited_pack_reads = 0;
+
+    void
+    record(immutable_kind_t kind, std::string_view id)
+    {
+        if (std::ranges::any_of(puts, [&](const auto &p) { return p.kind == kind && p.id == id; }))
+            return;
+        if (kind == immutable_kind_t::node)
+            inherited_nodes.emplace_back(id);
+        if (kind == immutable_kind_t::pack)
+            ++inherited_pack_reads;
+    }
+    result_t<bytes_t>
+    get_immutable(immutable_kind_t kind, std::string_view id, std::uint64_t limit) override
+    {
+        record(kind, id);
+        return counted_store_t::get_immutable(kind, id, limit);
+    }
+    // The default checked pack read also dispatches through this range method.
+    result_t<void>
+    get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                        std::span<std::byte> out) override
+    {
+        record(kind, id);
+        return counted_store_t::get_immutable_range(kind, id, offset, out);
+    }
+};
+
+void
+scoped_updates()
+{
+    base_fixture_t  f;
+    test_journal_t  owner;
+    genesis_spec_t  spec;
+    engine_config_t cfg;
+    cfg.map_policy = map_policy_t::scoped;
+    spec.branch    = "updates";
+    CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
+    auto open = [&](object_store_t &store, std::uint64_t size) {
+        auto writer = session_t::open_branch_write(store, *owner.journal, spec.branch, cfg).value();
+        CHECK(writer->set_eoa(size));
+        return writer;
+    };
+    auto publish = [&](session_t &writer) {
+        const auto parent = writer.pinned_commit();
+        const auto size   = writer.eof();
+        const auto result = writer.publish();
+        CHECK(result.status == publish_status_t::published);
+        CHECK(read_ref(*f.store, spec.branch).value().head.tip_commit_id == result.commit_id);
+        const auto head = read_commit(*f.store, format_hex64(result.commit_id)).value();
+        CHECK(head.parent_id == parent && head.eof == size);
+        if (size)
+            CHECK(head.scoped);
+        return result.commit_id;
+    };
+    constexpr auto near_leaf = 256 * page;
+    constexpr auto far_leaf  = 65536 * page;
+    constexpr auto eof       = far_leaf + page;
+    auto snapshot = [&](const sha256_t &id, std::uint64_t size) {
+        auto reader = session_t::open_commit(*f.store, id, {}).value();
+        CHECK(reader->eof() == size && reader->set_eoa(eof));
+        return reader;
+    };
+    const bytes_t neighbor(page, std::byte{11}), near_data(page, std::byte{22}), far_data(page, std::byte{33});
+    std::vector<std::pair<sha256_t, bytes_t>> history;
+    bytes_t expected(page, std::byte{44});
+    {
+        auto writer = open(*f.store, eof);
+        CHECK(writer->write(0, expected));
+        CHECK(writer->write(page, neighbor));
+        CHECK(writer->write(near_leaf, near_data));
+        CHECK(writer->write(far_leaf, far_data));
+        CHECK(writer->truncate());
+        history.emplace_back(publish(*writer), expected);
+    }
+
+    // Page zero shares its leaf with page one and its directory with the next leaf.
+    auto path = [&](const sha256_t &id) {
+        const auto head = read_commit(*f.store, format_hex64(id)).value();
+        CHECK(head.height == 3);
+        const auto root = read_node(*f.store, format_hex64(head.root_node_id)).value();
+        const auto dir  = read_node(*f.store, format_hex64(root.slots[0].object_id)).value();
+        CHECK(root.slots[1].kind == slot_kind_t::child && dir.slots[1].kind == slot_kind_t::child);
+        return std::array{head.root_node_id, root.slots[0].object_id, dir.slots[0].object_id,
+                          root.slots[1].object_id, dir.slots[1].object_id};
+    };
+    for (auto fill : {std::byte{55}, std::byte{66}}) {
+        const auto before = path(history.back().first);
+        update_store_t calls(*f.store);
+        auto writer = open(calls, eof);
+        std::ranges::fill(expected, fill);
+        CHECK(writer->write(0, expected) && writer->flush());
+        history.emplace_back(publish(*writer), expected);
+        CHECK(calls.inherited_pack_reads == 0 && calls.external_reads == 0);
+        const auto after = path(history.back().first);
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(before[i] != after[i]);
+            CHECK(std::ranges::find(calls.inherited_nodes, format_hex64(before[i])) != calls.inherited_nodes.end());
+        }
+        CHECK(before[3] == after[3] && before[4] == after[4]);
+        for (const auto &id : calls.inherited_nodes)
+            CHECK(id == format_hex64(before[0]) || id == format_hex64(before[1]) || id == format_hex64(before[2]));
+    }
+    {
+        auto writer = open(*f.store, eof);
+        for (auto offset : {8u, 12u}) {
+            const bytes_t patch(8, static_cast<std::byte>(offset));
+            CHECK(writer->write(offset, patch) && writer->flush());
+            std::ranges::copy(patch, expected.begin() + offset);
+            check_bytes(*writer, 0, expected);
+        }
+        history.emplace_back(publish(*writer), expected);
+    }
+
+    constexpr auto cut = page + 37;
+    auto resize = [&](std::uint64_t size) {
+        auto writer = open(*f.store, size);
+        CHECK(writer->truncate() && writer->eof() == size);
+        return publish(*writer);
+    };
+    const auto shortened = resize(cut);
+    const auto restored  = resize(eof);
+    bytes_t prefix = neighbor;
+    std::fill(prefix.begin() + 37, prefix.end(), std::byte{});
+    for (const auto &id : {shortened, restored}) {
+        auto reader = snapshot(id, id == shortened ? cut : eof);
+        check_bytes(*reader, 0, expected);
+        check_bytes(*reader, page, prefix);
+        check_bytes(*reader, near_leaf, bytes_t(page));
+        check_bytes(*reader, far_leaf, bytes_t(page));
+    }
+    // Populate a hole in a new directory after re-extension, then drop the entire tree.
+    constexpr auto sparse = 32768 * page;
+    bytes_t sparse_page(page);
+    sparse_page[17] = std::byte{77};
+    sha256_t sparse_id;
+    {
+        auto writer = open(*f.store, eof);
+        CHECK(writer->write(sparse + 17, std::span(sparse_page).subspan(17, 1)));
+        sparse_id = publish(*writer);
+    }
+    const auto empty = resize(0);
+    {
+        auto writer = open(*f.store, eof);
+        CHECK(writer->truncate());
+        CHECK(writer->write(far_leaf + 7, bytes_t(1, std::byte{88})));
+        publish(*writer);
+    }
+    auto latest = session_t::open_branch_read(*f.store, spec.branch, {}).value();
+    CHECK(latest->eof() == eof && latest->set_eoa(eof));
+    check_bytes(*latest, 0, bytes_t(2 * page));
+    check_bytes(*latest, sparse, bytes_t(page));
+    bytes_t tail(page);
+    tail[7] = std::byte{88};
+    check_bytes(*latest, far_leaf, tail);
+    auto zero = snapshot(empty, 0);
+    check_bytes(*zero, 0, bytes_t(2 * page));
+    check_bytes(*zero, sparse, bytes_t(page));
+    check_bytes(*zero, far_leaf, bytes_t(page));
+    auto prior = snapshot(sparse_id, eof);
+    check_bytes(*prior, page, prefix);
+    check_bytes(*prior, sparse, sparse_page);
+    check_bytes(*prior, far_leaf, bytes_t(page));
+    for (const auto &[id, data] : history) {
+        auto reader = snapshot(id, eof);
+        check_bytes(*reader, 0, data);
+        check_bytes(*reader, page, neighbor);
+        check_bytes(*reader, near_leaf, near_data);
+        check_bytes(*reader, sparse, bytes_t(page));
+        check_bytes(*reader, far_leaf, far_data);
+    }
 }
 
 void
@@ -1084,6 +1261,7 @@ main()
         downgrade();
         scoped_writer();
         scoped_default_refusal();
+        scoped_updates();
         rewrite();
     });
 }
