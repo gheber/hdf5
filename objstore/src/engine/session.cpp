@@ -407,62 +407,45 @@ session_impl_t::locate_scoped(std::uint64_t page)
     return (*scoped_leaf)[slot];
 }
 
-eresult_t<bool>
-session_impl_t::copy_scoped(std::uint64_t addr, std::span<std::byte> out)
+// Each logical slot was resolved independently. Its verified claim survives leaf replacement;
+// it supplies only the checksum of that ordinal, never a mapping or a complete pack table.
+result_t<void>
+session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
+                                std::span<std::byte> payload)
 {
-    const auto page = geometry.page_of(addr);
-    auto located = locate_scoped(page);
-    if (!located)
-        return std::unexpected(std::move(located.error()));
-    const auto &m = *located;
-    if (!m)
-        return false;
-    const auto id     = format_hex64(m->id);
-    const auto size   = k_pack_header_bytes + m->pages * (geometry.size() + 4);
-    const auto offset = k_pack_header_bytes + m->ordinal * geometry.size();
-    auto actual = store.stat_immutable(immutable_kind_t::pack, id);
-    if (!actual || actual->size != size) {
-        drop_pack(m->id);
+    const auto &claim = scoped_claims.at(pack);
+    const auto  size  = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
+    const bool  warm  = payload.empty();
+    bool        check_on_get = false;
+#ifdef OBJSTORE_WITH_S3
+    const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
+    check_on_get   = s3 && s3->checks_pack_size_on_get();
+#endif
+    if (warm || !check_on_get) {
+        auto actual = store.stat_immutable(immutable_kind_t::pack, id);
         if (!actual)
-            return std::unexpected(store_error(std::move(actual.error())));
-        return std::unexpected(engine_error_t{actual->size < size ? errc_t::short_object : errc_t::corrupt,
-                                              reason_t::none, "wrong scoped pack length"});
+            return std::unexpected(std::move(actual.error()));
+        if (actual->size != size)
+            return std::unexpected(error_t{actual->size < size ? errc_t::short_object : errc_t::corrupt,
+                                           "wrong scoped pack length"});
+        if (warm)
+            return {};
     }
-    const auto cacheable = config.page_cache_max != 0;
-    const auto key = cacheable ? cache_key(page) : 0;
-    auto emit = [&](const bytes_t &bytes) {
-        std::ranges::copy(std::span(bytes).subspan(geometry.offset_of(addr), out.size()), out.begin());
-    };
-    if (auto hit = clean.find(key); hit != clean.end() && hit->second.pack == m->id &&
-        hit->second.byte_offset == offset) {
-        count_warm_check(false);
-        count_pages(true, 1);
-        touch_page(page);
-        emit(hit->second.bytes);
-        return true;
+    if (auto read = store.get_checked_pack_range(id, size, offset, payload); !read)
+        return read;
+    auto ordinal = static_cast<std::uint32_t>((offset - k_pack_header_bytes) / geometry.size());
+    while (!payload.empty()) {
+        if (crc32c(payload.first(geometry.size())) != claim.checksums.at(ordinal++))
+            return std::unexpected(error_t{errc_t::corrupt, "scoped page checksum mismatch"});
+        payload = payload.subspan(geometry.size());
     }
-    bytes_t bytes(geometry.size());
-    auto read = store.get_checked_pack_range(id, size, offset, bytes);
-    if (!read || crc32c(bytes) != m->crc) {
-        drop_pack(m->id);
-        if (!read)
-            return std::unexpected(store_error(std::move(read.error())));
-        return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, "scoped page checksum mismatch"});
-    }
-    emit(bytes);
-    if (cacheable) {
-        count_pages(false, 1);
-        admit_page(key, cached_page_t{m->id, offset, std::move(bytes)});
-    }
-    return true;
+    return {};
 }
 
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
 session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
 {
-    if (snapshot.scoped)
-        return copy_scoped(addr, out);
     const auto page   = geometry.page_of(addr);
     const auto offset = geometry.offset_of(addr);
     if (auto it = dirty.find(page); it != dirty.end()) {
@@ -605,7 +588,16 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         }
         if (pg >= mask_from)
             return located_t{};
-        return locate_page(pg);
+        if (!snapshot.scoped)
+            return locate_page(pg);
+        auto mapping = locate_scoped(pg);
+        if (!mapping)
+            return std::unexpected(std::move(mapping.error()));
+        if (!*mapping)
+            return located_t{};
+        const auto &m = **mapping;
+        const auto off = k_pack_header_bytes + m.ordinal * geometry.size();
+        return located_t{radix_slot_t{{slot_kind_t::page, m.id, off}, {}}};
     };
     auto native = [](const located_t &l) {
         return l && (l->kind == slot_kind_t::page || l->kind == slot_kind_t::native_extent);
@@ -622,6 +614,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     // The cached bytes when this exact physical page is cached, else null. Map nodes stay put until erased.
     auto warm_at = [&](std::uint64_t pg, std::uint64_t offset, const sha256_t &pack,
                        bool compact = false) -> const bytes_t * {
+        if (!cache_slots)
+            return nullptr;
         offset        = cache_offset(offset, compact, config.page_locality);
         const auto it = clean.find(cache_key(pg));
         if (it == clean.end() || it->second.pack != pack || it->second.byte_offset != offset)
@@ -634,6 +628,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     };
     auto admit = [&](std::uint64_t first, const sha256_t &pack, std::uint64_t offset,
                      std::span<const std::byte> all, bool compact = false) {
+        if (!cache_slots)
+            return;
         offset           = cache_offset(offset, compact, config.page_locality);
         const auto count = all.size() / psize;
         // Earlier entries would be overwritten by later pages of this run anyway.
@@ -653,7 +649,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     // last page may be partial. The pack then holds ceil(EOF / psize) pages and must fit the page cache.
     const bool whole_snapshot = out.size() < k_prefetch_payload_bytes && addr == 0 && out.size() == eof &&
                                 !out.empty() && (out.size() + psize - 1) / psize <= cache_slots;
-    if (prefetching && geometry.offset_of(addr) == 0 && addr < eof && eof - addr >= out.size() &&
+    if (!snapshot.scoped && prefetching && geometry.offset_of(addr) == 0 && addr < eof &&
+        eof - addr >= out.size() &&
         ((out.size() == k_prefetch_payload_bytes && out.size() % psize == 0) || whole_snapshot)) {
         const auto  first = geometry.page_of(addr);
         const auto  count = (out.size() + psize - 1) / psize;
@@ -710,7 +707,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     constexpr std::size_t max_width = 4;
     std::size_t           width     = 1;
     m7_s3::http_sink_t    wave_sink{};
-    if (config.pack_read_concurrency > 1) {
+    if (!snapshot.scoped && config.pack_read_concurrency > 1) {
         const auto *s3   = dynamic_cast<const s3_store_t *>(&store);
         const auto  sink = m7_s3::current_http_sink();
         if (s3 && sink.parallel_ranges && (sink.vfd_slots == 3 || sink.vfd_slots == 4)) {
@@ -834,7 +831,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             if (config.hot_readahead && !prefetching && !warm && !extent) {
                 hot_run         = true;
                 const auto name = format_hex64(hs.object_id);
-                if (hs.pack)
+                if (snapshot.scoped)
+                    pack_pages = scoped_claims.at(hs.object_id).pages;
+                else if (hs.pack)
                     pack_pages = hs.pack->header.page_count;
                 else if (const auto known = headers.by_pack_id.find(name); known != headers.by_pack_id.end())
                     pack_pages = known->second.page_count;
@@ -962,7 +961,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             return n;
         };
         const std::size_t ahead = can_read_ahead();
-        if (count == 1 && !ahead) {
+        // Even isolated scoped pages must use the leaf checksum, not the pack trailer.
+        if (count == 1 && !ahead && !(snapshot.scoped && head_off)) {
             const auto n = geometry.piece_len(off0, out.size());
             if (auto read = resolve(addr, out.first(n), &*head); !read)
                 return read;
@@ -987,9 +987,16 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
 
         if (warm) {
             const bool reuse = config.page_validation == page_validation_t::reuse;
-            count_warm_check(hs.pack ? reuse : warm_check_is_local(id));
-            auto checked = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count),
-                                                 headers, reuse, hs.pack.get());
+            count_warm_check((snapshot.scoped || hs.pack) ? reuse : warm_check_is_local(id));
+            result_t<void> checked;
+            if (!snapshot.scoped) {
+                auto header = check_warm_pack_range(store, id, *head_off, psize, std::max(required, count),
+                                                    headers, reuse, hs.pack.get());
+                if (!header)
+                    checked = std::unexpected(std::move(header.error()));
+            }
+            else if (!reuse)
+                checked = read_scoped_run(hs.object_id, id, *head_off, {});
             if (!checked) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(checked.error())));
@@ -1004,8 +1011,10 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         else {
             const auto fetched = count + ahead;
             bytes_t    buffer(fetched * psize);
-            auto read = read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required,
-                                        hs.pack.get());
+            auto read = snapshot.scoped
+                            ? read_scoped_run(hs.object_id, id, *head_off, buffer)
+                            : read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required,
+                                              hs.pack.get());
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));
@@ -1048,7 +1057,7 @@ session_t::read(std::uint64_t addr, std::span<std::byte> out)
         return {};
     session_impl_t::bytes_t scratch(out.size());
     auto                    remaining = std::span(scratch);
-    if (!s.snapshot.scoped && !s.prior && s.config.page_cache_max != 0) {
+    if (!s.prior && (s.snapshot.scoped || s.config.page_cache_max != 0)) {
         if (auto read = s.read_cached(addr, remaining); !read)
             return read;
     }
