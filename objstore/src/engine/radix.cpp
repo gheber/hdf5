@@ -167,18 +167,16 @@ radix_t::validate(const node_t &node, std::uint8_t level) const
 }
 
 const index_stats_t *
-radix_t::index_stats() const noexcept
+radix_t::index_stats(std::size_t scoped_nodes, std::uint64_t scoped_bytes) const noexcept
 {
     if (!observations_)
         return nullptr;
-    // Snapshot the actual private FIFO, including eviction and rebuild's cold start.
+    // Snapshot the private FIFO and the session's resident scoped leaves.
     auto &stats = observations_->stats;
     stats.cache_nodes.fill(0);
     stats.cache_bytes.fill(0);
-    if (observations_->scoped_cache_bytes) {
-        ++stats.cache_nodes[0];
-        stats.cache_bytes[0] += observations_->scoped_cache_bytes;
-    }
+    stats.cache_nodes[0] = scoped_nodes;
+    stats.cache_bytes[0] = scoped_bytes;
     for (const auto &[id, entry] : cache_) {
         ++stats.cache_nodes[entry->node.level];
         stats.cache_bytes[entry->node.level] += entry->encoded_size;
@@ -433,15 +431,12 @@ radix_t::scoped_read(std::size_t decoded_bytes) noexcept
 }
 
 void
-radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf,
-                       std::size_t admitted_bytes) noexcept
+radix_t::finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf) noexcept
 {
     if (!observations_)
         return;
     if (!depth) // A cached leaf bypasses the directory and the store.
         ++observations_->stats.lookups[0];
-    if (admitted_bytes)
-        observations_->scoped_cache_bytes = admitted_bytes;
     observations_->finish(page, depth, nullptr, &leaf);
 }
 

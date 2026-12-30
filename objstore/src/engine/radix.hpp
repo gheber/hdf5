@@ -62,8 +62,7 @@ class radix_t {
     eresult_t<std::optional<sha256_t>> scoped_leaf(radix_root_t root, std::uint64_t page,
                                                    std::uint64_t mask_from, unsigned &depth);
     void                               scoped_read(std::size_t decoded_bytes) noexcept;
-    void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf,
-                       std::size_t admitted_bytes = 0) noexcept;
+    void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf) noexcept;
 
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
@@ -71,13 +70,13 @@ class radix_t {
                                     std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr,
                                     map_policy_t policy = map_policy_t::fixed);
 
-    const index_stats_t *index_stats() const noexcept;
+    const index_stats_t *index_stats(std::size_t scoped_nodes = 0,
+                                     std::uint64_t scoped_bytes = 0) const noexcept;
 
   private:
     struct observations_t {
         index_stats_t           stats;
         std::set<std::uint64_t> regions;
-        std::size_t             scoped_cache_bytes = 0;
         void                    finish(std::uint64_t page, unsigned depth, const node_t *terminal,
                                        const scoped_leaf_t *scoped = nullptr) noexcept;
     };

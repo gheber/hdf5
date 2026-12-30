@@ -134,6 +134,7 @@ struct session_impl_t {
     const sha256_t        pin;
     const commit_t        snapshot;
     const page_geometry_t geometry;
+    const std::size_t     scoped_capacity;
     radix_t               radix;
     pack_header_cache_t   headers;
     base_verify_state_t   base_verification, sidecar_verification;
@@ -144,8 +145,16 @@ struct session_impl_t {
         std::map<std::uint32_t, std::uint32_t> checksums;
     };
     std::map<sha256_t, scoped_claims_t> scoped_claims;
-    std::unique_ptr<scoped_leaf_t>      scoped_leaf;
-    std::uint64_t                       scoped_group = 0;
+    // The pin and EOF are fixed. A digest alone would not identify the logical prefix checked on load.
+    struct cached_leaf_t {
+        scoped_leaf_t                      leaf;
+        std::size_t                        encoded_size;
+        std::list<std::uint64_t>::iterator recency{};
+    };
+    std::map<std::uint64_t, cached_leaf_t> scoped_leaves;
+    std::list<std::uint64_t>               scoped_lru;
+    std::uint64_t                          scoped_bytes = 0;
+    eresult_t<void> validate_scoped(std::uint64_t group, const scoped_leaf_t &leaf);
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
     result_t<void> read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
                                    std::span<std::byte> payload);

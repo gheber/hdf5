@@ -360,6 +360,12 @@ scoped_depth()
         std::memcpy(data.data() + 48, f.pack.id.data(), 32);
         return data;
     };
+    auto pair_leaf = [](bytes_t first, const bytes_t &second) {
+        first.insert(first.end(), second.begin() + k_node_header_bytes, second.end());
+        put(first, 12, 2, 2);
+        put(first, 28, crc32c(std::span(first).first(28)));
+        return first;
+    };
     auto pin_root = [&](const sha256_t &root, std::uint8_t height, std::uint64_t eof) {
         commit_t c;
         c.branch       = "main";
@@ -412,11 +418,7 @@ scoped_depth()
 
     // Adjacent pack ordinals within a leaf, across leaves, and separated by a logical hole.
     {
-        auto pair = leaf(0, 1);
-        const auto second = leaf(1, 2);
-        pair.insert(pair.end(), second.begin() + k_node_header_bytes, second.end());
-        put(pair, 12, 2, 2);
-        put(pair, 28, crc32c(std::span(pair).first(28)));
+        const auto pair = pair_leaf(leaf(0, 1), leaf(1, 2));
         const auto same = pin_root(f.save_node(pair), 1, 2 * page);
         const auto next = f.save_node(leaf(0, 2));
         auto across = [&](unsigned slot) {
@@ -654,7 +656,7 @@ scoped_depth()
         const auto eof  = 600 * page;
         const auto root = tree(3, {{0, f.save_node(leaf(1, 1))}, {1, f.save_node(leaf(1, 2))}});
         for (auto [nodes, expected] :
-             std::vector<std::pair<unsigned, unsigned>>{{0, 9}, {1, 9}, {2, 9}, {3, 5}}) {
+             std::vector<std::pair<unsigned, unsigned>>{{0, 9}, {1, 9}, {2, 9}, {3, 5}, {4, 4}}) {
             auto       r      = open(pin_root(root, 3, eof), eof, 0, nodes);
             const auto before = calls.nodes_read;
             for (unsigned i = 0; i < 3; ++i)
@@ -662,6 +664,117 @@ scoped_depth()
                             std::span(f.payload).subspan((i % 2 ? 2 : 1) * page, 1));
             CHECK(calls.nodes_read - before == expected);
         }
+    }
+
+    // Alternate between two subtrees. Twelve slots retain the root, both directories and nine leaves.
+    {
+        leaves_t groups;
+        for (unsigned branch : {0u, 1u})
+            for (unsigned i = 0; i < 5; ++i)
+                groups.emplace_back(branch * 256 + i, f.save_node(leaf(2 * i + branch, 1)));
+        const auto eof       = (groups.back().first + 1) * 256 * page;
+        auto       r         = open(pin_root(tree(3, groups), 3, eof), eof, 0, 12);
+        auto       read_leaf = [&](unsigned slot) {
+            const auto group = (slot % 2) * 256 + slot / 2;
+            check_bytes(*r, (group * 256 + slot) * page, std::span(f.payload).subspan(page, 1));
+        };
+        for (unsigned slot = 0; slot < 10; ++slot)
+            read_leaf(slot);
+        const auto *stats = r->index_stats();
+        CHECK(stats->cache_nodes[2] == 1 && stats->cache_nodes[1] == 2 && stats->cache_nodes[0] == 9);
+        CHECK(stats->store_reads[2] == 1 && stats->store_reads[1] == 2 && stats->store_reads[0] == 10);
+        const auto before = calls.nodes_read;
+        for (unsigned slot = 1; slot < 10; ++slot)
+            read_leaf(slot);
+        CHECK(calls.nodes_read == before);
+        read_leaf(0); // Only the evicted leaf needs a store read.
+        CHECK(calls.nodes_read == before + 1 && r->index_stats()->store_reads[0] == 11);
+    }
+
+    // One directory and two leaves. A hit promotes A; only a verified C may evict B.
+    {
+        const auto b      = f.save_node(pair_leaf(leaf(0, 2), leaf(1, 1)));
+        const auto root   = tree(2, {{0, good_leaf}, {1, b}, {2, f.save_node(leaf(1, 2))}});
+        const auto eof    = 514 * page;
+        auto       r      = open(pin_root(root, 2, eof), eof, 0, 3);
+        const auto a_byte = std::span(f.payload).subspan(page, 1);
+        const auto b_byte = std::span(f.payload).subspan(2 * page, 1);
+        const auto before = calls.nodes_read;
+        check_bytes(*r, 0, a_byte);
+        check_bytes(*r, 256 * page, b_byte);
+        check_bytes(*r, 0, a_byte);
+        CHECK(calls.nodes_read == before + 3);
+        const auto *stats = r->index_stats();
+        CHECK(stats->lookups[1] == 2 && stats->store_reads[1] == 1);
+        CHECK(stats->lookups[0] == 3 && stats->misses[0] == 2 && stats->fetch_depth[0] == 1);
+        CHECK(stats->cache_nodes[1] == 1 && stats->cache_nodes[0] == 2 && stats->cache_bytes[0] == 208);
+
+        calls.damage_node = true; // The directory is warm, so this damages the incoming leaf.
+        const auto packs = calls.pack_stats;
+        check_error(r->read(513 * page, out), errc_t::corrupt);
+        CHECK(calls.pack_stats == packs && out == bytes_t(2, std::byte{77}));
+        CHECK(r->index_stats()->cache_bytes[0] == 208);
+        check_bytes(*r, 256 * page, b_byte);
+        check_bytes(*r, 0, a_byte);
+        calls.damage_node = false;
+        check_bytes(*r, 513 * page, b_byte);
+        CHECK(calls.nodes_read == before + 5);
+        CHECK(r->index_stats()->cache_bytes[0] == 160);
+        check_bytes(*r, page, bytes_t(1)); // Hole in A, still resident.
+        CHECK(calls.nodes_read == before + 5);
+        check_bytes(*r, 256 * page, b_byte);
+        CHECK(calls.nodes_read == before + 6);
+        CHECK(r->index_stats()->cache_bytes[0] == 208 && stats->cache_nodes[0] == 2);
+    }
+
+    // Identical leaf bytes are legal at group zero, but the second record crosses the shorter EOF.
+    // A second session must re-read both nodes even with the same root and a shared cache configured.
+    {
+        const auto      pair = f.save_node(pair_leaf(leaf(0, 1), leaf(1, 2)));
+        const auto      root = tree(2, {{0, pair}, {1, pair}});
+        node_cache_t    shared(calls, 4);
+        engine_config_t cfg;
+        cfg.node_cache_max    = 3;
+        cfg.shared_node_cache = &shared;
+        cfg.index_stats       = true;
+        auto full = session_t::open_commit(calls, pin_root(root, 2, 258 * page), cfg).value();
+        CHECK(full->set_eoa(258 * page));
+        check_bytes(*full, 257 * page, std::span(f.payload).subspan(2 * page, 1));
+        auto r = session_t::open_commit(calls, pin_root(root, 2, 257 * page), cfg).value();
+        CHECK(r->set_eoa(257 * page));
+        const auto before = calls.nodes_read;
+        check_bytes(*r, 0, std::span(f.payload).subspan(page, 1));
+        CHECK(calls.nodes_read == before + 2);
+        const auto packs = calls.pack_stats;
+        for (unsigned i = 0; i < 2; ++i)
+            check_error(r->read(256 * page, out), errc_t::corrupt);
+        CHECK(calls.nodes_read == before + 4 && calls.pack_stats == packs);
+        CHECK(r->index_stats()->cache_nodes[0] == 1 && out == bytes_t(2, std::byte{77}));
+    }
+
+    // Evict the only leaf claiming ordinal 1. A later conflict in an unrequested slot still fails.
+    // Its first record must not install a new, incorrect checksum for ordinal 2.
+    {
+        auto wrong = leaf(0, 2);
+        wrong[44] ^= std::byte{1};
+        auto conflict = leaf(1, 1);
+        conflict[44] ^= std::byte{1};
+        auto other = leaf(1, 1);
+        other[48] ^= std::byte{1}; // Unrelated pack in the two intervening groups; read only holes.
+        const auto filler = f.save_node(other);
+        const auto bad    = f.save_node(pair_leaf(wrong, conflict));
+        const auto last   = f.save_node(leaf(0, 2));
+        const auto root   = tree(2, {{0, good_leaf}, {1, filler}, {2, filler}, {3, bad}, {4, last}});
+        const auto eof    = 1025 * page;
+        auto       r      = open(pin_root(root, 2, eof), eof, 1, 3);
+        check_bytes(*r, 0, std::span(f.payload).subspan(page, 1));
+        check_bytes(*r, 256 * page, bytes_t(1));
+        check_bytes(*r, 512 * page, bytes_t(1));
+        CHECK(r->index_stats()->cache_nodes[0] == 2);
+        const auto packs = calls.pack_stats;
+        check_error(r->read(768 * page, out), errc_t::corrupt);
+        CHECK(calls.pack_stats == packs && r->index_stats()->cache_bytes[0] == 160);
+        check_bytes(*r, 1024 * page, std::span(f.payload).subspan(2 * page, 1));
     }
 
     // Claims survive eviction at every height: conflicting checksums in a distant leaf are corrupt.
