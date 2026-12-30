@@ -670,7 +670,8 @@ class s3_transport_t final : public transport_t {
     {
         if (!slot_bounded_get_admitted(key))
             return {};
-        return read_object(false, key.substr(loopback_root.size()), {}, {}, limit, read_kind_t::lineage, true);
+        return read_object(false, key.substr(loopback_root.size()), {}, {}, limit, read_kind_t::lineage,
+                           true);
     }
 
     bool

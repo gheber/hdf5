@@ -259,7 +259,7 @@ struct s3_ref_emulator_t {
 
   private:
     std::string               fault_key, get_503_key, stall_method, stall_key, get_defect_key;
-    get_defect_t              get_defect = get_defect_t::none;
+    get_defect_t              get_defect    = get_defect_t::none;
     fault_t                   next_fault    = fault_t::none;
     unsigned                  get_503_count = 0, stall_count = 0;
     std::chrono::milliseconds stall_hold{0};

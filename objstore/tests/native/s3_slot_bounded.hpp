@@ -56,7 +56,7 @@ key_of(server_t &server, immutable_kind_t kind, const std::string &id)
 inline void
 exercise(server_t &server, const run_t &run, auto new_prefix)
 {
-    const auto identity = format_hex32(mint_id128().value());
+    const auto     identity = format_hex32(mint_id128().value());
     constexpr auto node = immutable_kind_t::node, commit = immutable_kind_t::commit,
                    pack = immutable_kind_t::pack;
     const auto node_id = seed(server, node, std::byte{1}), commit_id = seed(server, commit, std::byte{2}),
@@ -72,12 +72,12 @@ exercise(server_t &server, const run_t &run, auto new_prefix)
 
     // Neither a different store nor the issuing writer can treat a public receipt as fresh.
     std::array<std::byte, 64> raw{};
-    const auto digest = sha256(raw).value();
-    const auto hex = format_hex64(digest);
-    auto receipt = writer->put_immutable(node, hex, raw);
+    const auto                digest  = sha256(raw).value();
+    const auto                hex     = format_hex64(digest);
+    auto                      receipt = writer->put_immutable(node, hex, raw);
     CHECK(receipt && receipt->created);
     staged_ledger_t ledger;
-    auto start = cursor(server);
+    auto            start = cursor(server);
     CHECK(ledger.record(*store, node, digest, raw.size(), *receipt));
     auto checked = since(server, start);
     CHECK(checked.head == 2 && checked.get == 1 && !checked.other);
@@ -201,7 +201,7 @@ exercise(server_t &server, const run_t &run, auto new_prefix)
     other.run_prefix = m7.prefix + "/";
     other.slots = other.mixed = true;
     other.start();
-    const auto m7_id = seed(other, node, std::byte{8});
+    const auto m7_id  = seed(other, node, std::byte{8});
     auto       reader = s3_slot_store_t::open(m7);
     CHECK(reader);
     mark = cursor(other);

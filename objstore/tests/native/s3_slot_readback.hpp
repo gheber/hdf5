@@ -88,13 +88,13 @@ one_mode(mode_t mode, prefix_t new_prefix)
     observed.reset();
 
     // A public receipt cannot carry the optimization across calls.
-    constexpr auto node = immutable_kind_t::node;
+    constexpr auto            node = immutable_kind_t::node;
     std::array<std::byte, 64> bytes{};
-    const auto digest = sha256(bytes).value();
-    const auto hex    = format_hex64(digest);
-    const auto path   = server.run_prefix + "lineage/nodes/" + hex;
-    mark = cursor(server);
-    auto fresh = store->put_immutable(node, hex, bytes);
+    const auto                digest = sha256(bytes).value();
+    const auto                hex    = format_hex64(digest);
+    const auto                path   = server.run_prefix + "lineage/nodes/" + hex;
+    mark                             = cursor(server);
+    auto fresh                       = store->put_immutable(node, hex, bytes);
     CHECK(fresh && fresh->created);
     staged_ledger_t ledger;
     CHECK(ledger.record(*store, node, digest, bytes.size(), *fresh));
@@ -102,7 +102,7 @@ one_mode(mode_t mode, prefix_t new_prefix)
     CHECK(c.put == 1 && c.get == (full ? 2u : 0u) && c.other == (full ? 3u : 1u));
     // A copy is no more authoritative. A changed version must fail and veto the ledger.
     auto copy = *fresh;
-    mark = cursor(server);
+    mark      = cursor(server);
     CHECK(ledger.record(*store, node, digest, bytes.size(), copy));
     c = since(server, mark, path);
     CHECK(c.get == unsigned(full) && c.other == (full ? 3u : 1u));
@@ -136,7 +136,7 @@ one_mode(mode_t mode, prefix_t new_prefix)
         bytes.front()        = std::byte{2};
         const auto stale_id  = sha256(bytes).value();
         const auto stale_key = format_hex64(stale_id);
-        auto abandoned       = store->put_immutable(node, stale_key, bytes);
+        auto       abandoned = store->put_immutable(node, stale_key, bytes);
         CHECK(abandoned && abandoned->created);
         const auto stale_path = server.run_prefix + "lineage/nodes/" + stale_key;
         {
@@ -148,8 +148,8 @@ one_mode(mode_t mode, prefix_t new_prefix)
         CHECK(!retry.record(*store, node, stale_id, bytes.size(), *abandoned));
         CHECK(since(server, mark, stale_path).get == 1);
 
-        bytes.front() = std::byte{1};
-        const auto bad = sha256_hex(bytes).value();
+        bytes.front()       = std::byte{1};
+        const auto bad      = sha256_hex(bytes).value();
         const auto bad_path = server.run_prefix + "lineage/nodes/" + bad;
         server.defect_get(server_t::get_defect_t::short_body, bad_path);
         mark = cursor(server);

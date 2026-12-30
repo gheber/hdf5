@@ -217,7 +217,8 @@ s3_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::uint6
     // outcome is final: status zero is an attempted failure, not a reason to retry with HEAD.
     const bool slot_bounded = kind != immutable_kind_t::pack && impl_->slot_client &&
                               impl_->slot_client->slot_bounded_get_admitted(ref->key);
-    if (slot_bounded || (kind != immutable_kind_t::pack && checks_pack_size_on_get() && !impl_->slot_client)) {
+    if (slot_bounded ||
+        (kind != immutable_kind_t::pack && checks_pack_size_on_get() && !impl_->slot_client)) {
         const auto response = slot_bounded ? impl_->slot_client->slot_bounded_get(ref->key, limit)
                                            : impl_->transport->bounded_get(ref->key, limit);
         auto       length   = response_length(response, 200, {});
