@@ -9,9 +9,10 @@
 namespace {
 using namespace scoped;
 
-u64 number(std::string_view text)
+u64
+number(std::string_view text)
 {
-    u64 value;
+    u64        value;
     const auto end = text.data() + text.size();
     auto [ptr, ec] = std::from_chars(text.data(), end, value);
     if (ec != std::errc{} || ptr != end)
@@ -19,9 +20,10 @@ u64 number(std::string_view text)
     return value;
 }
 
-bytes_t input()
+bytes_t
+input()
 {
-    bytes_t data;
+    bytes_t                      data;
     std::array<std::byte, 65536> buf;
     do {
         std::cin.read(reinterpret_cast<char *>(buf.data()), buf.size());
@@ -33,8 +35,9 @@ bytes_t input()
 }
 } // namespace
 
-int main(int argc, char **argv) try
-{
+int
+main(int argc, char **argv)
+try {
     using namespace scoped;
     const std::string_view cmd = argc > 2 ? argv[2] : "";
     if (!((argc == 5 && (cmd == "write" || cmd == "truncate")) ||
@@ -48,7 +51,7 @@ int main(int argc, char **argv) try
         return 2;
     }
 
-    const bool reading = cmd == "read" || cmd == "verify";
+    const bool              reading = cmd == "read" || cmd == "verify";
     std::optional<sha256_t> root;
     if (reading || std::string_view(argv[3]) != "-")
         root = take(parse_hex64(argv[3]));
@@ -58,22 +61,25 @@ int main(int argc, char **argv) try
     const std::filesystem::path base(argv[1]);
     if (!reading)
         std::filesystem::create_directories(base / "external");
-    auto local = take(reading ? local_store_t::open_immutable_reader(base / "lineage")
-                              : local_store_t::open({base / "lineage", base / "external"}));
+    auto             local = take(reading ? local_store_t::open_immutable_reader(base / "lineage")
+                                          : local_store_t::open({base / "lineage", base / "external"}));
     counting_store_t store(*local);
-    reader_t reader(store);
+    reader_t         reader(store);
     if (cmd == "read") {
         const auto data = reader.read(*root, offset, length);
         if (!data.empty())
             std::cout.write(reinterpret_cast<const char *>(data.data()), data.size());
-    } else if (cmd == "verify") {
+    }
+    else if (cmd == "verify") {
         const auto result = reader.verify_deep(*root);
         std::cerr << "verify.packs=" << result.packs << "\nverify.pages=" << result.pages
                   << "\nverify.bytes=" << result.bytes << '\n';
-    } else {
-        const auto op = cmd == "write" ? op_t::w(offset, input()) :
-                        cmd == "truncate" ? op_t::t(offset) : op_t::p(offset, length);
-        writer_t writer(store, reader);
+    }
+    else {
+        const auto op = cmd == "write"      ? op_t::w(offset, input())
+                        : cmd == "truncate" ? op_t::t(offset)
+                                            : op_t::p(offset, length);
+        writer_t   writer(store, reader);
         const auto result = writer.commit(root, std::span(&op, 1));
         std::cout << hex(result.root) << '\n';
     }

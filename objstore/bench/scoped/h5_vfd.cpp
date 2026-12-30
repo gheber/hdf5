@@ -39,9 +39,9 @@ namespace {
 using namespace scoped;
 
 struct options_t {
-    unsigned       loopback_port = 0;
+    unsigned         loopback_port = 0;
     reader_options_t reader;
-    unsigned       window_kib = 0, cache_mib = 4;
+    unsigned         window_kib = 0, cache_mib = 4;
 };
 
 struct location_t {
@@ -70,8 +70,13 @@ class http_scope_t {
     http_scope_t &operator=(const http_scope_t &) = delete;
 
   private:
-    static bool admit(m7_s3::http_method_t, void *) noexcept { return true; }
-    static void record(const m7_s3::http_exchange_t &x, void *user) noexcept
+    static bool
+    admit(m7_s3::http_method_t, void *) noexcept
+    {
+        return true;
+    }
+    static void
+    record(const m7_s3::http_exchange_t &x, void *user) noexcept
     {
         auto &c = *static_cast<http_counts_t *>(user);
         if (x.method == m7_s3::http_method_t::head)
@@ -84,38 +89,43 @@ class http_scope_t {
     m7_s3::http_sink_t previous_{};
 };
 
-u64 parse_number(std::string_view value, u64 limit, const char *key)
+u64
+parse_number(std::string_view value, u64 limit, const char *key)
 {
-    u64        n = 0;
-    const auto end = value.data() + value.size();
+    u64        n          = 0;
+    const auto end        = value.data() + value.size();
     const auto [stop, ec] = std::from_chars(value.data(), end, n);
-    if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') || n > limit)
+    if (value.empty() || ec != std::errc{} || stop != end || (value.size() > 1 && value[0] == '0') ||
+        n > limit)
         throw std::invalid_argument(std::string("invalid ") + key);
     return n;
 }
 
 // Unset means `fallback`. Anything else must be a plain decimal number.
-u64 env_number(const char *name, u64 fallback, bool &set)
+u64
+env_number(const char *name, u64 fallback, bool &set)
 {
     const char *value = std::getenv(name);
     set               = value != nullptr;
     return value ? parse_number(value, 1u << 20, name) : fallback;
 }
 
-options_t parse_options(std::string_view text)
+options_t
+parse_options(std::string_view text)
 {
-    options_t options;
-    bool      port = false, pages = false, meta = false;
-    bool      window_set = false, cache_set = false, meta_set = false;
+    options_t  options;
+    bool       port = false, pages = false, meta = false;
+    bool       window_set = false, cache_set = false, meta_set = false;
     const auto window = env_number("SCOPED_WINDOW_KIB", 0, window_set);
     if (window && (window < 4 || window > 4096 || (window & (window - 1))))
         throw std::invalid_argument("SCOPED_WINDOW_KIB must be 0 or a power of two from 4 to 4096");
-    bool adaptive_set = false;
-    const auto adaptive = env_number("SCOPED_ADAPTIVE", 0, adaptive_set);
+    bool       adaptive_set = false;
+    const auto adaptive     = env_number("SCOPED_ADAPTIVE", 0, adaptive_set);
     if (adaptive > 1 || (adaptive && window))
-        throw std::invalid_argument("SCOPED_ADAPTIVE must be 0 or 1 and requires a zero fixed window when enabled");
+        throw std::invalid_argument(
+            "SCOPED_ADAPTIVE must be 0 or 1 and requires a zero fixed window when enabled");
     options.reader.adaptive = adaptive != 0;
-    const auto cache = env_number("SCOPED_CACHE_MIB", 4, cache_set);
+    const auto cache        = env_number("SCOPED_CACHE_MIB", 4, cache_set);
     if (cache < 4 || cache > 128)
         throw std::invalid_argument("SCOPED_CACHE_MIB must be 4..128");
     const auto meta_kib = env_number("SCOPED_META_KIB", options.reader.meta_cache_bytes / 1024, meta_set);
@@ -131,7 +141,8 @@ options_t parse_options(std::string_view text)
         const auto sep   = text.find(';');
         const auto field = text.substr(0, sep);
         if (field.starts_with("loopback-port=") && !port) {
-            options.loopback_port = static_cast<unsigned>(parse_number(field.substr(14), 65535, "loopback-port"));
+            options.loopback_port =
+                static_cast<unsigned>(parse_number(field.substr(14), 65535, "loopback-port"));
             if (!options.loopback_port)
                 throw std::invalid_argument("invalid loopback-port");
             port = true;
@@ -160,20 +171,23 @@ options_t parse_options(std::string_view text)
     return options;
 }
 
-bool valid_bucket(std::string_view b)
+bool
+valid_bucket(std::string_view b)
 {
-    return b.size() >= 3 && b.size() <= 63 && !b.starts_with('-') && !b.ends_with('-') && !b.starts_with('.') &&
-           !b.ends_with('.') && !b.contains("..") &&
+    return b.size() >= 3 && b.size() <= 63 && !b.starts_with('-') && !b.ends_with('-') &&
+           !b.starts_with('.') && !b.ends_with('.') && !b.contains("..") &&
            b.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") == std::string_view::npos;
 }
 
-bool valid_region(std::string_view r)
+bool
+valid_region(std::string_view r)
 {
     return !r.empty() && r.size() <= 63 && !r.starts_with('-') && !r.ends_with('-') &&
            r.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
 }
 
-location_t parse_location(std::string_view name)
+location_t
+parse_location(std::string_view name)
 {
     constexpr std::string_view scheme = "scoped://";
     if (!name.starts_with(scheme))
@@ -194,8 +208,8 @@ location_t parse_location(std::string_view name)
     if (!valid_region(loc.region))
         throw std::invalid_argument("invalid S3 region");
     if (!validate_external_key(loc.lineage) ||
-        loc.lineage.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/") !=
-            std::string::npos)
+        loc.lineage.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/") != std::string::npos)
         throw std::invalid_argument("invalid lineage prefix");
     const auto root = parse_hex64(rest.substr(last + 1));
     if (!root || is_all_zero(*root))
@@ -219,19 +233,22 @@ struct file_t : H5FD_t {
     std::unique_ptr<reader_t>   reader;
 };
 
-bool stats_enabled() noexcept
+bool
+stats_enabled() noexcept
 {
     const char *value = std::getenv("HDF5_SCOPED_STATS");
     return value && std::string_view(value) == "1";
 }
 
-bool scoped_stats_enabled() noexcept
+bool
+scoped_stats_enabled() noexcept
 {
     const char *value = std::getenv("SCOPED_STATS");
     return value && std::string_view(value) == "1";
 }
 
-void write_scoped_stats(const file_t &f) noexcept
+void
+write_scoped_stats(const file_t &f) noexcept
 {
     if (!f.reader)
         return;
@@ -247,8 +264,8 @@ void write_scoped_stats(const file_t &f) noexcept
                  (unsigned long long)s.metadata_gets, (unsigned long long)s.pack_heads,
                  (unsigned long long)s.range_gets, (unsigned long long)s.metadata_bytes,
                  (unsigned long long)s.payload_bytes, (unsigned long long)s.useful_bytes,
-                 (unsigned long long)s.page_misses, (unsigned long long)s.page_hits, f.window_kib, f.cache_mib,
-                 f.meta_cache_bytes / 1024, f.meta_cache_bytes, f.adaptive,
+                 (unsigned long long)s.page_misses, (unsigned long long)s.page_hits, f.window_kib,
+                 f.cache_mib, f.meta_cache_bytes / 1024, f.meta_cache_bytes, f.adaptive,
                  (unsigned long long)s.spec_pages, (unsigned long long)s.spec_hits,
                  (unsigned long long)s.spec_evictions, (unsigned long long)s.spec_fallbacks,
                  (unsigned long long)s.window_grows, (unsigned long long)s.window_shrinks,
@@ -256,33 +273,37 @@ void write_scoped_stats(const file_t &f) noexcept
                  f.reader->readahead_pages() * 4);
 }
 
-void write_stats(const file_t &f) noexcept
+void
+write_stats(const file_t &f) noexcept
 {
     if (!f.reader)
         return;
     const auto &s = f.reader->stats;
-    std::fprintf(stderr,
-                 "{\"scoped\":{\"read_calls\":%llu,\"read_bytes\":%llu,\"meta_hits\":%llu,\"meta_misses\":%llu,"
-                 "\"page_hits\":%llu,\"page_misses\":%llu,\"runs\":%llu,\"meta_evictions\":%llu,"
-                 "\"page_evictions\":%llu,\"http_head\":%llu,\"http_get\":%llu,\"http_body_bytes\":%llu}}\n",
-                 (unsigned long long)f.read_calls, (unsigned long long)f.read_bytes,
-                 (unsigned long long)s.meta_hits, (unsigned long long)s.meta_misses,
-                 (unsigned long long)s.page_hits, (unsigned long long)s.page_misses, (unsigned long long)s.runs,
-                 (unsigned long long)f.reader->meta_evictions(), (unsigned long long)f.reader->page_evictions(),
-                 (unsigned long long)f.http.head.load(), (unsigned long long)f.http.get.load(),
-                 (unsigned long long)f.http.body_bytes.load());
+    std::fprintf(
+        stderr,
+        "{\"scoped\":{\"read_calls\":%llu,\"read_bytes\":%llu,\"meta_hits\":%llu,\"meta_misses\":%llu,"
+        "\"page_hits\":%llu,\"page_misses\":%llu,\"runs\":%llu,\"meta_evictions\":%llu,"
+        "\"page_evictions\":%llu,\"http_head\":%llu,\"http_get\":%llu,\"http_body_bytes\":%llu}}\n",
+        (unsigned long long)f.read_calls, (unsigned long long)f.read_bytes, (unsigned long long)s.meta_hits,
+        (unsigned long long)s.meta_misses, (unsigned long long)s.page_hits, (unsigned long long)s.page_misses,
+        (unsigned long long)s.runs, (unsigned long long)f.reader->meta_evictions(),
+        (unsigned long long)f.reader->page_evictions(), (unsigned long long)f.http.head.load(),
+        (unsigned long long)f.http.get.load(), (unsigned long long)f.http.body_bytes.load());
 }
 
-herr_t report(const char *function, hid_t minor, const char *message) noexcept
+herr_t
+report(const char *function, hid_t minor, const char *message) noexcept
 {
     H5Epush2(H5E_DEFAULT, __FILE__, function, __LINE__, H5E_ERR_CLS, H5E_VFL, minor, "%s", message);
     return -1;
 }
 
-H5FD_t *open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcept
+H5FD_t *
+open_file(const char *name, unsigned flags, hid_t fapl, haddr_t maxaddr) noexcept
 try {
     if (!name || !*name || flags != H5F_ACC_RDONLY || !maxaddr || maxaddr > HADDR_MAX)
-        throw std::invalid_argument("scoped requires a name, read-only access without SWMR, and a valid address limit");
+        throw std::invalid_argument(
+            "scoped requires a name, read-only access without SWMR, and a valid address limit");
     std::string config;
     if (const auto len = H5Pget_driver_config_str(fapl, nullptr, 0); len < 0 || len > 512)
         throw std::invalid_argument("invalid scoped configuration");
@@ -295,15 +316,15 @@ try {
     const auto options = parse_options(config);
     const auto loc     = parse_location(name);
 
-    auto file           = std::make_unique<file_t>();
-    file->name          = name;
-    file->loopback_port = options.loopback_port;
-    file->root          = loc.root;
-    file->emit_stats    = stats_enabled();
-    file->scoped_stats  = scoped_stats_enabled();
-    file->adaptive      = options.reader.adaptive;
-    file->window_kib    = options.window_kib;
-    file->cache_mib     = options.cache_mib;
+    auto file              = std::make_unique<file_t>();
+    file->name             = name;
+    file->loopback_port    = options.loopback_port;
+    file->root             = loc.root;
+    file->emit_stats       = stats_enabled();
+    file->scoped_stats     = scoped_stats_enabled();
+    file->adaptive         = options.reader.adaptive;
+    file->window_kib       = options.window_kib;
+    file->cache_mib        = options.cache_mib;
     file->meta_cache_bytes = options.reader.meta_cache_bytes;
     http_scope_t scope(file->emit_stats ? &file->http : nullptr);
 
@@ -331,7 +352,8 @@ catch (...) {
     return nullptr;
 }
 
-herr_t close_file(H5FD_t *file) noexcept
+herr_t
+close_file(H5FD_t *file) noexcept
 {
     auto *f = static_cast<file_t *>(file);
     if (f && f->emit_stats)
@@ -342,18 +364,28 @@ herr_t close_file(H5FD_t *file) noexcept
     return 0;
 }
 
-int compare(const H5FD_t *a, const H5FD_t *b) noexcept
+int
+compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
-    const auto &x = *static_cast<const file_t *>(a);
-    const auto &y = *static_cast<const file_t *>(b);
-    const auto order = std::tie(x.name, x.loopback_port) <=> std::tie(y.name, y.loopback_port);
+    const auto &x     = *static_cast<const file_t *>(a);
+    const auto &y     = *static_cast<const file_t *>(b);
+    const auto  order = std::tie(x.name, x.loopback_port) <=> std::tie(y.name, y.loopback_port);
     return order < 0 ? -1 : order > 0 ? 1 : 0;
 }
 
-haddr_t get_eoa(const H5FD_t *file, H5FD_mem_t) noexcept { return static_cast<const file_t *>(file)->eoa; }
-haddr_t get_eof(const H5FD_t *file, H5FD_mem_t) noexcept { return static_cast<const file_t *>(file)->eof; }
+haddr_t
+get_eoa(const H5FD_t *file, H5FD_mem_t) noexcept
+{
+    return static_cast<const file_t *>(file)->eoa;
+}
+haddr_t
+get_eof(const H5FD_t *file, H5FD_mem_t) noexcept
+{
+    return static_cast<const file_t *>(file)->eof;
+}
 
-herr_t set_eoa(H5FD_t *file, H5FD_mem_t, haddr_t addr) noexcept
+herr_t
+set_eoa(H5FD_t *file, H5FD_mem_t, haddr_t addr) noexcept
 {
     if (addr > file->maxaddr)
         return report(__func__, H5E_OVERFLOW, "EOA exceeds the scoped address limit");
@@ -361,7 +393,8 @@ herr_t set_eoa(H5FD_t *file, H5FD_mem_t, haddr_t addr) noexcept
     return 0;
 }
 
-herr_t read_file(H5FD_t *file, H5FD_mem_t, hid_t, haddr_t addr, size_t size, void *buf) noexcept
+herr_t
+read_file(H5FD_t *file, H5FD_mem_t, hid_t, haddr_t addr, size_t size, void *buf) noexcept
 try {
     auto &f = *static_cast<file_t *>(file);
     if ((!buf && size) || addr > f.eof || size > f.eof - addr)
@@ -380,17 +413,20 @@ catch (...) {
     return report(__func__, H5E_READERROR, "unexpected scoped read failure");
 }
 
-herr_t write_file(H5FD_t *, H5FD_mem_t, hid_t, haddr_t, size_t, const void *) noexcept
+herr_t
+write_file(H5FD_t *, H5FD_mem_t, hid_t, haddr_t, size_t, const void *) noexcept
 {
     return report(__func__, H5E_WRITEERROR, "scoped is read-only");
 }
 
-herr_t truncate_file(H5FD_t *, hid_t, bool) noexcept
+herr_t
+truncate_file(H5FD_t *, hid_t, bool) noexcept
 {
     return report(__func__, H5E_WRITEERROR, "scoped cannot truncate");
 }
 
-herr_t delete_file(const char *, hid_t) noexcept
+herr_t
+delete_file(const char *, hid_t) noexcept
 {
     return report(__func__, H5E_UNSUPPORTED, "scoped cannot delete");
 }
@@ -418,5 +454,13 @@ const H5FD_class_t driver = [] {
 }();
 } // namespace
 
-H5PL_type_t H5PLget_plugin_type(void) { return H5PL_TYPE_VFD; }
-const void *H5PLget_plugin_info(void) { return &driver; }
+H5PL_type_t
+H5PLget_plugin_type(void)
+{
+    return H5PL_TYPE_VFD;
+}
+const void *
+H5PLget_plugin_info(void)
+{
+    return &driver;
+}

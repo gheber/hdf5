@@ -1,28 +1,31 @@
 #include "scoped.hpp"
 
 namespace scoped {
-sha256_t writer_t::put_node(view_t bytes)
+sha256_t
+writer_t::put_node(view_t bytes)
 {
-    constexpr auto kind = immutable_kind_t::node;
-    const auto id = digest(bytes);
-    const auto name = hex(id);
-    auto receipt = take(store_.put_immutable(kind, name, bytes));
+    constexpr auto kind    = immutable_kind_t::node;
+    const auto     id      = digest(bytes);
+    const auto     name    = hex(id);
+    auto           receipt = take(store_.put_immutable(kind, name, bytes));
     need(receipt.key == std::string(kind_prefix(kind)) + '/' + name && receipt.size == bytes.size() &&
-         receipt.sha256 == id, "invalid scoped node receipt");
+             receipt.sha256 == id,
+         "invalid scoped node receipt");
     return id;
 }
 
-commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::span<const op_t> ops)
+commit_result_t
+writer_t::commit(const std::optional<sha256_t> &parent, std::span<const op_t> ops)
 {
-    const auto old = parent ? reader_.directory(*parent) : std::make_shared<const directory_t>();
+    const auto  old = parent ? reader_.directory(*parent) : std::make_shared<const directory_t>();
     directory_t d;
     d.eof = old->eof;
     commit_result_t result;
     // Dirty pages override cleared parent intervals. A later erase discards dirty
     // pages in its range. Neither extension nor a large punch enumerates the gap.
     std::map<u64, bytes_t> dirty;
-    std::map<u64, u64> cleared;
-    auto intersects = [&](u64 first, u64 end) {
+    std::map<u64, u64>     cleared;
+    auto                   intersects = [&](u64 first, u64 end) {
         auto it = cleared.lower_bound(end);
         return it != cleared.begin() && std::prev(it)->second > first;
     };
@@ -35,8 +38,8 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
             --it;
         while (it != cleared.end() && it->first <= end) {
             first = std::min(first, it->first);
-            end = std::max(end, it->second);
-            it = cleared.erase(it);
+            end   = std::max(end, it->second);
+            it    = cleared.erase(it);
         }
         cleared.emplace(first, end);
     };
@@ -64,7 +67,8 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
             end = d.pages() * page_bytes;
         if (start % page_bytes) {
             const auto stop = std::min(end, (start / page_bytes + 1) * page_bytes);
-            edit(start / page_bytes, start % page_bytes, unsigned(stop - start + start % page_bytes), nullptr);
+            edit(start / page_bytes, start % page_bytes, unsigned(stop - start + start % page_bytes),
+                 nullptr);
             start = stop;
         }
         if (start < end) {
@@ -78,28 +82,28 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
         need(op.offset <= max_eof && op.length <= max_eof - op.offset, bad, "operation out of bounds");
         const auto end = op.offset + op.length;
         switch (op.type) {
-        case op_t::truncate:
-            need(!op.offset && op.data.empty(), bad, "invalid truncate");
-            erase(op.length, d.eof);
-            d.eof = op.length;
-            break;
-        case op_t::punch:
-            need(op.data.empty(), bad, "invalid punch");
-            erase(op.offset, std::min(end, d.eof));
-            break;
-        case op_t::write:
-            need(op.length == op.data.size(), bad, "invalid write");
-            for (u64 pos = op.offset; pos < end;) {
-                const unsigned begin = pos % page_bytes;
-                const unsigned n = unsigned(std::min<u64>(end - pos, page_bytes - begin));
-                edit(pos / page_bytes, begin, begin + n, op.data.data() + (pos - op.offset));
-                pos += n;
-            }
-            if (op.length)
-                d.eof = std::max(d.eof, end);
-            break;
-        default:
-            fail(bad, "unknown operation");
+            case op_t::truncate:
+                need(!op.offset && op.data.empty(), bad, "invalid truncate");
+                erase(op.length, d.eof);
+                d.eof = op.length;
+                break;
+            case op_t::punch:
+                need(op.data.empty(), bad, "invalid punch");
+                erase(op.offset, std::min(end, d.eof));
+                break;
+            case op_t::write:
+                need(op.length == op.data.size(), bad, "invalid write");
+                for (u64 pos = op.offset; pos < end;) {
+                    const unsigned begin = pos % page_bytes;
+                    const unsigned n     = unsigned(std::min<u64>(end - pos, page_bytes - begin));
+                    edit(pos / page_bytes, begin, begin + n, op.data.data() + (pos - op.offset));
+                    pos += n;
+                }
+                if (op.length)
+                    d.eof = std::max(d.eof, end);
+                break;
+            default:
+                fail(bad, "unknown operation");
         }
     }
 
@@ -114,7 +118,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
     std::map<u64, page_ref_t> replacements;
     result.mapped_pages = dirty.size();
     while (!dirty.empty()) {
-        bytes_t payload;
+        bytes_t    payload;
         const auto count = u32(std::min<std::size_t>(dirty.size(), pack_pages));
         payload.reserve(count * page_bytes);
         auto end = dirty.begin();
@@ -131,7 +135,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
 
     auto gap = [&](directory_t &out, u64 until) {
         const auto &entries = out.entries;
-        const u64 next = entries.empty() ? out.first : u64(entries.back().first) + entries.back().width;
+        const u64   next    = entries.empty() ? out.first : u64(entries.back().first) + entries.back().width;
         if (next < until) {
             out.entries.push_back({u32(next), u32(until - next), kind_t::hole, {}});
             ++result.holes;
@@ -154,7 +158,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
         need(width > 1, errc_t::unsupported, "single leaf exceeds node capacity");
         ++result.splits;
         const auto half = width / 2;
-        const auto cut = std::min<std::size_t>(half * leaf_pages, pages.size());
+        const auto cut  = std::min<std::size_t>(half * leaf_pages, pages.size());
         self(self, out, first, half, pages.first(cut));
         if (cut < pages.size())
             self(self, out, first + half, half, pages.subspan(cut));
@@ -176,9 +180,9 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
             self(self, out, prior, first + width / 2, width / 2);
             return;
         }
-        const auto start = u64(first) * leaf_pages;
-        const auto end = std::min(out.pages(), start + width * leaf_pages);
-        auto change = replacements.lower_bound(start);
+        const auto start   = u64(first) * leaf_pages;
+        const auto end     = std::min(out.pages(), start + width * leaf_pages);
+        auto       change  = replacements.lower_bound(start);
         const bool written = change != replacements.end() && change->first < end;
         if (!existing && !written)
             return;
@@ -190,7 +194,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
         }
         std::vector<page_ref_t> pages(end - start);
         if (existing) {
-            const auto limit = std::min<u64>(end, start + valid);
+            const auto                     limit = std::min<u64>(end, start + valid);
             std::shared_ptr<const child_t> base;
             for (auto i = start; i < limit; ++i) {
                 if (intersects(i, i + 1) || replacements.contains(i))
@@ -215,22 +219,22 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
         }
         const auto stride = dir_leaves(out.level - 1);
         for (u64 first = out.first; first < out.leaves(); first += stride) {
-            const auto start = first * leaf_pages;
-            const auto limit = (first + stride) * leaf_bytes;
-            const auto end = std::min(out.pages(), (first + stride) * leaf_pages);
-            const auto change = replacements.lower_bound(start);
+            const auto start   = first * leaf_pages;
+            const auto limit   = (first + stride) * leaf_bytes;
+            const auto end     = std::min(out.pages(), (first + stride) * leaf_pages);
+            const auto change  = replacements.lower_bound(start);
             const bool written = change != replacements.end() && change->first < end;
-            const auto clear = cleared.upper_bound(start);
+            const auto clear   = cleared.upper_bound(start);
             if (!written && clear != cleared.begin() && std::prev(clear)->second >= end)
                 continue;
 
             directory_t sub;
-            sub.first = u32(first);
-            sub.level = out.level - 1;
-            sub.eof = std::min(out.eof, limit);
-            const bool changed = written || intersects(start, end);
+            sub.first                                  = u32(first);
+            sub.level                                  = out.level - 1;
+            sub.eof                                    = std::min(out.eof, limit);
+            const bool                         changed = written || intersects(start, end);
             std::shared_ptr<const directory_t> loaded;
-            const directory_t *base = nullptr;
+            const directory_t                 *base = nullptr;
             if (prior && prior->level == out.level) {
                 const auto it = std::ranges::lower_bound(prior->entries, first, {}, &entry_t::first);
                 if (it != prior->entries.end() && it->first == first && it->kind == kind_t::directory) {
@@ -240,7 +244,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
                         continue;
                     }
                     loaded = reader_.descend(*prior, *it);
-                    base = loaded.get();
+                    base   = loaded.get();
                 }
             }
             else if (prior && first == 0) {
@@ -263,7 +267,7 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
             }
         }
     };
-    d.level = root_level(d.eof);
+    d.level    = root_level(d.eof);
     auto prior = old;
     if (!d.eof || prior->entries.empty() ||
         (prior->entries.size() == 1 && prior->entries.front().kind == kind_t::hole))
@@ -271,12 +275,12 @@ commit_result_t writer_t::commit(const std::optional<sha256_t> &parent, std::spa
     // Shrink: discard entire upper levels and their right siblings.
     while (prior && prior->level > d.level) {
         const auto &left = prior->entries.front();
-        prior = left.kind == kind_t::hole ? nullptr : reader_.descend(*prior, left);
+        prior            = left.kind == kind_t::hole ? nullptr : reader_.descend(*prior, left);
     }
     rebuild(rebuild, d, prior.get());
     gap(d, d.leaves());
     result.entries = d.entries.size();
-    result.root = put_node(encode_directory(d));
+    result.root    = put_node(encode_directory(d));
     ++result.directories_new;
     return result;
 }

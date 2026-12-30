@@ -1,13 +1,14 @@
 #include "scoped.hpp"
 
 namespace scoped {
-std::string format_counts(const io_counts_t &c)
+std::string
+format_counts(const io_counts_t &c)
 {
-    std::string out;
+    std::string           out;
     constexpr const char *names[] = {"pack", "node", "commit"};
     for (unsigned i = 0; i < 3; ++i) {
-        const auto &n = c.k[i];
-        auto emit = [&](const char *field, u64 value) {
+        const auto &n    = c.k[i];
+        auto        emit = [&](const char *field, u64 value) {
             out += std::string("io.") + names[i] + '.' + field + '=' + std::to_string(value) + '\n';
         };
         emit("put_calls", n.put_calls);
@@ -23,7 +24,8 @@ std::string format_counts(const io_counts_t &c)
     return out;
 }
 
-result_t<put_receipt_t> counting_store_t::put_immutable(immutable_kind_t k, std::string_view id, view_t d)
+result_t<put_receipt_t>
+counting_store_t::put_immutable(immutable_kind_t k, std::string_view id, view_t d)
 {
     auto &n = counts.of(k);
     ++n.put_calls;
@@ -36,13 +38,15 @@ result_t<put_receipt_t> counting_store_t::put_immutable(immutable_kind_t k, std:
     return r;
 }
 
-result_t<object_meta_t> counting_store_t::stat_immutable(immutable_kind_t k, std::string_view id)
+result_t<object_meta_t>
+counting_store_t::stat_immutable(immutable_kind_t k, std::string_view id)
 {
     ++counts.of(k).stat_calls;
     return in_.stat_immutable(k, id);
 }
 
-result_t<bytes_t> counting_store_t::get_immutable(immutable_kind_t k, std::string_view id, u64 max)
+result_t<bytes_t>
+counting_store_t::get_immutable(immutable_kind_t k, std::string_view id, u64 max)
 {
     auto &n = counts.of(k);
     ++n.get_calls;
@@ -52,8 +56,9 @@ result_t<bytes_t> counting_store_t::get_immutable(immutable_kind_t k, std::strin
     return r;
 }
 
-result_t<void> counting_store_t::get_immutable_range(immutable_kind_t k, std::string_view id, u64 off,
-                                                     std::span<std::byte> out)
+result_t<void>
+counting_store_t::get_immutable_range(immutable_kind_t k, std::string_view id, u64 off,
+                                      std::span<std::byte> out)
 {
     auto &n = counts.of(k);
     ++n.range_calls;
@@ -64,20 +69,24 @@ result_t<void> counting_store_t::get_immutable_range(immutable_kind_t k, std::st
 }
 
 namespace {
-bool general_fault(fault_t kind)
+bool
+general_fault(fault_t kind)
 {
     return kind == fault_t::fail_io || kind == fault_t::fail_not_found;
 }
 
-std::unexpected<objstore::error_t> injected(fault_t kind)
+std::unexpected<objstore::error_t>
+injected(fault_t kind)
 {
-    auto code = kind == fault_t::fail_not_found ? errc_t::not_found :
-                kind == fault_t::short_read ? errc_t::short_object : errc_t::io_error;
+    auto code = kind == fault_t::fail_not_found ? errc_t::not_found
+                : kind == fault_t::short_read   ? errc_t::short_object
+                                                : errc_t::io_error;
     return std::unexpected(objstore::error_t{code, "injected store fault"});
 }
 } // namespace
 
-result_t<put_receipt_t> fault_store_t::put_immutable(immutable_kind_t k, std::string_view id, view_t d)
+result_t<put_receipt_t>
+fault_store_t::put_immutable(immutable_kind_t k, std::string_view id, view_t d)
 {
     const bool hit = tick(general_fault(kind) || kind == fault_t::lost_reply);
     if (hit && kind != fault_t::lost_reply)
@@ -88,7 +97,8 @@ result_t<put_receipt_t> fault_store_t::put_immutable(immutable_kind_t k, std::st
     return r;
 }
 
-result_t<object_meta_t> fault_store_t::stat_immutable(immutable_kind_t k, std::string_view id)
+result_t<object_meta_t>
+fault_store_t::stat_immutable(immutable_kind_t k, std::string_view id)
 {
     const bool hit = tick(general_fault(kind) || kind == fault_t::size_lie);
     if (hit && kind != fault_t::size_lie)
@@ -99,7 +109,8 @@ result_t<object_meta_t> fault_store_t::stat_immutable(immutable_kind_t k, std::s
     return r;
 }
 
-result_t<bytes_t> fault_store_t::get_immutable(immutable_kind_t k, std::string_view id, u64 max)
+result_t<bytes_t>
+fault_store_t::get_immutable(immutable_kind_t k, std::string_view id, u64 max)
 {
     const bool hit = tick(general_fault(kind) || kind == fault_t::short_read || kind == fault_t::flip_bit);
     if (hit && kind != fault_t::flip_bit)
@@ -110,8 +121,8 @@ result_t<bytes_t> fault_store_t::get_immutable(immutable_kind_t k, std::string_v
     return r;
 }
 
-result_t<void> fault_store_t::get_immutable_range(immutable_kind_t k, std::string_view id, u64 off,
-                                                  std::span<std::byte> out)
+result_t<void>
+fault_store_t::get_immutable_range(immutable_kind_t k, std::string_view id, u64 off, std::span<std::byte> out)
 {
     const bool hit = tick(general_fault(kind) || kind == fault_t::short_read ||
                           (kind == fault_t::flip_bit && !out.empty()));
