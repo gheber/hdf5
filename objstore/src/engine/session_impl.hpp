@@ -140,12 +140,12 @@ struct session_impl_t {
 
     // Claims survive leaf replacement. Never use them to fill a physical pack cache.
     struct scoped_claims_t {
-        std::uint32_t pages;
+        std::uint32_t                          pages;
         std::map<std::uint32_t, std::uint32_t> checksums;
     };
-    std::map<sha256_t, scoped_claims_t> scoped_claims;
-    std::unique_ptr<scoped_leaf_t>      scoped_leaf;
-    std::uint64_t                       scoped_group = 0;
+    std::map<sha256_t, scoped_claims_t>        scoped_claims;
+    std::unique_ptr<scoped_leaf_t>             scoped_leaf;
+    std::uint64_t                              scoped_group = 0;
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
     result_t<void> read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
                                    std::span<std::byte> payload);

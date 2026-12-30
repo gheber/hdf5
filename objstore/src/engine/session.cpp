@@ -24,8 +24,7 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
       radix(store, geometry,
             snapshot.scoped ? (config.node_cache_max ? config.node_cache_max - 1 : 0) : config.node_cache_max,
             binding, config.index_stats),
-      eof(snapshot.eof),
-      base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
+      eof(snapshot.eof), base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
 }
 
@@ -105,9 +104,10 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
-    auto      &s        = *(*session)->impl_;
+    auto &s = *(*session)->impl_;
     if (s.snapshot.scoped)
-        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
+        return std::unexpected(
+            engine_error_t{errc_t::unsupported, reason_t::read_only, "read-only scoped snapshot"});
     const auto capacity = max_pages_per_pack(s.geometry.log2(), config.pack_target_bytes);
     if (!capacity)
         return std::unexpected(argument_error(capacity.error()));
@@ -371,13 +371,13 @@ session_impl_t::locate_scoped(std::uint64_t page)
         return std::unexpected(engine_error_t{errc_t::corrupt, reason_t::none, message});
     };
     unsigned depth = 0;
-    auto found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
+    auto     found = radix.scoped_leaf({snapshot.root_node_id, snapshot.height}, page, mask_from, depth);
     if (!found)
         return std::unexpected(std::move(found.error()));
     if (!*found)
         return std::nullopt;
-    const auto id = **found;
-    auto wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
+    const auto id   = **found;
+    auto       wire = store.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
     if (!wire) {
         radix.scoped_read(0);
         return std::unexpected(store_error(std::move(wire.error())));
@@ -394,7 +394,8 @@ session_impl_t::locate_scoped(std::uint64_t page)
         if (group * k_node_fanout_m1 + i >= mask_from)
             return corrupt("scoped mapping beyond EOF");
         auto &claim = scoped_claims.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+        if (claim.pages != m->pages ||
+            claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
             return corrupt("conflicting scoped pack claims");
     }
     if (!config.node_cache_max) {
@@ -413,9 +414,9 @@ result_t<void>
 session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
                                 std::span<std::byte> payload)
 {
-    const auto &claim = scoped_claims.at(pack);
-    const auto  size  = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
-    const bool  warm  = payload.empty();
+    const auto &claim        = scoped_claims.at(pack);
+    const auto  size         = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
+    const bool  warm         = payload.empty();
     bool        check_on_get = false;
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
@@ -595,8 +596,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             return std::unexpected(std::move(mapping.error()));
         if (!*mapping)
             return located_t{};
-        const auto &m = **mapping;
-        const auto off = k_pack_header_bytes + m.ordinal * geometry.size();
+        const auto &m   = **mapping;
+        const auto  off = k_pack_header_bytes + m.ordinal * geometry.size();
         return located_t{radix_slot_t{{slot_kind_t::page, m.id, off}, {}}};
     };
     auto native = [](const located_t &l) {
@@ -1011,10 +1012,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         else {
             const auto fetched = count + ahead;
             bytes_t    buffer(fetched * psize);
-            auto read = snapshot.scoped
-                            ? read_scoped_run(hs.object_id, id, *head_off, buffer)
-                            : read_pack_pages(store, id, *head_off, psize, fetched, buffer, &headers, required,
-                                              hs.pack.get());
+            auto       read = snapshot.scoped ? read_scoped_run(hs.object_id, id, *head_off, buffer)
+                                              : read_pack_pages(store, id, *head_off, psize, fetched, buffer,
+                                                                &headers, required, hs.pack.get());
             if (!read) {
                 evict_pack(hs.object_id, id);
                 return std::unexpected(store_error(std::move(read.error())));
