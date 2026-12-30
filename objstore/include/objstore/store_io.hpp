@@ -64,6 +64,8 @@ struct pack_header_cache_t {
 struct loaded_ref_t {
     ref_head_t  head = {};
     std::string version_token; // Opaque conditional token from get_ref.
+
+    bool operator==(const loaded_ref_t &) const noexcept = default;
 };
 
 struct write_ref_result_t {
@@ -130,6 +132,7 @@ result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_h
                                pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1,
                                const leaf_pack_t *leaf_pack = nullptr);
 
+result_t<write_object_result_t> write_scoped_leaf(object_store_t &store, const scoped_leaf_t &leaf);
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);
 // Only readers with the commit geometry may interpret extent slots.

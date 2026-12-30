@@ -3,7 +3,7 @@
 This is the current reference for the experimental object formats, the
 `object_store_t` contract, the local directory backend and the typed integrity
 checks under `objstore/`. The [next experimental format](#next-experimental-format-subtree-local-checksums)
-section describes the read-only subset and the proposed writer.
+section describes version 3 reads and opt-in writes.
 The original milestone-era text is archived as
 [archived store format design](history/store-format.md) and is not maintained.
 
@@ -266,8 +266,8 @@ Rules:
 
 The encoder (`encode_node` with `node.packs` filled) re-verifies each table
 against its recorded digest before it discards the dictionary. It rejects
-anything it cannot represent (`invalid_argument`). `leaf_pack_from_encoded`
-returns no entry when a table is too large to fit in a node. The writer then
+anything it cannot represent (`invalid_argument`). By default `leaf_pack_from_encoded`
+returns no entry when a table is too large to fit in a node. A conventional writer then
 uses a conventional leaf. See [architecture](architecture.md#store-format).
 
 ### Commit
@@ -283,7 +283,7 @@ Header:
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
 | 0 | 8 | magic | `H5OSCOM1` |
-| 8 | 2 | version | `1`, `2` with Onion, or `3` for read-only scoped trees |
+| 8 | 2 | version | `1`, `2` with Onion, or `3` for scoped trees |
 | 10 | 1 | `page_log2` | `5..16` |
 | 11 | 1 | `height` | `0..8`; `0` is the empty map |
 | 12 | 4 | flags | bit 0 parent, bit 1 base, bit 2 base digest; other bits zero; a digest needs a base |
@@ -671,7 +671,7 @@ The state is process-local.
 
 ### Writes
 
-`write_pack`, `write_node` and `write_commit` encode, compute the SHA-256,
+`write_pack`, `write_node`, `write_scoped_leaf` and `write_commit` encode, compute the SHA-256,
 derive the ID and call `put_immutable`. They then verify the receipt: key
 `<kind>/<id>`, size equal to the encoded size, and SHA-256 equal to the digest.
 Any mismatch is `corrupt`.
@@ -826,7 +826,7 @@ that pack. The remaining space holds the pack identities and page mappings.
   were complete tables. Reject conflicts as `corrupt`. Never retry a failed
   integrity check with a different checksum source or base data.
 
-### Read-only session subset
+### Version 3 trees
 
 Commit version 3 uses the version 1 layout and string limits, with only the
 optional parent flag. It requires 4 KiB pages, no external bindings, height 1
@@ -893,24 +893,28 @@ to `reuse`, it skips that stat and cannot detect later deletion or truncation.
 A failed pack check or range read evicts the pack's cached pages. A failed
 session read leaves the caller's buffer unchanged.
 
-The general node codec rejects scoped leaves. Commit encoding and opening a
-branch for update reject version 3 as unsupported. Existing writers emit only
-legacy formats. The following replacement policy is not implemented.
+### Scoped creation and incremental replacement
 
-### Replacement and splitting
+`map_policy_t::scoped` opts a branch writer into version 3. It can start from
+an empty native 4 KiB map (including genesis) or update a version 3 tree.
+Other policies refuse version 3 at writer open. The general node codec rejects
+scoped leaves. `encode_commit` rejects a scoped commit; `write_commit` selects
+`encode_scoped_commit` for it. The pack, ref and journal formats do not change.
 
-Start with aligned groups of four leaves. Copy only changed children and their
-ancestor paths. Reuse untouched child IDs and retain existing split boundaries
-on later edits. Apply the 12,320-byte ceiling to **each encoded object**, not
-to the sum of the objects written by one update.
+The writer retains the checksum table from each newly encoded pack, even when
+the table would not fit in a compact leaf. Each staged mapping takes only its
+own ordinal's checksum. On update, the writer verifies the old metadata on
+edited and boundary paths, trims discarded slots and overlays the last staged
+mapping of each page. It copies surviving claims directly from verified leaves,
+without fetching payloads or checksum tables from the old packs. This is not
+an audit of untouched siblings or a check of the inherited payload.
 
-If a valid child exceeds the ceiling, split that group into two aligned halves.
-Repeat for an oversized pair. If a single leaf still cannot fit, the writer may
-use a conventional leaf only after verifying the inherited pack data and
-checking retained mappings against the physical checksums. Only capacity
-exhaustion permits this fallback. A read, validation or upload failure must
-stop publication. Keep the existing immutable upload checks and conditional
-branch update.
+Unchanged subtrees keep their IDs. Each changed leaf fits in 12,320 bytes
+(`32 + 256 * 48` at full occupancy), so there is no splitting or fallback to
+conventional leaves. The writer prunes empty children. If no mapping remains,
+it publishes an ordinary version 1 commit with height zero, zero root ID and
+the requested EOF. This covers both truncation to zero and an all-hole file.
+A later scoped write can populate it again. See [the engine procedure](storage-engine.md#scoped-creation-and-updates).
 
 ### Dense prototype and compatibility boundary
 
@@ -933,7 +937,7 @@ verified packs in memory. It does not implement a remote reader.
 **The prototype has no persistent version or slot tag.** `CRC1` and the
 benchmark directory are not encodings accepted by ordinary readers or by the
 [private objperf bundle](objperf.md) (`OSBNDL01`). Existing compact leaves
-still require complete tables. The read-only subset above does not implement
+still require complete tables. Version 3 does not implement
 multi-leaf groups. Readers must reject unknown encodings rather than
 interpret them as holes. No existing object needs conversion.
 
@@ -945,10 +949,10 @@ interpret them as holes. No existing object needs conversion.
   versions listed. An unknown version, magic or tag is `corrupt`.
 - **Versions in use.** Packs and refs use version 1 only. Nodes use version 1
   (native pages and children) and version 2 (external pages and extents).
-  Commits use version 1, version 2 with Onion, or read-only version 3 as
+  Commits use version 1, version 2 with Onion, or scoped version 3 as
   described above. The version comes from the object's own content, never
   from its ancestry.
-- **Mixed trees.** Dense, bitmap and compact nodes, and version 1 and version 2
+- **Mixed trees.** In conventional trees, dense, bitmap and compact nodes, and version 1 and version 2
   nodes, can coexist in one tree. Existing objects are never rewritten.
 - **Legacy dense nodes** with empty slots remain readable. Rewriting one
   produces a different ID.

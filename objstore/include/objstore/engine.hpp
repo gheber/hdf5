@@ -52,7 +52,7 @@ struct engine_error_t {
 
 template <class T> using eresult_t = std::expected<T, engine_error_t>;
 
-enum class map_policy_t : std::uint8_t { fixed, hybrid };
+enum class map_policy_t : std::uint8_t { fixed, hybrid, scoped };
 
 // Thread-safe second level for pinned readers of one immutable store. The store must
 // outlive the cache, and the cache must outlive all sessions using it. Zero disables it.
@@ -94,7 +94,7 @@ struct engine_config_t {
     std::uint64_t pack_target_bytes = k_default_pack_target;
     base_verify_t base_verify       = base_verify_t::off;
     std::size_t   node_cache_max    = 1024;                // Private decoded nodes; zero disables this level.
-    map_policy_t  map_policy        = map_policy_t::fixed; // Promotion only. Readers follow stored slots.
+    map_policy_t  map_policy        = map_policy_t::fixed; // Scoped creates or updates native 4 KiB v3 trees.
     // Verified native pages per reader, direct-mapped by logical page modulo capacity.
     // Zero disables caching. Writers ignore this setting.
     std::size_t page_cache_max = 0;

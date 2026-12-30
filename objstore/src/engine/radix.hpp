@@ -41,6 +41,18 @@ struct radix_binding_t {
     std::uint64_t size;
 };
 
+// Claims survive leaf eviction and are shared by reads and the final cold rebuild of one pin.
+struct scoped_pack_claim_t {
+    std::uint32_t                          pages;
+    std::map<std::uint32_t, std::uint32_t> checksums;
+};
+using scoped_claims_t = std::map<sha256_t, scoped_pack_claim_t>;
+
+struct scoped_rebuild_t {
+    std::uint64_t    pinned_pages, final_pages;
+    scoped_claims_t &claims;
+};
+
 // One per session. The store outlives the index; roots are values, not mutable index state.
 class radix_t {
   public:
@@ -56,19 +68,20 @@ class radix_t {
     eresult_t<std::optional<radix_slot_t>> lookup(radix_root_t root, std::uint64_t page,
                                                   node_cache_t *shared = nullptr);
 
-    // Scoped (read-only version 3) trees: descend the conventional interior levels to the leaf
-    // object for `page`. Interior nodes must hold only children below mask_from. nullopt is a hole.
-    // The caller loads and verifies the scoped leaf itself, so no leaf is cached here.
+    // Scoped (version 3) trees: descend the conventional interior levels to the leaf
+    // object for `page`. Interior nodes must hold only children below the pinned EOF. nullopt is a hole.
     eresult_t<std::optional<sha256_t>> scoped_leaf(radix_root_t root, std::uint64_t page,
-                                                   std::uint64_t mask_from, unsigned &depth);
-    void                               scoped_read(std::size_t decoded_bytes) noexcept;
+                                                   std::uint64_t pinned_pages, unsigned &depth);
+    eresult_t<scoped_leaf_t> fetch_scoped(const sha256_t &id, std::uint64_t base, std::uint64_t pages,
+                                          scoped_claims_t &claims, std::size_t &size, bool rebuilding);
     void finish_scoped(std::uint64_t page, unsigned depth, const scoped_leaf_t &leaf) noexcept;
 
     // Retain inherited pages below mask_from, then install strictly increasing staged page slots.
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
     eresult_t<radix_root_t> rebuild(radix_root_t root, std::uint64_t mask_from,
                                     std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr,
-                                    map_policy_t policy = map_policy_t::fixed);
+                                    map_policy_t policy = map_policy_t::fixed,
+                                    const scoped_rebuild_t *scoped = nullptr);
 
     const index_stats_t *index_stats(std::size_t   scoped_nodes = 0,
                                      std::uint64_t scoped_bytes = 0) const noexcept;
@@ -93,7 +106,8 @@ class radix_t {
     eresult_t<radix_root_t> copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base,
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       staged_ledger_t *ledger, map_policy_t policy, bool at_root,
-                                      bool replacing = false, const node_slot_t *extent = nullptr,
+                                      const scoped_rebuild_t *scoped, bool replacing = false,
+                                      const node_slot_t *extent = nullptr,
                                       std::optional<write_object_result_t> *pending_sibling = nullptr);
 
     object_store_t                      &store_;
