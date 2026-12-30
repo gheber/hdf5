@@ -151,10 +151,9 @@ result_t<std::vector<std::byte>> encode_pack(std::uint8_t               page_log
 result_t<pack_header_t> decode_pack_header(std::span<const std::byte> hdr64) noexcept;
 
 // Scoped staging also needs tables too large for a conventional compact leaf.
-result_t<std::optional<leaf_pack_t>> leaf_pack_from_encoded(const sha256_t            &id,
-                                                            std::span<const std::byte> encoded,
-                                                            bool scoped = false);
-result_t<std::vector<std::byte>>     encode_node(const node_t &node);
+result_t<std::optional<leaf_pack_t>>
+leaf_pack_from_encoded(const sha256_t &id, std::span<const std::byte> encoded, bool scoped = false);
+result_t<std::vector<std::byte>> encode_node(const node_t &node);
 // Legacy walkers must not mistake extents for child nodes.
 result_t<node_t> decode_node(std::span<const std::byte> bytes) noexcept;
 // Pass the commit geometry. The reader must still verify object bounds and bindings.

@@ -126,7 +126,7 @@ prepare_advance(session_impl_t &s)
     if (auto staged = s.stage_packs(); !staged)
         return std::unexpected(std::move(staged.error()));
 
-    const bool scoped = s.config.map_policy == map_policy_t::scoped;
+    const bool                scoped = s.config.map_policy == map_policy_t::scoped;
     std::vector<radix_edit_t> edits;
     if (s.staged.size() > edits.max_size())
         return std::unexpected(argument_error(reason_t::overflow));
@@ -141,16 +141,16 @@ prepare_advance(session_impl_t &s)
         if (s.suspect_packs.contains(slot.object_id) &&
             checked.emplace(slot.object_id, slot.byte_offset).second) {
             scratch.resize(s.geometry.size());
-            auto read = read_pack_page(s.store, format_hex64(slot.object_id), slot.byte_offset,
-                                       s.geometry.size(), scratch, &s.headers, 1,
-                                       scoped ? slot.pack.get() : nullptr);
+            auto read =
+                read_pack_page(s.store, format_hex64(slot.object_id), slot.byte_offset, s.geometry.size(),
+                               scratch, &s.headers, 1, scoped ? slot.pack.get() : nullptr);
             if (!read)
                 return std::unexpected(store_error(std::move(read.error())));
         }
         edits.push_back({page, slot, slot.pack.get()});
     }
     const scoped_rebuild_t bounds{s.geometry.ceil_page(s.snapshot.eof), s.geometry.ceil_page(s.eof),
-                                   s.scoped_claims};
+                                  s.scoped_claims};
     auto root = s.radix.rebuild(s.root(), s.mask_from, edits, &s.ledger, s.config.map_policy,
                                 scoped ? &bounds : nullptr);
     if (!root)

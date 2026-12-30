@@ -147,9 +147,9 @@ struct session_impl_t {
         std::size_t                        encoded_size;
         std::list<std::uint64_t>::iterator recency{};
     };
-    std::map<std::uint64_t, cached_leaf_t> scoped_leaves;
-    std::list<std::uint64_t>               scoped_lru;
-    std::uint64_t                          scoped_bytes = 0;
+    std::map<std::uint64_t, cached_leaf_t>     scoped_leaves;
+    std::list<std::uint64_t>                   scoped_lru;
+    std::uint64_t                              scoped_bytes = 0;
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
     result_t<void> read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
                                    std::span<std::byte> payload);

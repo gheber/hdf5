@@ -945,7 +945,7 @@ scoped_writer()
 
     engine_config_t scoped_cfg;
     scoped_cfg.map_policy = map_policy_t::scoped;
-    auto writer           = session_t::open_branch_write(*f.store, *owner.journal, "scoped", scoped_cfg).value();
+    auto writer = session_t::open_branch_write(*f.store, *owner.journal, "scoped", scoped_cfg).value();
 
     // Partial pages in three leaves: page 1 (leaf 0), page 300 (leaf 1) and page 66000 (leaf 257, height 3).
     struct piece_t {
@@ -953,11 +953,9 @@ scoped_writer()
         std::size_t   len;
         std::uint8_t  fill;
     };
-    const std::array<piece_t, 4> pieces{{{1, 10, 100, 0x11},
-                                         {1, 4000, 96, 0x12},
-                                         {300, 0, 1, 0x21},
-                                         {66000, page - 7, 4, 0x31}}};
-    const std::uint64_t          eof = 66001 * page - 3;
+    const std::array<piece_t, 4> pieces{
+        {{1, 10, 100, 0x11}, {1, 4000, 96, 0x12}, {300, 0, 1, 0x21}, {66000, page - 7, 4, 0x31}}};
+    const std::uint64_t eof = 66001 * page - 3;
     CHECK(writer->set_eoa(eof));
     for (const auto &p : pieces) {
         const bytes_t data(p.len, std::byte{p.fill});
@@ -1016,8 +1014,16 @@ scoped_writer_refusals()
     scoped_cfg.map_policy = map_policy_t::scoped;
     struct bundle_store_test_t : counted_store_t, bundle_store_t {
         using counted_store_t::counted_store_t;
-        bool uses_bundle() const noexcept override { return true; }
-        bool bundle_readback() const noexcept override { return false; }
+        bool
+        uses_bundle() const noexcept override
+        {
+            return true;
+        }
+        bool
+        bundle_readback() const noexcept override
+        {
+            return false;
+        }
     } bundled(*f.store);
     auto reject_bundle = [&] {
         check_error(session_t::open_branch_write(bundled, *owner.journal, "scoped", scoped_cfg),
@@ -1037,8 +1043,8 @@ scoped_writer_refusals()
     for (auto policy : {map_policy_t::fixed, map_policy_t::hybrid}) {
         engine_config_t cfg;
         cfg.map_policy = policy;
-        check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", cfg), errc_t::unsupported,
-                    reason_t::read_only);
+        check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", cfg),
+                    errc_t::unsupported, reason_t::read_only);
     }
     check_error(session_t::open_branch_write(*f.store, *owner.journal, "scoped", {}), errc_t::unsupported,
                 reason_t::read_only);
@@ -1114,14 +1120,15 @@ scoped_updates()
     constexpr auto near_leaf = 256 * page;
     constexpr auto far_leaf  = 65536 * page;
     constexpr auto eof       = far_leaf + page;
-    auto snapshot = [&](const sha256_t &id, std::uint64_t size) {
+    auto           snapshot  = [&](const sha256_t &id, std::uint64_t size) {
         auto reader = session_t::open_commit(*f.store, id, {}).value();
         CHECK(reader->eof() == size && reader->set_eoa(eof));
         return reader;
     };
-    const bytes_t neighbor(page, std::byte{11}), near_data(page, std::byte{22}), far_data(page, std::byte{33});
+    const bytes_t neighbor(page, std::byte{11}), near_data(page, std::byte{22}),
+        far_data(page, std::byte{33});
     std::vector<std::pair<sha256_t, bytes_t>> history;
-    bytes_t expected(page, std::byte{44});
+    bytes_t                                   expected(page, std::byte{44});
     {
         auto writer = open(*f.store, eof);
         CHECK(writer->write(0, expected));
@@ -1143,9 +1150,9 @@ scoped_updates()
                           root.slots[1].object_id, dir.slots[1].object_id};
     };
     for (auto fill : {std::byte{55}, std::byte{66}}) {
-        const auto before = path(history.back().first);
+        const auto     before = path(history.back().first);
         update_store_t calls(*f.store);
-        auto writer = open(calls, eof);
+        auto           writer = open(calls, eof);
         std::ranges::fill(expected, fill);
         CHECK(writer->write(0, expected) && writer->flush());
         const auto id = publish(*writer);
@@ -1155,18 +1162,22 @@ scoped_updates()
         // Re-uploading an unchanged object keeps the same digest, so check the PUTs directly.
         auto put_count = [&](immutable_kind_t kind, const sha256_t &digest) {
             const auto hex = format_hex64(digest);
-            return std::ranges::count_if(calls.puts, [&](const auto &p) { return p.kind == kind && p.id == hex; });
+            return std::ranges::count_if(calls.puts,
+                                         [&](const auto &p) { return p.kind == kind && p.id == hex; });
         };
-        CHECK(calls.puts.size() == 5 && calls.pack_sizes == std::vector<std::size_t>{k_pack_header_bytes + page + 4});
+        CHECK(calls.puts.size() == 5 &&
+              calls.pack_sizes == std::vector<std::size_t>{k_pack_header_bytes + page + 4});
         CHECK(put_count(immutable_kind_t::commit, id) == 1);
         for (unsigned i = 0; i < 3; ++i) {
             CHECK(put_count(immutable_kind_t::node, after[i]) == 1);
             CHECK(before[i] != after[i]);
-            CHECK(std::ranges::find(calls.inherited_nodes, format_hex64(before[i])) != calls.inherited_nodes.end());
+            CHECK(std::ranges::find(calls.inherited_nodes, format_hex64(before[i])) !=
+                  calls.inherited_nodes.end());
         }
         CHECK(before[3] == after[3] && before[4] == after[4]);
         for (const auto &id : calls.inherited_nodes)
-            CHECK(id == format_hex64(before[0]) || id == format_hex64(before[1]) || id == format_hex64(before[2]));
+            CHECK(id == format_hex64(before[0]) || id == format_hex64(before[1]) ||
+                  id == format_hex64(before[2]));
     }
     {
         auto writer = open(*f.store, eof);
@@ -1179,15 +1190,15 @@ scoped_updates()
         history.emplace_back(publish(*writer), expected);
     }
 
-    constexpr auto cut = page + 37;
-    auto resize = [&](std::uint64_t size, bool mapped = true) {
+    constexpr auto cut    = page + 37;
+    auto           resize = [&](std::uint64_t size, bool mapped = true) {
         auto writer = open(*f.store, size);
         CHECK(writer->truncate() && writer->eof() == size);
         return publish(*writer, mapped);
     };
     const auto shortened = resize(cut);
     const auto restored  = resize(eof);
-    bytes_t prefix = neighbor;
+    bytes_t    prefix    = neighbor;
     std::fill(prefix.begin() + 37, prefix.end(), std::byte{});
     for (const auto &id : {shortened, restored}) {
         auto reader = snapshot(id, id == shortened ? cut : eof);
@@ -1198,7 +1209,7 @@ scoped_updates()
     }
     // Populate a hole in a new directory after re-extension, then drop the entire tree.
     constexpr auto sparse = 32768 * page;
-    bytes_t sparse_page(page);
+    bytes_t        sparse_page(page);
     sparse_page[17] = std::byte{77};
     sha256_t sparse_id;
     {
@@ -1222,8 +1233,8 @@ scoped_updates()
     check_bytes(*latest, far_leaf, tail);
 
     // Trimming the only mapped page leaves a conventional empty root with a nonzero EOF.
-    const auto holes = resize(cut, false);
-    auto reopened = session_t::open_branch_read(*f.store, spec.branch, {}).value();
+    const auto holes    = resize(cut, false);
+    auto       reopened = session_t::open_branch_read(*f.store, spec.branch, {}).value();
     CHECK(reopened->pinned_commit() == holes && reopened->eof() == cut && reopened->set_eoa(cut));
     check_bytes(*reopened, 0, bytes_t(cut));
 

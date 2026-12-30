@@ -120,10 +120,10 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     auto session                    = open_commit(store, ref->head.tip_commit_id, writer_config);
     if (!session)
         return session;
-    auto      &s        = *(*session)->impl_;
+    auto &s = *(*session)->impl_;
     if (s.snapshot.scoped && config.map_policy != map_policy_t::scoped)
-        return std::unexpected(
-            engine_error_t{errc_t::unsupported, reason_t::read_only, "scoped snapshot requires scoped writer"});
+        return std::unexpected(engine_error_t{errc_t::unsupported, reason_t::read_only,
+                                              "scoped snapshot requires scoped writer"});
     // A height-zero native map has nothing to convert, including after a trim to holes.
     if (config.map_policy == map_policy_t::scoped &&
         (s.geometry.log2() != k_extent_page_log2 || (!s.snapshot.scoped && s.snapshot.height) ||
@@ -408,7 +408,7 @@ session_impl_t::locate_scoped(std::uint64_t page)
     if (!*found)
         return std::nullopt;
     std::size_t size = 0;
-    auto leaf = radix.fetch_scoped(**found, page - slot, pages, scoped_claims, size, false);
+    auto        leaf = radix.fetch_scoped(**found, page - slot, pages, scoped_claims, size, false);
     if (!leaf)
         return std::unexpected(std::move(leaf.error()));
     ++depth;
@@ -556,9 +556,9 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (cacheable || out.size() != geometry.size())
         partial.resize(geometry.size());
     auto target = partial.empty() ? out : std::span(partial);
-    auto read = scoped ? read_scoped_run(slot.object_id, id, slot.byte_offset, target)
-                       : read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers,
-                                        required_pages, slot.pack.get());
+    auto read   = scoped ? read_scoped_run(slot.object_id, id, slot.byte_offset, target)
+                         : read_pack_page(store, id, slot.byte_offset, geometry.size(), target, &headers,
+                                          required_pages, slot.pack.get());
     if (!read)
         return pack_error(std::move(read.error()));
     if (!partial.empty())
@@ -1230,7 +1230,8 @@ staged_writer_t::pack(object_store_t &store, staged_ledger_t &ledger, std::uint8
                       std::span<const std::byte> payload, std::shared_ptr<const leaf_pack_t> &metadata,
                       bool scoped)
 {
-    return finish(store, &ledger, immutable_kind_t::pack, upload_pack(store, log2, payload, metadata, scoped));
+    return finish(store, &ledger, immutable_kind_t::pack,
+                  upload_pack(store, log2, payload, metadata, scoped));
 }
 
 eresult_t<void>
@@ -1264,9 +1265,8 @@ session_impl_t::stage_packs()
         // them independently; never clear or reuse a vetoed publication ledger.
         std::shared_ptr<const leaf_pack_t> pack;
         staged_ledger_t                    discarded;
-        auto                               written =
-            staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack,
-                                  s.config.map_policy == map_policy_t::scoped);
+        auto written = staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(),
+                                             payload, pack, s.config.map_policy == map_policy_t::scoped);
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

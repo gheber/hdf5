@@ -80,7 +80,7 @@ class radix_t {
     // Pass geometry.page_limit() for no trim. Neither the input root nor any ref is changed.
     eresult_t<radix_root_t> rebuild(radix_root_t root, std::uint64_t mask_from,
                                     std::span<const radix_edit_t> edits, staged_ledger_t *ledger = nullptr,
-                                    map_policy_t policy = map_policy_t::fixed,
+                                    map_policy_t            policy = map_policy_t::fixed,
                                     const scoped_rebuild_t *scoped = nullptr);
 
     const index_stats_t *index_stats(std::size_t   scoped_nodes = 0,
@@ -107,7 +107,7 @@ class radix_t {
                                       std::uint64_t mask_from, std::span<const radix_edit_t> edits,
                                       staged_ledger_t *ledger, map_policy_t policy, bool at_root,
                                       const scoped_rebuild_t *scoped, bool replacing = false,
-                                      const node_slot_t *extent = nullptr,
+                                      const node_slot_t                    *extent          = nullptr,
                                       std::optional<write_object_result_t> *pending_sibling = nullptr);
 
     object_store_t                      &store_;

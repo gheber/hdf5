@@ -86,7 +86,8 @@ validate_scoped(scoped_claims_t &claims, std::uint64_t base, std::uint64_t pages
             }
         }
         auto &claim = pending.try_emplace(m->id, m->pages).first->second;
-        if (claim.pages != m->pages || claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
+        if (claim.pages != m->pages ||
+            claim.checksums.try_emplace(m->ordinal, m->crc).first->second != m->crc)
             return corrupt("conflicting scoped pack claims");
     }
     claims.merge(pending);
@@ -463,8 +464,9 @@ radix_t::fetch_scoped(const sha256_t &id, std::uint64_t base, std::uint64_t page
                       std::size_t &size, bool rebuilding)
 {
     auto wire = store_.get_immutable(immutable_kind_t::node, format_hex64(id), k_max_node_bytes);
-    auto leaf = wire ? decode_scoped_leaf(*wire, &id) : result_t<scoped_leaf_t>{std::unexpected(wire.error())};
-    size      = leaf ? wire->size() : 0;
+    auto leaf =
+        wire ? decode_scoped_leaf(*wire, &id) : result_t<scoped_leaf_t>{std::unexpected(wire.error())};
+    size = leaf ? wire->size() : 0;
     if (observations_) {
         auto &stats = observations_->stats;
         ++stats.lookups[0];
@@ -590,7 +592,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         std::size_t   size    = 0;
         bool          changed = !old.height;
         if (old.height) {
-            auto loaded = fetch_scoped(old.root_node_id, base, scoped->pinned_pages, scoped->claims, size, true);
+            auto loaded =
+                fetch_scoped(old.root_node_id, base, scoped->pinned_pages, scoped->claims, size, true);
             if (!loaded)
                 return std::unexpected(std::move(loaded.error()));
             leaf = std::move(*loaded);
@@ -608,7 +611,7 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             std::uint32_t crc = 0;
             for (unsigned j = 0; j < 4; ++j)
                 crc |= std::to_integer<std::uint32_t>(pack->crcs[4 * ordinal + j]) << (8 * j);
-            auto &slot = leaf[edit.page - base];
+            auto                  &slot = leaf[edit.page - base];
             const scoped_mapping_t next{pack->id, pack->header.page_count,
                                         static_cast<std::uint32_t>(ordinal), crc};
             changed |= slot != next;
@@ -623,7 +626,8 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
         if (replacing) {
             auto bytes = encode_scoped_leaf(leaf);
             if (!bytes)
-                return std::unexpected(engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
+                return std::unexpected(
+                    engine_error_t{bytes.error().code, reason_t::none, bytes.error().message});
             auto id = sha256(*bytes);
             if (!id)
                 return std::unexpected(engine_error_t{id.error().code, reason_t::none, id.error().message});
@@ -714,11 +718,11 @@ radix_t::copy_path(radix_root_t old, std::uint8_t height, std::uint64_t base, st
             const auto *source = is_extent(slot.kind) ? &slot : nullptr;
             if (!child.height && group.empty() && !source)
                 continue;
-            const bool collapse = at_root && i == 0 && !occupied &&
-                                  (!scoped || scoped->final_pages <= (1ULL << shift));
-            const bool pair     = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
-            auto result = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
-                                    scoped, replacing, source, pair ? &pending : nullptr);
+            const bool collapse =
+                at_root && i == 0 && !occupied && (!scoped || scoped->final_pages <= (1ULL << shift));
+            const bool pair = node.level == 1 && !collapse && ledger && store_.concurrent_sibling_heads();
+            auto result     = copy_path(child, node.level, start, mask_from, group, ledger, policy, collapse,
+                                        scoped, replacing, source, pair ? &pending : nullptr);
             if (!result || collapse)
                 return result;
             if (result->height)
