@@ -843,7 +843,7 @@ branch update.
 
 ### Dense prototype and compatibility boundary
 
-The [offline prototype](../bench/subtree_prototype.cpp) uses this private
+The offline prototype (`subtree_prototype.cpp`, not part of this tree) uses this private
 little-endian layout. The directory supplies the span of `P` logical pages
 (256, 512 or 1,024). Position in the record array gives the logical offset.
 

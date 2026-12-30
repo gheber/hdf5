@@ -1,11 +1,11 @@
 # Read an experimental scoped snapshot from S3
 
-Build and run the offline test from the workspace root:
+Build and run the offline test from the repository root. `BUILD` is an external build directory and `CRT` is the CRT installation:
 
 ```sh
-build=build/objstore/release/scoped-153544
-bash worktrees/hdf5/integrate/scoped-153544/objstore/bench/scoped/remote.sh \
-    "$build" build/objstore/deps/crt-install
+build=/path/to/external/build   # BUILD
+crt=/path/to/crt-install       # CRT
+bash objstore/bench/scoped/remote.sh "$build" "$crt"
 ```
 
 The script builds the native S3 backend and both CLIs under `$build/remote`.

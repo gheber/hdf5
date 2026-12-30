@@ -4,11 +4,11 @@ This experiment stores a page's CRC-32C beside its logical mapping. A range read
 
 ## Build and check
 
-Run `bash run.sh EXTERNAL_CODEC_BUILD_DIR` from this directory, or use these paths from the workspace root:
+Run `bash run.sh EXTERNAL_CODEC_BUILD_DIR` from this directory, or from the repository root with an external build directory of your choice:
 
 ```bash
-build="$PWD/build/objstore/release/scoped-153544/codec"
-bash worktrees/hdf5/integrate/scoped-153544/objstore/bench/scoped/run.sh "$build"
+build=/path/to/external/build/codec   # outside the repository
+bash objstore/bench/scoped/run.sh "$build"
 ```
 
 Supply a writable external build directory with a matching `libobjstore_store.a`. The script uses `g++ -std=c++23 -O2`, OpenSSL (`-lcrypto`), zlib (`-lz`) and Python 3 with assertions enabled. It leaves `scoped` and `qualify` in that directory. It removes its unique scratch directory, including intermediate objects and test stores, on exit.
