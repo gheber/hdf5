@@ -3,7 +3,9 @@
 #include <concepts>
 #include <cstring>
 #include <future>
+#include <map>
 #include <new>
+#include <set>
 #include <thread>
 #include <string_view>
 #include <utility>
@@ -774,7 +776,160 @@ decode_scoped_leaf(bytes_t bytes, const sha256_t *expected_id) noexcept
 }
 
 namespace {
+constexpr std::string_view dense_magic = "H5OSDRR1";
+constexpr std::uint16_t dense_version = 4;
 constexpr std::uint16_t scoped_version = 3;
+
+bool
+valid_scoped_span(const commit_t &commit)
+{
+    if (!commit.eof || !commit.height || commit.height > k_max_scoped_height)
+        return false;
+    const auto last = (commit.eof - 1) >> k_extent_page_log2;
+    return commit.dense_root ? commit.height == 1 && last < k_max_dense_pages
+                             : !(last >> (8 * commit.height));
+}
+} // namespace
+
+result_t<std::optional<std::vector<std::byte>>>
+encode_dense_root(std::span<const scoped_mapping_t> pages)
+{
+    if (pages.empty())
+        return codec_error(errc_t::invalid_argument, "empty dense root");
+    if (pages.size() > k_max_dense_pages)
+        return std::nullopt;
+    struct run_t {
+        std::uint16_t count, index;
+        std::uint32_t ordinal;
+    };
+    std::vector<run_t> runs;
+    std::map<sha256_t, std::uint16_t> indices;
+    std::vector<const scoped_mapping_t *> dictionary;
+    std::map<std::pair<std::uint16_t, std::uint32_t>, std::uint32_t> claims;
+    bool alias = false;
+    for (const auto &m : pages) {
+        if (is_all_zero(m.id) || m.pages > (k_max_pack_payload_bytes >> k_extent_page_log2) ||
+            m.ordinal >= m.pages)
+            return codec_error(errc_t::invalid_argument, "invalid dense mapping");
+        auto [entry, fresh] = indices.try_emplace(m.id, dictionary.size());
+        const auto index = entry->second;
+        if (fresh)
+            dictionary.push_back(&m);
+        else if (dictionary[index]->pages != m.pages)
+            return codec_error(errc_t::invalid_argument, "conflicting dense geometry");
+        auto [claim, unique] = claims.try_emplace({index, m.ordinal}, m.crc);
+        if (claim->second != m.crc)
+            return codec_error(errc_t::invalid_argument, "conflicting dense checksum");
+        alias |= !unique;
+        if (!runs.empty() && runs.back().index == index && runs.back().ordinal + runs.back().count == m.ordinal)
+            ++runs.back().count;
+        else
+            runs.push_back({1, index, m.ordinal});
+    }
+    const auto size = k_node_header_bytes + 36 * dictionary.size() + 8 * runs.size() + 4 * pages.size();
+    if (alias || size > k_max_node_bytes)
+        return std::nullopt;
+    std::vector<std::byte> bytes(size);
+    write_prefix(bytes, dense_magic);
+    bytes[10] = std::byte{k_extent_page_log2};
+    write_le(bytes, 12, static_cast<std::uint32_t>(pages.size()));
+    write_le(bytes, 16, static_cast<std::uint32_t>(dictionary.size()));
+    write_le(bytes, 20, static_cast<std::uint32_t>(runs.size()));
+    write_crc(buffer_t(bytes).first(k_node_header_bytes));
+    auto pos = k_node_header_bytes;
+    for (auto m : dictionary) {
+        write_id(bytes, pos, m->id);
+        write_le(bytes, pos + 32, m->pages);
+        pos += 36;
+    }
+    for (auto run : runs) {
+        write_le(bytes, pos, run.count);
+        write_le(bytes, pos + 2, run.index);
+        write_le(bytes, pos + 4, run.ordinal);
+        pos += 8;
+    }
+    for (const auto &m : pages) {
+        write_le(bytes, pos, m.crc);
+        pos += 4;
+    }
+    return bytes;
+}
+
+static result_t<dense_root_t>
+parse_dense_root(bytes_t bytes, const sha256_t *expected_id, std::uint64_t expected_pages)
+{
+    if (bytes.size() > k_max_node_bytes)
+        return codec_error(errc_t::corrupt, "oversized dense root");
+    if (bytes.size() < k_node_header_bytes)
+        return codec_error(errc_t::short_object, "short dense header");
+    const auto pages = read_le<std::uint32_t>(bytes, 12);
+    const auto packs = read_le<std::uint32_t>(bytes, 16);
+    const auto runs  = read_le<std::uint32_t>(bytes, 20);
+    if (!valid_header(bytes.first(k_node_header_bytes), dense_magic) ||
+        bytes[10] != std::byte{k_extent_page_log2} || bytes[11] != std::byte{} ||
+        !reserved_zero(bytes.subspan(24, 4)) || !pages || (expected_id && pages != expected_pages) ||
+        pages > k_max_dense_pages || !packs || packs > runs || runs > pages)
+        return codec_error(errc_t::corrupt, "invalid dense header or span");
+    const auto size = k_node_header_bytes + 36 * packs + 8 * runs + 4 * pages;
+    if (size > k_max_node_bytes)
+        return codec_error(errc_t::corrupt, "oversized dense declaration");
+    if (bytes.size() != size)
+        return codec_error(bytes.size() < size ? errc_t::short_object : errc_t::corrupt, "invalid dense size");
+    if (expected_id) {
+        auto digest = sha256(bytes);
+        if (!digest)
+            return std::unexpected(std::move(digest.error()));
+        if (*digest != *expected_id)
+            return codec_error(errc_t::corrupt, "dense root digest mismatch");
+    }
+    auto pos = k_node_header_bytes;
+    std::vector<scoped_mapping_t> dictionary(packs);
+    std::set<sha256_t> ids;
+    for (auto &m : dictionary) {
+        read_id(bytes, pos, m.id);
+        m.pages = read_le<std::uint32_t>(bytes, pos + 32);
+        if (is_all_zero(m.id) || !ids.insert(m.id).second || !m.pages ||
+            m.pages > (k_max_pack_payload_bytes >> k_extent_page_log2))
+            return codec_error(errc_t::corrupt, "invalid dense dictionary");
+        pos += 36;
+    }
+    dense_root_t result;
+    result.reserve(pages);
+    std::set<std::pair<std::uint16_t, std::uint32_t>> used;
+    unsigned next = 0;
+    const auto checksums = bytes.last(4 * pages);
+    for (unsigned i = 0; i < runs; ++i, pos += 8) {
+        const auto count = read_le<std::uint16_t>(bytes, pos);
+        const auto index = read_le<std::uint16_t>(bytes, pos + 2);
+        const auto first = read_le<std::uint32_t>(bytes, pos + 4);
+        if (!count || count > pages - result.size() || index >= packs || index > next)
+            return codec_error(errc_t::corrupt, "invalid dense run");
+        next += index == next;
+        const auto &pack = dictionary[index];
+        if (first >= pack.pages || count > pack.pages - first ||
+            (!result.empty() && result.back().id == pack.id && result.back().ordinal + 1 == first))
+            return codec_error(errc_t::corrupt, "invalid or nonmaximal dense run");
+        for (unsigned j = 0; j < count; ++j) {
+            if (!used.emplace(index, first + j).second)
+                return codec_error(errc_t::corrupt, "overlapping dense runs");
+            result.push_back({pack.id, pack.pages, first + j, read_le<std::uint32_t>(checksums, 4 * result.size())});
+        }
+    }
+    if (next != packs || result.size() != pages)
+        return codec_error(errc_t::corrupt, "unused dense entry or incomplete span");
+    return result;
+}
+
+result_t<dense_root_t>
+decode_dense_root(bytes_t bytes, const sha256_t &expected_id, std::uint64_t expected_pages)
+{
+    return parse_dense_root(bytes, &expected_id, expected_pages);
+}
+
+bool
+format_detail::valid_dense_root(bytes_t bytes)
+{
+    return parse_dense_root(bytes, nullptr, 0).has_value();
 }
 
 static result_t<std::vector<std::byte>>
@@ -843,7 +998,7 @@ encode_commit_fields(const commit_t &commit, std::uint16_t version)
 result_t<std::vector<std::byte>>
 encode_commit(const commit_t &commit)
 {
-    if (commit.scoped)
+    if (commit.scoped || commit.dense_root)
         return codec_error(errc_t::unsupported, "scoped commit requires scoped encoder");
     return encode_commit_fields(commit, commit.onion_v1 ? k_format_version_v2 : k_format_version_v1);
 }
@@ -852,10 +1007,9 @@ result_t<std::vector<std::byte>>
 encode_scoped_commit(const commit_t &commit)
 {
     if (!commit.scoped || commit.page_log2 != k_extent_page_log2 || commit.base || commit.onion_v1 ||
-        !commit.height || commit.height > k_max_scoped_height || !commit.eof ||
-        ((commit.eof - 1) >> k_extent_page_log2) >> (8 * commit.height))
+        !valid_scoped_span(commit))
         return codec_error(errc_t::invalid_argument, "invalid scoped commit");
-    return encode_commit_fields(commit, scoped_version);
+    return encode_commit_fields(commit, commit.dense_root ? dense_version : scoped_version);
 }
 
 result_t<std::size_t>
@@ -863,7 +1017,7 @@ format_detail::commit_size(bytes_t bytes) noexcept
 {
     if (bytes.size() < k_commit_header_bytes)
         return codec_error(errc_t::short_object, "short commit header");
-    if (!valid_header(bytes.first(k_commit_header_bytes), commit_magic, scoped_version))
+    if (!valid_header(bytes.first(k_commit_header_bytes), commit_magic, dense_version))
         return codec_error(errc_t::corrupt, "invalid commit header");
 
     const bool     v2          = read_le<std::uint16_t>(bytes, 8) == k_format_version_v2;
@@ -876,7 +1030,7 @@ format_detail::commit_size(bytes_t bytes) noexcept
         var_bytes < (v2 ? k_min_commit_var_bytes_v2 : k_min_commit_var_bytes) ||
         var_bytes > (v2 ? k_max_commit_var_bytes_v2 : k_max_commit_var_bytes))
         return codec_error(errc_t::corrupt, "invalid commit header fields");
-    if (read_le<std::uint16_t>(bytes, 8) == scoped_version &&
+    if (read_le<std::uint16_t>(bytes, 8) >= scoped_version &&
         (bytes[10] != std::byte{k_extent_page_log2} || bytes[11] < std::byte{1} ||
          bytes[11] > std::byte{k_max_scoped_height} || (flags & ~k_commit_has_parent)))
         return codec_error(errc_t::corrupt, "invalid scoped commit");
@@ -912,11 +1066,10 @@ try {
     if (!valid_root(commit))
         return codec_error(errc_t::corrupt, "inconsistent commit root");
 
-    commit.scoped = read_le<std::uint16_t>(bytes, 8) == scoped_version;
+    commit.scoped = read_le<std::uint16_t>(bytes, 8) >= scoped_version;
     commit.eof    = read_le<std::uint64_t>(bytes, 64);
-    // Height 7 and above span the whole 64-bit address space; never form the shift then.
-    if (commit.scoped &&
-        (!commit.eof || (commit.height < 7 && commit.eof > (1ULL << (12 + 8 * commit.height)))))
+    commit.dense_root = read_le<std::uint16_t>(bytes, 8) == dense_version;
+    if (commit.scoped && !valid_scoped_span(commit))
         return codec_error(errc_t::corrupt, "invalid scoped EOF");
     commit.base_limit = read_le<std::uint64_t>(bytes, 72);
     if (flags & k_commit_has_base)

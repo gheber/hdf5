@@ -132,6 +132,7 @@ result_t<void> read_pack_pages(object_store_t &store, std::string_view pack_id_h
                                pack_header_cache_t *hdr_cache = nullptr, std::size_t required_pages = 1,
                                const leaf_pack_t *leaf_pack = nullptr);
 
+result_t<write_object_result_t> write_dense_root(object_store_t &store, std::vector<std::byte> encoded);
 result_t<write_object_result_t> write_scoped_leaf(object_store_t &store, const scoped_leaf_t &leaf);
 result_t<write_object_result_t> write_node(object_store_t &store, const node_t &node);
 result_t<node_t>                read_node(object_store_t &store, std::string_view node_id_hex);

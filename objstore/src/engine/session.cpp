@@ -21,7 +21,7 @@ namespace {
 std::size_t
 scoped_leaf_capacity(const commit_t &snapshot, std::size_t budget)
 {
-    if (!snapshot.scoped || !budget)
+    if (!snapshot.scoped || snapshot.dense_root || !budget)
         return 0;
     // Keep one leaf even if the path does not fit. For deeper trees reserve room for other
     // directory paths too, so alternating between subtrees need not reload every ancestor.
@@ -110,7 +110,7 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     if (journal.fenced())
         return std::unexpected(
             engine_error_t{errc_t::uncertain, reason_t::journal_failed, "journal requires recovery"});
-    if (config.map_policy == map_policy_t::scoped && uses_node_bundle(store))
+    if (is_scoped(config.map_policy) && uses_node_bundle(store))
         return std::unexpected(argument_error(reason_t::bad_config));
     auto ref = read_ref(store, branch);
     if (!ref)
@@ -121,11 +121,12 @@ session_t::open_branch_write(object_store_t &store, local_journal_t &journal, st
     if (!session)
         return session;
     auto      &s        = *(*session)->impl_;
-    if (s.snapshot.scoped && config.map_policy != map_policy_t::scoped)
+    if ((s.snapshot.scoped && !is_scoped(config.map_policy)) ||
+        (s.snapshot.dense_root && config.map_policy != map_policy_t::scoped_adaptive))
         return std::unexpected(
             engine_error_t{errc_t::unsupported, reason_t::read_only, "scoped snapshot requires scoped writer"});
     // A height-zero native map has nothing to convert, including after a trim to holes.
-    if (config.map_policy == map_policy_t::scoped &&
+    if (is_scoped(config.map_policy) &&
         (s.geometry.log2() != k_extent_page_log2 || (!s.snapshot.scoped && s.snapshot.height) ||
          s.snapshot.base || s.snapshot.onion_v1))
         return std::unexpected(argument_error(reason_t::bad_config));
@@ -391,6 +392,13 @@ session_impl_t::locate_page(std::uint64_t page)
 eresult_t<std::optional<scoped_mapping_t>>
 session_impl_t::locate_scoped(std::uint64_t page)
 {
+    if (snapshot.dense_root) {
+        auto mapping = radix.lookup_dense(snapshot.root_node_id, page, geometry.ceil_page(snapshot.eof),
+                                          scoped_claims);
+        if (!mapping)
+            return std::unexpected(std::move(mapping.error()));
+        return *mapping;
+    }
     const auto group = page / k_node_fanout_m1;
     const auto slot  = page % k_node_fanout_m1;
     if (auto it = scoped_leaves.find(group); it != scoped_leaves.end()) {
@@ -486,7 +494,7 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
     if (auto current = staged.find(page); current != staged.end()) {
         // Scoped packs retain the exact encoded trailer, even when too large for a compact leaf.
         slot = current->second;
-        if (config.map_policy != map_policy_t::scoped)
+        if (!is_scoped(config.map_policy))
             slot.pack.reset();
     }
     else if (located) {
@@ -1266,7 +1274,7 @@ session_impl_t::stage_packs()
         staged_ledger_t                    discarded;
         auto                               written =
             staged_writer_t::pack(s.store, s.sticky ? discarded : s.ledger, s.geometry.log2(), payload, pack,
-                                  s.config.map_policy == map_policy_t::scoped);
+                                  is_scoped(s.config.map_policy));
         if (!written)
             return s.fail(std::move(written.error()));
         for (auto &[page, slot] : group) {

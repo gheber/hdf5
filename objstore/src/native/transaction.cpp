@@ -314,7 +314,7 @@ try {
     if (!out)
         return OS_INVALID;
     *out = nullptr;
-    if (!store || !selector || (policy != OS_MAP_FIXED && policy != OS_MAP_HYBRID) ||
+    if (!store || !selector || (policy < OS_MAP_FIXED || policy > OS_MAP_SCOPED_ADAPTIVE) ||
         (verify != 0 && verify != 1) ||
         (mode != OS_COMMIT && mode != OS_BRANCH && mode != OS_UPDATE && mode != OS_FORK))
         return OS_INVALID;
@@ -358,7 +358,9 @@ try {
         engine_config_t cfg;
         cfg.index_stats    = index_stats_enabled();
         cfg.page_cache_max = max_pages;
-        cfg.map_policy     = policy == OS_MAP_FIXED ? map_policy_t::fixed : map_policy_t::hybrid;
+        constexpr map_policy_t policies[] = {map_policy_t::fixed, map_policy_t::hybrid, map_policy_t::scoped,
+                                             map_policy_t::scoped_adaptive};
+        cfg.map_policy     = policies[policy];
         cfg.base_verify    = verify ? base_verify_t::on : base_verify_t::off;
         auto opened        = mode == OS_COMMIT ? session_t::open_commit(backend, t->pin, cfg)
                              : mode == OS_BRANCH

@@ -53,7 +53,7 @@ constexpr bool
 valid_node_size(std::uint64_t size) noexcept
 {
     constexpr auto prefix = k_node_header_bytes + k_node_bitmap_bytes;
-    return size == k_node_header_bytes + k_node_slot_bytes || // Single scoped mapping.
+    return size == k_node_header_bytes + k_node_slot_bytes || size == 84 || // Small scoped roots.
            (size >= k_node_header_bytes + 4 + 40 + 4 + 8 && size <= k_max_node_bytes && size % 4 == 0) ||
            (size >= prefix && size < k_node_total_bytes_m1 && (size - prefix) % k_node_slot_bytes == 0);
 }
@@ -118,7 +118,8 @@ struct commit_t {
     std::uint8_t                         height              = 0;
     std::string                          provenance;
     std::optional<commit_base_binding_t> onion_v1;
-    bool                                 scoped = false; // Version 3 uses a separate encoder.
+    bool                                 scoped     = false; // Versions 3 and 4 use a separate encoder.
+    bool                                 dense_root = false; // Version 4: one scoped root, no directories.
 };
 
 struct ref_head_t {
@@ -136,6 +137,13 @@ struct scoped_mapping_t {
 
     bool operator==(const scoped_mapping_t &) const noexcept = default;
 };
+// A dense root needs at least one dictionary entry and one run.
+inline constexpr std::size_t k_max_dense_pages = (k_max_node_bytes - k_node_header_bytes - 36 - 8) / 4;
+using dense_root_t = std::vector<scoped_mapping_t>;
+// nullopt means the mapping needs a tree (size limit or identical physical aliases).
+result_t<std::optional<std::vector<std::byte>>> encode_dense_root(std::span<const scoped_mapping_t> pages);
+result_t<dense_root_t> decode_dense_root(std::span<const std::byte> bytes, const sha256_t &expected_id,
+                                         std::uint64_t expected_pages);
 using scoped_leaf_t = std::array<std::optional<scoped_mapping_t>, k_node_fanout_m1>;
 result_t<std::vector<std::byte>> encode_scoped_leaf(const scoped_leaf_t &leaf);
 result_t<std::vector<std::byte>> encode_scoped_commit(const commit_t &commit);

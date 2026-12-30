@@ -190,7 +190,8 @@ genesis(const fs::path &root, uint8_t page_log2)
 
 #ifdef OBJSTORE_LIVE_S3_SLOTS
 void
-s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::path &root, uint8_t page_log2)
+s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::path &root, uint8_t page_log2,
+           int policy)
 {
     using namespace objstore;
     // A remote reader cannot resolve the local base. Publish the empty HDF5 image as native pages.
@@ -198,7 +199,10 @@ s3_genesis(os_store_t &store, const std::vector<std::byte> &bytes, const fs::pat
     spec.branch    = "main";
     spec.page_log2 = page_log2;
     check_setup(create_genesis(*store.backend, *store.journal, spec), root, "create S3 genesis");
-    auto writer = session_t::open_branch_write(*store.backend, *store.journal, spec.branch, {}).value();
+    engine_config_t cfg;
+    if (policy == OS_MAP_SCOPED_ADAPTIVE)
+        cfg.map_policy = map_policy_t::scoped_adaptive;
+    auto writer = session_t::open_branch_write(*store.backend, *store.journal, spec.branch, cfg).value();
     check(writer->set_eoa(bytes.size()) && writer->write(0, bytes), "stage S3 base image");
     check_setup(writer->publish(), root, "publish S3 base image", writer.get());
 }
@@ -724,6 +728,8 @@ try {
             w.map = OS_MAP_FIXED;
         else if (arg == "--map=bundle")
             w.bundle = true;
+        else if (arg == "--map=scoped-adaptive")
+            w.map = OS_MAP_SCOPED_ADAPTIVE;
         else if (arg == "--map=hybrid")
             w.map = OS_MAP_HYBRID;
         else if (number("--page-log2=", w.page_log2)) {
@@ -750,10 +756,10 @@ try {
         (options.contains("--map") ? w.map == OS_MAP_HYBRID || w.bundle : w.page_log2 == 15) &&
         w.elements == 1048576 && w.width == 1024;
     if (map_options &&
-        ((!port && !live_map) || duplicate || ((w.map == OS_MAP_HYBRID || w.bundle) && w.page_log2 != 12))) {
+        ((!port && !live_map) || duplicate || ((w.map != OS_MAP_FIXED || w.bundle) && w.page_log2 != 12))) {
         std::fprintf(
             stderr,
-            "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid or bundle only "
+            "--map and --page-log2 need --s3-loopback-port, no repeats, and hybrid, scoped-adaptive or bundle only "
             "with --page-log2=12; live S3 accepts only --map=hybrid, --map=bundle or --page-log2=15 alone "
             "with --elements=1048576 --update-elements=1024\n");
         return 2;
@@ -864,7 +870,7 @@ try {
             .boolean("s3_loopback", port != 0);
         out.emit(j);
 #ifdef OBJSTORE_LIVE_S3_SLOTS
-        s3_genesis(*store.ptr, bytes, root, uint8_t(w.page_log2));
+        s3_genesis(*store.ptr, bytes, root, uint8_t(w.page_log2), w.map);
 #endif
     }
     else {
