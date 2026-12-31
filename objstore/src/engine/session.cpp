@@ -1156,15 +1156,23 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
             return s.fail(std::move(prepared.error()));
     }
     while (!in.empty()) {
+        const auto              page   = g.page_of(addr);
         const auto              offset = g.offset_of(addr);
         const auto              n      = g.piece_len(offset, in.size());
         session_impl_t::bytes_t bytes(g.size());
+        bool                    reuse = false;
         if (n != g.size()) {
             if (auto read = s.resolve(addr - offset, bytes); !read)
                 return s.fail(std::move(read.error()));
+            // Only the patch can change this staged page. Zeros synthesized past EOF
+            // are not evidence of a match, and full replacements never read the old page.
+            reuse = addr + n <= s.eof && s.staged.contains(page) &&
+                    std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n));
         }
-        std::ranges::copy(in.first(n), bytes.begin() + offset);
-        pending.emplace_hint(pending.end(), g.page_of(addr), std::move(bytes));
+        if (!reuse) {
+            std::ranges::copy(in.first(n), bytes.begin() + offset);
+            pending.emplace_hint(pending.end(), page, std::move(bytes));
+        }
         addr += n;
         in = in.subspan(n);
     }
