@@ -462,16 +462,7 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
     const auto &claim        = scoped_claims.at(pack);
     const auto  size         = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
     const bool  warm         = payload.empty();
-    bool        check_on_get = false;
-#ifdef OBJSTORE_WITH_S3
-    const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-    check_on_get   = s3 && s3->checks_pack_size_on_get();
-#endif
-#ifdef OBJSTORE_LIVE_S3_SLOTS
-    // The slot reader always verifies the scoped claim's total on a nonempty checked GET.
-    if (!warm && dynamic_cast<const m7_s3::s3_slot_store_t *>(&store))
-        check_on_get = true;
-#endif
+    const bool  check_on_get = store.checks_pack_size_on_get();
     if (warm || !check_on_get) {
         auto actual = store.stat_immutable(immutable_kind_t::pack, id);
         if (!actual)

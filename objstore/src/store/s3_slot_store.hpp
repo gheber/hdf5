@@ -32,6 +32,12 @@ class s3_slot_store_t final : public objstore::object_store_t, public objstore::
 
     objstore::store_capabilities_t capabilities() const noexcept override;
     bool                           concurrent_sibling_heads() const noexcept override;
+    // The slot reader always verifies the checked total on a ranged GET.
+    bool
+    checks_pack_size_on_get() const noexcept override
+    {
+        return true;
+    }
     objstore::result_t<objstore::put_receipt_t>
     put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override;
     bool

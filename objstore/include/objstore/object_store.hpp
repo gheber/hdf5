@@ -94,6 +94,14 @@ class object_store_t {
         return false;
     }
 
+    // True only when get_checked_pack_range rejects any reply whose reported object total differs
+    // from checked_size, so a caller may skip the pack stat before a nonempty checked GET.
+    virtual bool
+    checks_pack_size_on_get() const noexcept
+    {
+        return false;
+    }
+
     virtual store_capabilities_t capabilities() const noexcept = 0;
 
     // Create if absent. Identical bytes succeed with created == false; different
