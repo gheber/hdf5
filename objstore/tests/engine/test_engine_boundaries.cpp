@@ -182,8 +182,8 @@ staged_rewrite(map_policy_t policy)
     engine_config_t cfg;
     cfg.map_policy = policy;
     counted_store_t calls(*f.store);
-    auto writer   = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
-    auto expected = t1_write_payload(1, 8192);
+    auto            writer   = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
+    auto            expected = t1_write_payload(1, 8192);
     CHECK(writer->set_eoa(expected.size()) && writer->write(0, expected) && writer->flush());
     CHECK(calls.packs == 1 && calls.refs == 0);
 
