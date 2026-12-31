@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "../store/head_trace.hpp"
 #include "publication.hpp"
 #include "radix.hpp"
 
@@ -137,6 +138,7 @@ struct session_impl_t {
     const std::size_t     scoped_capacity;
     radix_t               radix;
     pack_header_cache_t   headers;
+    head_trace::ids_t     trace; // Always present so the layout never depends on OBJSTORE_HEAD_TRACE.
     base_verify_state_t   base_verification, sidecar_verification;
 
     // Claims survive leaf replacement. Never use them to fill a physical pack cache.

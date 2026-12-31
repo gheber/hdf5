@@ -43,6 +43,7 @@ session_impl_t::session_impl_t(object_store_t &store, const engine_config_t &con
       radix(store, geometry, config.node_cache_max - scoped_capacity, binding, config.index_stats),
       eof(snapshot.eof), base_limit(snapshot.base_limit), mask_from(geometry.ceil_page(eof))
 {
+    OBJSTORE_HT_SESSION(*this, format_hex64(pin), snapshot.scoped);
 }
 
 session_t::session_t()  = default;
@@ -464,9 +465,11 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
     const bool  warm         = payload.empty();
     const bool  check_on_get = store.checks_pack_size_on_get();
     if (warm || !check_on_get) {
+        OBJSTORE_HT_STAT(trace, warm ? "warm_strict" : "cold_stat", id, size);
         auto actual = store.stat_immutable(immutable_kind_t::pack, id);
         if (!actual)
             return std::unexpected(std::move(actual.error()));
+        OBJSTORE_HT_EXPECT("stat", id, size, actual->size);
         if (actual->size != size)
             return std::unexpected(error_t{actual->size < size ? errc_t::short_object : errc_t::corrupt,
                                            "wrong scoped pack length"});
@@ -799,6 +802,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
         pack_header_cache_t                cache;
         std::shared_ptr<const leaf_pack_t> leaf_pack;
         std::optional<result_t<void>>      outcome = std::nullopt;
+        head_trace::ids_t                  trace{};
     };
     std::vector<run_t> wave;
     auto               fetch_wave = [&]() -> eresult_t<void> {
@@ -814,6 +818,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
                     m7_s3::set_http_sink(previous);
                 }
             } restore{m7_s3::set_http_sink({wave_sink.admit, wave_sink.record, wave_sink.user, parallel})};
+            OBJSTORE_HT_RUNSCOPE(run.trace, "wave_fetch", run.id);
             return read_pack_pages(backend, run.id, run.offset, psize, run.pages.size() / psize, run.pages,
                                                  &run.cache, 1, run.leaf_pack.get());
         };
@@ -942,6 +947,9 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             }
         }
 
+        OBJSTORE_HT_RUN(*this, head_off ? format_hex64((**head).object_id) : std::string(), warm ? "warm" : "cold",
+                        count);
+        OBJSTORE_HT_RUNSCOPE(trace, "run", head_off ? format_hex64((**head).object_id) : std::string());
 #ifdef OBJSTORE_WITH_S3
         if (width > 1 && head_off && !warm && (**head).kind == slot_kind_t::page) {
             const auto &pack = (**head).object_id;
@@ -972,6 +980,7 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             if (more || !wave.empty()) {
                 auto &run                 = wave.emplace_back(first, *head_off, pack, format_hex64(pack),
                                                               bytes_t(count * psize), pack_header_cache_t{}, (**head).pack);
+                run.trace                 = trace;
                 run.cache.reuse_page_stat = true;
                 run.cache.reuse_crc       = headers.reuse_crc;
                 run.cache.join_prefix     = headers.join_prefix;
@@ -1121,6 +1130,7 @@ eresult_t<void>
 session_t::read(std::uint64_t addr, std::span<std::byte> out)
 {
     auto &s = *impl_;
+    OBJSTORE_HT_CALL(s, "read", addr, out.size());
     if (auto allowed = s.inspectable(); !allowed)
         return allowed;
     auto range = s.range(addr, out.size());
