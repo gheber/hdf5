@@ -342,6 +342,51 @@ scoped_reads()
     check_error(reader->read(256 * page, out), errc_t::short_object);
 }
 
+// A store that does not check the pack total on GET (the default) must keep the pack stat on a scoped cold
+// read. The checking path is covered over the real slot store in tests/native/s3_slot_bounded.hpp.
+void
+scoped_stat_fallback()
+{
+    fixture_t f;
+    bytes_t   leaf(80);
+    std::memcpy(leaf.data(), "H5OSSCP1", 8);
+    put(leaf, 8, 1, 2);
+    put(leaf, 10, 12, 1);
+    put(leaf, 12, 1, 2);
+    put(leaf, 28, crc32c(std::span(leaf).first(28)));
+    put(leaf, 36, 3);
+    put(leaf, 40, 1);
+    put(leaf, 44, crc32c(std::span(f.payload).subspan(page, page)));
+    std::memcpy(leaf.data() + 48, f.pack.id.data(), 32);
+    commit_t c;
+    c.branch       = "main";
+    c.op_id        = mint_id128().value();
+    c.height       = 1;
+    c.eof          = page;
+    c.root_node_id = f.save_node(leaf);
+    auto wire      = encode_commit(c).value();
+    put(wire, 8, 3, 2);
+    put(wire, 172, crc32c(std::span(wire).first(172)));
+    put(wire, wire.size() - 4, crc32c(std::span(wire).first(wire.size() - 4)));
+    const auto pin = sha256(wire).value();
+    CHECK(f.store->put_immutable(immutable_kind_t::commit, format_hex64(pin), wire));
+
+    traffic_t plain(*f.store);
+    CHECK(!plain.checks_pack_size_on_get());
+    auto reader = session_t::open_commit(plain, pin, {.page_cache_max = 0}).value();
+    CHECK(reader->set_eoa(page));
+    check_bytes(*reader, 0, std::span(f.payload).subspan(page, 2));
+    CHECK(plain.gets == 1 && plain.pack_stats == 1);
+
+    bytes_t    out(2, std::byte{77});
+    const auto path = f.dir.lineage_root() / "packs" / f.pack.id_hex;
+    std::filesystem::resize_file(path, 64 + 3 * (page + 4) - 1);
+    check_error(reader->read(0, out), errc_t::short_object);
+    std::filesystem::resize_file(path, 64 + 3 * (page + 4) + 1);
+    check_error(reader->read(0, out), errc_t::corrupt);
+    CHECK(out == bytes_t(2, std::byte{77}));
+}
+
 // Full-depth scoped trees: every height up to the maximal partial top, holes, damage and cache limits.
 void
 scoped_depth()
@@ -1294,6 +1339,7 @@ main()
         codec();
         reads();
         scoped_reads();
+        scoped_stat_fallback();
         scoped_depth();
         conflicting_tables();
         size_limit();

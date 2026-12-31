@@ -168,6 +168,11 @@ class observed_t final : public object_store_t, public stage_observer_t, public 
     {
         record([&] { pending.push_back({page, offset, size}); });
     }
+    bool
+    checks_pack_size_on_get() const noexcept override
+    {
+        return backend.checks_pack_size_on_get();
+    }
     store_capabilities_t
     capabilities() const noexcept override
     {

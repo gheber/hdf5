@@ -2,7 +2,9 @@
 
 // Whole node and commit reads on an admitted loopback slot client are one bounded GET, with no
 // sizing HEAD. Packs, the separate M7 reader and every failure keep their established behavior.
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <string>
 
 namespace slot_bounded {
@@ -51,6 +53,168 @@ inline std::string
 key_of(server_t &server, immutable_kind_t kind, const std::string &id)
 {
     return server.run_prefix + "lineage/" + std::string(kind_prefix(kind)) + "/" + id;
+}
+
+inline counts_t
+since_key(server_t &server, std::size_t from, const std::string &key)
+{
+    counts_t        c;
+    std::lock_guard lock(server.mu);
+    for (auto i = from; i < server.log.size(); ++i) {
+        const auto &r = server.log[i];
+        if (r.key != key)
+            continue;
+        r.method == "HEAD" ? ++c.head : r.method == "GET" ? ++c.get : ++c.other;
+    }
+    return c;
+}
+
+inline std::size_t
+traced(std::string_view op, immutable_kind_t kind)
+{
+    return static_cast<std::size_t>(std::ranges::count_if(
+        nt::trace().requests, [&](const auto &r) { return r.op == op && r.kind == kind; }));
+}
+
+inline void
+put_le(std::vector<std::byte> &wire, std::size_t offset, std::uint32_t value, unsigned width = 4)
+{
+    for (unsigned i = 0; i < width; ++i)
+        wire.at(offset + i) = static_cast<std::byte>(value >> (8 * i));
+}
+
+// The real engine over the real slot store, seen through nt::observe: a scoped cold read must send one
+// checked range GET and no pack HEAD; a strict warm hit must HEAD the pack and not refetch it; and a pack
+// whose total differs from the scoped claim must be refused.
+inline void
+scoped_observed(server_t &server, const run_t &run, const std::string &identity, s3_slot_store_t &writer)
+{
+    constexpr std::size_t  page      = 4096;
+    constexpr auto         pack_kind = immutable_kind_t::pack;
+    std::vector<std::byte> payload(3 * page, std::byte{17});
+    payload[page]     = std::byte{42};
+    payload[2 * page] = std::byte{43};
+    const auto pack   = write_pack(writer, 12, payload);
+    CHECK(pack);
+
+    std::vector<std::byte> leaf(80);
+    std::memcpy(leaf.data(), "H5OSSCP1", 8);
+    put_le(leaf, 8, 1, 2);
+    put_le(leaf, 10, 12, 1);
+    put_le(leaf, 12, 1, 2);
+    put_le(leaf, 28, crc32c(std::span(leaf).first(28)));
+    put_le(leaf, 36, 3);
+    put_le(leaf, 40, 1);
+    put_le(leaf, 44, crc32c(std::span(payload).subspan(page, page)));
+    std::memcpy(leaf.data() + 48, pack->id.data(), 32);
+    const auto leaf_id = sha256(leaf).value();
+    CHECK(writer.put_immutable(immutable_kind_t::node, format_hex64(leaf_id), leaf));
+
+    commit_t c;
+    c.branch       = "main";
+    c.op_id        = mint_id128().value();
+    c.height       = 1;
+    c.eof          = page;
+    c.root_node_id = leaf_id;
+    auto wire      = encode_commit(c).value();
+    put_le(wire, 8, 3, 2);
+    put_le(wire, 172, crc32c(std::span(wire).first(172)));
+    put_le(wire, wire.size() - 4, crc32c(std::span(wire).first(wire.size() - 4)));
+    const auto pin = sha256(wire).value();
+    CHECK(writer.put_immutable(immutable_kind_t::commit, format_hex64(pin), wire));
+
+    const auto  pack_key = key_of(server, pack_kind, pack->id_hex);
+    std::string intact;
+    {
+        std::lock_guard lock(server.mu);
+        intact = server.objects.at(pack_key).body;
+    }
+    CHECK(intact.size() == 64 + 3 * (page + 4));
+    auto set_body = [&](std::string body) {
+        std::lock_guard lock(server.mu);
+        server.objects.at(pack_key).body = std::move(body);
+    };
+    const auto want   = std::span(payload).subspan(page, 2);
+    auto       attach = [&] {
+        auto s = s3_slot_store_t::loopback(run, access_t::attach, identity);
+        CHECK(s);
+        return s;
+    };
+    auto open = [&](object_store_t &observer, std::size_t cache) {
+        engine_config_t cfg;
+        cfg.page_cache_max = cache;
+        auto reader        = session_t::open_commit(observer, pin, cfg);
+        CHECK(reader && (*reader)->set_eoa(page));
+        return std::move(*reader);
+    };
+    const std::vector<std::byte> untouched(2, std::byte{77});
+    auto                         read = [&](session_t &reader) {
+        std::vector<std::byte> out = untouched;
+        auto                   r   = reader.read(0, out);
+        CHECK(r ? std::ranges::equal(out, want) : out == untouched);
+        return r;
+    };
+    auto fresh_trace = [] {
+        nt::trace()         = {};
+        nt::trace().enabled = true;
+    };
+
+    // Cold, no cache: the observer must forward the slot store's claim and the engine must trust it.
+    {
+        auto store = attach();
+        fresh_trace();
+        auto observer = nt::observe(*store);
+        CHECK(observer->checks_pack_size_on_get());
+        auto       reader = open(*observer, 0);
+        const auto mark   = cursor(server);
+        CHECK(read(*reader));
+        const auto k = since_key(server, mark, pack_key);
+        CHECK(k.get == 1 && !k.head && !k.other);
+        CHECK(traced("get_immutable_range", pack_kind) == 1 && !traced("stat_immutable", pack_kind));
+        CHECK(!nt::trace().lost);
+    }
+
+    // Strict warm hit on the same session: one pack HEAD, no pack GET.
+    {
+        auto store = attach();
+        fresh_trace();
+        auto observer = nt::observe(*store);
+        auto reader   = open(*observer, 1);
+        CHECK(read(*reader));
+        const auto cold = cursor(server);
+        CHECK(read(*reader));
+        const auto k = since_key(server, cold, pack_key);
+        CHECK(k.head == 1 && !k.get && !k.other);
+        CHECK(traced("get_immutable_range", pack_kind) == 1 && traced("stat_immutable", pack_kind) == 1);
+
+        // A longer pack is caught by the warm stat alone.
+        set_body(intact + 'x');
+        const auto grown = cursor(server);
+        const auto r     = read(*reader);
+        const auto g     = since_key(server, grown, pack_key);
+        CHECK(!r && r.error().code == errc_t::corrupt && g.head == 1 && !g.get);
+        set_body(intact);
+    }
+
+    // Cold wrong total, longer and shorter: refused by the checked GET itself, with no pack HEAD.
+    for (const bool longer : {true, false}) {
+        auto store = attach();
+        fresh_trace();
+        auto observer = nt::observe(*store);
+        auto reader   = open(*observer, 0);
+        set_body(longer ? intact + 'x' : intact.substr(0, intact.size() - 1));
+        const auto mark = cursor(server);
+        CHECK(!read(*reader));
+        const auto k = since_key(server, mark, pack_key);
+        CHECK(k.get == 1 && !k.head && !k.other && !traced("stat_immutable", pack_kind));
+        set_body(intact);
+    }
+    // Restored bytes read again, so the damage was only the length.
+    {
+        auto store    = attach();
+        auto observer = nt::observe(*store);
+        CHECK(read(*open(*observer, 0)));
+    }
 }
 
 inline void
@@ -194,6 +358,8 @@ exercise(server_t &server, const run_t &run, auto new_prefix)
                 CHECK(!got && got.error().code == errc_t::io_error && !c.get && !c.head && !c.other);
         }
     }
+
+    scoped_observed(server, run, identity, *writer);
 
     // The separate M7 reader (own connection, not the borrowed slot client) still sizes with HEAD.
     server_t other;
