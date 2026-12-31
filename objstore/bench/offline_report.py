@@ -422,8 +422,16 @@ def validate_scaling(text, policy, size, workload):
     need((r["first_page"], r["last_page"], r["pages"]) == (first, last, last - first + 1), case + ": pages")
     if policy == "fixed":
         need(r["parent_native_extents"] == 0 and r["native_extents"] == 0, case + ": fixed map with native extents")
-    whole_extents = max(0, (offset + size) // EXTENT - (offset + EXTENT - 1) // EXTENT)
-    need(r["native_extents"] <= (whole_extents if policy == "hybrid" else 0), case + ": native extents")
+    # The first dataset page also holds the superblock. Reusing that staged page keeps
+    # the first 256 pages contiguous, even though the dataset starts partway into page zero.
+    first_region = (offset // PAGE + 255) // 256
+    whole_extents = max(0, (offset + size) // EXTENT - first_region)
+    need(r["native_extents"] <= (whole_extents if policy == "hybrid" and workload != "tail_4k" else 0),
+         case + ": native extents")
+    if policy == "hybrid" and size == 4 * EXTENT and workload != "tail_4k":
+        expected = (2, 2, 1, 4) if workload == "full_rewrite" else (2, 4, 3, 2)
+        need((r["commit_height"], r["tree_nodes"], r["leaf_nodes"], r["native_extents"]) == expected,
+             case + ": hybrid tree layout")
     if workload != "demote_4k":
         need(r["parent_height"] == r["parent_tree_nodes"] == r["parent_native_extents"] == 0,
              case + ": parent tree on a workload without a parent")
@@ -490,8 +498,9 @@ def run_scaling(traffic, measured, warmup, execute):
                          == (parent["commit_height"], parent["tree_nodes"], parent["native_extents"]),
                          what + ": parent tree differs from the full_rewrite result")
                     if policy == "hybrid" and size >= 4 * EXTENT:
-                        need(parent["native_extents"] > 0 and r["native_extents"] == r["parent_native_extents"] - 1
-                             and r["leaf_nodes"] == parent["leaf_nodes"] + 1, what + ": extent demotion")
+                        # The superblock and the aligned data edit are in distinct extents.
+                        need(parent["native_extents"] >= 2 and r["native_extents"] == parent["native_extents"] - 2
+                             and r["leaf_nodes"] == parent["leaf_nodes"] + 2, what + ": extent demotion")
                 fixed = done[("fixed", size, workload)]
                 put, get, nbytes = r["update_put_bytes"], r["update_get_bytes"], r["logical_bytes"]
                 results.writerow([*r.values(), nbytes / size, put / nbytes, r["created_immutable_bytes"] / nbytes,
@@ -1090,17 +1099,18 @@ def validate_history(text, policy, depth, workload):
     # Height-2 radix bounds from the offset alone.
     end = offset + HISTORY_DATASET_BYTES
     regions = ((end + PAGE - 1) // PAGE + 255) // 256
-    whole = max(0, end // EXTENT - (offset + EXTENT - 1) // EXTENT)
     need(r["origin_height"] == 2 and r["tip_height"] == 2, case + ": tree height is not 2")
     need(r["tip_tree_nodes"] == 1 + r["tip_leaf_nodes"], case + ": tip tree nodes differ from 1 + leaves")
     if policy == "fixed":
         need(r["origin_native_extents"] == 0 and r["tip_native_extents"] == 0, case + ": fixed map with native extents")
         need(1 <= r["tip_leaf_nodes"] <= regions, case + ": fixed tip leaf bounds")
     else:
-        need(r["origin_native_extents"] == whole, case + ": origin native extents")
-        want = whole - min(depth, 3) if workload == "cross_extent_4k" else whole - 1
+        # The origin promotes page zero's region too. Every chain demotes it once,
+        # in addition to the distinct data extents touched by the workload.
+        need(r["origin_native_extents"] == 4, case + ": origin native extents")
+        want = 4 - 1 - extents
         need(r["tip_native_extents"] == want, case + ": tip native extents")
-        need(r["tip_leaf_nodes"] >= 1 and r["tip_leaf_nodes"] + r["tip_native_extents"] <= regions,
+        need(r["tip_leaf_nodes"] == 2 + extents and r["tip_leaf_nodes"] + want == regions,
              case + ": hybrid tip leaf bounds")
     need(2 <= r["origin_tree_nodes"] <= 1 + regions - r["origin_native_extents"],
          case + ": origin tree node bounds")

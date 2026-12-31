@@ -18,14 +18,16 @@ from test_objperf_writer_s3 import WriterS3, BUCKET, REGION, SLOTS
 
 # Measured node PUTs and publish requests for write/update/commit (4 MiB dataset, 4 KiB edit).
 BUNDLE = ('--map=bundle',)
+# The identical close-time superblock write reuses staged page zero. Hybrid can now
+# promote the first 256 pages to an extent instead of writing a separate leaf.
 CASES = {
-    (): ((6, 2, 2), (21, 19, 19)),
-    BUNDLE: ((1, 1, 1), (11, 12, 12)),
-    ('--map=hybrid',): ((3, 2, 2), (15, 19, 19)),
-    ('--page-log2=15',): ((1, 1, 1), (11, 16, 16)),
+    (): ((6, 2, 2), (19, 17, 17)),
+    BUNDLE: ((1, 1, 1), (9, 10, 10)),
+    ('--map=hybrid',): ((2, 2, 2), (10, 19, 19)),
+    ('--page-log2=15',): ((1, 1, 1), (9, 10, 10)),
 }
 # Measured pack PUT bytes of the 4 KiB update, setup excluded.
-PACK_BYTES = {(): 12428, ('--map=hybrid',): 12428, ('--page-log2=15',): 65672}
+PACK_BYTES = {(): 8264, ('--map=hybrid',): 8264, ('--page-log2=15',): 32836}
 # Rejected before any directory, journal or network use.
 REFUSED = (('--page-log2=4',), ('--page-log2=11',), ('--page-log2=17',), ('--page-log2=x',),
            ('--map=hybrid', '--page-log2=13'), ('--map=hybrid', '--page-log2=16'), ('--map=other',),
@@ -171,8 +173,14 @@ def main(objperf):
                         put = publication[i]
                         assert any(g.method == 'GET' and g.path == put.path and not g.ranged and g.received == put.sent
                                    for g in publication[i + 1:-1]), put
-                    # Packs can be staged during prepare. Count both phases, excluding setup.
-                    pack = sum(r.sent for r in measured if r.method == 'PUT' and kind(r) == 'packs')
+                    # Prepare uploads and reads back one pack. Publish must not restage page zero.
+                    assert puts['packs'] == 1, (name, puts)
+                    prepare = server.trace[slots[-2] + 1:split]
+                    pack_index, = [i for i, r in enumerate(prepare) if r.method == 'PUT' and kind(r) == 'packs']
+                    put = prepare[pack_index]
+                    pack = put.sent
+                    assert any(g.method == 'GET' and g.path == put.path and not g.ranged and g.received == pack
+                               for g in prepare[pack_index + 1:]), put
                     nodes = sum(publication[i].sent for i in node_puts)
                     print(name, 'publish', len(publication), 'whole', len(server.trace), 'node B', nodes, 'pack B', pack)
                     if not opts:

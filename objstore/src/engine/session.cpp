@@ -11,6 +11,9 @@
 #include "objstore/s3_store.hpp"
 #include "../store/s3_transport.hpp"
 #endif
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+#include "../store/s3_slot_store.hpp"
+#endif
 #include "../store/node_bundle.hpp"
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
@@ -463,6 +466,11 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
     check_on_get   = s3 && s3->checks_pack_size_on_get();
+#endif
+#ifdef OBJSTORE_LIVE_S3_SLOTS
+    // The slot reader always verifies the scoped claim's total on a nonempty checked GET.
+    if (!warm && dynamic_cast<const m7_s3::s3_slot_store_t *>(&store))
+        check_on_get = true;
 #endif
     if (warm || !check_on_get) {
         auto actual = store.stat_immutable(immutable_kind_t::pack, id);

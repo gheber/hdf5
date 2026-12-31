@@ -316,14 +316,15 @@ def scaling_model(policy, size, workload, offset):
     if workload != "demote_4k":
         height = 1 if last < 256 else 2
         leaf = 1 if height == 1 or workload == "tail_4k" or big else 1 + size // MIB
-        whole = max(0, (offset + size) // MIB - -(-offset // MIB))
+        # The superblock fills the prefix when the dataset starts in page zero.
+        whole = size // MIB - int(offset >= 4096 and offset % MIB != 0)
         native = whole if big and workload == "full_rewrite" else 0
         nodes = 1 if height == 1 else 1 + leaf
     else:
         parent = scaling_model(policy, size, "full_rewrite", offset)["child"]
         height = parent[0]
-        leaf = parent[2] + (1 if big else 0)
-        native = parent[3] - 1 if big else 0
+        leaf = parent[2] + (2 if big else 0)
+        native = parent[3] - 2 if big else 0
         nodes = 1 if height == 1 else 1 + leaf
     return {"nbytes": nbytes, "address": address, "child": (height, nodes, leaf, native)}
 
@@ -393,8 +394,9 @@ for (pol, n, w), r in by.items():
         check((r["parent_height"], r["parent_tree_nodes"], r["parent_native_extents"])
               == (full["commit_height"], full["tree_nodes"], full["native_extents"]), f"lineage {pol} {n}")
         if pol == "hybrid" and n >= 4 * MIB:
-            check(int(full["native_extents"]) > 0 and int(r["native_extents"]) == int(r["parent_native_extents"]) - 1
-                  and int(r["leaf_nodes"]) == int(full["leaf_nodes"]) + 1, f"demotion {pol} {n}")
+            check(int(full["native_extents"]) == n // MIB
+                  and int(r["native_extents"]) == int(r["parent_native_extents"]) - 2
+                  and int(r["leaf_nodes"]) == int(full["leaf_nodes"]) + 2, f"demotion {pol} {n}")
 check(float(by[("hybrid", 33554432, "full_rewrite")]["put_bytes_vs_fixed"]) != 1.0
       and by[("fixed", 33554432, "tail_4k")]["put_bytes_vs_fixed"] == "1.0", "hybrid differs from fixed in put bytes")
 
@@ -438,12 +440,12 @@ check(scaling_fails("parent_tree_nodes", 1, case=("hybrid", 4194304, "full_rewri
 check(scaling_fails("commit_height", 1, case=("hybrid", 1048576, "full_rewrite")), "height 1 beyond page 255")
 check(scaling_fails("parent_tree_nodes", 3), "demote_4k parent differs from full_rewrite result")
 check(scaling_fails("parent_height", 3), "demote_4k parent height differs from full_rewrite")
-check(scaling_fails("native_extents", 5), "demotion must remove exactly one native extent")
-check(scaling_fails("leaf_nodes", 5), "demotion must add exactly one leaf")
+check(scaling_fails("native_extents", 15), "demotion must remove exactly two native extents")
+check(scaling_fails("leaf_nodes", 2), "demotion must add exactly two leaves")
 check(scaling_fails("node_bytes", 12320 * 3 + 1, case=("fixed", 262144, "tail_4k")), "node bytes not a multiple of node size")
 check(scaling_fails("native_extents", 0, case=("hybrid", 16777216, "full_rewrite")), "hybrid full_rewrite without native extents")
-check(scaling_fails("native_extents", 16, case=("hybrid", 16777216, "full_rewrite")), "native_extents above whole_extents")
-check(not scaling_fails("native_extents", 15, case=("hybrid", 16777216, "full_rewrite")), "native_extents equal to whole_extents")
+check(scaling_fails("native_extents", 17, case=("hybrid", 16777216, "full_rewrite")), "native_extents above whole_extents")
+check(not scaling_fails("native_extents", 16, case=("hybrid", 16777216, "full_rewrite")), "native_extents equal to whole_extents")
 check(scaling_fails("update_get_bytes", 33, mode="later"), "accepted a scaling repeat with changed non-timing fields")
 check(scaling_fails("update_get_bytes", 33, mode="later", case=("fixed", 262144, "tail_4k")), "repeat instability in the first case")
 def disagree(name, pol, argv, stage, trial):
@@ -1835,11 +1837,11 @@ DS = 4194304
 
 
 def hist_model(policy, d, w, offset=2048):
-    # offset 2048: 1025 pages, 5 regions, 3 whole extents.
+    # offset 2048: 1025 pages, 5 regions, 4 origin extents including page zero.
     hyb = policy == "hybrid"
     native = (3 - min(d, 3) if w == "cross_extent_4k" else 2) if hyb else 0
     leaf = 5 - native
-    onodes, onative, ocalls, obytes, onodecalls = (3, 3, 2064, 4256187, 3) if hyb else (6, 0, 2064, 4293147, 6)
+    onodes, onative, ocalls, obytes, onodecalls = (2, 4, 2064, 4256187, 2) if hyb else (6, 0, 2064, 4293147, 6)
     tip_bytes = obytes + 12000
     nodes = onodes + 2 * d
     packs_b = DS + 4096 * d
@@ -1919,11 +1921,11 @@ hist_refused("fixed map with native extents", policy="fixed", origin_native_exte
 hist_refused("fixed map with native extents", policy="fixed", tip_native_extents=1)
 hist_refused("fixed tip leaf bounds", policy="fixed", tip_leaf_nodes=6, tip_tree_nodes=7)
 hist_refused("fixed tip leaf bounds", policy="fixed", tip_leaf_nodes=0, tip_tree_nodes=1)
-hist_refused("origin native extents", origin_native_extents=2)
+hist_refused("origin native extents", origin_native_extents=3)
 hist_refused("tip native extents", tip_native_extents=1)
 hist_refused("tip native extents", d=1, w="hot_4k", tip_native_extents=3)
 hist_refused("hybrid tip leaf bounds", tip_leaf_nodes=6, tip_tree_nodes=7)
-hist_refused("origin tree node bounds", origin_tree_nodes=4)
+hist_refused("origin tree node bounds", origin_tree_nodes=3)
 hist_refused("origin tree node bounds", origin_tree_nodes=1)
 hist_refused("origin tree node bounds", policy="fixed", origin_tree_nodes=7)
 hist_refused("first update GET bytes", first_get_bytes=0)
@@ -1970,7 +1972,7 @@ hist_refused("mid read traffic", mid_get_bytes=DS - 1)
 hist_refused("origin read traffic", origin_get_calls=0)
 hist_refused("origin read traffic", origin_get_bytes=DS - 1)
 hist_refused("origin node GETs", origin_node_get_calls=0)
-hist_refused("origin node GETs", origin_node_get_calls=4)
+hist_refused("origin node GETs", origin_node_get_calls=3)
 hist_refused("single step mid read differs from the origin read", d=1, w="hot_4k", mid_get_calls=2065)
 hist_refused("single step mid read differs from the origin read", d=1, w="hot_4k", mid_get_bytes=4256188)
 hist_refused("reconcile commit GET calls", reconcile_commit_get_calls=5)
