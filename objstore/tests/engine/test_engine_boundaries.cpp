@@ -213,12 +213,18 @@ staged_rewrite(map_policy_t policy)
     // The same bytes in a new transaction are inherited, not staged.
     writer = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
     CHECK(writer->set_eoa(expected.size()) && writer->write(0, header));
-    CHECK(writer->stats().dirty == 1 && writer->flush() && calls.packs == 3);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // Experiment: the identical patch keeps the inherited page, so nothing is staged.
+    constexpr std::size_t reuse_packs = 0;
+#else
+    constexpr std::size_t reuse_packs = 1;
+#endif
+    CHECK(writer->stats().dirty == reuse_packs && writer->flush() && calls.packs == 2 + reuse_packs);
     const auto full = calls.reads;
     expected[0] ^= std::byte{1};
     CHECK(writer->write(0, std::span(expected).first(4096)) && calls.reads == full);
     publish_and_check(*f.store, *writer, expected, 0);
-    CHECK(calls.packs == 4);
+    CHECK(calls.packs == 3 + reuse_packs);
 }
 
 // Damage outside the matching patch must still fail resolution of the second page.
@@ -273,6 +279,113 @@ staged_eof()
     CHECK(writer->set_eoa(200) && writer->write(199, std::span(expected).last(1)));
     CHECK(writer->eof() == 200 && writer->stats().dirty == 1);
     publish_and_check(*f.store, *writer, expected, 0);
+}
+
+// Parent reuse: with OBJSTORE_EXPERIMENTAL_PARENT_REUSE an identical partial write to a verified
+// inherited native page wholly below EOF keeps the parent mapping. Without it, such a write dirties the page.
+void
+parent_reuse(map_policy_t policy)
+{
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    constexpr std::size_t same = 0;
+#else
+    constexpr std::size_t same = 1;
+#endif
+    empty_fixture_t f;
+    f.genesis();
+    engine_config_t cfg;
+    cfg.map_policy = policy;
+    // Three pages, the last one partial: EOF is 8192 + 100.
+    auto expected = t1_write_payload(1, 8192 + 100);
+    {
+        auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", cfg).value();
+        CHECK(writer->set_eoa(expected.size()) && writer->write(0, expected));
+        publish_and_check(*f.store, *writer, expected, 0);
+    }
+    counted_store_t calls(*f.store);
+    auto            writer = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
+    CHECK(writer->set_eoa(expected.size()));
+
+    // Identical patch inside a page wholly below EOF: no replacement and no extra read.
+    CHECK(writer->write(10, std::span(expected).subspan(10, 20)));
+    CHECK(writer->stats().dirty == same && !writer->stats().staged);
+    // An identical patch that spans a piece of two inherited pages.
+    CHECK(writer->write(4090, std::span(expected).subspan(4090, 12)));
+    CHECK(writer->stats().dirty == same * 2 && !writer->stats().staged);
+    // The page that holds EOF is never reused, because bytes past EOF are hidden slack.
+    CHECK(writer->write(8200, std::span(expected).subspan(8200, 10)));
+    CHECK(writer->stats().dirty == same * 2 + 1);
+    CHECK(writer->eof() == expected.size());
+
+    // A differing patch must stick, also when a matching patch precedes it in one call and in the
+    // same page as an earlier reused write.
+    expected[4100] ^= std::byte{1};
+    CHECK(writer->write(4090, std::span(expected).subspan(4090, 20)));
+    expected[20] ^= std::byte{1};
+    CHECK(writer->write(10, std::span(expected).subspan(10, 20)));
+    CHECK(writer->stats().dirty == 3 && !writer->stats().staged);
+    // Once dirty, a repeated identical patch keeps the dirty bytes.
+    CHECK(writer->write(10, std::span(expected).subspan(10, 20)));
+    check_bytes(*writer, 0, expected);
+    publish_and_check(*f.store, *writer, expected, 0);
+}
+
+// A masked page below the new EOF starts from zeros, so zeros never match the discarded parent bytes.
+void
+parent_reuse_masked()
+{
+    empty_fixture_t f;
+    f.genesis();
+    auto expected = t1_write_payload(1, 8192);
+    {
+        auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", {}).value();
+        CHECK(writer->set_eoa(expected.size()) && writer->write(0, expected));
+        publish_and_check(*f.store, *writer, expected, 0);
+    }
+    auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", {}).value();
+    CHECK(writer->set_eoa(100) && writer->truncate());
+    CHECK(writer->set_eoa(8192));
+    // Page 1 is masked. The patch equals the discarded parent bytes, but the rest of the page is zero.
+    CHECK(writer->write(5000, std::span(expected).subspan(5000, 16)));
+    CHECK(writer->stats().dirty >= 2 && writer->eof() == 5016);
+    std::vector<std::byte> actual(920);
+    CHECK(writer->read(4096, actual));
+    for (std::size_t i = 0; i < 904; ++i)
+        CHECK(actual[i] == std::byte{0});
+    CHECK(std::ranges::equal(std::span(actual).subspan(904, 16), std::span(expected).subspan(5000, 16)));
+}
+
+// Damage to the inherited page fails the write whether or not its bytes would have matched.
+void
+parent_reuse_error()
+{
+    empty_fixture_t f;
+    f.genesis();
+    auto data = t1_write_payload(1, 8192);
+    {
+        auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", {}).value();
+        CHECK(writer->set_eoa(data.size()) && writer->write(0, data));
+        publish_and_check(*f.store, *writer, data, 0);
+    }
+    struct damaged_store_t : counted_store_t {
+        using counted_store_t::counted_store_t;
+        bool damage = false;
+
+        result_t<void>
+        get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                            std::span<std::byte> out) override
+        {
+            auto result = counted_store_t::get_immutable_range(kind, id, offset, out);
+            if (result && damage && kind == immutable_kind_t::pack && !out.empty())
+                out.back() ^= std::byte{1};
+            return result;
+        }
+    } calls(*f.store);
+    auto writer = session_t::open_branch_write(calls, *f.owner.journal, "main", {}).value();
+    CHECK(writer->set_eoa(data.size()));
+    calls.damage = true;
+    check_error(writer->write(10, std::span(data).subspan(10, 20)), errc_t::corrupt);
+    CHECK(!writer->stats().dirty && !writer->stats().staged && writer->sticky_error());
 }
 
 // N11: the cutoff, not a materialized boundary page, must keep the suffix zero.
@@ -343,6 +456,10 @@ main()
         staged_rewrite(map_policy_t::scoped_adaptive);
         staged_rewrite_error();
         staged_eof();
+        parent_reuse(map_policy_t::fixed);
+        parent_reuse(map_policy_t::scoped_adaptive);
+        parent_reuse_masked();
+        parent_reuse_error();
         base_cutoff();
         masked_rewrite();
     });

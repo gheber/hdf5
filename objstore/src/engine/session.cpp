@@ -481,8 +481,17 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
 
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located, bool *native)
+#else
 session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
+#endif
 {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = false;
+    bool inherited_slot = false;
+#endif
     const auto page   = geometry.page_of(addr);
     const auto offset = geometry.offset_of(addr);
     if (auto it = dirty.find(page); it != dirty.end()) {
@@ -512,6 +521,9 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             return false;
         slot   = **inherited;
         scoped = snapshot.scoped;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+        inherited_slot = slot.kind == slot_kind_t::page || slot.kind == slot_kind_t::native_extent;
+#endif
     }
     std::size_t required_pages = 1;
     if (slot.kind == slot_kind_t::native_extent || slot.kind == slot_kind_t::external_extent) {
@@ -557,6 +569,10 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
             count_pages(true, 1);
             touch_page(page);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            if (native)
+                *native = inherited_slot;
+#endif
             return true;
         }
     }
@@ -575,18 +591,35 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         count_pages(false, 1);
         admit_page(index, cached_page_t{slot.object_id, tag, std::move(partial)});
     }
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = inherited_slot;
+#endif
     return true;
 }
 
 // The destination starts zeroed. Clip by logical EOF, never by the caller's current EOA:
 // a partial overwrite must preserve any temporarily inaccessible suffix of its page.
 eresult_t<void>
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located, bool *native)
+#else
 session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
+#endif
 {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = false;
+    if (addr >= eof)
+        return {};
+    out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
+    auto mapped = copy_mapped(addr, out, located, native);
+#else
     if (addr >= eof)
         return {};
     out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
     auto mapped = copy_mapped(addr, out, located);
+#endif
     if (!mapped)
         return std::unexpected(std::move(mapped.error()));
     if (!*mapped && addr < base_limit) {
@@ -1162,12 +1195,28 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         session_impl_t::bytes_t bytes(g.size());
         bool                    reuse = false;
         if (n != g.size()) {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            bool native = false;
+            if (auto read = s.resolve(addr - offset, bytes, nullptr, &native); !read)
+                return s.fail(std::move(read.error()));
+#else
             if (auto read = s.resolve(addr - offset, bytes); !read)
                 return s.fail(std::move(read.error()));
+#endif
             // Only the patch can change this staged page. Zeros synthesized past EOF
             // are not evidence of a match, and full replacements never read the old page.
             reuse = addr + n <= s.eof && s.staged.contains(page) &&
                     std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n));
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            // Parent reuse: the page is neither dirty nor staged, so the pinned tree maps it. A
+            // verified native inherited page entirely below EOF (no hidden slack) that already holds
+            // these bytes needs no replacement. Masked, base, external and EOF-straddling pages and
+            // any patch that differs fall through to the normal path.
+            if (!reuse && native && !s.dirty.contains(page) && !pending.contains(page) &&
+                !s.staged.contains(page) && page < s.mask_from && (page + 1) * g.size() <= s.eof &&
+                std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n)))
+                reuse = true;
+#endif
         }
         if (!reuse) {
             std::ranges::copy(in.first(n), bytes.begin() + offset);
