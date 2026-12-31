@@ -1544,12 +1544,15 @@ check_scaling()
         if (c.bytes == 4194304 && full) {
             CHECK(n(14) == 2);
             if (policy == "hybrid")
-                CHECK(n(17) >= 3);
+                CHECK(n(15) == 2 && n(16) == 1 && n(17) == 4);
         }
         if (c.bytes == 4194304 && !full) {
             CHECK(n(11) == 2);
-            if (policy == "hybrid")
-                CHECK(n(13) > 0 && n(17) == n(13) - 1);
+            if (policy == "hybrid") {
+                // The edit breaks both the superblock extent and the aligned data extent.
+                CHECK(n(12) == 2 && n(13) == 4);
+                CHECK(n(14) == 2 && n(15) == 4 && n(16) == 3 && n(17) == 2);
+            }
         }
     }
 }
@@ -2947,9 +2950,10 @@ history_csv(const history_args_t &a)
     if (policy == "fixed")
         CHECK(r.origin_tree.native_extents == 0 && r.tip_tree.native_extents == 0);
     else {
-        CHECK(r.origin_tree.native_extents == 3);
-        CHECK(r.tip_tree.native_extents ==
-              (a.workload == "cross_extent_4k" ? 3 - std::min<unsigned>(depth, 3) : 2u));
+        // Reusing staged page zero preserves the first extent only until the first update.
+        const unsigned touched = a.workload == "cross_extent_4k" ? std::min(depth, 3u) : 1u;
+        CHECK(r.origin_tree.native_extents == 4 && r.origin_tree.leaf_nodes == 1);
+        CHECK(r.tip_tree.native_extents == 4 - 1 - touched && r.tip_tree.leaf_nodes == 2 + touched);
     }
 
     std::set<uint64_t> pages, extents;

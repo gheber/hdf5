@@ -133,6 +133,14 @@ struct pages_t {
                 else
                     t.metadata = true;
                 result.touched.insert(p);
+                // Only an identical partial patch within the old EOF can retain a stage.
+                const auto start = std::max(e.address, p * size);
+                const auto n     = std::min(end - start, size - start % size);
+                const auto prior = mapped.find(p);
+                if (n < size && start + n <= eof && prior != mapped.end() && prior->second.stage &&
+                    std::ranges::equal(view_t(e.bytes).subspan(start - e.address, n),
+                                       view_t(image).subspan(start, n)))
+                    continue;
                 replace(p, e.order);
             }
             image.resize(std::max(eof, end));
