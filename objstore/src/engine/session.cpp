@@ -488,7 +488,8 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
 #ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
-session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located, bool *native)
+session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located,
+                            bool *native)
 #else
 session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
 #endif
@@ -1190,7 +1191,7 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
 #ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
     session_impl_t::pages_t saved;
 #endif
-    const auto             &g = s.geometry;
+    const auto &g = s.geometry;
     // A touched EOF page is handled by resolve (or completely overwritten). A gap can
     // leave that page untouched, in which case its hidden slack must not become visible.
     if (g.page_of(addr) > g.page_of(s.eof)) {

@@ -168,8 +168,8 @@ struct session_impl_t {
     std::size_t                   packs_uploaded = 0;
 
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
-    pages_t         dirty;
-    slots_t         staged;
+    pages_t dirty;
+    slots_t staged;
 #ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
     // Experimental: the verified parent bytes of a dirty page whose first edit resolved a full
     // visible native page of the pinned tree. Keys are a subset of dirty's keys. Flush drops a dirty
@@ -403,8 +403,8 @@ struct session_impl_t {
     // Experimental: a non-null `native` is set true only when the bytes came from an inherited,
     // verified native page or native extent slot of the pinned tree (never dirty, staged, masked,
     // external or base bytes).
-    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr,
-                                bool *native = nullptr);
+    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out,
+                                const located_t *located = nullptr, bool *native = nullptr);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr,
                             bool *native = nullptr);
 #else

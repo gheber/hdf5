@@ -296,7 +296,7 @@ parent_reuse(map_policy_t policy)
     engine_config_t cfg;
     cfg.map_policy = policy;
     // Three pages, the last one partial: EOF is 8192 + 100.
-    auto expected = t1_write_payload(1, 8192 + 100);
+    auto     expected = t1_write_payload(1, 8192 + 100);
     commit_t parent;
     {
         auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", cfg).value();
@@ -320,7 +320,8 @@ parent_reuse(map_policy_t policy)
     check_bytes(*writer, 0, expected);
     // Changed and restored: flush finds the original bytes and packs nothing.
     CHECK(writer->flush());
-    CHECK(writer->stats().dirty == 0 && writer->stats().staged == same && writer->stats().packs_uploaded == same);
+    CHECK(writer->stats().dirty == 0 && writer->stats().staged == same &&
+          writer->stats().packs_uploaded == same);
 
     // Spanning two inherited pages, an identical patch, and an identical patch on the EOF page.
     CHECK(writer->write(4090, std::span(expected).subspan(4090, 12)));
@@ -354,7 +355,7 @@ parent_reuse_published()
 {
     empty_fixture_t f;
     f.genesis();
-    auto expected = t1_write_payload(1, 8192);
+    auto     expected = t1_write_payload(1, 8192);
     commit_t parent;
     {
         auto writer = session_t::open_branch_write(*f.store, *f.owner.journal, "main", {}).value();
