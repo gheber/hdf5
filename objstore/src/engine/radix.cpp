@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "publication.hpp"
+#include "../store/head_trace.hpp"
 #ifdef OBJSTORE_LIVE_S3_SLOTS
 #include "../store/node_bundle.hpp"
 #endif
@@ -333,6 +334,7 @@ radix_t::load(const sha256_t &id, std::uint8_t level, node_cache_t *shared, unsi
                 std::erase(pool->fifo, key);
             }
         };
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "node_revalidate", std::string_view{}, ptr->encoded_size);
         auto meta = store_.stat_immutable(immutable_kind_t::node, format_hex64(id));
         if (!meta || meta->size != ptr->encoded_size) {
             evict();

@@ -8,6 +8,7 @@
 #include "objstore/s3_store.hpp"
 #include "format_internal.hpp"
 #include "s3_transport.hpp"
+#include "head_trace.hpp"
 
 namespace objstore {
 namespace {
@@ -101,6 +102,7 @@ struct s3_store_t::impl_t {
             return std::unexpected(ref.error());
         const auto response = request(true, *ref, {}, 0);
         auto       size     = response_length(response, 200, ref->version);
+        OBJSTORE_HT_HEAD("head", ref->key, response.ok, size.has_value(), size ? *size : OBJSTORE_HT_NONE);
         if (!size)
             return std::unexpected(size.error());
         if (!response.ok || !response.body.empty())
@@ -133,6 +135,7 @@ struct s3_store_t::impl_t {
             return fail(errc_t::short_object, "short S3 read");
         if (!response.ok)
             return fail(errc_t::io_error, "S3 GET failed");
+        OBJSTORE_HT_GET(ranged ? "fetch_range" : "fetch_full", ref.key, total, offset, out.size());
         if (!out.empty())
             std::memcpy(out.data(), response.body.data(), out.size());
         return {};
@@ -233,7 +236,10 @@ s3_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::uint6
         auto bytes = std::as_bytes(std::span(response.body));
         return std::vector<std::byte>(bytes.begin(), bytes.end());
     }
-    auto meta = impl_->head(ref);
+    auto meta = [&] {
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "sizing", kind == immutable_kind_t::pack ? id : std::string_view{}, 0);
+        return impl_->head(ref);
+    }();
     if (!meta)
         return std::unexpected(meta.error());
     if (meta->size > limit)
@@ -289,6 +295,7 @@ s3_store_t::get_pack_prefix(std::string_view id, std::span<std::byte> out)
     if (ec != std::errc{} || ptr != end || total < out.size() || total > k_max_pack_bytes ||
         response.range != prefix + std::to_string(total))
         return fail(errc_t::corrupt, "S3 Content-Range mismatch");
+    OBJSTORE_HT_GET("pack_prefix", ref->key, total, 0, out.size());
     std::memcpy(out.data(), response.body.data(), out.size());
     return total;
 }

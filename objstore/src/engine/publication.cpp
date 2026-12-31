@@ -277,6 +277,7 @@ publish_result_t
 session_t::publish()
 {
     auto &s = *impl_;
+    OBJSTORE_HT_CALL(s, "publish", OBJSTORE_HT_NONE, OBJSTORE_HT_NONE);
     if (auto allowed = s.writable(); !allowed)
         return refused(std::move(allowed.error()));
     if (!s.journal)
