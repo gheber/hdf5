@@ -51,6 +51,12 @@ class s3_slot_store_t final : public objstore::object_store_t, public objstore::
                                                               std::string_view id, std::uint64_t max) override;
     objstore::result_t<void> get_immutable_range(objstore::immutable_kind_t k, std::string_view id,
                                                  std::uint64_t off, std::span<std::byte> out) override;
+    objstore::result_t<void>
+    get_checked_pack_range(std::string_view id, std::uint64_t checked_size, std::uint64_t off,
+                           std::span<std::byte> out) override
+    {
+        return reader_->get_checked_pack_range(id, checked_size, off, out);
+    }
     objstore::result_t<objstore::object_meta_t> stat_external(const objstore::external_ref_t &e) override;
     objstore::result_t<void> get_external_range(const objstore::external_ref_t &e, std::uint64_t off,
                                                 std::span<std::byte> out) override;
