@@ -48,10 +48,49 @@ added 20,148 bytes. Retained sizes sum regular file lengths under `store`,
 including setup and history, not journal files or filesystem allocation.
 
 These are smoke results, not a backend comparison. The operating system cache was
-not cleared. Native coverage is limited to control 1 and parts of 4 and 5. There
-are no native corrections, scattered versus full replacements, shrink/regrow,
-restore or forks in this runner. No forced holes or overflow, request counts,
-other map policies, network tests or Python control reruns were included.
+not cleared. No shrink/regrow, restore, forks, forced holes or overflow, request
+counts, other map policies, network tests or Python control reruns were included.
+
+### Native controls 2–4
+
+```sh
+out=$(mktemp -d "$b/native/run.XXXXXX")
+for c in recent10 recent1000 sparse30 full append; do
+    "$b/native/append" --case="$c" --out="$out" || exit 1
+done
+```
+
+Seed 17 uses C++ `mt19937_64`, not NumPy's generator. The distributions and
+shapes match, not the exact random traces. The runner prepares edits and flat
+reference snapshots before timing. It checks exact commits after publication,
+including metadata and every value, and reports chunks touched per dataset.
+
+| Case | Edits | Assigned bytes/edit | Publish median (ms) | Retained bytes |
+|---|---:|---:|---:|---:|
+| recent10 | 100 | 240 | 65.625 | 8,640,032 |
+| recent1000 | 100 | 24,000 | 53.561 | 13,727,456 |
+| sparse30 | 3 | 480 | 301.145 | 151,612,048 |
+| full | 3 | 243,520 | 2249.544 | 593,673,548 |
+
+These local smoke results use the harness's nearest-rank median without creation.
+Both correction histories stayed dense. Each edit assigns the same distinct rows
+in `x`, `y` and `value` (5000 float64 entries each, chunks of 1000). Sampling
+weights are `1/(rank+1)` from the newest end, without replacement. All 101
+snapshots per case passed in both reader modes.
+
+The column cases start from identical float32 data, shape `(2,15220,2)`, chunks
+`(600,2,4)`. Each sparse edit writes 30 sorted distinct columns separately;
+full writes the entire dataset once. Both used scoped trees from creation. All
+four snapshots per case passed with the 256-page reader. Because padded chunks
+occupy about 146 MB per image, runs with `--steps` above three check only the
+unique first, middle, latest and seeded random snapshots. Three edits do not
+support tail latency conclusions.
+
+`append` and `recent10` also emit `history` records. Each selected commit
+(first, middle, latest and seeded random) gets a fresh cached transaction.
+For each dataset, the runner times and checks a random point, a slice across
+the first chunk boundary, then the whole array. Append retains the native
+float64 type rather than the Python control's int64.
 
 ## Local controls (h5py only)
 

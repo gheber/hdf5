@@ -1,7 +1,7 @@
-// Priority 1 of objstore/docs/versioned-qualification.md: repeated append and reopen (resize.py), real local
+// Local workloads from objstore/docs/versioned-qualification.md: repeated append and reopen (resize.py), real local
 // store, scoped adaptive 4 KiB map policy selected from genesis. Standalone: not part of any CMake target.
 //
-//   append [--out=DIR] [--case=append|resize|both] [--steps=99] [--keep]
+//   append [--out=DIR] [--case=append|resize|both|recent10|recent1000|sparse30|full] [--steps=99] [--keep]
 //
 // Genesis is the empty HDF5 image published as native pages with map_policy_t::scoped_adaptive (the same
 // recipe as objperf_write.cpp s3_genesis), because a scoped writer refuses an external base. Every later
@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -153,7 +154,13 @@ sizes(const fs::path &store)
 struct case_t {
     std::string           name;
     std::vector<hsize_t>  chunk, initial_dims;
-    double                fill;
+    double                fill = 0;
+    std::vector<std::string> names{"data"};
+    hid_t dtype = H5T_IEEE_F64LE;
+    std::function<void(int, size_t, hid_t)> assign;
+    std::vector<std::vector<double>> models;
+    std::vector<size_t> touched;
+    bool history = false;
     int                   steps;
     std::function<std::vector<hsize_t>(int)> dims;                    // shape at version v
     std::function<double(int, const hsize_t *)> value;                // expected element at version v
@@ -161,6 +168,117 @@ struct case_t {
     std::function<uint64_t(int)> changed; // payload bytes assigned at version v
     std::vector<std::pair<std::vector<hsize_t>, std::vector<hsize_t>>> slices; // start, count crossing chunks
 };
+
+// Build all edits and independent, flat per-version snapshots before timing.
+case_t
+recent(int k, int steps)
+{
+    case_t c;
+    c.name = "recent" + std::to_string(k);
+    c.names = {"x", "y", "value"};
+    c.chunk = {1000};
+    c.steps = steps;
+    c.history = k == 10;
+    c.dims = [](int) { return std::vector<hsize_t>{5000}; };
+    c.changed = [k](int v) { return 3 * (v ? k : 5000) * sizeof(double); };
+    std::mt19937_64 rng(17);
+    std::uniform_real_distribution<double> draw;
+    std::vector<double> weights;
+    for (int r = 0; r < 5000; ++r)
+        weights.push_back(1.0 / (1 + r));
+    std::discrete_distribution<int> rank(weights.begin(), weights.end());
+    std::vector<std::vector<hsize_t>> pos(steps + 1);
+    std::vector<std::vector<double>> vals(steps + 1);
+    std::vector<double> model(15000);
+    for (int v = 0; v <= steps; ++v) {
+        std::set<hsize_t> rows, chunks;
+        if (v) {
+            // Reject repeats to sample without replacement, then write in increasing order.
+            while (int(rows.size()) < k)
+                rows.insert(4999 - rank(rng));
+            pos[v].assign(rows.begin(), rows.end());
+            for (auto row : rows)
+                chunks.insert(row / 1000);
+        }
+        c.touched.push_back(v ? chunks.size() : 5);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < (v ? k : 5000); ++j) {
+                double x = draw(rng);
+                vals[v].push_back(x);
+                model[i * 5000 + (v ? pos[v][j] : j)] = x;
+            }
+        c.models.push_back(model);
+    }
+    c.assign = [pos = std::move(pos), vals = std::move(vals)](int v, size_t i, hid_t ds) {
+        const hsize_t n = v ? pos[v].size() : 5000;
+        h_t space(H5Dget_space(ds), H5Sclose);
+        h_t mem(H5Screate_simple(1, &n, nullptr), H5Sclose);
+        if (v)
+            check(H5Sselect_elements(space.id, H5S_SELECT_SET, n, pos[v].data()) >= 0, "select rows");
+        check(H5Dwrite(ds, H5T_NATIVE_DOUBLE, mem.id, space.id, H5P_DEFAULT, vals[v].data() + i * n) >= 0,
+              "write observations");
+    };
+    return c;
+}
+
+case_t
+columns(bool sparse, int steps)
+{
+    case_t c;
+    c.name = sparse ? "sparse30" : "full";
+    c.chunk = {600, 2, 4};
+    c.dtype = H5T_IEEE_F32LE;
+    c.steps = steps;
+    c.dims = [](int) { return std::vector<hsize_t>{2, 15220, 2}; };
+    c.changed = [sparse](int v) { return (v && sparse ? 30 : 15220) * 4 * sizeof(float); };
+    std::mt19937_64 rng(17);
+    std::uniform_real_distribution<float> draw;
+    std::uniform_int_distribution<int> column(0, 15219);
+    std::vector<std::vector<hsize_t>> cols(steps + 1);
+    std::vector<std::vector<float>> vals(steps + 1);
+    std::vector<double> model(60880);
+    for (int v = 0; v <= steps; ++v) {
+        if (v && sparse) {
+            std::set<hsize_t> selected, chunks;
+            while (selected.size() < 30)
+                selected.insert(column(rng));
+            cols[v].assign(selected.begin(), selected.end());
+            for (auto y : selected)
+                chunks.insert(y / 2);
+            c.touched.push_back(chunks.size());
+        }
+        else
+            c.touched.push_back(7610);
+        const size_t n = cols[v].empty() ? 15220 : cols[v].size();
+        for (size_t x = 0; x < 2; ++x)
+            for (size_t j = 0; j < n; ++j)
+                for (size_t z = 0; z < 2; ++z) {
+                    const auto y = cols[v].empty() ? j : cols[v][j];
+                    float f = draw(rng);
+                    vals[v].push_back(f);
+                    model[(x * 15220 + y) * 2 + z] = f;
+                }
+        c.models.push_back(model);
+    }
+    c.assign = [cols = std::move(cols), vals = std::move(vals)](int v, size_t, hid_t ds) {
+        const auto &a = vals[v];
+        if (cols[v].empty()) {
+            check(H5Dwrite(ds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, a.data()) >= 0, "write full");
+            return;
+        }
+        const hsize_t count[] = {2, 1, 2};
+        h_t space(H5Dget_space(ds), H5Sclose);
+        h_t mem(H5Screate_simple(3, count, nullptr), H5Sclose);
+        const size_t n = cols[v].size();
+        for (size_t j = 0; j < n; ++j) {
+            const hsize_t start[] = {0, cols[v][j], 0};
+            const float col[] = {a[2 * j], a[2 * j + 1], a[2 * (n + j)], a[2 * (n + j) + 1]};
+            check(H5Sselect_hyperslab(space.id, H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0 &&
+                      H5Dwrite(ds, H5T_NATIVE_FLOAT, mem.id, space.id, H5P_DEFAULT, col) >= 0, "write column");
+        }
+    };
+    return c;
+}
 
 std::vector<double>
 expected_array(const case_t &c, int v)
@@ -201,12 +319,79 @@ commit_info(objstore::object_store_t &s, const std::string &id)
     return *c;
 }
 
-struct verify_t {
-    int      version;
-    bool     ok;
-    std::string what;
-    double   read_full_s;
-};
+// Historical probes run in fresh transactions, before the full read warms the dataset.
+double
+read_model(os_store_t *store, const case_t &c, int v, const std::string &commit, int mode,
+           std::ostream &jl, const char *label = nullptr, std::mt19937_64 *rng = nullptr)
+{
+    txn_t tx;
+    hid_t file = tx.open(store, false, commit.c_str(), OS_MAP_SCOPED_ADAPTIVE, mode ? 0 : 256);
+    const auto shape = c.dims(v);
+    const int rank = int(shape.size());
+    const auto append = c.assign ? std::vector<double>{} : expected_array(c, v);
+    const auto &model = c.assign ? c.models.at(v) : append;
+    const size_t n = model.size() / c.names.size();
+    double total = 0;
+    for (size_t i = 0; i < c.names.size(); ++i) {
+        h_t ds(H5Dopen2(file, c.names[i].c_str(), H5P_DEFAULT), H5Dclose);
+        h_t sp(H5Dget_space(ds.id), H5Sclose);
+        h_t ty(H5Dget_type(ds.id), H5Tclose);
+        h_t pl(H5Dget_create_plist(ds.id), H5Pclose);
+        std::vector<hsize_t> dims(rank), maxdims(rank), chunks(rank);
+        double fill;
+        check(H5Sget_simple_extent_ndims(sp.id) == rank &&
+                  H5Sget_simple_extent_dims(sp.id, dims.data(), maxdims.data()) == rank && dims == shape &&
+                  maxdims == std::vector<hsize_t>(rank, H5S_UNLIMITED) && H5Tequal(ty.id, c.dtype) > 0 &&
+                  H5Pget_chunk(pl.id, rank, chunks.data()) == rank && chunks == c.chunk &&
+                  H5Pget_fill_value(pl.id, H5T_NATIVE_DOUBLE, &fill) >= 0 && fill == c.fill &&
+                  H5Sget_simple_extent_npoints(sp.id) == hssize_t(n), "dataset metadata mismatch");
+        const auto want = model.begin() + i * n;
+        auto read = [&](hid_t mem, hid_t space, size_t count, size_t offset) {
+            std::vector<double> got(count);
+            auto start = clk::now();
+            auto rc = H5Dread(ds.id, H5T_NATIVE_DOUBLE, mem, space, H5P_DEFAULT, got.data());
+            auto elapsed = secs(start, clk::now());
+            check(rc >= 0 && std::equal(got.begin(), got.end(), want + offset), "snapshot data mismatch");
+            return elapsed;
+        };
+        double point = 0, slice = 0;
+        if (label) {
+            // Append and corrections have one leading row or rank one: both slices are contiguous.
+            const size_t index = std::uniform_int_distribution<size_t>(0, n - 1)(*rng);
+            std::vector<hsize_t> start(rank), count(rank, 1);
+            size_t rem = index;
+            for (int j = rank - 1; j >= 0; --j) {
+                start[j] = rem % dims[j];
+                rem /= dims[j];
+            }
+            auto slab = [&](hsize_t length, size_t offset) {
+                h_t mem(H5Screate_simple(1, &length, nullptr), H5Sclose);
+                check(H5Sselect_hyperslab(sp.id, H5S_SELECT_SET, start.data(), nullptr, count.data(), nullptr) >= 0,
+                      "select probe");
+                return read(mem.id, sp.id, length, offset);
+            };
+            point = slab(1, index);
+            if (rank == 1) {
+                start = {998};
+                count = {4};
+                slice = slab(4, 998);
+            }
+            else {
+                start = {0, 0, 0};
+                count = {1, 4, 2};
+                slice = slab(8, 0);
+            }
+        }
+        const double full = read(H5S_ALL, H5S_ALL, n, 0);
+        total += full;
+        if (label)
+            jl << "{\"type\":\"history\",\"which\":\"" << label << "\",\"version\":" << v << ",\"commit\":\"" << commit
+               << "\",\"dataset\":\"" << c.names[i] << "\",\"value_s\":" << point << ",\"slice_s\":" << slice
+               << ",\"full_s\":" << full << ",\"ok\":true}\n";
+    }
+    tx.finish_reader();
+    return total;
+}
 
 // Reopen one exact commit and compare shape, dtype, layout, fill, full content and two probes.
 // Returns an empty string on success, otherwise the first mismatch.
@@ -421,17 +606,30 @@ run_case(const case_t &c, const fs::path &out, bool keep)
         r.open     = secs(t0, clk::now());
         auto tw    = clk::now();
         const auto d = c.dims(v);
-        if (v == 0) {
-            const hsize_t max3[3] = {H5S_UNLIMITED, H5S_UNLIMITED, H5S_UNLIMITED};
-            h_t           fsp(H5Screate_simple(3, d.data(), max3), H5Sclose);
-            h_t           dcpl(H5Pcreate(H5P_DATASET_CREATE), H5Pclose);
-            check(H5Pset_chunk(dcpl.id, 3, c.chunk.data()) >= 0, "set chunk");
-            check(H5Pset_fill_value(dcpl.id, H5T_NATIVE_DOUBLE, &c.fill) >= 0, "set fill");
-            h_t ds(H5Dcreate2(file, "/data", H5T_IEEE_F64LE, fsp.id, H5P_DEFAULT, dcpl.id, H5P_DEFAULT), H5Dclose);
-            // Upstream creates with data=np.full(shape, 0); write the zeros explicitly.
-            std::vector<double> zeros(d[0] * d[1] * d[2], 0.0);
-            check(H5Dwrite(ds.id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, zeros.data()) >= 0, "initial write");
-            ds.close();
+        if (!v) {
+            std::vector<hsize_t> maxdims(d.size(), H5S_UNLIMITED);
+            h_t sp(H5Screate_simple(d.size(), d.data(), maxdims.data()), H5Sclose);
+            h_t pl(H5Pcreate(H5P_DATASET_CREATE), H5Pclose);
+            check(H5Pset_chunk(pl.id, d.size(), c.chunk.data()) >= 0, "set chunk");
+            check(H5Pset_fill_value(pl.id, H5T_NATIVE_DOUBLE, &c.fill) >= 0, "set fill");
+            for (size_t i = 0; i < c.names.size(); ++i) {
+                h_t ds(H5Dcreate2(file, c.names[i].c_str(), c.dtype, sp.id, H5P_DEFAULT, pl.id, H5P_DEFAULT), H5Dclose);
+                if (c.assign)
+                    c.assign(v, i, ds.id);
+                else {
+                    std::vector<double> zeros(d[0] * d[1] * d[2]);
+                    check(H5Dwrite(ds.id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, zeros.data()) >= 0,
+                          "initial write");
+                }
+                ds.close();
+            }
+        }
+        else if (c.assign) {
+            for (size_t i = 0; i < c.names.size(); ++i) {
+                h_t ds(H5Dopen2(file, c.names[i].c_str(), H5P_DEFAULT), H5Dclose);
+                c.assign(v, i, ds.id);
+                ds.close();
+            }
         }
         else {
             h_t ds(H5Dopen2(file, "/data", H5P_DEFAULT), H5Dclose);
@@ -474,6 +672,8 @@ run_case(const case_t &c, const fs::path &out, bool keep)
         commits.push_back(r.commit);
         rows.push_back(r);
         jl << json_row(r) << "\n";
+        if (!c.touched.empty())
+            jl << "{\"type\":\"edit\",\"version\":" << v << ",\"chunks_per_dataset\":" << c.touched[v] << "}\n";
         jl.flush();
     };
 
@@ -488,16 +688,39 @@ run_case(const case_t &c, const fs::path &out, bool keep)
     rusage       ru{};
     getrusage(RUSAGE_SELF, &ru);
 
-    // Verification outside any timed section: every exact commit, twice (cached reader and uncached reader).
+    // Limit large, padded column histories to one reader mode and at most four versions.
+    std::mt19937_64 rng(17);
+    const std::vector<std::pair<const char *, int>> samples = {
+        {"first", 0}, {"middle", (c.steps + 1) / 2}, {"latest", c.steps},
+        {"random", std::uniform_int_distribution<int>(0, c.steps)(rng)}};
+    if (c.history)
+        for (auto [label, v] : samples)
+            read_model(store.p, c, v, commits[v], 0, jl, label, &rng);
+    const bool large = c.dtype == H5T_IEEE_F32LE;
+    const int modes = large ? 1 : 2;
+    std::set<int> versions;
+    if (large && c.steps > 3) {
+        for (auto [label, v] : samples)
+            versions.insert(v);
+    }
+    else
+        for (int v = 0; v <= c.steps; ++v)
+            versions.insert(v);
     int         failures = 0;
     std::string evidence;
     std::vector<double> reads[2];
-    for (int mode = 0; mode < 2; ++mode)
-        for (int v = 0; v <= c.steps; ++v) {
+    for (int mode = 0; mode < modes; ++mode)
+        for (int v : versions) {
             double      rs = 0;
             std::string e;
             try {
-                e = verify_one(store.p, c, v, commits[size_t(v)], mode, rs, v == c.steps && mode == 0 ? &evidence : nullptr);
+                if (c.assign) {
+                    rs = read_model(store.p, c, v, commits[v], mode, jl);
+                    if (v == c.steps)
+                        evidence = large ? "float32 (2,15220,2) chunks (600,2,4)" : "3 x float64 (5000) chunks (1000)";
+                }
+                else
+                    e = verify_one(store.p, c, v, commits[v], mode, rs, v == c.steps && !mode ? &evidence : nullptr);
             }
             catch (const std::exception &x) {
                 e = std::string("exception: ") + x.what();
@@ -584,12 +807,12 @@ run_case(const case_t &c, const fs::path &out, bool keep)
                   (long long)fin.nnodes, (long long)fin.commits, (long long)fin.ncommits, (long long)fin.other,
                   (long long)chg, total_s, ru.ru_maxrss);
     say(b);
-    for (int mode = 0; mode < 2; ++mode) {
+    for (int mode = 0; mode < modes; ++mode) {
         std::snprintf(b, sizeof b, "  full read (%s) median %.6f s p95 %.6f s", mode == 0 ? "cached256" : "uncached",
                       pct(reads[mode], .5), pct(reads[mode], .95));
         say(b);
     }
-    say("verification: " + std::to_string(2 * (c.steps + 1)) + " exact-commit reopens, failures=" +
+    say("verification: " + std::to_string(modes * versions.size() + (c.history ? samples.size() : 0)) + " exact-commit reopens, failures=" +
         std::to_string(failures));
     jl << "{\"type\":\"summary\",\"failures\":" << failures << ",\"first_fallback\":" << first_fallback
        << ",\"dense_commits\":" << dense << ",\"non_dense_commits\":" << fall << ",\"retained_bytes\":" << fin.total()
@@ -618,7 +841,7 @@ try {
         else if (a == "--keep")
             keep = true;
         else {
-            std::fprintf(stderr, "usage: append [--out=DIR] [--case=append|resize|both] [--steps=N] [--keep]\n");
+            std::fprintf(stderr, "usage: append [--out=DIR] [--case=append|resize|both|recent10|recent1000|sparse30|full] [--steps=N] [--keep]\n");
             return 2;
         }
     }
@@ -628,9 +851,16 @@ try {
     H5get_libversion(&maj, &min, &rel);
     std::printf("HDF5 library %u.%u.%u, hardware threads %u\n", maj, min, rel, std::thread::hardware_concurrency());
 
+    if (which == "recent10" || which == "recent1000")
+        return run_case(recent(which == "recent10" ? 10 : 1000, steps < 0 ? 100 : steps), out, keep);
+    if (which == "sparse30" || which == "full")
+        return run_case(columns(which == "sparse30", steps < 0 ? 3 : steps), out, keep);
+    if (which != "append" && which != "resize" && which != "both")
+        fail("unknown case");
     int rc = 0;
     if (which == "append" || which == "both") {
         case_t c;
+        c.history      = true;
         c.name         = "append";
         c.chunk        = {600, 2, 4};
         c.fill         = 0.0;
