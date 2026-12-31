@@ -281,6 +281,9 @@ session_t::detach()
             engine_error_t{errc_t::uncertain, reason_t::bad_state, "cannot verify durable intent"});
     s.dirty.clear();
     s.staged.clear();
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.clear();
+#endif
     s.ledger = {};
     s.suspect_packs.clear();
     s.headers.by_pack_id.clear();
@@ -340,6 +343,9 @@ session_t::abort()
         return allowed;
     s.dirty.clear();
     s.staged.clear();
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.clear();
+#endif
     s.ledger = {};
     s.suspect_packs.clear();
     s.clear_clean();
@@ -1181,6 +1187,9 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         return {};
 
     session_impl_t::pages_t pending;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    session_impl_t::pages_t saved;
+#endif
     const auto             &g = s.geometry;
     // A touched EOF page is handled by resolve (or completely overwritten). A gap can
     // leave that page untouched, in which case its hidden slack must not become visible.
@@ -1208,14 +1217,11 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
             reuse = addr + n <= s.eof && s.staged.contains(page) &&
                     std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n));
 #ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
-            // Parent reuse: the page is neither dirty nor staged, so the pinned tree maps it. A
-            // verified native inherited page entirely below EOF (no hidden slack) that already holds
-            // these bytes needs no replacement. Masked, base, external and EOF-straddling pages and
-            // any patch that differs fall through to the normal path.
+            // Parent reuse is decided at flush. Keep the verified parent page from this resolution,
+            // only for a clean, unmasked page entirely below EOF (no hidden slack).
             if (!reuse && native && !s.dirty.contains(page) && !pending.contains(page) &&
-                !s.staged.contains(page) && page < s.mask_from && (page + 1) * g.size() <= s.eof &&
-                std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n)))
-                reuse = true;
+                !s.staged.contains(page) && page < s.mask_from && (page + 1) * g.size() <= s.eof)
+                saved.emplace_hint(saved.end(), page, bytes);
 #endif
         }
         if (!reuse) {
@@ -1226,6 +1232,9 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         in = in.subspan(n);
     }
     s.install(pending);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.merge(saved);
+#endif
     s.eof = std::max(s.eof, range->end);
     return {};
 }
@@ -1244,10 +1253,18 @@ session_t::truncate()
     if (s.eoa < s.eof) {
         const auto cutoff = s.geometry.ceil_page(s.eoa);
         s.dirty.erase(s.dirty.lower_bound(cutoff), s.dirty.end());
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+        s.originals.erase(s.originals.lower_bound(cutoff), s.originals.end());
+#endif
         s.staged.erase(s.staged.lower_bound(cutoff), s.staged.end());
         s.mask_from  = std::min(s.mask_from, cutoff);
         s.base_limit = std::min(s.base_limit, s.eoa);
     }
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // A boundary page is rewritten with a zeroed suffix and no longer matches its parent.
+    for (const auto &entry : pending)
+        s.originals.erase(entry.first);
+#endif
     s.install(pending);
     s.eof = s.eoa;
     return {};
@@ -1304,6 +1321,17 @@ session_impl_t::stage_packs()
 {
     auto                   &s = *this;
     session_impl_t::bytes_t payload;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // A dirty page that is byte-identical to its verified parent page, still unmasked and wholly
+    // below EOF, keeps the parent mapping. No read, no pack: the original is already in memory.
+    for (const auto &[page, original] : s.originals) {
+        const auto dirty = s.dirty.find(page);
+        if (dirty != s.dirty.end() && page < s.mask_from && (page + 1) * s.geometry.size() <= s.eof &&
+            dirty->second == original)
+            s.dirty.erase(dirty);
+    }
+    s.originals.clear();
+#endif
     while (!s.dirty.empty()) {
         const auto count = std::min(s.pack_capacity, s.dirty.size());
         if (count > payload.max_size() / s.geometry.size())

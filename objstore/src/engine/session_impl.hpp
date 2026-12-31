@@ -170,6 +170,12 @@ struct session_impl_t {
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
     pages_t         dirty;
     slots_t         staged;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // Experimental: the verified parent bytes of a dirty page whose first edit resolved a full
+    // visible native page of the pinned tree. Keys are a subset of dirty's keys. Flush drops a dirty
+    // page that equals its original, so the page keeps its parent mapping. Costs one page per entry.
+    pages_t originals;
+#endif
     staged_ledger_t ledger; // Independent of slot replacement and suffix trims.
 
     // Direct-mapped by logical page, tagged by physical slice after extent resolution.
