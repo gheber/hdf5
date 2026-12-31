@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "head_trace.hpp"
 #include "journal_test_hooks.hpp"
 #include "objstore/publication_journal.hpp"
 #ifdef OBJSTORE_WITH_S3
@@ -446,7 +447,15 @@ staged_ledger_t::validate(object_store_t &store, immutable_kind_t kind, const sh
     const bool readback = receipt && receipt->created && store.full_creation_readback();
     if (immediate && readback && receipt->version.empty())
         return object; // accept() still checks ledger conflicts and capacity.
-    auto meta = stat ? std::move(*stat) : store.stat_immutable(kind, hex);
+    auto meta = [&]() -> result_t<object_meta_t> {
+        if (stat)
+            return std::move(*stat);
+        if (kind == immutable_kind_t::pack) {
+            OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "ledger_before", hex, intended_size);
+            return store.stat_immutable(kind, hex);
+        }
+        return store.stat_immutable(kind, hex);
+    }();
     if (!meta)
         return std::unexpected(std::move(meta.error()));
     if (meta->size != intended_size || meta->version.size() > max_text ||
@@ -465,7 +474,13 @@ staged_ledger_t::validate(object_store_t &store, immutable_kind_t kind, const sh
         if (*digest != id || bytes->size() != intended_size)
             return fail(errc_t::corrupt, "reused staged object does not match intended bytes");
         // Check again after the read; immutable version tokens must identify the same object.
-        auto after = store.stat_immutable(kind, hex);
+        auto after = [&]() -> result_t<object_meta_t> {
+            if (kind == immutable_kind_t::pack) {
+                OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "ledger_after", hex, intended_size);
+                return store.stat_immutable(kind, hex);
+            }
+            return store.stat_immutable(kind, hex);
+        }();
         if (!after)
             return std::unexpected(std::move(after.error()));
         if (after->version != object.version || after->size != intended_size)

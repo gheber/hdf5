@@ -1188,6 +1188,7 @@ eresult_t<void>
 session_t::write(std::uint64_t addr, std::span<const std::byte> in)
 {
     auto &s = *impl_;
+    OBJSTORE_HT_CALL(s, "write", addr, in.size());
     if (auto allowed = s.writable(); !allowed)
         return allowed;
     auto range = s.range(addr, in.size());
@@ -1253,6 +1254,7 @@ eresult_t<void>
 session_t::truncate()
 {
     auto &s = *impl_;
+    OBJSTORE_HT_CALL(s, "truncate", s.eoa, OBJSTORE_HT_NONE);
     if (auto allowed = s.writable(); !allowed)
         return allowed;
     if (s.eoa == s.eof)
