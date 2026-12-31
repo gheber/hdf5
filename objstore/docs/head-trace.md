@@ -18,6 +18,13 @@ Output: one `write(2)` per record on stderr, `OBJSTORE_HEAD_TRACE {json}`. Filte
 | `head` | `via`, `key`, `ok`, `len_ok`, `size` | One logical HEAD in the S3 store. |
 | `get` | `via`, `key`, `total`, `offset`, `len` | A fully successful GET that proved the object total (`fetch_range`, `fetch_full`, `pack_prefix`). |
 
+A scoped writer reports each pack range in `read` as one `cold` run of up to 16 pages
+(64 KiB), even when a reader page cache is configured. It joins only adjacent logical pages
+at consecutive offsets in one pack. Holes, dirty pages and a change between staged and
+inherited data end the run. `pages` counts whole pages verified, including partial first
+and last pages. No pages outside the request are fetched. Pinned readers keep their own
+run limits.
+
 Replay: sort by (`pid`,`boot`,`seq`). A `head`/`get` belongs to the innermost open `scope_b` with the
 same `pid`,`boot`,`tid`; its `sid/call/run` are on that scope. A HEAD is a candidate redundant check
 when an earlier `get` for the same `key` with a `total` equal to the scope `expected` exists in the
