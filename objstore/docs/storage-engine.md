@@ -362,6 +362,9 @@ caller's range first.
 2. Pages that the write fully covers are replaced directly. For a partial page the engine
    resolves the old bytes below EOF, starts the rest at zero and applies the patch. A partial
    rewrite of a masked page therefore starts from zeros and never from its discarded contents.
+   If the page is already staged in this transaction and every byte of the patch matches the
+   resolved bytes below the old EOF, the staged slot stays in place. This comparison needs no
+   additional store read. It does not apply to inherited pages or full page replacements.
 3. All prepared pages are installed together. They replace any dirty or staged entry for the same
    page. `EOF = max(EOF, addr + len)`. `B` and `mask_from` do not change.
 

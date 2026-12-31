@@ -173,6 +173,108 @@ packing(engine_config_t cfg, std::size_t pages, const std::vector<std::size_t> &
         check_bytes(*writer, (i - 1) * 4096, t1_write_payload(i, 4096));
 }
 
+// A late header rewrite can match the staged page even when that page differs from the parent.
+void
+staged_rewrite(map_policy_t policy)
+{
+    empty_fixture_t f;
+    f.genesis();
+    engine_config_t cfg;
+    cfg.map_policy = policy;
+    counted_store_t calls(*f.store);
+    auto writer   = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
+    auto expected = t1_write_payload(1, 8192);
+    CHECK(writer->set_eoa(expected.size()) && writer->write(0, expected) && writer->flush());
+    CHECK(calls.packs == 1 && calls.refs == 0);
+
+    // Warm the pack header. Comparing a patch should cost only the usual page resolution.
+    const auto header = std::span(expected).first(48);
+    check_bytes(*writer, 0, header);
+    const auto before = calls.reads;
+    check_bytes(*writer, 0, header);
+    const auto reads = calls.reads - before;
+    CHECK(reads > 0);
+    CHECK(writer->write(0, header));
+    CHECK(calls.reads == before + 2 * reads);
+    CHECK(writer->stats().staged == 2 && !writer->stats().dirty);
+    CHECK(writer->flush() && calls.writes() == 1 && writer->stats().packs_uploaded == 1);
+
+    // A single write matches the first page but changes the last byte of the second piece.
+    // Repeating an unchanged prefix of the dirty page must not discard that change.
+    expected[4111] ^= std::byte{1};
+    CHECK(writer->write(4080, std::span(expected).subspan(4080, 32)));
+    CHECK(writer->write(4096, std::span(expected).subspan(4096, 8)));
+    CHECK(writer->stats().staged == 1 && writer->stats().dirty == 1);
+    CHECK(writer->flush() && calls.packs == 2 && calls.pack_sizes.back() == 4164);
+    CHECK(writer->write(4096, std::span(expected).subspan(4096, 16)));
+    publish_and_check(*f.store, *writer, expected, 0);
+    CHECK(calls.packs == 2 && calls.refs == 1);
+
+    // The same bytes in a new transaction are inherited, not staged.
+    writer = session_t::open_branch_write(calls, *f.owner.journal, "main", cfg).value();
+    CHECK(writer->set_eoa(expected.size()) && writer->write(0, header));
+    CHECK(writer->stats().dirty == 1 && writer->flush() && calls.packs == 3);
+    const auto full = calls.reads;
+    expected[0] ^= std::byte{1};
+    CHECK(writer->write(0, std::span(expected).first(4096)) && calls.reads == full);
+    publish_and_check(*f.store, *writer, expected, 0);
+    CHECK(calls.packs == 4);
+}
+
+// Damage outside the matching patch must still fail resolution of the second page.
+void
+staged_rewrite_error()
+{
+    empty_fixture_t f;
+    f.genesis();
+    struct damaged_store_t : counted_store_t {
+        using counted_store_t::counted_store_t;
+        bool damage = false;
+
+        result_t<void>
+        get_immutable_range(immutable_kind_t kind, std::string_view id, std::uint64_t offset,
+                            std::span<std::byte> out) override
+        {
+            auto result = counted_store_t::get_immutable_range(kind, id, offset, out);
+            if (result && damage && kind == immutable_kind_t::pack && offset == k_pack_header_bytes + 4096)
+                out.back() ^= std::byte{1};
+            return result;
+        }
+    } calls(*f.store);
+    auto       writer = session_t::open_branch_write(calls, *f.owner.journal, "main", {}).value();
+    const auto data   = t1_write_payload(1, 8192);
+    CHECK(writer->set_eoa(data.size()) && writer->write(0, data) && writer->flush());
+    auto patch = t1_write_payload(1, 32);
+    std::ranges::copy(std::span(data).subspan(4096, 16), patch.begin() + 16);
+    calls.damage = true;
+    check_error(writer->write(4080, patch), errc_t::corrupt);
+    CHECK(writer->stats().staged == 2 && !writer->stats().dirty && writer->eof() == data.size());
+    calls.damage = false;
+    check_bytes(*writer, 0, data);
+    CHECK(writer->write(0, std::span(data).first(48)) && writer->flush());
+    const auto result = writer->publish();
+    CHECK(result.status == publish_status_t::refused && result.error.reason == reason_t::sticky_error);
+    CHECK(result.error.code == errc_t::corrupt && calls.writes() == 1);
+}
+
+void
+staged_eof()
+{
+    empty_fixture_t f;
+    f.genesis();
+    auto writer   = session_t::open_branch_write(*f.store, *f.owner.journal, "main", {}).value();
+    auto expected = t1_write_payload(1, 200);
+    CHECK(writer->set_eoa(200) && writer->write(0, expected) && writer->flush());
+    CHECK(writer->set_eoa(100) && writer->write(90, std::span(expected).subspan(90, 10)));
+    CHECK(writer->eof() == 200 && writer->stats().staged == 1);
+    CHECK(writer->truncate() && writer->stats().dirty == 1 && writer->flush());
+    expected.resize(100);
+    expected.resize(200);
+    CHECK(writer->set_eoa(200) && writer->write(199, std::span(expected).last(1)));
+    CHECK(writer->eof() == 200 && writer->stats().dirty == 1);
+    publish_and_check(*f.store, *writer, expected, 0);
+}
+
 // N11: the cutoff, not a materialized boundary page, must keep the suffix zero.
 void
 base_cutoff()
@@ -237,6 +339,10 @@ main()
         packing({12364}, 7, {12364, 12364, 4164});
         packing({}, 4091, {16773164});
         packing({}, 4092, {16773164, 4164});
+        staged_rewrite(map_policy_t::fixed);
+        staged_rewrite(map_policy_t::scoped_adaptive);
+        staged_rewrite_error();
+        staged_eof();
         base_cutoff();
         masked_rewrite();
     });
