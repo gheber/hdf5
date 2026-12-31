@@ -16,10 +16,10 @@
 #include "node_bundle.hpp"
 #endif
 #include "objstore/store_io.hpp"
+#include "head_trace.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
 #include "s3_transport.hpp"
-#include "head_trace.hpp"
 #endif
 
 namespace objstore {
