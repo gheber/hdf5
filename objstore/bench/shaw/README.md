@@ -48,7 +48,7 @@ added 20,148 bytes. Retained sizes sum regular file lengths under `store`,
 including setup and history, not journal files or filesystem allocation.
 
 These are smoke results, not a backend comparison. The operating system cache was
-not cleared. No shrink/regrow, restore, forks, forced holes or overflow, request
+not cleared. These first two cases did not include forced holes or overflow, request
 counts, other map policies, network tests or Python control reruns were included.
 
 ### Native controls 2–4
@@ -91,6 +91,58 @@ support tail latency conclusions.
 For each dataset, the runner times and checks a random point, a slice across
 the first chunk boundary, then the whole array. Append retains the native
 float64 type rather than the Python control's int64.
+
+### Native cases 5 and 6
+
+```sh
+out=$(mktemp -d "$b/native/run.XXXXXX")
+"$b/native/append" --case=regrow --out="$out" &&
+    "$b/native/append" --case=reuse --out="$out"
+```
+
+These traces have fixed lengths. Both use `(300,100,2)` chunks and unlimited
+dimensions. Match `stage` and `commit` records by version in each JSON Lines
+report. `delta_total` measures the change in regular file lengths under `store`.
+The following results are from one local HDF5 2.4.0 run, not timing estimates.
+
+**5. Resize without writes.** `regrow` runs twice, with fill 0 (`regrow0`) and
+-7 (`regrow`). The initial int32 values are 1 through 60,880 in row-major order.
+Only the first row's first 15,000 columns survive shrink. On regrowth every
+other cell must read as fill, including discarded cells in retained chunks.
+Both runs gave the same storage changes:
+
+| Stage | Shape | Added bytes |
+|---|---|---:|
+| Initial | `(2,15220,2)` | 37,210,904 |
+| Grow | `(3,15222,2)` | 18,468 |
+| Shrink | `(1,15000,2)` | 36,476,676 |
+| Regrow | `(3,15222,2)` | 18,420 |
+
+Each store retained 73,729,256 bytes. All 16 pinned reads passed after regrowth.
+
+**6. Unchanged, restore and fork.** `reuse` starts with float32 A of shape
+`(2,15220,2)`. B and each branch edit assign 30 distinct columns (480 bytes)
+using the seeded column generator. The unchanged update makes no dataset writes.
+Restore rewrites all 243,520 logical bytes of A on `main`; it does not reset the
+ref or test file byte equality. Each `OS_FORK` publishes a new ref to the original
+A before a separate `OS_UPDATE`. Fork records measure the ref separately.
+
+| Operation | Added bytes |
+|---|---:|
+| Create A | 37,210,904 |
+| Edit B | 6,607,588 |
+| Publish unchanged B | 192 |
+| Restore A | 37,202,640 |
+| Fork `x` | 140 |
+| Edit `x` | 7,390,765 |
+| Fork `y` | 140 |
+| Edit `y` | 7,353,869 |
+
+Unchanged B created a commit without adding packs or nodes. Neither fork added
+immutable data. The store retained 95,771,026 bytes. Both branch edits had A as
+parent. After all edits, all 12 pinned reads passed, including A and B, and the
+reopened refs matched the restored `main` and the two independent branch tips.
+Both cases checked every version with the 256-page reader and again without it.
 
 ## Local controls (h5py only)
 
