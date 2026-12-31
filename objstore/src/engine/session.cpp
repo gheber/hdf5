@@ -281,6 +281,9 @@ session_t::detach()
             engine_error_t{errc_t::uncertain, reason_t::bad_state, "cannot verify durable intent"});
     s.dirty.clear();
     s.staged.clear();
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.clear();
+#endif
     s.ledger = {};
     s.suspect_packs.clear();
     s.headers.by_pack_id.clear();
@@ -340,6 +343,9 @@ session_t::abort()
         return allowed;
     s.dirty.clear();
     s.staged.clear();
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.clear();
+#endif
     s.ledger = {};
     s.suspect_packs.clear();
     s.clear_clean();
@@ -481,8 +487,17 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
 
 // One visible piece of a page. Only a successful false allows falling back to the base.
 eresult_t<bool>
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located, bool *native)
+#else
 session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
+#endif
 {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = false;
+    bool inherited_slot = false;
+#endif
     const auto page   = geometry.page_of(addr);
     const auto offset = geometry.offset_of(addr);
     if (auto it = dirty.find(page); it != dirty.end()) {
@@ -512,6 +527,9 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             return false;
         slot   = **inherited;
         scoped = snapshot.scoped;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+        inherited_slot = slot.kind == slot_kind_t::page || slot.kind == slot_kind_t::native_extent;
+#endif
     }
     std::size_t required_pages = 1;
     if (slot.kind == slot_kind_t::native_extent || slot.kind == slot_kind_t::external_extent) {
@@ -557,6 +575,10 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
             std::ranges::copy(std::span(hit->second.bytes).subspan(offset, out.size()), out.begin());
             count_pages(true, 1);
             touch_page(page);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            if (native)
+                *native = inherited_slot;
+#endif
             return true;
         }
     }
@@ -575,18 +597,35 @@ session_impl_t::copy_mapped(std::uint64_t addr, std::span<std::byte> out, const 
         count_pages(false, 1);
         admit_page(index, cached_page_t{slot.object_id, tag, std::move(partial)});
     }
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = inherited_slot;
+#endif
     return true;
 }
 
 // The destination starts zeroed. Clip by logical EOF, never by the caller's current EOA:
 // a partial overwrite must preserve any temporarily inaccessible suffix of its page.
 eresult_t<void>
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located, bool *native)
+#else
 session_impl_t::resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located)
+#endif
 {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    if (native)
+        *native = false;
+    if (addr >= eof)
+        return {};
+    out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
+    auto mapped = copy_mapped(addr, out, located, native);
+#else
     if (addr >= eof)
         return {};
     out         = out.first(std::min<std::uint64_t>(out.size(), eof - addr));
     auto mapped = copy_mapped(addr, out, located);
+#endif
     if (!mapped)
         return std::unexpected(std::move(mapped.error()));
     if (!*mapped && addr < base_limit) {
@@ -1148,6 +1187,9 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         return {};
 
     session_impl_t::pages_t pending;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    session_impl_t::pages_t saved;
+#endif
     const auto             &g = s.geometry;
     // A touched EOF page is handled by resolve (or completely overwritten). A gap can
     // leave that page untouched, in which case its hidden slack must not become visible.
@@ -1162,12 +1204,25 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         session_impl_t::bytes_t bytes(g.size());
         bool                    reuse = false;
         if (n != g.size()) {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            bool native = false;
+            if (auto read = s.resolve(addr - offset, bytes, nullptr, &native); !read)
+                return s.fail(std::move(read.error()));
+#else
             if (auto read = s.resolve(addr - offset, bytes); !read)
                 return s.fail(std::move(read.error()));
+#endif
             // Only the patch can change this staged page. Zeros synthesized past EOF
             // are not evidence of a match, and full replacements never read the old page.
             reuse = addr + n <= s.eof && s.staged.contains(page) &&
                     std::ranges::equal(in.first(n), std::span(bytes).subspan(offset, n));
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+            // Parent reuse is decided at flush. Keep the verified parent page from this resolution,
+            // only for a clean, unmasked page entirely below EOF (no hidden slack).
+            if (!reuse && native && !s.dirty.contains(page) && !pending.contains(page) &&
+                !s.staged.contains(page) && page < s.mask_from && (page + 1) * g.size() <= s.eof)
+                saved.emplace_hint(saved.end(), page, bytes);
+#endif
         }
         if (!reuse) {
             std::ranges::copy(in.first(n), bytes.begin() + offset);
@@ -1177,6 +1232,9 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         in = in.subspan(n);
     }
     s.install(pending);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    s.originals.merge(saved);
+#endif
     s.eof = std::max(s.eof, range->end);
     return {};
 }
@@ -1195,10 +1253,18 @@ session_t::truncate()
     if (s.eoa < s.eof) {
         const auto cutoff = s.geometry.ceil_page(s.eoa);
         s.dirty.erase(s.dirty.lower_bound(cutoff), s.dirty.end());
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+        s.originals.erase(s.originals.lower_bound(cutoff), s.originals.end());
+#endif
         s.staged.erase(s.staged.lower_bound(cutoff), s.staged.end());
         s.mask_from  = std::min(s.mask_from, cutoff);
         s.base_limit = std::min(s.base_limit, s.eoa);
     }
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // A boundary page is rewritten with a zeroed suffix and no longer matches its parent.
+    for (const auto &entry : pending)
+        s.originals.erase(entry.first);
+#endif
     s.install(pending);
     s.eof = s.eoa;
     return {};
@@ -1255,6 +1321,17 @@ session_impl_t::stage_packs()
 {
     auto                   &s = *this;
     session_impl_t::bytes_t payload;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // A dirty page that is byte-identical to its verified parent page, still unmasked and wholly
+    // below EOF, keeps the parent mapping. No read, no pack: the original is already in memory.
+    for (const auto &[page, original] : s.originals) {
+        const auto dirty = s.dirty.find(page);
+        if (dirty != s.dirty.end() && page < s.mask_from && (page + 1) * s.geometry.size() <= s.eof &&
+            dirty->second == original)
+            s.dirty.erase(dirty);
+    }
+    s.originals.clear();
+#endif
     while (!s.dirty.empty()) {
         const auto count = std::min(s.pack_capacity, s.dirty.size());
         if (count > payload.max_size() / s.geometry.size())

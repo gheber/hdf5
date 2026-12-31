@@ -170,6 +170,12 @@ struct session_impl_t {
     // Disjoint ordered maps: flush visits only dirty pages, rebuild only staged slots.
     pages_t         dirty;
     slots_t         staged;
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // Experimental: the verified parent bytes of a dirty page whose first edit resolved a full
+    // visible native page of the pinned tree. Keys are a subset of dirty's keys. Flush drops a dirty
+    // page that equals its original, so the page keeps its parent mapping. Costs one page per entry.
+    pages_t originals;
+#endif
     staged_ledger_t ledger; // Independent of slot replacement and suffix trims.
 
     // Direct-mapped by logical page, tagged by physical slice after extent resolution.
@@ -393,9 +399,19 @@ struct session_impl_t {
     // A non-null located supplies the already looked-up radix result (empty means unmapped).
     using located_t = std::optional<radix_slot_t>;
     eresult_t<located_t> locate_page(std::uint64_t page);
-    eresult_t<bool>      copy_mapped(std::uint64_t addr, std::span<std::byte> out,
-                                     const located_t *located = nullptr);
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+    // Experimental: a non-null `native` is set true only when the bytes came from an inherited,
+    // verified native page or native extent slot of the pinned tree (never dirty, staged, masked,
+    // external or base bytes).
+    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr,
+                                bool *native = nullptr);
+    eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr,
+                            bool *native = nullptr);
+#else
+    eresult_t<bool> copy_mapped(std::uint64_t addr, std::span<std::byte> out,
+                                const located_t *located = nullptr);
     eresult_t<void> resolve(std::uint64_t addr, std::span<std::byte> out, const located_t *located = nullptr);
+#endif
     // Pinned readers, including scoped snapshots even when page caching is disabled.
     eresult_t<void> read_cached(std::uint64_t addr, std::span<std::byte> out);
     eresult_t<void> prepare_boundary(std::uint64_t end, pages_t &pending);
