@@ -123,6 +123,38 @@ class line_t {
         }
         return *this;
     }
+    // Object names are never emitted raw. Only a trailing "packs/<64 lowercase hex>" (after the start of
+    // the string or a '/') or a bare 64-hex pack id is kept, as "packs/<64hex>"; anything else is omitted.
+    line_t &
+    key(const char *k, std::string_view v) noexcept
+    {
+        const auto id = pack_suffix(v);
+        if (!id.empty())
+            s(k, id);
+        return *this;
+    }
+    static std::string
+    pack_suffix(std::string_view v) noexcept
+    {
+        constexpr std::size_t hex = 64;
+        constexpr std::string_view pre = "packs/";
+        try {
+            if (v.size() >= hex) {
+                const auto tail = v.substr(v.size() - hex);
+                bool       good = true;
+                for (const char c : tail)
+                    good = good && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+                if (!good)
+                    return {};
+                const auto head = v.substr(0, v.size() - hex);
+                if (head.empty() || (head.ends_with(pre) && (head.size() == pre.size() || head[head.size() - pre.size() - 1] == '/')))
+                    return std::string(pre) + std::string(tail);
+            }
+        }
+        catch (...) {
+        }
+        return {};
+    }
     void
     emit() noexcept
     {
@@ -183,7 +215,7 @@ class scope_t {
         l.s("cls", cls_).s("name", name_).u("scope", id_);
         with_ids(l, ids_);
         if (!obj.empty())
-            l.s("obj", obj);
+            l.key("obj", obj);
         if (ids_.ptid)
             l.u("ptid", ids_.ptid);
         l.u("expected", expected).u("addr", addr).u("len", len).emit();
@@ -204,7 +236,8 @@ inline void
 session_event(const ids_t &id, const void *addr, std::string_view pin, bool scoped) noexcept
 {
     line_t l("session");
-    l.u("sid", id.sid).u("addr", reinterpret_cast<std::uintptr_t>(addr)).s("pin", pin).b("scoped", scoped).emit();
+    (void)addr; // The session address is never emitted.
+    l.u("sid", id.sid).s("pin", pin).b("scoped", scoped).emit();
 }
 
 inline void
@@ -212,7 +245,7 @@ run_event(const ids_t &id, std::string_view obj, const char *kind, std::uint64_t
 {
     line_t l("run");
     with_ids(l, id);
-    l.s("obj", obj).s("kind", kind).u("pages", pages).emit();
+    l.key("obj", obj).s("kind", kind).u("pages", pages).emit();
 }
 
 // Expected size of an object against the size a check observed. src: "stat" or "get_total".
@@ -220,7 +253,7 @@ inline void
 expect_event(const char *src, std::string_view obj, std::uint64_t expected, std::uint64_t observed) noexcept
 {
     line_t l("expect");
-    l.s("src", src).s("obj", obj).u("expected", expected).u("observed", observed).emit();
+    l.s("src", src).key("obj", obj).u("expected", expected).u("observed", observed).emit();
 }
 
 // One logical HEAD as issued by the S3 store. via names the store entry point.
@@ -228,7 +261,7 @@ inline void
 head_event(const char *via, std::string_view key, bool http_ok, bool length_ok, std::uint64_t size) noexcept
 {
     line_t l("head");
-    l.s("via", via).s("key", key).b("ok", http_ok).b("len_ok", length_ok).u("size", size).emit();
+    l.s("via", via).key("key", key).b("ok", http_ok).b("len_ok", length_ok).u("size", size).emit();
 }
 
 // One fully successful GET whose response proved the object's total size (Content-Range or Content-Length).
@@ -236,7 +269,7 @@ inline void
 get_event(const char *via, std::string_view key, std::uint64_t total, std::uint64_t offset, std::uint64_t len) noexcept
 {
     line_t l("get");
-    l.s("via", via).s("key", key).u("total", total).u("offset", offset).u("len", len).emit();
+    l.s("via", via).key("key", key).u("total", total).u("offset", offset).u("len", len).emit();
 }
 
 } // namespace objstore::head_trace

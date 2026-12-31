@@ -11,8 +11,8 @@ Output: one `write(2)` per record on stderr, `OBJSTORE_HEAD_TRACE {json}`. Filte
 
 | `ev` | Fields | Meaning |
 | --- | --- | --- |
-| `session` | `sid`, `addr`, `pin`, `scoped` | A session was constructed. |
-| `scope_b` / `scope_e` | `cls`, `name`, `scope`, `sid`, `call`, `run`, `obj`, `expected`, `addr`, `len` | Brackets an operation on one thread. `cls=call` (`name=read`): public read, new `call`. `cls=stat`: size check; `name` is the reason `warm_strict` or `cold_stat`; `obj` is the pack, `expected` the size from the index. `cls=run`: work for a run (`name` is `run` or `wave_fetch`). |
+| `session` | `sid`, `pin`, `scoped` | A session was constructed. |
+| `scope_b` / `scope_e` | `cls`, `name`, `scope`, `sid`, `call`, `run`, `obj`, `expected`, `len` (`addr` only on `cls=call`) | Brackets an operation on one thread. `cls=call` (`name=read`): public read, new `call`. `cls=stat`: size check; `name` is the reason: `warm_strict` or `cold_stat` (engine, with ids), `ledger_before` or `ledger_after` (publication ledger HEAD of a pack before / after its verifying GET; no ids), `sizing` (S3 store HEAD that sizes a pack GET; no ids); `obj` is the pack, `expected` the size from the index. `cls=run`: work for a run (`name` is `run` or `wave_fetch`). |
 | `run` | `sid`, `call`, `run`, `obj`, `kind`, `pages` | A run starts; `kind` is `warm` or `cold`. |
 | `expect` | `src`, `obj`, `expected`, `observed` | Index size versus the size a stat observed. |
 | `head` | `via`, `key`, `ok`, `len_ok`, `size` | One logical HEAD in the S3 store. |
@@ -29,3 +29,25 @@ use) has no ids and is joined by `tid` only. `wave_fetch` helper threads run und
 scope, not the caller's thread. Counters are per process. Lines can interleave only between records,
 never inside one for sizes below PIPE_BUF; stderr loss or redirection loses records.
 Failed GETs are not recorded.
+
+## Privacy
+
+Records never contain the session address or a raw object key. `obj` and `key` appear only for packs and
+only as the suffix `packs/<64 lowercase hex>` (a bare 64-hex pack id is normalised to the same form).
+For any other key (nodes, commits, refs, external data, bucket or prefix text) the field is omitted.
+`pin` (a hex id) is still emitted. Redaction is tested by `test_head_trace_redaction`.
+
+## Joining several boots
+
+One stderr stream can hold several processes or restarts. `seq` is unique only within one boot
+(`pid`,`boot`), so never sort by `seq` across boots. Join serially by stderr order: read lines in file
+order, key all state by (`pid`,`boot`,`tid`), and use `seq` only to check order inside one boot.
+Records from different boots interleave at line granularity only.
+
+## Concurrency limits
+
+Scope state is per thread (`pid`,`boot`,`tid`). A helper thread has no inherited ids except `ptid` on its
+first scope; heads issued on other threads (sibling node HEADs, wave fetches) join by `ptid`/`run` only
+when a scope exists. Records of concurrent threads interleave in `seq` order, which is the order of
+counter increments, not of the `write(2)` calls, so adjacent `seq` values can appear out of order in the
+stream. Replay must not assume that a `head` follows its `scope_b` immediately.

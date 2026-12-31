@@ -237,7 +237,7 @@ s3_store_t::get_immutable(immutable_kind_t kind, std::string_view id, std::uint6
         return std::vector<std::byte>(bytes.begin(), bytes.end());
     }
     auto meta = [&] {
-        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "sizing", id, 0);
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "sizing", kind == immutable_kind_t::pack ? id : std::string_view{}, 0);
         return impl_->head(ref);
     }();
     if (!meta)
