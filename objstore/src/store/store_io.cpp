@@ -19,6 +19,7 @@
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
 #include "s3_transport.hpp"
+#include "head_trace.hpp"
 #endif
 
 namespace objstore {
@@ -285,6 +286,7 @@ prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t 
     else
 #endif
     {
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "prefetch_stat", id, total);
         auto meta = store.stat_immutable(immutable_kind_t::pack, id);
         if (!meta)
             return std::unexpected(std::move(meta.error()));
@@ -400,6 +402,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
     // error ordering for ordinary reads.
     std::optional<std::uint64_t> size;
     if (reuse && !check_on_get) {
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "reuse_stat", pack_id_hex, OBJSTORE_HT_NONE);
         auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
         if (!meta)
             return std::unexpected(std::move(meta.error()));
@@ -410,6 +413,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
     if (!header)
         return std::unexpected(std::move(header.error()));
     if (!reuse) {
+        OBJSTORE_HT_STAT(OBJSTORE_HT_NO_IDS, "post_header_stat", pack_id_hex, pack_size(*header));
         auto meta = store.stat_immutable(immutable_kind_t::pack, pack_id_hex);
         if (!meta)
             return std::unexpected(std::move(meta.error()));

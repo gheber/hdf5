@@ -1286,6 +1286,7 @@ eresult_t<void>
 session_t::flush()
 {
     auto &s = *impl_;
+    OBJSTORE_HT_CALL(s, "flush", OBJSTORE_HT_NONE, OBJSTORE_HT_NONE);
     if (auto allowed = s.writable(); !allowed)
         return allowed;
     return s.stage_packs();
