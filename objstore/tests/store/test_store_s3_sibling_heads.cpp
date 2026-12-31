@@ -35,8 +35,8 @@ void
 check_pack_ranges(s3_ref_emulator_t &server, object_store_t &store, local_journal_t &journal)
 {
     engine_config_t cfg;
-    cfg.map_policy = map_policy_t::scoped;
-    auto writer    = session_t::open_branch_write(store, journal, "main", cfg).value();
+    cfg.map_policy                      = map_policy_t::scoped;
+    auto                         writer = session_t::open_branch_write(store, journal, "main", cfg).value();
     const std::vector<std::byte> page(writer->page_size(), std::byte{0x5a});
     CHECK(writer->set_eoa(page.size()));
     CHECK(writer->write(0, page));
@@ -57,8 +57,8 @@ check_pack_ranges(s3_ref_emulator_t &server, object_store_t &store, local_journa
         total  = server.objects.at(key).body.size();
         cursor = server.log.size();
     }
-    const auto id = key.substr(prefix.size());
-    auto check_requests = [&](unsigned expected_heads, std::size_t bytes, unsigned expected_gets = 1) {
+    const auto id             = key.substr(prefix.size());
+    auto       check_requests = [&](unsigned expected_heads, std::size_t bytes, unsigned expected_gets = 1) {
         std::lock_guard lock(server.mu);
         unsigned        heads = 0, gets = 0;
         for (; cursor < server.log.size(); ++cursor) {
