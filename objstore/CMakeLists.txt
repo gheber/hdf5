@@ -634,6 +634,24 @@ if(OBJSTORE_BUILD_PROBE)
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_index_stats.py $<TARGET_FILE:test_native_smoke>)
   endif()
 
+  # Opt-in Shaw workload suite (bench/shaw): native runner plus h5py controls. Off by default, adds no
+  # dependency and no CTest entry (runs take minutes and write GiBs). Run: cmake --build <b> --target shaw_bench
+  option(OBJSTORE_BUILD_SHAW_BENCH "Build the Shaw workload runner and the shaw_bench target" OFF)
+  if(OBJSTORE_BUILD_SHAW_BENCH)
+    if(NOT Python3_Interpreter_FOUND)
+      message(FATAL_ERROR "OBJSTORE_BUILD_SHAW_BENCH requires a Python 3 interpreter (controls need h5py and numpy)")
+    endif()
+    add_executable(shaw_append bench/shaw/append.cpp)
+    target_link_libraries(shaw_append PRIVATE objstore_vfd objstore_engine ${OBJSTORE_HDF5_TARGET})
+    target_compile_options(shaw_append PRIVATE -Wall -Wextra)
+    add_custom_target(shaw_bench
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/bench/shaw/run.py
+              --native $<TARGET_FILE:shaw_append> --out-root ${CMAKE_CURRENT_BINARY_DIR}/shaw-runs
+      DEPENDS shaw_append
+      USES_TERMINAL
+      COMMENT "Running the six Shaw workloads (native and Python controls)")
+  endif()
+
   option(OBJSTORE_BUILD_MAP_BENCH "Build local native map benchmark (without hooks)" OFF)
   if(OBJSTORE_BUILD_MAP_BENCH)
     if(OBJSTORE_ENABLE_TEST_HOOKS)

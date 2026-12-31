@@ -1,5 +1,22 @@
 # Shaw workloads on local storage
 
+## One-command suite (opt-in)
+
+Configure once with `-DOBJSTORE_BUILD_SHAW_BENCH=ON` (needs shared HDF5, Python 3 with h5py and numpy; default
+OFF, no new dependency, no CTest entry). Then:
+
+```sh
+cmake -S objstore -B "$b" -DOBJSTORE_BUILD_SHAW_BENCH=ON   # existing Release build directory
+cmake --build "$b" -j4 --target shaw_bench
+```
+
+`shaw_bench` builds `shaw_append` and runs `bench/shaw/run.py`: the native cases `both` (append and resize),
+`recent10`, `recent1000`, `sparse30`, `full`, `regrow` and `reuse`, then `controls.py` for workloads 1-6.
+Each run writes to a new `run.XXXXXX` directory under `$b/shaw-runs/` (stores, reports and `summary` files are
+never reused). A failing step does not stop the others, but the target exits nonzero if any step exits nonzero,
+produces no report, or the controls leave no `summary.txt`. Run `run.py --only native|controls` directly for one side.
+Disk: workloads 3 and `full` need several GiB; check free space first.
+
 ## Native adaptive snapshots
 
 Run from the worktree root with `WORKSPACE` set to the absolute workspace root.
