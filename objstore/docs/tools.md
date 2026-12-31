@@ -33,6 +33,7 @@ benchmarks that require hooks or other options.
 | `bench_s3_loopback`, `bench_native_traffic`, `native_n7_live_*` | `OBJSTORE_ENABLE_TEST_HOOKS=ON`, HDF5 and S3. |
 | `bench_s3_discovery`, offline report | `OBJSTORE_LIVE_S3_SLOTS=ON`, which requires `OBJSTORE_LIVE_S3_WRITE=ON`. These switches only **build** the qualifiers. They do not run them. |
 | `bench_map`, `bench_store_trace` | `OBJSTORE_BUILD_MAP_BENCH=ON` and test hooks `OFF`. |
+| `shaw_append`, target `shaw_bench` | `OBJSTORE_BUILD_SHAW_BENCH=ON`, shared HDF5, Python with h5py. Runs all six Shaw workloads natively and as controls; see [bench/shaw/README.md](../bench/shaw/README.md). |
 
 The examples use `$b` for the plain build, `$h5` for the shared HDF5 prefix, and `$work` for
 example outputs. Run from the repository root. If you came from the getting-started guide, keep
