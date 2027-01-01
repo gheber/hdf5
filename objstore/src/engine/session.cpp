@@ -947,8 +947,8 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
             }
         }
 
-        OBJSTORE_HT_RUN(*this, head_off ? format_hex64((**head).object_id) : std::string(), warm ? "warm" : "cold",
-                        count);
+        OBJSTORE_HT_RUN(*this, head_off ? format_hex64((**head).object_id) : std::string(),
+                        warm ? "warm" : "cold", count);
         OBJSTORE_HT_RUNSCOPE(trace, "run", head_off ? format_hex64((**head).object_id) : std::string());
 #ifdef OBJSTORE_WITH_S3
         if (width > 1 && head_off && !warm && (**head).kind == slot_kind_t::page) {

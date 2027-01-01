@@ -44,18 +44,19 @@ next(counter_t which) noexcept
 inline std::uint64_t
 mono_ns() noexcept
 {
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
 }
 
 // Wall clock at the first trace record of this process: with pid it names the process incarnation.
 inline std::uint64_t
 boot_ns() noexcept
 {
-    static const std::uint64_t boot = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count());
+    static const std::uint64_t boot =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count());
     return boot;
 }
 
@@ -67,7 +68,7 @@ class line_t {
     explicit line_t(const char *ev) noexcept
     {
         try {
-            s_  = "OBJSTORE_HEAD_TRACE {\"v\":1,\"ev\":\"";
+            s_ = "OBJSTORE_HEAD_TRACE {\"v\":1,\"ev\":\"";
             s_ += ev;
             s_ += "\"";
             ok_ = true;
@@ -136,7 +137,7 @@ class line_t {
     static std::string
     pack_suffix(std::string_view v) noexcept
     {
-        constexpr std::size_t hex = 64;
+        constexpr std::size_t      hex = 64;
         constexpr std::string_view pre = "packs/";
         try {
             if (v.size() >= hex) {
@@ -147,7 +148,8 @@ class line_t {
                 if (!good)
                     return {};
                 const auto head = v.substr(0, v.size() - hex);
-                if (head.empty() || (head.ends_with(pre) && (head.size() == pre.size() || head[head.size() - pre.size() - 1] == '/')))
+                if (head.empty() || (head.ends_with(pre) && (head.size() == pre.size() ||
+                                                             head[head.size() - pre.size() - 1] == '/')))
                     return std::string(pre) + std::string(tail);
             }
         }
@@ -195,10 +197,10 @@ with_ids(line_t &l, const ids_t &id) noexcept
 // cls "stat" is a size check made for a stated reason. cls "run" brackets work done for one run on a
 // helper thread.
 class scope_t {
-    std::uint64_t  id_;
-    const char    *cls_, *name_;
-    ids_t          ids_, prev_{};
-    ids_t         *slot_;
+    std::uint64_t id_;
+    const char   *cls_, *name_;
+    ids_t         ids_, prev_{};
+    ids_t        *slot_;
 
   public:
     scope_t(const char *cls, const char *name, ids_t ids, ids_t *slot, std::string_view obj,
@@ -206,10 +208,10 @@ class scope_t {
         : id_(next(c_scope)), cls_(cls), name_(name), ids_(ids), slot_(slot)
     {
         if (slot_) {
-            prev_      = *slot_;
-            ids_.call  = next(c_call);
-            ids_.run   = 0;
-            *slot_     = ids_;
+            prev_     = *slot_;
+            ids_.call = next(c_call);
+            ids_.run  = 0;
+            *slot_    = ids_;
         }
         line_t l("scope_b");
         l.s("cls", cls_).s("name", name_).u("scope", id_);
@@ -266,7 +268,8 @@ head_event(const char *via, std::string_view key, bool http_ok, bool length_ok, 
 
 // One fully successful GET whose response proved the object's total size (Content-Range or Content-Length).
 inline void
-get_event(const char *via, std::string_view key, std::uint64_t total, std::uint64_t offset, std::uint64_t len) noexcept
+get_event(const char *via, std::string_view key, std::uint64_t total, std::uint64_t offset,
+          std::uint64_t len) noexcept
 {
     line_t l("get");
     l.s("via", via).key("key", key).u("total", total).u("offset", offset).u("len", len).emit();
@@ -275,56 +278,59 @@ get_event(const char *via, std::string_view key, std::uint64_t total, std::uint6
 } // namespace objstore::head_trace
 
 #define OBJSTORE_HT_CAT2(a, b) a##b
-#define OBJSTORE_HT_CAT(a, b) OBJSTORE_HT_CAT2(a, b)
-#define OBJSTORE_HT_NONE ::objstore::head_trace::none
-#define OBJSTORE_HT_NO_IDS ::objstore::head_trace::ids_t{}
+#define OBJSTORE_HT_CAT(a, b)  OBJSTORE_HT_CAT2(a, b)
+#define OBJSTORE_HT_NONE       ::objstore::head_trace::none
+#define OBJSTORE_HT_NO_IDS                                                                                   \
+    ::objstore::head_trace::ids_t                                                                            \
+    {                                                                                                        \
+    }
 // Capture before launching a helper thread; pass as ids of its first scope.
-#define OBJSTORE_HT_PARENT()                                                                                  \
-    ::objstore::head_trace::ids_t                                                                             \
-    {                                                                                                         \
-        0, 0, 0, static_cast<std::uint64_t>(::syscall(SYS_gettid))                                            \
+#define OBJSTORE_HT_PARENT()                                                                                 \
+    ::objstore::head_trace::ids_t                                                                            \
+    {                                                                                                        \
+        0, 0, 0, static_cast<std::uint64_t>(::syscall(SYS_gettid))                                           \
     }
 // Public session operation: new call id, run cleared, both restored on exit.
-#define OBJSTORE_HT_CALL(s, op, addr, len)                                                                    \
-    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)(                                     \
-        "call", op, (s).trace, &(s).trace, {}, OBJSTORE_HT_NONE, addr, len)
+#define OBJSTORE_HT_CALL(s, op, addr, len)                                                                   \
+    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)("call", op, (s).trace, &(s).trace,  \
+                                                                         {}, OBJSTORE_HT_NONE, addr, len)
 // Size check for a reason. ids: (s).trace in the engine, OBJSTORE_HT_NO_IDS in the store layer.
-#define OBJSTORE_HT_STAT(ids, reason, obj, expected)                                                          \
-    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)(                                     \
+#define OBJSTORE_HT_STAT(ids, reason, obj, expected)                                                         \
+    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)(                                    \
         "stat", reason, ids, nullptr, obj, expected, OBJSTORE_HT_NONE, OBJSTORE_HT_NONE)
 // Work for one run on a helper thread, which cannot see the caller's session state.
-#define OBJSTORE_HT_RUNSCOPE(ids, name, obj)                                                                  \
-    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)(                                     \
+#define OBJSTORE_HT_RUNSCOPE(ids, name, obj)                                                                 \
+    ::objstore::head_trace::scope_t OBJSTORE_HT_CAT(ht_scope_, __LINE__)(                                    \
         "run", name, ids, nullptr, obj, OBJSTORE_HT_NONE, OBJSTORE_HT_NONE, OBJSTORE_HT_NONE)
-#define OBJSTORE_HT_SESSION(s, pin, scoped)                                                                   \
-    do {                                                                                                      \
-        (s).trace.sid = ::objstore::head_trace::next(::objstore::head_trace::c_sid);                          \
-        ::objstore::head_trace::session_event((s).trace, &(s), pin, scoped);                                  \
+#define OBJSTORE_HT_SESSION(s, pin, scoped)                                                                  \
+    do {                                                                                                     \
+        (s).trace.sid = ::objstore::head_trace::next(::objstore::head_trace::c_sid);                         \
+        ::objstore::head_trace::session_event((s).trace, &(s), pin, scoped);                                 \
     } while (0)
 // Starts a new run id in (s).trace and records it.
-#define OBJSTORE_HT_RUN(s, obj, kind, pages)                                                                  \
-    do {                                                                                                      \
-        (s).trace.run = ::objstore::head_trace::next(::objstore::head_trace::c_run);                          \
-        ::objstore::head_trace::run_event((s).trace, obj, kind, pages);                                       \
+#define OBJSTORE_HT_RUN(s, obj, kind, pages)                                                                 \
+    do {                                                                                                     \
+        (s).trace.run = ::objstore::head_trace::next(::objstore::head_trace::c_run);                         \
+        ::objstore::head_trace::run_event((s).trace, obj, kind, pages);                                      \
     } while (0)
 #define OBJSTORE_HT_RUN_END(s) ((s).trace.run = 0)
-#define OBJSTORE_HT_EXPECT(src, obj, expected, observed)                                                      \
+#define OBJSTORE_HT_EXPECT(src, obj, expected, observed)                                                     \
     ::objstore::head_trace::expect_event(src, obj, expected, observed)
-#define OBJSTORE_HT_HEAD(via, key, http_ok, length_ok, size)                                                  \
+#define OBJSTORE_HT_HEAD(via, key, http_ok, length_ok, size)                                                 \
     ::objstore::head_trace::head_event(via, key, http_ok, length_ok, size)
-#define OBJSTORE_HT_GET(via, key, total, offset, len)                                                         \
+#define OBJSTORE_HT_GET(via, key, total, offset, len)                                                        \
     ::objstore::head_trace::get_event(via, key, total, offset, len)
 #else
-#define OBJSTORE_HT_NONE 0
-#define OBJSTORE_HT_NO_IDS 0
-#define OBJSTORE_HT_PARENT() 0
-#define OBJSTORE_HT_CALL(s, op, addr, len) ((void)0)
-#define OBJSTORE_HT_STAT(ids, reason, obj, expected) ((void)0)
-#define OBJSTORE_HT_RUNSCOPE(ids, name, obj) ((void)0)
-#define OBJSTORE_HT_SESSION(s, pin, scoped) ((void)0)
-#define OBJSTORE_HT_RUN(s, obj, kind, pages) ((void)0)
-#define OBJSTORE_HT_RUN_END(s) ((void)0)
-#define OBJSTORE_HT_EXPECT(src, obj, expected, observed) ((void)0)
+#define OBJSTORE_HT_NONE                                     0
+#define OBJSTORE_HT_NO_IDS                                   0
+#define OBJSTORE_HT_PARENT()                                 0
+#define OBJSTORE_HT_CALL(s, op, addr, len)                   ((void)0)
+#define OBJSTORE_HT_STAT(ids, reason, obj, expected)         ((void)0)
+#define OBJSTORE_HT_RUNSCOPE(ids, name, obj)                 ((void)0)
+#define OBJSTORE_HT_SESSION(s, pin, scoped)                  ((void)0)
+#define OBJSTORE_HT_RUN(s, obj, kind, pages)                 ((void)0)
+#define OBJSTORE_HT_RUN_END(s)                               ((void)0)
+#define OBJSTORE_HT_EXPECT(src, obj, expected, observed)     ((void)0)
 #define OBJSTORE_HT_HEAD(via, key, http_ok, length_ok, size) ((void)0)
-#define OBJSTORE_HT_GET(via, key, total, offset, len) ((void)0)
+#define OBJSTORE_HT_GET(via, key, total, offset, len)        ((void)0)
 #endif

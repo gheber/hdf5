@@ -14,12 +14,12 @@
 
 namespace {
 int failures = 0;
-#define EXPECT(c)                                                                                          \
-    do {                                                                                                   \
-        if (!(c)) {                                                                                        \
-            std::fprintf(stderr, "FAILED %s:%d %s\n", __FILE__, __LINE__, #c);                             \
-            ++failures;                                                                                    \
-        }                                                                                                  \
+#define EXPECT(c)                                                                                            \
+    do {                                                                                                     \
+        if (!(c)) {                                                                                          \
+            std::fprintf(stderr, "FAILED %s:%d %s\n", __FILE__, __LINE__, #c);                               \
+            ++failures;                                                                                      \
+        }                                                                                                    \
     } while (0)
 } // namespace
 
@@ -53,7 +53,7 @@ main()
     {
         std::FILE *f = std::fopen(path, "r");
         EXPECT(f != nullptr);
-        char buf[4096];
+        char        buf[4096];
         std::size_t n;
         while (f && (n = std::fread(buf, 1, sizeof buf, f)) > 0)
             out.append(buf, n);
