@@ -15,6 +15,7 @@
 #include "../store/s3_slot_store.hpp"
 #endif
 #include "../store/node_bundle.hpp"
+#include "../store/pack_read_policy.hpp"
 #include "../store/scoped_gap.hpp"
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
@@ -59,7 +60,7 @@ session_t::open_commit(object_store_t &store, const sha256_t &id, const engine_c
         // Ranges must be checked against the object size on every GET; only direct S3 does that.
 #ifdef OBJSTORE_WITH_S3
         const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-        if (!s3 || !s3->checks_pack_size_on_get())
+        if (!s3 || !pack_read_policy::checks_direct_s3_pack_size(*s3))
             return std::unexpected(argument_error(reason_t::bad_config));
 #else
         return std::unexpected(argument_error(reason_t::bad_config));
