@@ -45,17 +45,17 @@ constexpr std::uint64_t prefetch_chunk = k_prefetch_payload_bytes;
 constexpr std::uint64_t probe_bytes    = 1024 * 1024;
 
 struct options_t {
-    sha256_t          commit{};
-    std::string_view  region;
+    sha256_t                   commit{};
+    std::string_view           region;
     std::optional<std::string> endpoint;
-    unsigned          concurrency      = 1;
-    unsigned          loopback_port    = 0;
-    page_validation_t validation       = page_validation_t::strict;
-    page_locality_t   locality         = page_locality_t::normal;
-    bool              have_cache_bytes = false;
-    std::uint64_t     cache_bytes      = 0;
-    std::uint64_t     prefetch_bytes   = 0;
-    bool              hot_readahead    = false;
+    unsigned                   concurrency      = 1;
+    unsigned                   loopback_port    = 0;
+    page_validation_t          validation       = page_validation_t::strict;
+    page_locality_t            locality         = page_locality_t::normal;
+    bool                       have_cache_bytes = false;
+    std::uint64_t              cache_bytes      = 0;
+    std::uint64_t              prefetch_bytes   = 0;
+    bool                       hot_readahead    = false;
 };
 
 // Canonical decimal digits only: no sign, space, hex or leading zero. Reject overflow before use.

@@ -789,7 +789,7 @@ class s3_transport_t final : public transport_t {
         if (provider.handle && !sign(message.get()))
             return {};
         if (explicit_endpoint && !aws_http_headers_has(aws_http_message_get_const_headers(message.get()),
-                                                        aws_byte_cursor_from_c_str("Authorization")))
+                                                       aws_byte_cursor_from_c_str("Authorization")))
             return {};
 
         request_t state{};

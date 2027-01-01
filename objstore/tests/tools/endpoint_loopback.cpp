@@ -22,7 +22,7 @@ __wrap_aws_tls_ctx_options_init_default_client(aws_tls_ctx_options *options, aws
 
 // Fail on any chain construction in endpoint mode, even if no HTTP request follows.
 aws_credentials_provider *
-__wrap_aws_credentials_provider_new_chain_default(aws_allocator *alloc,
+__wrap_aws_credentials_provider_new_chain_default(aws_allocator                                        *alloc,
                                                   const aws_credentials_provider_chain_default_options *chain)
 {
     if (!std::getenv("TEST_AWS"))
@@ -34,8 +34,8 @@ __wrap_aws_credentials_provider_new_chain_default(aws_allocator *alloc,
     return aws_credentials_provider_new_static(alloc, &keys);
 }
 
-aws_http_connection_manager *__real_aws_http_connection_manager_new(aws_allocator *,
-                                                                    const aws_http_connection_manager_options *);
+aws_http_connection_manager *
+__real_aws_http_connection_manager_new(aws_allocator *, const aws_http_connection_manager_options *);
 aws_http_connection_manager *
 __wrap_aws_http_connection_manager_new(aws_allocator *alloc, const aws_http_connection_manager_options *opts)
 {
