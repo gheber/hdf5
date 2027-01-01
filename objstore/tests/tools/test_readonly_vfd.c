@@ -175,6 +175,25 @@ main(int argc, char **argv)
         return EXIT_SUCCESS;
     }
 
+    if (argc == 4 && strcmp(argv[1], "--endpoint") == 0) {
+        /* One open, two demands. A stock tool can issue more opens after an error. */
+        H5FD_t       *file;
+        unsigned char signature[8];
+        CHECK((original = H5Pcreate(H5P_FILE_ACCESS)) >= 0);
+        CHECK(H5Pset_driver_by_name(original, "objstore", argv[3]) >= 0);
+        CHECK((file = H5FDopen(argv[2], H5F_ACC_RDONLY, original, HADDR_MAX)) != NULL);
+        CHECK(H5FDset_eoa(file, H5FD_MEM_DRAW, sizeof(signature)) >= 0);
+        for (int i = 0; i < 2; ++i) {
+            memset(signature, 0, sizeof(signature));
+            CHECK(H5FDread(file, H5FD_MEM_DRAW, H5P_DEFAULT, 0, sizeof(signature), signature) >= 0);
+            CHECK(memcmp(signature, "\211HDF\r\n\032\n", sizeof(signature)) == 0);
+        }
+        CHECK(H5FDclose(file) >= 0);
+        CHECK(H5Pclose(original) >= 0);
+        CHECK(H5close() >= 0);
+        return EXIT_SUCCESS;
+    }
+
     if (argc == 4 && strcmp(argv[1], "--lazy") == 0) {
         /* Open and close without a read: the deferred warm-up must cost no pack request. */
         H5FD_t *file;

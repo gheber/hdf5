@@ -33,6 +33,44 @@ chain; the reader needs access to the referenced objects. `;loopback-port=PORT`
 selects anonymous HTTP at `127.0.0.1` for tests only. Do not use S3 options for
 local paths. See [h5objstore](h5objstore.md) for how to prepare a store.
 
+## Trusted HTTPS origin for read-only S3-compatible stores
+
+Use this option only for an **existing**, trusted store. For example, the driver
+configuration is `commit=ID;region=auto;endpoint=https://account.example.org`
+with the filename `s3://test-bucket/images`. Replace `ID` with the exact commit.
+This is not a reader for a single uploaded HDF5 file. The endpoint is part of
+file identity. It must be a lowercase `https://` origin with a lowercase ASCII
+DNS name with multiple labels and a letters-only final label other than `localhost`.
+Use a bucket name of 3–63 characters with lowercase letters, digits, dots and
+hyphens. Host and bucket labels must be 1–63 characters and cannot start or
+end with a hyphen. The host is limited to 253 characters. No user info,
+port (even `:443`), trailing dot, slash, path, query, fragment, IP literal or
+escaping is accepted. Use `region=auto` only with this option. Do not combine
+it with `loopback-port` or a local path. The full configuration must fit in
+511 bytes.
+
+Before opening, use a private process environment to set:
+
+- `HDF5_OBJSTORE_TRUSTED_ENDPOINT` to the **exact** HTTPS origin approved by
+  the operator, independently of the driver string. This pin alone does not
+  select the endpoint. Do not copy it from untrusted input.
+- `HDF5_OBJSTORE_ENDPOINT_ACCESS_KEY_ID` and `HDF5_OBJSTORE_ENDPOINT_SECRET_ACCESS_KEY`
+  to a dedicated, bucket-scoped, read-only pair for that origin. Use a secret
+  manager, not command arguments, the filename or the driver string. The ID
+  accepts 1–128 ASCII letters, digits, `-` or `_`; the secret accepts 1–256
+  printable non-space ASCII characters. No session token or refresh is supported.
+  Keep the environment fixed for the process lifetime. Never reuse AWS keys.
+
+The reader uses port 443, certificate and hostname verification, the endpoint
+host for TLS and `Host`, and path-style requests such as
+`/test-bucket/images/commits/ID`. It signs HEAD and GET with SigV4 scope
+`DATE/auto/s3/aws4_request`. It disables environment proxies, never constructs
+the AWS credential chain in this mode and never falls back to anonymous or
+AWS requests. Missing trust or credentials, signing or TLS errors, redirects
+and unexpected HTTP responses fail the operation. The transport does not retry;
+a new call by HDF5 or a tool is a separate operation. This does not enable
+an alternate endpoint for uploads, transactional writers or ROS3.
+
 ## Experimental: reuse validation of warm pages
 
 The configuration string accepts one more field, `validation=strict` or
@@ -361,4 +399,9 @@ opens: `H5Fget_access_plist` does not return the commit string.
 
 Run the offline checks with `ctest --test-dir "$b" -R '^readonly_vfd_'`; the
 stock-tool tests are registered only if the matching tools are available. The
-S3 test uses only the loopback emulator.
+S3 tests use loopback only. On Linux with S3 support and the OpenSSL command
+available, `readonly_vfd_endpoint` uses a separate test plug-in, a temporary
+certificate and dummy keys. It checks the TLS name and trust chain, recomputes
+signatures from the received requests and checks that redirects and errors do
+not cause a second request. Use only `plugins` for normal reads, never
+`endpoint-test-plugins`. These checks do not establish provider compatibility.

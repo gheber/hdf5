@@ -1,9 +1,11 @@
 #include "s3_transport.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <utility>
 
@@ -331,6 +333,27 @@ struct request_t {
     }
 };
 
+// No URI decoding or normalization. Reject empty labels, escapes, userinfo, ports and paths.
+bool
+valid_labels(std::string_view name)
+{
+    for (;;) {
+        const auto dot   = name.find('.');
+        const auto label = name.substr(0, dot);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' ||
+            label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != label.npos)
+            return false;
+        if (dot == name.npos)
+            return true;
+        name.remove_prefix(dot + 1);
+    }
+}
+
+struct endpoint_t {
+    std::string_view host;
+    aws_byte_cursor  access, secret;
+};
+
 class s3_transport_t final : public transport_t {
     std::string                                                                     prefix, authority, region;
     async_owner_t<aws_event_loop_group, aws_event_loop_group_release>               loops;
@@ -339,6 +362,7 @@ class s3_transport_t final : public transport_t {
     async_owner_t<aws_credentials_provider, aws_credentials_provider_release>       provider;
     async_owner_t<aws_http_connection_manager, aws_http_connection_manager_release> pool;
 
+    bool explicit_endpoint = false;
     bool scoped = false, reserved = false;
 #ifdef OBJSTORE_LIVE_S3_SLOTS
     bool        slots = false, read_only = false;
@@ -562,8 +586,9 @@ class s3_transport_t final : public transport_t {
   public:
     bool
     init(const std::string &bucket, const std::string &aws_region, unsigned port, unsigned connect_ms,
-         unsigned max_connections)
+         unsigned max_connections, const endpoint_t *endpoint)
     {
+        explicit_endpoint = endpoint != nullptr;
         // The CRT spreads connections over the loops and copies each response body on the loop that
         // owns its connection, so one loop per connection (up to the core count) removes the bottleneck.
         const auto cores = std::max(1u, std::thread::hardware_concurrency());
@@ -592,24 +617,43 @@ class s3_transport_t final : public transport_t {
             options.proxy_ev_settings = &no_proxy;
         }
         else {
-            // A wildcard TLS certificate cannot match multiple bucket labels.
-            const bool path_style = bucket.find('.') != std::string::npos;
-            authority             = (path_style ? std::string{} : bucket + ".") + "s3." + region +
-                        (region.compare(0, 3, "cn-") == 0 ? ".amazonaws.com.cn" : ".amazonaws.com");
-            prefix       = path_style ? "/" + bucket + "/" : "/";
+            if (endpoint) {
+                authority                 = endpoint->host;
+                prefix                    = "/" + bucket + "/";
+                no_proxy.env_var_type     = AWS_HPEV_DISABLE;
+                options.proxy_ev_settings = &no_proxy;
+            }
+            else {
+                // A wildcard TLS certificate cannot match multiple bucket labels.
+                const bool path_style = bucket.find('.') != std::string::npos;
+                authority             = (path_style ? std::string{} : bucket + ".") + "s3." + region +
+                            (region.compare(0, 3, "cn-") == 0 ? ".amazonaws.com.cn" : ".amazonaws.com");
+                prefix = path_style ? "/" + bucket + "/" : "/";
+            }
             options.host = cursor(authority);
             aws_tls_ctx_options defaults{};
             aws_tls_ctx_options_init_default_client(&defaults, allocator);
+            if (endpoint)
+                aws_tls_ctx_options_set_verify_peer(&defaults, true);
             std::unique_ptr<aws_tls_ctx, decltype(&aws_tls_ctx_release)> context(
                 aws_tls_client_ctx_new(allocator, &defaults), aws_tls_ctx_release);
             aws_tls_ctx_options_clean_up(&defaults);
             if (!context)
                 return false;
-            aws_credentials_provider_chain_default_options chain{};
-            chain.bootstrap        = bootstrap.handle.get();
-            chain.tls_ctx          = context.get();
-            chain.shutdown_options = {completion_t::notify, &provider.shutdown};
-            provider.handle.reset(aws_credentials_provider_new_chain_default(allocator, &chain));
+            if (endpoint) {
+                aws_credentials_provider_static_options keys{};
+                keys.shutdown_options  = {completion_t::notify, &provider.shutdown};
+                keys.access_key_id     = endpoint->access;
+                keys.secret_access_key = endpoint->secret;
+                provider.handle.reset(aws_credentials_provider_new_static(allocator, &keys));
+            }
+            else {
+                aws_credentials_provider_chain_default_options chain{};
+                chain.bootstrap        = bootstrap.handle.get();
+                chain.tls_ctx          = context.get();
+                chain.shutdown_options = {completion_t::notify, &provider.shutdown};
+                provider.handle.reset(aws_credentials_provider_new_chain_default(allocator, &chain));
+            }
             if (!provider.handle)
                 return false;
             aws_tls_connection_options_init_from_ctx(&tls, context.get());
@@ -744,6 +788,9 @@ class s3_transport_t final : public transport_t {
             return {};
         if (provider.handle && !sign(message.get()))
             return {};
+        if (explicit_endpoint && !aws_http_headers_has(aws_http_message_get_const_headers(message.get()),
+                                                        aws_byte_cursor_from_c_str("Authorization")))
+            return {};
 
         request_t state{};
         state.head            = head;
@@ -854,7 +901,7 @@ class s3_transport_t final : public transport_t {
 
 std::unique_ptr<s3_transport_t>
 connect_impl(const std::string &bucket, const std::string &region, unsigned port, unsigned connect_ms,
-             unsigned max_connections = 4)
+             unsigned max_connections = 4, const endpoint_t *endpoint = nullptr)
 {
     if (port > 65535 || max_connections == 0 || max_connections > 256 || bucket.empty() || region.empty() ||
         bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
@@ -865,7 +912,7 @@ connect_impl(const std::string &bucket, const std::string &region, unsigned port
     static std::once_flag initialized;
     std::call_once(initialized, [] { aws_s3_library_init(aws_default_allocator()); });
     auto transport = std::make_unique<s3_transport_t>();
-    if (!transport->init(bucket, region, port, connect_ms, max_connections))
+    if (!transport->init(bucket, region, port, connect_ms, max_connections, endpoint))
         return nullptr;
     return transport;
 }
@@ -876,6 +923,36 @@ std::unique_ptr<transport_t>
 connect(const std::string &bucket, const std::string &region, unsigned port, unsigned max_connections)
 {
     return connect_impl(bucket, region, port, 10000, max_connections);
+}
+
+std::unique_ptr<transport_t>
+connect_endpoint(const std::string &bucket, const std::string &endpoint, unsigned max_connections)
+{
+    constexpr std::string_view scheme = "https://";
+    if (!endpoint.starts_with(scheme) || bucket.size() < 3 || bucket.size() > 63 || !valid_labels(bucket))
+        return nullptr;
+    const auto host = std::string_view(endpoint).substr(scheme.size());
+    const auto dot  = host.rfind('.');
+    if (host.size() > 253 || dot == host.npos || !valid_labels(host) ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz", dot + 1) != host.npos ||
+        host.ends_with(".localhost"))
+        return nullptr;
+
+    // The FAPL selects an origin, but cannot authorize it to receive the process's keys.
+    const auto *trusted = std::getenv("HDF5_OBJSTORE_TRUSTED_ENDPOINT");
+    if (!trusted || endpoint != trusted)
+        return nullptr;
+    const auto *access = std::getenv("HDF5_OBJSTORE_ENDPOINT_ACCESS_KEY_ID");
+    const auto *secret = std::getenv("HDF5_OBJSTORE_ENDPOINT_SECRET_ACCESS_KEY");
+    if (!access || !*access || !secret || !*secret)
+        return nullptr;
+    const std::string_view id(access), key(secret);
+    if (id.size() > 128 || key.size() > 256 ||
+        id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != id.npos ||
+        !std::all_of(key.begin(), key.end(), [](unsigned char c) { return c >= 33 && c <= 126; }))
+        return nullptr;
+    const endpoint_t target{host, aws_byte_cursor_from_c_str(access), aws_byte_cursor_from_c_str(secret)};
+    return connect_impl(bucket, "auto", 0, 10000, max_connections, &target);
 }
 
 bool

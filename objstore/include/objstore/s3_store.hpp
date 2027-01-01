@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -25,6 +26,8 @@ struct s3_store_config_t {
     bool check_pack_size_on_get = false;
     // HTTP connections the transport may lease at once (1..256). Concurrent readers need one each.
     unsigned max_connections = 4;
+    // Explicit, trusted HTTPS read origin only. An empty value is not an AWS default.
+    std::optional<std::string> endpoint = std::nullopt;
 };
 
 class s3_store_t final : public object_store_t {

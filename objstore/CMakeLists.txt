@@ -454,6 +454,10 @@ if(OBJSTORE_BUILD_PROBE)
                ${readonly_vfd_args} api $<TARGET_FILE:test_readonly_vfd>)
       set_tests_properties(readonly_vfd_api PROPERTIES TIMEOUT 60)
 
+      if(OBJSTORE_WITH_S3 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        include(tests/tools/endpoint.cmake)
+      endif()
+
       # Do not pick up unrelated stock tools from PATH.
       set(readonly_tools_match TRUE)
       foreach(tool h5dump h5stat)
