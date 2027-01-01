@@ -10,7 +10,8 @@
 > directories, files, CTest names (`native_*`), environment variables (`OBJSTORE_NATIVE_*`) and
 > archived texts keep the old word. The native VOL connector, which `os_open` requires, is unchanged.
 
-**Close never publishes.** The caller must approve a clean final close and then publish explicitly.
+For the end-to-end workflow, see [Transactions](transactions.md). This reference specifies the
+C interface, ownership, driver callbacks and test contracts. **Close never publishes.**
 
 ## 1. Scope and boundaries
 
@@ -41,7 +42,7 @@ privately.
 | `os_result_t` | `OS_OK`, `OS_INVALID`, `OS_BUSY`, `OS_ERROR`, `OS_REFUSED`, `OS_LOST`, `OS_UNKNOWN` |
 | `os_state_t` | `READY OPENING ACTIVE CLOSING CLOSED ELIGIBLE FAILED RELEASED ABORTED PUBLISHED DEFEATED UNRESOLVED DETACHED` |
 | `os_proof_t` | `OS_PROOF_UNKNOWN`, `OS_PROOF_OK`, `OS_PROOF_LOST`; only OK and LOST resolve |
-| `os_map_policy_t` | `OS_MAP_FIXED` (default of `os_begin`), `OS_MAP_HYBRID` |
+| `os_map_policy_t` | `OS_MAP_FIXED` (default of `os_begin`), `OS_MAP_HYBRID`, `OS_MAP_SCOPED`, `OS_MAP_SCOPED_ADAPTIVE` |
 | `os_recovery_t` | `outcome`, `retryable` (a read, not permission to resend), `backend_violation` (stop), `attempted` (the retry sender was entered) |
 | `os_info_t` | state, serial, borrows, attachments, eoa, eof, first_failure, owns_file, veto, pin, attempted, callback, code, reason, operation |
 
@@ -68,6 +69,11 @@ Input rules: retained C strings are copied; output pointers are required; creati
 a null handle or `H5I_INVALID_HID`. `mode` is an `int` and is checked before conversion;
 negative values or values above `OS_FORK` return `OS_INVALID` with a null transaction.
 `verify` must be 0 or 1. `policy` must be a valid `os_map_policy_t`.
+
+Use `os_begin_with_map` to select the writer policy. Version 3 requires `OS_MAP_SCOPED`
+or `OS_MAP_SCOPED_ADAPTIVE` for updates. Version 4 requires `OS_MAP_SCOPED_ADAPTIVE`.
+See [writer map compatibility](performance.md#choose-the-writer-map-before-creating-history)
+and the [format compatibility rules](store-format.md#compatibility).
 
 ### 2.3 Begin modes
 
@@ -115,8 +121,9 @@ CHECK(os_decide(t,1) == OS_OK);
 os_result_t r = os_publish(t);
 ```
 
-To abandon: veto first, close children and lists, release, abort, free. Check every result. Free on
-success or loss. Keep the transaction on UNKNOWN.
+Check every result. For [cleanup before publication](transactions.md#close-and-decide) and
+[handling the result `r`](transactions.md#handle-conflicts-and-uncertainty), distinguish a
+failed edit from unresolved delivery.
 
 ## 3. Lifetimes and ownership
 

@@ -1,7 +1,8 @@
 # Publication and recovery
 
-Current technical reference for publication, the caller-owned journal, outcomes, recovery and
-limits. The original design review is archived in
+See [Transactions](transactions.md) for the lifecycle from open through recovery. This reference
+specifies the caller-owned journal, publication outcomes, recovery proofs and limits.
+The original design review is archived in
 [archived publication and recovery design](history/publication-recovery.md). It is not maintained.
 
 Only the conditional write of one branch reference publishes. A pack, a commit, a clean close or a
@@ -26,26 +27,15 @@ Sources: [engine publication](../src/engine/publication.cpp),
 
 ## Prepare and freeze
 
-One owner serializes operations per transaction. For advance, `(H0,E0)` is pinned once at open and
-the opaque token E0 is never refreshed. A head H holds commit C, generation g and incarnation i.
+For the [preparation sequence and conditions by operation](transactions.md#publish-once), see
+Transactions. The [adapter gates](transactional-vfd.md#5-publication-gates-and-errors) precede
+engine submission. The [ledger](#ledger) supplies immutable object evidence from the first flush.
 
-1. Eligibility for HDF5 writes: a successful checked final close under `H5F_CLOSE_SEMI`, no other
-   file identifiers or children, zero attachments, no sticky error, final logical EOF equal to EOA,
-   and explicit application approval. Flush and close never publish. A fork needs approval but no
-   file.
-2. Staging keeps a ledger from the first flush. For each pack, node and commit the receipt key,
-   SHA-256 digest, byte count and exact version (where available) are compared with the intended
-   values. Existing objects are verified before reuse. Missing evidence vetoes intent, and a later
-   good flush cannot clear a failure.
-3. Advance writes a fresh commit (parent C0, unique operation id `op`, branch `b`), keeps i, mints
-   g and uses `If-Match: E0`. Creation mints i and g and uses `If-None-Match: *`. Genesis uses its
-   new root. A fork validates a retained commit (including an Onion import), uploads no commit and
-   uses a fresh journal op, not the source commit's op.
-4. H1 is serialized once with the existing codec. The exact request is frozen. No layer retries
-   automatically. The transaction is marked unresolved before the sender is entered.
-
-Genesis, fork and update all go through this gate. Import alone is immutable-only. Writers have no
-unjournaled fallback.
+For an advance on branch `b`, `H0` is the head pinned at open and `E0` is its opaque token.
+A head contains the tip commit, generation and incarnation. `C0` is the tip of `H0`.
+`H1` is the proposed head, serialized once. Recovery identifies the frozen request by operation
+ID `op` and must not replace its bytes or condition. The sender runs with the transaction already
+unresolved. No writer can bypass the journal.
 
 ## Journal
 
@@ -89,14 +79,10 @@ Truncation, overflow, trailing bytes and unknown versions are rejected.
 
 ## Lifetime and outcomes
 
-| State | Allowed actions |
-| --- | --- |
-| Open or closing | Stage. Abort vetoes publication but cannot force close. |
-| Failed before intent | Cleanup, abort, free. A later success does not clear the veto. |
-| Eligible | Explicit publish or abort. Preparation failure before install can be abandoned. |
-| Intent recorded or unresolved | No abort, ordinary publish or destructive release. Free is busy. Send, reconcile and detach are serialized. |
-| Detached | Live resources are released. Journal owns the fence. A failed transfer leaves the handle busy. |
-| Published, lost or aborted | No mutation. Free needs all FAPL, VFD borrows and retained file identifiers released. |
+See the [transaction state table](transactional-vfd.md#31-state-transitions) for allowed calls
+and [conflict handling](transactions.md#handle-conflicts-and-uncertainty) for caller actions.
+Publication, recovery and detach are serialized. Once installed, an intent protects the target
+even if the live handle is detached.
 
 Write results:
 

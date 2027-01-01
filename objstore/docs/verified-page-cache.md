@@ -1,5 +1,8 @@
 # Verified pages in a pinned reader
 
+See the [performance guide](performance.md#defaults-by-interface) for interface defaults
+and [benchmark results](benchmark-results.md) for the scope of the measurements.
+
 <a id="m711-atl03-loopback"></a>
 
 ## ATL03 loopback
@@ -18,8 +21,10 @@ reference ID. Counts are per loopback invocation, including metadata reads.
 **Plug-in default:** The run without redundant pack HEAD requests issued 3,322 HEADs against 3,503 with them (181 fewer). Both runs show 376 GETs and 12,109,024 body bytes.
 For a cold run with a decoded header, the S3 plug-in derives the expected pack
 size from that header. Both payload and checksum GETs must return HTTP 206 with
-the exact interval, byte count and expected total in `Content-Range`. A header
-miss still needs a HEAD. A warm run has no GET, so it retains a fresh HEAD to
+the exact interval, byte count and expected total in `Content-Range`. In this comparison a header
+miss still needed a HEAD. The current direct S3 reader can instead check the
+[header range response](readonly-vfd.md#partial-pack-reads-and-bounded-prefix-probing).
+A warm strict run has no GET, so it retains a fresh HEAD to
 validate pack size before serving cached bytes.
 
 **Explicit HDF5 buffer:** `--page-buffer-size=8388608` held one 8 MiB file page
@@ -112,7 +117,8 @@ count and the same total size in `Content-Range`. The reader also compares the s
 with the decoded pack geometry. A mismatch fails the read. The decoded header can
 survive between accesses. Direct S3 can use the checked header GET itself to learn the
 size without HEAD. A warm strict hit still needs a fresh stat. Reuse allows local warm
-checks and up to 16 checksum tables of 4 KiB each per pinned direct S3 reader.
+checks and up to 128 checksum tables per pinned direct S3 reader, limited to
+4 KiB per table and 64 KiB total (see [cache limits](../include/objstore/store_io.hpp)).
 
 Coalescing operates strictly inside one `session_t::read` call over the logical pages
 that call touches, clipped to `eof`. There is no speculative read-ahead beyond the

@@ -1,5 +1,11 @@
 # Qualification for versioned HDF5 files
 
+> **Test plan only.** This page contains no measurements. It is not a benchmark report and no
+> result in it has been produced. Measured numbers belong in [benchmark results](benchmark-results.md);
+> the method and metrics are in [performance](performance.md). The local controls for these workloads
+> are run by [`bench/shaw/README.md`](../bench/shaw/README.md). Tool reference: [objperf](objperf.md);
+> build and test recipes: [testing](testing.md).
+
 This is a test specification, not performance results. Use the same logical edits and expected arrays, not the same on-disk layout. [D. E. Shaw and Quansight](https://www.deshaw.com/library/desco-quansight-introducing-versioned-hdf5) share immutable chunks through virtual datasets. Our unit of change is a file page, including HDF5 metadata. A sparse array in the article is **not** evidence of holes in the physical file.
 
 ## Paired traces
