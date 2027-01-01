@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace slot_budget {
@@ -279,44 +281,101 @@ exercise(server_t &server, const run_t &run)
 
     // 5. Stall beyond whole-client deadline returns in bounded time without retrying or replaying PUT.
     {
-        constexpr auto stall_hold = milliseconds(5000);
-        auto           dl_cfg     = run;
-        dl_cfg.timeout_ms         = 300;
+        constexpr auto stall_hold             = milliseconds(5000);
+        constexpr auto lifetime               = milliseconds(1500);
+        constexpr auto setup_time             = milliseconds(900);
+        constexpr auto min_operation_headroom = milliseconds(300);
+        constexpr auto max_total              = milliseconds(2100);
+        auto           dl_cfg                 = run;
+        dl_cfg.timeout_ms                     = static_cast<unsigned>(lifetime.count());
 
-        auto mark = log_cursor(server);
-        server.arm_stall(stall_hold, "GET", slots_main + "2", 4);
-        const auto t0            = steady_clock::now();
-        auto       stalled_get_s = s3_slot_store_t::loopback(dl_cfg, access_t::attach, identity);
-        CHECK(stalled_get_s);
-        const auto stalled_get = stalled_get_s->get_ref("main");
-        const auto elapsed_get = duration_cast<milliseconds>(steady_clock::now() - t0);
-        server.arm_stall(milliseconds(0));
-        const auto get_tr = slice_trace(server, mark);
-        CHECK(!stalled_get && stalled_get.error().code == errc_t::io_error);
-        CHECK(elapsed_get >= milliseconds(250) && elapsed_get < milliseconds(2500));
-        CHECK(get_tr.gets == 4 && get_tr.puts == 0 && get_tr.count("GET", slots_main + "2", 0) == 1);
+        const auto ms = [](steady_clock::duration d) {
+            return static_cast<long long>(duration_cast<milliseconds>(d).count());
+        };
+        const auto dump = [](const char *phase, const char *method, const trace_slice_t &tr) {
+            std::fprintf(stderr, "deadline %s %s: %zu requests (%zu GET, %zu PUT)\n", method, phase,
+                         tr.entries.size(), tr.gets, tr.puts);
+            for (const auto &r : tr.entries)
+                std::fprintf(stderr, "  %s %s status=%d applied=%d\n", r.method.c_str(), r.key.c_str(),
+                             r.status, int(r.applied));
+        };
+        const auto check_stall = [&](const char *method, const std::string &key, std::size_t gets,
+                                     std::size_t puts, const auto &op, const auto &expected) {
+            const auto mark = log_cursor(server);
+            // Attach and the slot operation share one deadline. Measure from just before attach.
+            const auto start       = steady_clock::now();
+            const auto deadline    = start + lifetime;
+            auto       client      = s3_slot_store_t::loopback(dl_cfg, access_t::attach, identity);
+            const auto attached_at = steady_clock::now();
+            const auto admission   = slice_trace(server, mark);
+            const bool admitted    = admission.entries.size() == 2 &&
+                                     admission.count("GET", root + "_contract", 200) == 1 &&
+                                     admission.count("GET", root + "_reserved", 200) == 1;
+            if (!client || !admitted) {
+                std::fprintf(stderr, "deadline %s: attach %s after %lld ms (budget %lld ms)\n", method,
+                             client ? "succeeded" : "failed", ms(attached_at - start), ms(lifetime));
+                dump("admission", method, admission);
+            }
+            CHECK(client);
+            CHECK(admitted);
+
+            // Spend about 900 ms before dispatch: a fresh 1500 ms timeout would exceed max_total.
+            std::this_thread::sleep_until(start + setup_time);
+            server.arm_stall(stall_hold, method, key, 4);
+            const auto op_start  = steady_clock::now();
+            const auto remaining = deadline - op_start;
+            if (remaining < min_operation_headroom) {
+                std::fprintf(stderr, "deadline %s: operation headroom %lld ms (need %lld ms)\n", method,
+                             ms(remaining), ms(min_operation_headroom));
+                dump("admission", method, admission);
+            }
+            CHECK(remaining >= min_operation_headroom);
+            const auto result  = op(*client);
+            const auto end     = steady_clock::now();
+            const auto elapsed = end - op_start;
+            const auto total   = end - start;
+            server.arm_stall(milliseconds(0));
+            const auto tr = slice_trace(server, mark + admission.entries.size());
+            const bool exact = tr.entries.size() == gets + puts && tr.gets == gets && tr.puts == puts;
+            const bool stalled = !tr.entries.empty() && tr.count(method, key) == 1 &&
+                                 tr.entries.back().method == method && tr.entries.back().key == key &&
+                                 tr.entries.back().status == 0 && !tr.entries.back().applied;
+            const bool on_time   = elapsed >= remaining - milliseconds(50) && total < max_total;
+            const bool result_ok = expected(result);
+            if (!exact || !stalled || !on_time || !result_ok) {
+                std::fprintf(stderr,
+                             "deadline %s %s: attach=%lld ms operation headroom=%lld ms elapsed=%lld ms "
+                             "total=%lld ms result_ok=%d\n",
+                             method, key.c_str(), ms(attached_at - start), ms(remaining), ms(elapsed),
+                             ms(total), int(result_ok));
+                dump("target", method, tr);
+            }
+            CHECK(exact);
+            CHECK(stalled);
+            CHECK(on_time);
+            CHECK(result_ok);
+            return client;
+        };
+
+        const auto stalled_get_s = check_stall(
+            "GET", slots_main + "2", 2, 0, [](auto &client) { return client.get_ref("main"); },
+            [](const auto &r) { return !r && r.error().code == errc_t::io_error; });
 
         // Whole-client lifetime has expired: later operations fail locally with 0 wire traffic.
-        mark                     = log_cursor(server);
+        const auto mark          = log_cursor(server);
         const auto expired_empty = stalled_get_s->get_ref("empty");
         const auto expired_put   = stalled_get_s->put_ref("empty", candidate_ref, if_none_match_star_t{});
         const auto expired_tr    = slice_trace(server, mark);
+        if (!expired_tr.entries.empty())
+            dump("expired client", "GET/PUT", expired_tr);
         CHECK(!expired_empty && expired_empty.error().code == errc_t::io_error);
         CHECK(expired_put.outcome == cas_outcome_t::failed_pre_cas && expired_put.err == errc_t::io_error);
         CHECK(expired_tr.entries.empty());
 
-        mark = log_cursor(server);
-        server.arm_stall(stall_hold, "PUT", slots_main + "4", 4);
-        const auto t1            = steady_clock::now();
-        auto       stalled_put_s = s3_slot_store_t::loopback(dl_cfg, access_t::attach, identity);
-        CHECK(stalled_put_s);
-        const auto stalled_put = stalled_put_s->put_ref("main", candidate_ref, if_match_t{slot3_token});
-        const auto elapsed_put = duration_cast<milliseconds>(steady_clock::now() - t1);
-        server.arm_stall(milliseconds(0));
-        const auto put_tr = slice_trace(server, mark);
-        CHECK(stalled_put.outcome == cas_outcome_t::unknown && stalled_put.err == errc_t::uncertain);
-        CHECK(elapsed_put >= milliseconds(250) && elapsed_put < milliseconds(2500));
-        CHECK(put_tr.gets == 6 && put_tr.puts == 1 && put_tr.count("PUT", slots_main + "4", 0) == 1);
+        check_stall(
+            "PUT", slots_main + "4", 4, 1,
+            [&](auto &client) { return client.put_ref("main", candidate_ref, if_match_t{slot3_token}); },
+            [](const auto &r) { return r.outcome == cas_outcome_t::unknown && r.err == errc_t::uncertain; });
         CHECK(!has_object(server, slots_main + "4"));
     }
 
