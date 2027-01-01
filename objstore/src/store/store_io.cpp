@@ -17,6 +17,7 @@
 #endif
 #include "objstore/store_io.hpp"
 #include "head_trace.hpp"
+#include "pack_read_policy.hpp"
 #include "scoped_gap.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
@@ -168,7 +169,8 @@ read_header(object_store_t &store, std::string_view id, pack_header_cache_t *cac
     std::optional<std::uint64_t>               observed;
 #ifdef OBJSTORE_WITH_S3
     auto *s3 = dynamic_cast<s3_store_t *>(&store);
-    if (!checked_size && cache && cache->reuse_page_stat && s3 && s3->checks_pack_size_on_get()) {
+    if (!checked_size && cache && cache->reuse_page_stat && s3 &&
+        pack_read_policy::checks_direct_s3_pack_size(*s3)) {
         // For a run starting at page zero, include its payload with the cold header. The
         // caller still checks the decoded geometry, range total and every CRC before admission.
         std::vector<std::byte> joined;
@@ -277,7 +279,7 @@ prefetch_complete_pack(object_store_t &store, const sha256_t &pack, std::size_t 
     std::uint64_t          observed = total;
 #ifdef OBJSTORE_WITH_S3
     auto *s3 = dynamic_cast<s3_store_t *>(&store);
-    if (out.size() < k_prefetch_payload_bytes && s3 && s3->checks_pack_size_on_get()) {
+    if (out.size() < k_prefetch_payload_bytes && s3 && pack_read_policy::checks_direct_s3_pack_size(*s3)) {
         bytes.resize(total);
         auto size = s3->get_pack_prefix(id, bytes);
         if (!size)
@@ -396,7 +398,7 @@ prepare_pack_range(object_store_t &store, std::string_view pack_id_hex, std::uin
     // The generic checked-range fallback does not verify Content-Range. Require direct S3.
     if (range_total && reuse) {
         const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-        check_on_get   = s3 && s3->checks_pack_size_on_get();
+        check_on_get   = s3 && pack_read_policy::checks_direct_s3_pack_size(*s3);
     }
 #endif
     // Share this access's stat even with a cold header GET. Keep header-first
@@ -580,7 +582,7 @@ read_pack_pages(object_store_t &store, std::string_view pack_id_hex, std::uint64
     bool merge = false; // Range totals are confirmed by every GET, so one GET may span payload and table.
 #ifdef OBJSTORE_WITH_S3
     const auto *s3 = dynamic_cast<const s3_store_t *>(&store);
-    merge          = checked_size && s3 && s3->checks_pack_size_on_get();
+    merge          = checked_size && s3 && pack_read_policy::checks_direct_s3_pack_size(*s3);
     reuse          = merge && hdr_cache && hdr_cache->reuse_crc &&
             header->page_count <= pack_header_cache_t::max_crc_table / 4;
 #endif
