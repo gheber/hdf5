@@ -309,8 +309,8 @@ exercise(server_t &server, const run_t &run)
             const auto attached_at = steady_clock::now();
             const auto admission   = slice_trace(server, mark);
             const bool admitted    = admission.entries.size() == 2 &&
-                                     admission.count("GET", root + "_contract", 200) == 1 &&
-                                     admission.count("GET", root + "_reserved", 200) == 1;
+                                  admission.count("GET", root + "_contract", 200) == 1 &&
+                                  admission.count("GET", root + "_reserved", 200) == 1;
             if (!client || !admitted) {
                 std::fprintf(stderr, "deadline %s: attach %s after %lld ms (budget %lld ms)\n", method,
                              client ? "succeeded" : "failed", ms(attached_at - start), ms(lifetime));
@@ -335,8 +335,8 @@ exercise(server_t &server, const run_t &run)
             const auto elapsed = end - op_start;
             const auto total   = end - start;
             server.arm_stall(milliseconds(0));
-            const auto tr = slice_trace(server, mark + admission.entries.size());
-            const bool exact = tr.entries.size() == gets + puts && tr.gets == gets && tr.puts == puts;
+            const auto tr      = slice_trace(server, mark + admission.entries.size());
+            const bool exact   = tr.entries.size() == gets + puts && tr.gets == gets && tr.puts == puts;
             const bool stalled = !tr.entries.empty() && tr.count(method, key) == 1 &&
                                  tr.entries.back().method == method && tr.entries.back().key == key &&
                                  tr.entries.back().status == 0 && !tr.entries.back().applied;
