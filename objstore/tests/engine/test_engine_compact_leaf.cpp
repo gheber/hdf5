@@ -1012,12 +1012,12 @@ scoped_writer_runs()
         }
     } calls(*f.store);
     engine_config_t cfg;
-    cfg.map_policy     = map_policy_t::scoped;
-    cfg.node_cache_max = 0;
-    cfg.page_cache_max = 32; // Writers must still reach the store on each call.
+    cfg.map_policy       = map_policy_t::scoped;
+    cfg.node_cache_max   = 0;
+    cfg.page_cache_max   = 32;         // Writers must still reach the store on each call.
     constexpr auto start = 250 * page; // Cross a leaf boundary inside the first run.
     constexpr auto eof   = start + 17 * page + 3;
-    auto open = [&] {
+    auto           open  = [&] {
         auto writer = session_t::open_branch_write(calls, *owner.journal, spec.branch, cfg).value();
         CHECK(writer->set_eoa(eof + page));
         return writer;
@@ -1032,7 +1032,7 @@ scoped_writer_runs()
     calls.expect({{0, 16}, {16, 2}});
     CHECK(writer->set_eoa(eof) && writer->publish().status == publish_status_t::published);
 
-    writer = open();
+    writer           = open();
     calls.pack_stats = 0;
     data.resize(data.size() + page); // Zero beyond logical EOF.
     check_bytes(*writer, start, data);

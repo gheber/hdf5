@@ -1132,11 +1132,11 @@ namespace {
 eresult_t<void>
 read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> out)
 {
-    constexpr std::size_t cap = 64 * 1024;
+    constexpr std::size_t cap   = 64 * 1024;
     const std::size_t     psize = s.geometry.size();
-    const auto            last = s.geometry.page_of(addr + out.size() - 1);
-    using located_t = session_impl_t::located_t;
-    auto locate = [&](std::uint64_t page) -> eresult_t<located_t> {
+    const auto            last  = s.geometry.page_of(addr + out.size() - 1);
+    using located_t             = session_impl_t::located_t;
+    auto locate                 = [&](std::uint64_t page) -> eresult_t<located_t> {
         if (s.dirty.contains(page))
             return located_t{};
         if (auto it = s.staged.find(page); it != s.staged.end())
@@ -1149,7 +1149,7 @@ read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> o
     // Keep the lookup that stopped a run, including errors. Check the earlier payload
     // first and never repeat a tree walk when the node cache is disabled.
     std::optional<eresult_t<located_t>> pending;
-    session_impl_t::bytes_t            partial;
+    session_impl_t::bytes_t             partial;
     while (!out.empty()) {
         const auto first  = s.geometry.page_of(addr);
         const auto offset = s.geometry.offset_of(addr);
@@ -1187,8 +1187,8 @@ read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> o
         const auto id      = format_hex64(slot.object_id);
         OBJSTORE_HT_RUN(s, id, "cold", count);
         OBJSTORE_HT_RUNSCOPE(s.trace, "run", id);
-        auto read = slot.pack ? read_pack_pages(s.store, id, slot.byte_offset, psize, count, payload,
-                                                nullptr, count, slot.pack.get())
+        auto read = slot.pack ? read_pack_pages(s.store, id, slot.byte_offset, psize, count, payload, nullptr,
+                                                count, slot.pack.get())
                               : s.read_scoped_run(slot.object_id, id, slot.byte_offset, payload);
         OBJSTORE_HT_RUN_END(s);
         if (!read) {
