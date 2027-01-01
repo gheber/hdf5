@@ -17,6 +17,7 @@
 #endif
 #include "objstore/store_io.hpp"
 #include "head_trace.hpp"
+#include "scoped_gap.hpp"
 #ifdef OBJSTORE_WITH_S3
 #include "objstore/s3_store.hpp"
 #include "s3_transport.hpp"
@@ -523,6 +524,32 @@ pack_header_cache_t::forget_pack(const std::string &id)
 {
     by_pack_id.erase(id);
     crc_tables.remove_if([&](const auto &entry) { return entry.first == id; });
+}
+
+result_t<void>
+read_staged_gap(object_store_t &store, std::string_view id, std::uint64_t offset, std::size_t page_size,
+                std::span<std::byte> out, const leaf_pack_t &pack, std::size_t gap)
+{
+    if (!page_size || page_size > 4096 || out.size() > 64 * 1024 || out.size() % page_size ||
+        !gap || gap >= out.size() / page_size || gap + 1 == out.size() / page_size)
+        return fail(errc_t::invalid_argument, "invalid staged gap");
+    const auto                   count = out.size() / page_size;
+    std::optional<std::uint64_t> total;
+    std::span<std::byte>         prefix;
+    auto header = prepare_pack_range(store, id, offset, page_size, count, nullptr, &total, prefix, &pack);
+    if (!header)
+        return std::unexpected(std::move(header.error()));
+    if (auto read = pack_range(store, id, total, offset, out); !read)
+        return read;
+    const auto index = (offset - k_pack_header_bytes) / page_size;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto page = out.subspan(i * page_size, page_size);
+        if (i == gap)
+            std::ranges::fill(page, std::byte{});
+        else if (crc32c(page) != read_le<std::uint32_t>(pack.crcs, 4 * (index + i)))
+            return fail(errc_t::corrupt, "pack page checksum mismatch");
+    }
+    return {};
 }
 
 result_t<void>

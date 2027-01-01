@@ -18,12 +18,15 @@ Output: one `write(2)` per record on stderr, `OBJSTORE_HEAD_TRACE {json}`. Filte
 | `head` | `via`, `key`, `ok`, `len_ok`, `size` | One logical HEAD in the S3 store. |
 | `get` | `via`, `key`, `total`, `offset`, `len` | A fully successful GET that proved the object total (`fetch_range`, `fetch_full`, `pack_prefix`). |
 
-A scoped writer reports each pack range in `read` as one `cold` run of up to 16 pages
-(64 KiB), even when a reader page cache is configured. It joins only adjacent logical pages
-at consecutive offsets in one pack. Holes, dirty pages and a change between staged and
-inherited data end the run. `pages` counts whole pages verified, including partial first
-and last pages. No pages outside the request are fetched. Pinned readers keep their own
-run limits.
+A scoped writer reports pack ranges in `read` and paired partial `write` edges as `cold`
+runs. Each run stays within one call, one pack and one checksum source (staged trailer or
+inherited claims). `pages` counts the physical span, at most 16 pages (64 KiB), including
+partial edges. Only scoped S3 slot writers opt in to bridging one interior gap of 4096
+bytes. Local writers split at gaps. Checking the pack size on GET does not enable bridging.
+The gap must be a dirty page on read or a fully replaced page on write. The writer
+discards its old bytes without a checksum lookup and never caches them. All other pages
+are checked in full before use. Holes and masked
+pages break runs. Pinned readers keep their own limits.
 
 Replay: sort by (`pid`,`boot`,`seq`). A `head`/`get` belongs to the innermost open `scope_b` with the
 same `pid`,`boot`,`tid`; its `sid/call/run` are on that scope. A HEAD is a candidate redundant check

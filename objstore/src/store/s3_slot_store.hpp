@@ -38,6 +38,11 @@ class s3_slot_store_t final : public objstore::object_store_t, public objstore::
     {
         return true;
     }
+    bool
+    allows_scoped_writer_gap() const noexcept override
+    {
+        return writer_;
+    }
     objstore::result_t<objstore::put_receipt_t>
     put_immutable(objstore::immutable_kind_t k, std::string_view id, std::span<const std::byte> d) override;
     bool

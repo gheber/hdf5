@@ -102,6 +102,13 @@ class object_store_t {
         return false;
     }
 
+    // Permit scoped writers to fetch one unused interior page to save a range request.
+    virtual bool
+    allows_scoped_writer_gap() const noexcept
+    {
+        return false;
+    }
+
     virtual store_capabilities_t capabilities() const noexcept = 0;
 
     // Create if absent. Identical bytes succeed with created == false; different

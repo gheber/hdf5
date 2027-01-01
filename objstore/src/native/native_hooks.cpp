@@ -173,6 +173,11 @@ class observed_t final : public object_store_t, public stage_observer_t, public 
     {
         return backend.checks_pack_size_on_get();
     }
+    bool
+    allows_scoped_writer_gap() const noexcept override
+    {
+        return backend.allows_scoped_writer_gap();
+    }
     store_capabilities_t
     capabilities() const noexcept override
     {
