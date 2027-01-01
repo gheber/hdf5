@@ -271,6 +271,7 @@ What the branch does and does not do with S3 today:
 | `h5objstore import FILE s3://bucket/prefix --region R` | Writes real objects. Each uses `If-None-Match: *`; the CLI reads each back and sends the requested commit last. Can incur charges. Failed imports can leave objects. | [h5objstore.cpp](../tools/h5objstore.cpp), [upload.cpp](../tools/upload.cpp) and the optional `h5objstore_loopback` test. |
 | `h5objstore export s3://bucket/prefix ID OUT --region R [--width N]` | Reads with HTTPS GET and HEAD. | Same. |
 | Plug-in read, `commit=ID;region=R` with an `s3://` name | Read-only, exact commit only. | Optional `readonly_vfd_loopback` test. |
+| Plug-in read, `commit=ID;region=auto;endpoint=https://account.example.org` | [Trusted HTTPS origin](readonly-vfd.md#trusted-https-origin-for-read-only-s3-compatible-stores), dedicated keys and path-style reads only. Not a CLI or writer option. | Offline `readonly_vfd_endpoint` test. |
 | `os_store_open_s3` plus `OS_COMMIT` | Read-only. Other modes and `os_store_bind_journal` return `OS_REFUSED`. | Header comment; [S3 reads](history/m7-s3.md). |
 | Transactional update, fork or publish through S3 | **Not supported.** The public S3 store has no writable refs. | [writable qualification](history/m7-writable-qualification.md). |
 | Qualifiers and slot experiment | Test only, loopback emulator in CTest. Live runs need a separate build flag, an explicit command-line opt-in and separate authorization. | Same page, including the live ETag-reuse result and the eight open gates. |
@@ -284,7 +285,9 @@ CLI argument rules:
 - `--loopback-port` selects anonymous HTTP on `127.0.0.1`. It exists for the test emulator. Do not use
   it for anything else.
 
-Use only the AWS CRT default credential chain, for example an assigned role. Never put credentials in a
+Ordinary AWS access uses the AWS CRT default credential chain, for example an assigned role.
+The explicit HTTPS endpoint instead requires its own trust setting and credentials and never uses that chain.
+Never put credentials in a
 command or URL. The S3 prefix must be nonempty with no trailing slash and contain only letters, digits
 and `-._~/`. For a bucket policy that matches this write pattern, see `s3_contract.py` in [tools and scripts](tools.md).
 

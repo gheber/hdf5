@@ -181,9 +181,12 @@ s3_store_t::open_impl(const s3_store_config_t &cfg, m7_s3::transport_t *slot_cli
     for (const auto &key : cfg.immutable_external_keys)
         if (!validate_external_key(key) || cfg.external_prefix.size() + 1 + key.size() > 1024)
             return fail(errc_t::invalid_argument, "invalid immutable external key");
+    if (cfg.endpoint.has_value() != (cfg.region == "auto") || (cfg.endpoint && (slot_client || cfg.loopback_port)))
+        return fail(errc_t::invalid_argument, "invalid S3 endpoint configuration");
     std::unique_ptr<m7_s3::transport_t> transport;
     if (!slot_client) {
-        transport = m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port, cfg.max_connections);
+        transport = cfg.endpoint ? m7_s3::connect_endpoint(cfg.bucket, *cfg.endpoint, cfg.max_connections)
+                                 : m7_s3::connect(cfg.bucket, cfg.region, cfg.loopback_port, cfg.max_connections);
         if (!transport)
             return fail(errc_t::io_error, "cannot initialize S3 transport");
     }

@@ -133,6 +133,10 @@ enum class slot_access_t { provision, attach };
 std::unique_ptr<transport_t> loopback_slots(const live_write_config_t &config, slot_access_t access,
                                             const std::string &identity);
 
+// Read-only path: never uses AWS discovery, anonymous loopback or the writer's retry policy.
+std::unique_ptr<transport_t> connect_endpoint(const std::string &bucket, const std::string &endpoint,
+                                              unsigned max_connections);
+
 std::unique_ptr<transport_t> connect(const std::string &bucket, const std::string &region,
                                      unsigned loopback_port, unsigned max_connections = 4);
 } // namespace m7_s3

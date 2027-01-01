@@ -47,6 +47,7 @@ constexpr std::uint64_t probe_bytes    = 1024 * 1024;
 struct options_t {
     sha256_t          commit{};
     std::string_view  region;
+    std::optional<std::string> endpoint;
     unsigned          concurrency      = 1;
     unsigned          loopback_port    = 0;
     page_validation_t validation       = page_validation_t::strict;
@@ -93,6 +94,11 @@ parse_options(std::string_view text)
                 region.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string_view::npos)
                 throw std::invalid_argument("invalid S3 region");
             options.region = region;
+        }
+        else if (field.starts_with("endpoint=") && !options.endpoint) {
+            options.endpoint = field.substr(9);
+            if (options.endpoint->empty())
+                throw std::invalid_argument("empty S3 endpoint");
         }
         else if (field.starts_with("loopback-port=") && options.loopback_port == 0) {
             const auto port = field.substr(14);
@@ -159,6 +165,9 @@ parse_options(std::string_view text)
     }
     if (!have_commit)
         throw std::invalid_argument("commit is required");
+    if (options.endpoint.has_value() != (options.region == "auto") ||
+        (options.endpoint && options.loopback_port))
+        throw std::invalid_argument("endpoint requires region=auto and excludes loopback-port");
     if (options.hot_readahead && options.locality != page_locality_t::probe)
         throw std::invalid_argument("readahead=hot requires locality=probe");
     return options;
@@ -245,6 +254,7 @@ class http_scope_t {
 struct file_t : H5FD_t {
     std::string                 name;
     std::string                 region;
+    std::optional<std::string>  endpoint;
     unsigned                    concurrency;
     unsigned                    loopback_port;
     page_validation_t           validation;
@@ -423,6 +433,8 @@ try {
         s3_store_config_t cfg;
         cfg.bucket         = bucket;
         cfg.region         = options.region;
+        cfg.endpoint       = options.endpoint;
+        file->endpoint     = options.endpoint;
         cfg.lineage_prefix = prefix;
         if (prefix == "external" || prefix.starts_with("external/"))
             cfg.external_prefix = "lineage";
@@ -437,7 +449,7 @@ try {
     else {
         if (options.hot_readahead)
             throw std::invalid_argument("readahead=hot requires direct S3");
-        if (location.contains("://") || !options.region.empty() || options.loopback_port)
+        if (location.contains("://") || !options.region.empty() || options.loopback_port || options.endpoint)
             throw std::invalid_argument("invalid local store name or S3 options for local storage");
         const auto path = std::filesystem::absolute(name);
         file->name      = path.native();
@@ -508,8 +520,8 @@ compare(const H5FD_t *a, const H5FD_t *b) noexcept
 {
     const auto key = [](const H5FD_t *ptr) {
         const auto &f = *static_cast<const file_t *>(ptr);
-        return std::tie(f.name, f.region, f.loopback_port, f.validation, f.locality, f.have_cache_bytes,
-                        f.cache_bytes, f.prefetch_bytes, f.concurrency, f.hot_readahead,
+        return std::tie(f.name, f.region, f.endpoint, f.loopback_port, f.validation, f.locality,
+                        f.have_cache_bytes, f.cache_bytes, f.prefetch_bytes, f.concurrency, f.hot_readahead,
                         f.session->pinned_commit());
     };
     const auto order = key(a) <=> key(b);
