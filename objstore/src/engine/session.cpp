@@ -1126,6 +1126,84 @@ session_impl_t::read_cached(std::uint64_t addr, std::span<std::byte> out)
     return {};
 }
 
+namespace {
+// Scoped writers have no base or sidecar. A staged slot carries its own checksum table;
+// an inherited slot must use the verified claims of the pin, even for the same pack ID.
+eresult_t<void>
+read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> out)
+{
+    constexpr std::size_t cap = 64 * 1024;
+    const std::size_t     psize = s.geometry.size();
+    const auto            last = s.geometry.page_of(addr + out.size() - 1);
+    using located_t = session_impl_t::located_t;
+    auto locate = [&](std::uint64_t page) -> eresult_t<located_t> {
+        if (s.dirty.contains(page))
+            return located_t{};
+        if (auto it = s.staged.find(page); it != s.staged.end())
+            return it->second;
+        if (page >= s.mask_from)
+            return located_t{};
+        return s.locate_page(page);
+    };
+
+    // Keep the lookup that stopped a run, including errors. Check the earlier payload
+    // first and never repeat a tree walk when the node cache is disabled.
+    std::optional<eresult_t<located_t>> pending;
+    session_impl_t::bytes_t            partial;
+    while (!out.empty()) {
+        const auto first  = s.geometry.page_of(addr);
+        const auto offset = s.geometry.offset_of(addr);
+        auto       head   = pending ? std::move(*pending) : locate(first);
+        pending.reset();
+        if (!head)
+            return std::unexpected(std::move(head.error()));
+        if (!*head) {
+            // Dirty bytes take precedence; a hole or masked page stays zero.
+            const auto n = s.geometry.piece_len(offset, out.size());
+            if (auto read = s.resolve(addr, out.first(n), &*head); !read)
+                return read;
+            addr += n;
+            out = out.subspan(n);
+            continue;
+        }
+
+        const auto &slot  = **head;
+        std::size_t count = 1;
+        while (count < cap / psize && first + count <= last) {
+            auto next = locate(first + count);
+            if (!next || !*next || (**next).object_id != slot.object_id || (**next).pack != slot.pack ||
+                (**next).byte_offset != slot.byte_offset + count * psize) {
+                pending.emplace(std::move(next));
+                break;
+            }
+            ++count;
+        }
+        const auto size = count * psize;
+        const auto n    = std::min<std::size_t>(out.size(), size - offset);
+        // Full runs can go straight into the caller-independent scratch buffer.
+        if (n != size)
+            partial.resize(size);
+        auto       payload = n == size ? out.first(size) : std::span(partial);
+        const auto id      = format_hex64(slot.object_id);
+        OBJSTORE_HT_RUN(s, id, "cold", count);
+        OBJSTORE_HT_RUNSCOPE(s.trace, "run", id);
+        auto read = slot.pack ? read_pack_pages(s.store, id, slot.byte_offset, psize, count, payload,
+                                                nullptr, count, slot.pack.get())
+                              : s.read_scoped_run(slot.object_id, id, slot.byte_offset, payload);
+        OBJSTORE_HT_RUN_END(s);
+        if (!read) {
+            s.suspect_packs.insert(slot.object_id);
+            return std::unexpected(store_error(std::move(read.error())));
+        }
+        if (n != size)
+            std::ranges::copy(payload.subspan(offset, n), out.begin());
+        addr += n;
+        out = out.subspan(n);
+    }
+    return {};
+}
+} // namespace
+
 eresult_t<void>
 session_t::read(std::uint64_t addr, std::span<std::byte> out)
 {
@@ -1142,6 +1220,11 @@ session_t::read(std::uint64_t addr, std::span<std::byte> out)
     auto                    remaining = std::span(scratch);
     if (!s.prior && (s.snapshot.scoped || s.config.page_cache_max != 0)) {
         if (auto read = s.read_cached(addr, remaining); !read)
+            return read;
+    }
+    else if (s.prior && is_scoped(s.config.map_policy) && addr < s.eof) {
+        const auto visible = std::min<std::uint64_t>(remaining.size(), s.eof - addr);
+        if (auto read = read_scoped_writer(s, addr, remaining.first(visible)); !read)
             return read;
     }
     else {

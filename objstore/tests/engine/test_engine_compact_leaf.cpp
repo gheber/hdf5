@@ -978,6 +978,90 @@ downgrade()
     }
 }
 
+void
+scoped_writer_runs()
+{
+    base_fixture_t f;
+    test_journal_t owner;
+    genesis_spec_t spec;
+    spec.branch = "runs";
+    CHECK(create_genesis(*f.store, *owner.journal, spec).status == publish_status_t::published);
+    struct store_t : counted_store_t {
+        using counted_store_t::counted_store_t;
+        using runs_t = std::vector<std::pair<std::size_t, std::size_t>>;
+        runs_t runs;
+        bool   damage = false;
+        result_t<void>
+        get_checked_pack_range(std::string_view id, std::uint64_t total, std::uint64_t offset,
+                               std::span<std::byte> out) override
+        {
+            CHECK(offset >= 64 && (offset - 64) % page == 0 && out.size() % page == 0);
+            CHECK(total == 64 + 18 * (page + 4) || total == 64 + 2 * (page + 4));
+            runs.emplace_back((offset - 64) / page, out.size() / page);
+            auto read = counted_store_t::get_immutable_range(immutable_kind_t::pack, id, offset, out);
+            if (read && damage && out.size() == 2 * page)
+                out.back() ^= std::byte{1};
+            return read;
+        }
+        void
+        expect(const runs_t &expected)
+        {
+            CHECK(runs == expected && pack_stats == expected.size());
+            runs.clear();
+            pack_stats = 0;
+        }
+    } calls(*f.store);
+    engine_config_t cfg;
+    cfg.map_policy     = map_policy_t::scoped;
+    cfg.node_cache_max = 0;
+    cfg.page_cache_max = 32; // Writers must still reach the store on each call.
+    constexpr auto start = 250 * page; // Cross a leaf boundary inside the first run.
+    constexpr auto eof   = start + 17 * page + 3;
+    auto open = [&] {
+        auto writer = session_t::open_branch_write(calls, *owner.journal, spec.branch, cfg).value();
+        CHECK(writer->set_eoa(eof + page));
+        return writer;
+    };
+    bytes_t data(eof - start);
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<std::byte>(1 + i / page);
+    auto writer = open();
+    CHECK(writer->write(start, data) && writer->flush());
+    calls.pack_stats = 0; // Exclude the publication ledger.
+    check_bytes(*writer, start + 1, std::span(data).subspan(1));
+    calls.expect({{0, 16}, {16, 2}});
+    CHECK(writer->set_eoa(eof) && writer->publish().status == publish_status_t::published);
+
+    writer = open();
+    calls.pack_stats = 0;
+    data.resize(data.size() + page); // Zero beyond logical EOF.
+    check_bytes(*writer, start, data);
+    calls.expect({{0, 16}, {16, 2}});
+    calls.damage = true; // Last byte of the second run, in the invisible EOF suffix.
+    bytes_t out(data.size(), std::byte{77});
+    check_error(writer->read(start, out), errc_t::corrupt);
+    CHECK(out == bytes_t(data.size(), std::byte{77}) && !writer->sticky_error());
+    calls.expect({{0, 16}, {16, 2}});
+    calls.damage = false;
+    check_bytes(*writer, start + page - 1, std::span(data).subspan(page - 1, 2));
+    calls.expect({{0, 2}});
+
+    CHECK(writer->set_eoa(start + 9 * page) && writer->truncate());
+    CHECK(writer->set_eoa(eof + page) && writer->truncate());
+    std::fill(data.begin() + 9 * page, data.end(), std::byte{});
+    std::fill_n(data.begin() + 2 * page, 2 * page, std::byte{55});
+    CHECK(writer->write(start + 2 * page, std::span(data).subspan(2 * page, 2 * page)) && writer->flush());
+    std::fill_n(data.begin() + 6 * page, page, std::byte{66});
+    CHECK(writer->write(start + 6 * page, std::span(data).subspan(6 * page, page)));
+    calls.pack_stats = 0;
+    check_bytes(*writer, start, data);
+    calls.expect({{0, 2}, {0, 2}, {4, 2}, {7, 2}});
+    calls.damage = true;
+    check_error(writer->read(start + 2 * page, std::span(out).first(2 * page)), errc_t::corrupt);
+    CHECK(out == bytes_t(data.size(), std::byte{77}) && !writer->sticky_error());
+    calls.expect({{0, 2}});
+}
+
 // W1: opt-in scoped creation through the production writer, starting from an empty genesis.
 void
 scoped_writer()
@@ -1346,6 +1430,7 @@ main()
         import_layout();
         same_id_overwrite();
         downgrade();
+        scoped_writer_runs();
         scoped_writer();
         scoped_writer_refusals();
         scoped_updates();
