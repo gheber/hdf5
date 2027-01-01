@@ -1,5 +1,9 @@
 # Read an object-store commit with stock HDF5 tools
 
+For help choosing cache, validation and read-ahead settings, see the
+[performance guide](performance.md#s3-validation-and-read-ahead). The
+[benchmark results](benchmark-results.md) distinguish loopback traffic from live S3 measurements.
+
 Build `h5objstore` and `objstore_vfd_plugin` from `objstore` against shared HDF5
 **2.4.0** (`-DOBJSTORE_WITH_HDF5=ON`). Use `h5dump` and `h5stat` from that same
 HDF5 installation. To read Deflate-filtered datasets, build the host HDF5 with
@@ -172,8 +176,8 @@ agree with that size. An invalid response fails the operation without a HEAD ret
 This applies under both validation policies. It does not remove strict warm checks.
 
 With `validation=reuse`, the reader also fetches a pack's complete CRC32C table
-instead of just the requested entries if it fits in 4 KiB. It keeps at most 16 such
-tables per open (64 KiB of checksum bytes, separate from `cache_bytes`), evicting
+instead of just the requested entries if it fits in 4 KiB. It keeps at most 128 such
+tables per open (64 KiB of checksum bytes total, separate from `cache_bytes`), evicting
 the least recently used table first. A parallel worker can hold one private table.
 Every cold payload still needs a checked GET and every page must match its entry.
 Unused entries are checked only when their pages are read. As with warm hits, this

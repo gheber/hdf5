@@ -50,7 +50,8 @@ pay up to one extra page per dirty page.
 - A write still costs the page resolution (one page read when not cached). The gain is avoiding a new page in
   the next pack and a new leaf in the tree.
 - Whether publication of an all-reused transaction is a no-op is not changed.
-- Not evaluated for performance here.
+- The [live correction comparison](benchmark-results.md) found smaller edit uploads but more history
+  requests. See the [performance guide](performance.md) for why reuse stays off.
 
 ## Tests
 

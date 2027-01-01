@@ -26,9 +26,11 @@ feature. The public S3 store and the HDF5 plug-in are read-only.
 - **Try it:** [getting started](docs/getting-started.md) builds the project, imports a file
   and reads a snapshot back.
 - **All guides:** the [documentation index](docs/README.md).
-- **How it works:** the [architecture overview](docs/architecture.md).
+- **Engineering documents:** [architecture](docs/architecture.md),
+  [storage engine](docs/storage-engine.md), [transactions](docs/transactions.md),
+  [performance](docs/performance.md) and [benchmark results](docs/benchmark-results.md).
 - **Build options and tests:** [building and testing](docs/testing.md).
-- **History and benchmark results:** [engineering history](docs/history/README.md).
+- **Raw history and per-milestone measurements:** [engineering history](docs/history/README.md).
 
 ## Reproducibility record
 

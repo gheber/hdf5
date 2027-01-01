@@ -1,6 +1,9 @@
 # Building and testing
 
-This page holds the build and test recipes for the object store VFD. For a first
+This page holds the build and test recipes for the object store VFD. It covers correctness
+tests. A passing test is not a measurement; see [performance](performance.md) and
+[benchmark results](benchmark-results.md) for those, and the
+[versioned qualification plan](versioned-qualification.md) for the planned comparison workloads. For a first
 build and a guided tour, use [getting started](getting-started.md). For benchmarks and
 scripts, see the [tools reference](tools.md).
 
@@ -255,3 +258,17 @@ negative controls (broken servers, content-derived tokens). The server is a loop
 path is test-only; the public S3 store remains read-only. Passing is evidence about the client and the
 harness, not about live S3, bucket policy or IAM. See the
 [remaining live gates](history/m7-writable-qualification.md#what-this-does-and-does-not-show), also summarized in [S3 boundaries](getting-started.md#s3-boundaries).
+
+## Offline Release build with S3 enabled
+
+This configuration builds the S3 store, test hooks and the loopback S3 tests in Release mode. It
+contacts no network service. Keep the `OBJSTORE_LIVE_S3_*` switches OFF to avoid building live
+programs; they need runtime opt-in anyway and are never part of an offline run. Use `aws-c-s3` and a
+ROS3-enabled HDF5 in `CMAKE_PREFIX_PATH`.
+
+```sh
+b=/path/to/build/object-store-vfd-release-s3
+cmake -S objstore -B "$b" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$h5;$crt" \
+      -DOBJSTORE_WITH_HDF5=ON -DOBJSTORE_WITH_S3=ON -DOBJSTORE_ENABLE_TEST_HOOKS=ON
+cmake --build "$b" --parallel 6 && ctest --test-dir "$b" --output-on-failure
+```

@@ -1,83 +1,82 @@
 # Object store VFD architecture
 
-The object store virtual file driver (VFD) presents a versioned HDF5 byte
-stream, not one object per HDF5 dataset or chunk. HDF5 still owns its file
-format, metadata and filters. The VFD is an experimental companion build
-against the public HDF5 interface; its store format is not stable.
+The virtual file driver (VFD) versions a **file byte stream**. HDF5 still decides
+how to encode datasets, chunks, filters and metadata. A chunk can span several
+engine pages, and unrelated HDF5 structures can share a page. Neither a chunk
+nor a dataset has its own store key. This is an experimental companion build
+against the public HDF5 interface; the store format is not stable.
 
 ## Layers
 
-- The [transactional VFD](transactional-vfd.md) adapts HDF5 calls to a byte session. It can
-  open a pinned commit or branch and stage a local update. The separate
-  [read-only plug-in](readonly-vfd.md) lets stock HDF5 tools open an exact
-  commit on a local filesystem or S3.
-- The [byte engine](storage-engine.md) runs without HDF5. It resolves byte
-  offsets through a page map, stages edits in new packs and copies only the
-  affected paths in the map. Reads in a writer session see its pending edits;
-  other sessions stay on their pinned commits. An unmapped byte comes from the
-  optional external base below `base_limit` and is zero otherwise, up to
-  logical end of file. A failed mapped read is an error, not a hole.
-- The store interface supplies immutable object reads and writes, ranged
-  reads, and conditional branch updates where the backend supports them.
-  [`h5objstore`](h5objstore.md) imports and exports self-contained images by
-  commit ID; [Onion import](onion-compatibility.md) is a separate path that can
-  retain bindings to external files.
+| Component | Responsibility |
+| --- | --- |
+| [Transactional VFD](transactional-vfd.md) | Translate HDF5 file operations into byte operations and require checked close and a caller decision before publication. The separate [read-only plug-in](readonly-vfd.md) opens exact commits for stock tools. |
+| [Engine API](../include/objstore/engine.hpp) and [session](../src/engine/session.cpp) | Pin one snapshot, enforce address bounds, resolve reads, keep private edits and stage pages. The engine works without HDF5. |
+| [Radix map](../src/engine/radix.cpp) | Locate logical pages, validate mappings and build a new root without changing the pinned root. |
+| [Store I/O](../include/objstore/store_io.hpp) | Encode and verify objects. The backend supplies immutable objects, byte ranges, external bindings and, where supported, conditional branch updates. |
+| [Publication journal](publication-recovery.md) | Retain the exact conditional request and object receipts locally so a caller can investigate uncertain delivery. |
 
 ## Store format
 
-| Key | Contents |
+Start at a branch name or directly at a commit ID. Each immutable ID is the
+SHA-256 digest of the encoded object. Only the branch pointer moves.
+
+| Key | What a reader gets |
 | --- | --- |
-| `commits/<id>` | Logical end of file, page size, radix root and height, parent commit and optional external bindings. The parent records history; reads do not replay it. |
-| `nodes/<id>` | A 256-way radix tree keyed by logical page number. Internal slots point to children; leaf slots map pages to a pack or external sidecar and a byte offset. The hybrid policy can also store an aligned run of 256 consecutive 4 KiB pages as a 1 MiB extent in a level-one slot. |
-| `packs/<id>` | A 64-byte header, consecutive page payloads, then a CRC-32C checksum per page. |
-| `refs/<branch>` | A mutable pointer to the current commit. Readers resolve it when opening the session, not on each read. |
+| `refs/<branch>` | The tip commit at open. A writer also saves the ref token. |
+| `commits/<id>` | Logical file length, page geometry, map format, root and height, optional external bindings and history. The parent is not a read dependency. |
+| `nodes/<id>` | A directory, leaf or dense root. The map translates a logical page number to a physical location. |
+| `packs/<id>` | A 64-byte header, full pages in physical order, then one four-byte CRC-32C per page. |
 
-Immutable object IDs are the SHA-256 of the encoded bytes. Conventional nodes
-use dense or bitmap encodings. The `X` compact leaf is an alternate encoding
-for native pack pages: each occupied slot records a dictionary index and a
-physical page ordinal. Each dictionary entry carries a pack ID, page size,
-page count and its complete page checksum table. The writer uses a conventional
-leaf if the metadata is incomplete or the dictionary would exceed the node
-size limit.
-
-After verifying the leaf digest, a reader can fetch just the mapped payload
-range. It checks pack length and fetched page checksums against the dictionary
-without reading the physical pack header or trailer. This is not whole-pack
-verification; full pack reads still verify the object digest. Conventional
-ranges use the physical metadata instead. See the [wire format](store-format.md)
-and the [compact leaf read contract](store-format.md#compact-leaf-read-contract-experimental-extension).
+The default writer uses fixed pages and a 256-way radix tree. Genesis defaults
+to 4 KiB pages. A 16 MiB pack target is a batching limit, not an allocation
+unit. `hybrid` can represent a contiguous group as an extent. `scoped` and
+`scoped_adaptive` store checksums for mapped pages instead of copying a whole
+pack checksum table into each compact leaf. See the [writer compatibility rules](storage-engine.md#scoped-creation-and-updates)
+and [wire format](store-format.md).
 
 ## Example: one byte changed
 
-Start `main` at commit A, which pins a 12 KiB base and uses 4 KiB pages. A
-writer changes byte 4,196 (page 1, offset 100). It preserves the rest of page 1
-and stages that page in a new one-page pack. The `X` leaf maps logical page 1
-to dictionary entry 0, pack ordinal 0. The payload starts at byte 64 of the
-pack. Pages 0 and 2 remain unmapped and still read from the base. After `main`
-moves to commit B, a fresh branch reader sees the edit; a reader pinned to A
-sees the original byte. Neither reader needs to walk the parent chain.
+Suppose `main` points to A, an empty map over a 12 KiB external base. Use the
+default engine policy. These are byte operations, not instructions to patch
+an HDF5 structure directly.
+
+1. Open a branch reader and writer at A. Each starts with end of allocation
+   (EOA) zero. Set both EOAs to the file length, 12,288 bytes. This does not
+   change the end of file (EOF).
+2. Write one byte at offset 4,196. Division by 4,096 gives logical page 1,
+   byte 100. The writer reads the original page from the base, patches it and
+   keeps the full dirty page. Only the writer sees the edit.
+3. Flush. The one-page pack occupies `64 + 4096 + 4 = 4164` bytes. Logical
+   page 1 now has a private staged mapping to physical ordinal 0. The changed
+   byte is at pack offset `64 + 0 * 4096 + 100 = 164`. `main` still names A.
+4. Publish with EOA equal to EOF. The engine writes a compact leaf and commit B
+   with parent A, journals the request and conditionally advances `main` using
+   the saved token. A competing advance can defeat this last step.
+5. After success, a new branch reader pins B. Set its EOA before reading.
+   The verified leaf supplies the pack length information and checksum. A cold
+   read checks the pack length and the full page CRC before returning byte 100.
+   Pages 0 and 2 still come from the base. The original reader still sees A.
+
+An absent mapping can mean base data below `base_limit` or zeros. A failed
+mapped read means an error, never permission to try the base. For a worked
+shrink and regrowth across two packs, see the [engine trace](storage-engine.md#8-reference-trace-t1).
 
 ## Publication and limits
 
-For a transactional update, flush only stages data. The caller must complete checked
-close (`os_close`), approve it (`os_decide`), then call `os_publish`. The engine
-stages the immutable graph and records the exact conditional update and object
-receipts in a durable, caller-owned local journal before sending the request.
-A local branch advance compares the token captured at open; branch creation
-requires absence. If a competing writer wins, there is no automatic merge or
-rebase. If delivery is unknown, reconciliation reads the head and walks a
-bounded history without writing; an explicit exact retry can only resubmit the
-original request. See [publication and recovery](publication-recovery.md).
+At the VFD boundary, flush is not approval. Complete `os_close`, approve with
+`os_decide`, then call `os_publish`. There is no automatic merge or rebase.
+If delivery is unknown, reconcile before considering an exact retry. See
+[transactions](transactions.md) for the caller protocol and [publication and recovery](publication-recovery.md)
+for the journal rules.
 
-The public [S3 store](history/m7-s3.md) is read-only and opens exact commits.
-`h5objstore import` can create immutable S3 objects and sends the requested
-commit last; it publishes no branch. The separate [slot experiment](history/m87-live-slots.md)
-uses append-only publication slots; public transactional VFD slot attachment is loopback
-only, not a supported live S3 writer.
+The public transactional API opens existing images, not `H5Fcreate`. Public
+[S3 reads](history/m7-s3.md) pin exact commits. [`h5objstore`](h5objstore.md)
+can import immutable objects to S3, sending the requested commit last without
+publishing a branch. [Onion import](onion-compatibility.md) can retain external
+bindings. The [slot experiment](history/m87-live-slots.md) supports only
+loopback attachment through the public transactional VFD.
 
-The public transactional API opens existing images; it does not support `H5Fcreate`.
-There is no garbage collection or pack compaction. The CLI caps imports at
-16 GiB and does not collect files referenced by HDF5 external links or storage.
-See the [engine limits](storage-engine.md#11-limits),
-[plug-in limits](readonly-vfd.md#reader-limits-and-diagnostics) and
-[CLI limits](h5objstore.md).
+There is no garbage collection or pack compaction. See [engine limits](storage-engine.md#11-limits),
+[reader diagnostics](readonly-vfd.md#reader-limits-and-diagnostics) and [CLI limits](h5objstore.md).
+For tuning, distinguish [performance options](performance.md) from [measured benchmark results](benchmark-results.md).

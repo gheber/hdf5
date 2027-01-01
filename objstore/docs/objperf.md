@@ -1,5 +1,10 @@
 # objperf: paired reads, local workloads and opt-in S3 writes
 
+> **Tool reference.** This page describes how to run `objperf` and read its output. It retains
+> loopback measurements for [map experiments](#map-experiments). For the main comparisons see
+> [benchmark results](benchmark-results.md); for method see
+> [performance](performance.md). The S3 write path is opt-in and live runs need explicit approval.
+
 `objperf` is a standalone CLI with seven modes: `read` (default, also selectable as `--mode=read`) and the six write modes `write`, `update`, `commit`, `append`, `history` and `mixed`. All six run locally by default. The first three also support S3. Read mode reads one fixed-size integer or float
 dataset selection from two sources, one after the other, and compares the bytes.
 
@@ -54,7 +59,7 @@ Zero updates writes only version 0.
 ### Append, history and mixed
 
 These three modes use a chunked dataset with maximum extent unlimited and chunk size equal to
-`--update-elements` (the small width). Version 0 (`--elements` values) is always seeded untimed.
+`--update-elements` (the small width). Publication of version 0 (`--elements` values) is always untimed.
 Version v grows `/data` by `--update-elements` through `H5Dset_extent` and writes only the new tail
 (`start` = `elements + (v-1)*width`, index i holds i + v modulo 2^32), so snapshot v holds
 `elements + v*width` values. The `write` timer includes `H5Dset_extent`.
@@ -66,17 +71,18 @@ Version v grows `/data` by `--update-elements` through `H5Dset_extent` and write
 | `mixed` | versions 1..N | after each publication v, the previous version v-1 |
 
 A read row is a `transaction` record with `start` 0, `elements` equal to the snapshot size, only
-`timers_s.read` set (the sum of the one `H5Dread`; comparison is outside the timer) and only
+`timers_s.read` set (one `H5Dread`; comparison is outside the timer) and only
 `counters.logical_bytes` set. It opens the exact commit through the verified page cache (`verify=1`,
-256 pages). Every mode then verifies all versions, untimed. `history` reports its timed reads there; the
-other modes emit only `verified` for that pass. `mixed` therefore has publication rows and read rows.
+256 pages). In the final verification pass, `history` emits a timed read row followed by `verified`
+for each version. Other modes emit only `verified` per version in that pass. `mixed` times reads
+of versions 0..N-1 immediately after publishing versions 1..N, respectively.
 
 Each version reports its distinct commit ID and logical bytes. Text output `write_ms` covers
 `H5Dwrite` only (`n/a` in `commit` mode; in the series modes it includes `H5Dset_extent`). The legacy text
 `publication_ms` is `close` + `decide` + `publish`: from the end of `H5Dwrite` to the end of `os_publish`
 (handle closure, `os_close`, approval, publication). In `commit` mode it is `publish` only, because the
 other phases are not timed. Earlier versions of this document and tool omitted `close`. Setup and
-verification are not timed. History and mixed read lines print `read version=V commit=ID bytes=N read_ms=X`.
+value comparisons are not timed. History and mixed read lines print `read version=V commit=ID bytes=N read_ms=X`.
 After the last publication the tool reopens every dataset version by exact commit ID through the
 cached reader (`os_begin_read_cached` with `verify=1` and 256 pages, see
 [verified page cache](verified-page-cache.md)) and checks the shape, type and all elements,
@@ -201,11 +207,14 @@ Sources: `--a-vfd`/`--b-vfd` is `sec2`, `ros3` (anonymous access, `--region`) or
 and `HDF5_PLUGIN_PATH` must name the directory with `libh5fd_objstore.so`.
 Other options: `--repeats` (default 3), `--max-bytes` (selection limit, default 64 MiB), `--label`.
 
+For this example, set `plugins` to the plug-in directory and `id` to the snapshot's nonzero
+64-digit lowercase hexadecimal commit ID. Substitute your bucket, file key and store prefix.
+
 ```sh
-HDF5_PLUGIN_PATH=<plugins> $O/objperf --dataset=/gt1l/heights/h_ph --rows=100 --blocks=4 --stride=1000 \
+HDF5_PLUGIN_PATH="$plugins" "$O/objperf" --dataset=/gt1l/heights/h_ph --rows=100 --blocks=4 --stride=1000 \
   --a-label=ros3 --a-vfd=ros3 --a-file=https://BUCKET.s3.us-east-2.amazonaws.com/KEY.h5 \
-  --b-label=objstore --b-vfd=objstore --b-file=https://BUCKET.s3.us-east-2.amazonaws.com/KEY.h5os \
-  --b-info='commit=ID;region=us-east-2;...'
+  --b-label=objstore --b-vfd=objstore --b-file=s3://BUCKET/PREFIX \
+  --b-info="commit=$id;region=us-east-2"
 ```
 
 ## JSONL output
@@ -301,15 +310,16 @@ phase costs zero. The estimate excludes storage and data transfer.
 |---|---|---|
 | `open` | `H5Fopen`, `H5Dopen2`, dataspace and type queries (file access property setup excluded) | `os_begin` and `os_open` |
 | `read` | sum of the `H5Dread` calls only (hyperslab selection excluded) | null for publications; the one `H5Dread` of a history or mixed read row |
-| `write` | null | `H5Dwrite` only |
+| `write` | null | `H5Dwrite`, including the preceding `H5Dset_extent` for timed appends in `append` and `mixed` |
 | `close` | null (not timed) | end of write to end of `os_close`, including dataset and dataspace handle closure; null in `commit` |
 | `decide` | null | `os_decide` approval |
 | `publish` | null | `os_publish` |
 | `free` | null | `os_free` of the writer |
 
 In `commit` mode `open`, `write`, `close` and `decide` are null; the work still runs untimed
-before `publish`, and the legacy text `publication_ms` is `publish` alone. Directory sizing, JSON output, buffer comparison and verification reads are
-never timed. Verification is reported only by `verified` records.
+before `publish`, and the legacy text `publication_ms` is `publish` alone. Directory sizing, JSON output and buffer comparisons
+are never timed. Only `history` times `H5Dread` during final verification. `mixed` times its
+interleaved reads, not the final pass.
 
 ### Behaviour and limitations
 
@@ -324,7 +334,8 @@ never timed. Verification is reported only by `verified` records.
   There is no warm-up or cache control: the first repeat includes cold effects.
   Medians use the repeats of one run only. Times are not corrected for clock or I/O noise.
 - Directory counters walk the store after each version and are local-filesystem figures only.
-- Series modes grow one dataset and read whole snapshots, so read cost rises with version. Version 0 is never timed in them.
+- Series modes grow one dataset and read whole snapshots, so read cost rises with version.
+  The seed publication is untimed, but `history` and `mixed` both time a read of version 0.
 - Read rows go through the verified page cache; they are not cold-cache numbers.
 
 ### Examples

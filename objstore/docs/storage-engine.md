@@ -10,7 +10,9 @@ reference. The first version of this page was a design plan written before the c
 kept unchanged, with a historical notice, in the [archived original](history/storage-engine.md).
 The [charter and RFC revisions](../README.md#reproducibility-record) govern the experiment.
 
-Related pages:
+- [Architecture](architecture.md#example-one-byte-changed): follow one byte from a file offset to a pack and back.
+- [Transactions](transactions.md): the caller's close and publication protocol.
+- [Performance](performance.md) and [benchmark results](benchmark-results.md): tuning choices and measurements.
 
 - [Store format](store-format.md): the object encodings and the typed store API in
   [`store_io.hpp`](../include/objstore/store_io.hpp). The engine uses them and does not change them.
@@ -93,7 +95,7 @@ operation id and, after an unknown delivery, the digest of the journaled intent.
 | `pack_target_bytes` | 16 MiB | Target size of a pack object. Writers only. See section 6. |
 | `base_verify` | `off` | `on` also checks a recorded base digest. See section 10. |
 | `node_cache_max` | 1024 | Decoded nodes in the private node cache. Zero disables it. |
-| `map_policy` | `fixed` | `hybrid` lets a writer store full 256-page runs as extents. `scoped` creates or updates version 3 maps. Readers follow the pinned commit. |
+| `map_policy` | `fixed` | `hybrid` can create extents. `scoped` and `scoped_adaptive` opt into scoped maps. Readers follow the pinned commit. |
 | `page_cache_max`, `page_cache_bytes`, `page_validation`, `page_locality` | 0, 0, `strict`, `normal` | Reader page cache. Both sizes are zero, so the cache is off. See section 10. |
 | `pack_read_concurrency`, `hot_readahead` | 1, false | Optional S3 read optimizations. See section 10. |
 | `shared_node_cache` | null | Second-level node cache shared by readers. See section 10. |
@@ -155,17 +157,29 @@ a fork.
 
 ### Scoped creation and updates
 
-For a new branch, call `create_genesis` with 4 KiB pages and no base. Set
-`config.map_policy = map_policy_t::scoped` on **each** `open_branch_write`, including the first.
-Set EOA, write the data and call `truncate` if EOF must include a trailing hole. `flush` is optional
-and may be repeated. Call `publish` with EOA equal to EOF. The first nonempty map is version 3.
-Reopen the branch with the same policy to edit that map. Readers need no special option.
+Choose `engine_config_t::map_policy` on **each** `open_branch_write`. It controls what the
+writer can build. Readers dispatch on the pinned commit version, not on the parent, the branch
+name or a matching configuration option. A version is a format identifier, not a revision count.
 
-The default `fixed` policy and `hybrid` refuse a version 3 tip at open (`unsupported`, `read_only`).
-A scoped writer accepts a version 3 tip or an empty native 4 KiB map, not a populated conventional
-map, another page size, a base or an Onion binding (`bad_config`). If no mapping survives, even
-with a nonzero EOF consisting entirely of holes, the writer publishes a version 1 empty map.
-That tip does not encode a policy. Either a scoped or a conventional writer can start from it.
+| Commit version | Map | Writer policies |
+| --- | --- | --- |
+| 1 | Conventional, optionally over a base | `fixed` (default) or `hybrid`; either scoped policy can start from an empty native 4 KiB map. |
+| 2 | Conventional with an Onion sidecar | `fixed` or `hybrid` |
+| 3 | Scoped radix tree | `scoped` or `scoped_adaptive` |
+| 4 | One scoped dense root, height 1 | `scoped_adaptive` only |
+
+To start a scoped branch, use `create_genesis` with 4 KiB pages and no base. Neither scoped
+policy accepts a node bundle, external binding, different page size or populated conventional
+map (`bad_config`). An incompatible writer on a scoped tip gets `unsupported` with reason
+`read_only`. Set EOA, write, and call `truncate` to include any trailing hole in EOF. Flush is
+optional. Publish with EOA equal to EOF.
+
+`scoped` writes a version 3 tree for a nonempty map. From an empty map or version 4,
+`scoped_adaptive` tries a [dense root](store-format.md#version-4-scoped-dense-root) if every
+page through EOF is mapped and the page count and encoding fit. A gap or size limit sends the
+retained prefix and edits through the version 3 builder. A populated version 3 tree stays a tree
+even if it later fits a dense root. If no mappings survive, both policies produce an empty
+version 1 map, even for a nonzero EOF. That commit does not lock in a writer policy.
 
 ## 3. Geometry and checked ranges
 
@@ -191,22 +205,23 @@ Splits use `min(S - d, remaining)`. The page count of a length is `ceil_page(E) 
 
 ## 4. Persistent radix map
 
-The map is a 256-way radix tree keyed by logical page number. A tree of height `h` from 1 to 8 has
+Except for the version 4 dense root, the map is a 256-way radix tree keyed by logical page number. A tree of height `h` from 1 to 8 has
 its root at level `h-1`. At level `k` the lookup digit is `(p >> (8*k)) & 255`. Level 0 holds page
 slots. A page slot names a pack (or an external sidecar) and a byte offset. Higher levels point to
 child nodes. A level-1 slot can instead be an extent that maps 256 consecutive pages. A writer creates extents
 only for 4 KiB pages. The empty tree has height 0 and an all-zero root id. No node is ever
 written with all slots empty.
 
-**Lookup.** If `h == 0`, or `h < 8` and `p >> (8*h) != 0`, the page is unmapped and the engine
+**Conventional lookup.** If `h == 0`, or `h < 8` and `p >> (8*h) != 0`, the page is unmapped and the engine
 reads no node. Otherwise it descends with `read_node_object`, which checks the object size and
 SHA-256. The engine checks the node level on every step, even on a cache hit. An empty slot means
 unmapped. A node that cannot be read is an error. It is never an empty slot. A node is rejected
 as `corrupt` when it has the wrong level, is empty, or has an occupied slot whose prefix is
-outside the page index domain. Leaf slots also need a valid binding: a pack offset of at least 64,
-aligned to `S`, with a nonzero pack id.
+outside the page index domain. Leaf slots also need a valid binding. A native pack offset must be at least 64,
+with `(offset - 64) % S == 0` and a nonzero pack id.
 
-A leaf node can carry a dictionary of the packs it references, with the page count and checksum
+Conventional nodes use dense or bitmap encodings. A compact `X` leaf instead indexes a
+dictionary of the packs it references, with the page count and complete checksum
 table of each pack. The engine writes the dictionary when it fits in a node. A reader that uses it
 can check a page without reading the pack header or trailer. The first time a pack id is seen, the
 session remembers its dictionary fingerprint. A later leaf that disagrees is `corrupt`. See the
@@ -251,7 +266,16 @@ slot uses and merges the entries of the staged packs. Two entries for one pack t
 entry, the engine writes a conventional leaf. First it reads every inherited pack in full and
 compares its checksums with the dictionary, so that the physical pack becomes the authority.
 
-**Scoped map.** A version 3 tree uses only child pointers above its [scoped leaves](store-format.md#version-3-trees).
+**Scoped checksums.** In both scoped formats a mapping supplies `(pack ID, page count N,
+physical ordinal k, CRC-32C)`. The logical page selects the mapping, not the checksum index.
+For example, if a leaf uses only ordinal 7 of a 20-page pack, it needs no checksums for the
+other 19 pages. The reader checks `k < N`, consistent counts for the same pack and consistent
+CRCs for the same `(pack ID, k)` across encountered claims. A cold read checks the exact
+length `64 + N * (4096 + 4)` and verifies the entire page at `64 + k * 4096` against the
+claim from the verified node. It need not fetch the physical header or trailer. This does not
+verify the SHA-256 of the whole pack or certify any unmapped ordinal.
+
+**Scoped rebuild.** A version 3 tree uses only child pointers above its [scoped leaves](store-format.md#version-3-trees).
 Its height must cover the final EOF, including trailing holes. Rebuild verifies each touched directory
 and leaf against the **pinned** EOF before applying the cutoff and the staged edits. It also checks
 the old boundary on extension so that an invalid mapping past the old EOF cannot become visible.
@@ -259,6 +283,11 @@ An unchanged sibling keeps its id. The engine copies retained mappings, includin
 ordinals and checksums, without reading those packs. It reads a mapped page for a partial write
 or to clear hidden bytes at an unaligned boundary, not for a full page replacement. Publication
 uses the same ledger, journal and conditional ref update as a conventional writer.
+
+For version 4, `rebuild_dense` reads and verifies the old root again against the pinned page
+count, even after a cache hit. It trims the inherited vector at `mask_from` before applying
+sorted edits. It can reuse an identical root by digest. The [policy rules](#scoped-creation-and-updates)
+determine when to build a tree instead.
 
 ## 5. Session states and errors
 
@@ -588,7 +617,7 @@ first divergence, the lengths and the first differing byte.
 | Source | What the engine checks before it returns bytes |
 | --- | --- |
 | Node | Object size, SHA-256 of the object, node level, slot validity (section 4). |
-| Scoped leaf | Node digest, all slot bounds and consistency of encountered pack claims, exact pack size and full page CRC-32C from the mapping. No physical header or trailer read. |
+| Scoped leaf or dense root | Node digest, all slot bounds and consistency of encountered pack claims, exact pack size and full page CRC-32C from the mapping. No physical header or trailer read. |
 | Native page with a dictionary entry (a scoped writer's staged slot, or a compact leaf) | Pack id binding, header bounds from the dictionary entry, the object size, the whole remaining extent for an extent slot, and the CRC-32C of each page against the dictionary checksums. The object size comes from a fresh `stat`. On a direct S3 store it comes from the `Content-Range` total of each ranged GET. |
 | Native page without a dictionary entry (a conventional leaf) | The same checks, using the physical 64-byte pack header and the checksum table stored in the pack. |
 | Base | Key and version, the bound size (`short_object` or `corrupt`), the range, and with `base_verify = on` and a recorded digest, the SHA-256 of the whole object. |
@@ -638,7 +667,11 @@ hits, misses, admissions, evictions, rejections, invalidations and the prefetch 
   cached. In both modes a same-size overwrite is never seen.
 - **A failure.** A failed read or check drops every cached page and the cached header of that
   pack.
-- **Runs.** In one `read`, adjacent pages that are consecutive in one pack, share one mapping kind
+- **Runs.** Scoped reads can join consecutive physical ordinals across leaf boundaries even
+  without a page cache. The normal limit is 1 MiB; explicit `probe` prefetch can reach 8 MiB.
+  Only mapped pages with verified claims can supply data. Scoped reads do not use whole-pack
+  prefetch or parallel S3 ranges. See the [scoped read rules](store-format.md#version-3-trees).
+- **Conventional runs.** In one `read`, adjacent pages that are consecutive in one pack, share one mapping kind
   and are all warm or all cold form a run of at most 1 MiB. A run costs one size check and one or
   two ranged reads. The engine checks every CRC before it admits any page. The result goes to the
   caller only after the whole read succeeded.
