@@ -155,7 +155,7 @@ struct session_impl_t {
     eresult_t<std::optional<scoped_mapping_t>> locate_scoped(std::uint64_t page);
     // Clear a bridged writer page instead of consulting a checksum claim for it.
     result_t<void> read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
-                                   std::span<std::byte> payload,
+                                   std::span<std::byte>       payload,
                                    std::optional<std::size_t> gap = std::nullopt);
 
     // Only writers have a conditional token. The target branch need not be snapshot.branch.

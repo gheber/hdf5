@@ -530,8 +530,8 @@ result_t<void>
 read_staged_gap(object_store_t &store, std::string_view id, std::uint64_t offset, std::size_t page_size,
                 std::span<std::byte> out, const leaf_pack_t &pack, std::size_t gap)
 {
-    if (!page_size || page_size > 4096 || out.size() > 64 * 1024 || out.size() % page_size ||
-        !gap || gap >= out.size() / page_size || gap + 1 == out.size() / page_size)
+    if (!page_size || page_size > 4096 || out.size() > 64 * 1024 || out.size() % page_size || !gap ||
+        gap >= out.size() / page_size || gap + 1 == out.size() / page_size)
         return fail(errc_t::invalid_argument, "invalid staged gap");
     const auto                   count = out.size() / page_size;
     std::optional<std::uint64_t> total;
