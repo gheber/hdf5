@@ -1187,7 +1187,8 @@ read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> o
             const bool skip = page == overwritten || s.dirty.contains(page);
             // Bound the following run by the remaining request without extra tree lookups.
             // Splitting it at the cap could fetch the dirty page without saving a request.
-            if (skip && (gap || psize > 4096 || page == last || last - first >= cap / psize))
+            if (skip && (gap || psize != 4096 || page == last || last - first >= cap / psize ||
+                         !s.store.allows_scoped_writer_gap()))
                 break;
             const auto index = count + skip;
             auto       next  = locate(first + index);
@@ -1331,7 +1332,7 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
     const auto              first = g.page_of(addr);
     const auto              last  = g.page_of(range->end - 1);
     if (is_scoped(s.config.map_policy) && g.offset_of(addr) && g.offset_of(range->end) &&
-        last > first && last - first <= 2 && last * g.size() < s.eof) {
+        last > first && last - first <= 2 && last * g.size() < s.eof && s.store.allows_scoped_writer_gap()) {
         const auto start = addr - g.offset_of(addr);
         edges.resize((last - first + 1) * g.size());
         const auto visible = std::min<std::uint64_t>(edges.size(), s.eof - start);

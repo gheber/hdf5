@@ -1013,6 +1013,14 @@ scoped_writer_runs()
             runs.clear();
             pack_stats = 0;
         }
+    };
+    struct gap_store_t : store_t {
+        using store_t::store_t;
+        bool
+        allows_scoped_writer_gap() const noexcept override
+        {
+            return true;
+        }
     } calls(*f.store);
     engine_config_t cfg;
     cfg.map_policy       = map_policy_t::scoped;
@@ -1040,6 +1048,25 @@ scoped_writer_runs()
     CHECK(writer->set_eoa(eof) && writer->publish().status == publish_status_t::published);
 
     writer.reset();
+    {
+        // Without explicit opt-in, both reads and partial writes stop at the gap.
+        store_t plain(*f.store);
+        CHECK(!plain.allows_scoped_writer_gap());
+        auto local = session_t::open_branch_write(plain, *owner.journal, spec.branch, cfg).value();
+        CHECK(local->set_eoa(eof));
+        plain.pack_stats = 0;
+        bytes_t expected(data.begin(), data.begin() + 3 * page);
+        std::fill_n(expected.begin() + page, page, std::byte{55});
+        CHECK(local->write(start + page, std::span(expected).subspan(page, page)));
+        check_bytes(*local, start, expected);
+        plain.expect({{0, 1}, {2, 1}});
+        CHECK(local->write(start + page - 1, bytes_t(page + 2, std::byte{88})));
+        plain.expect({{0, 1}, {2, 1}});
+
+        // Even adjacent partial edges in the same pack require separate reads by default.
+        CHECK(local->write(start + 4 * page - 1, bytes_t(2, std::byte{88})));
+        plain.expect({{3, 1}, {4, 1}});
+    }
     {
         // Bridging the dirty ordinal would still take two requests, but transfer an extra page.
         auto overlay     = open();
