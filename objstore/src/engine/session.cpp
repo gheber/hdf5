@@ -15,6 +15,7 @@
 #include "../store/s3_slot_store.hpp"
 #endif
 #include "../store/node_bundle.hpp"
+#include "../store/scoped_gap.hpp"
 #include "session_impl.hpp"
 #include "stage_observer.hpp"
 
@@ -458,7 +459,7 @@ session_impl_t::locate_scoped(std::uint64_t page)
 // it supplies only the checksum of that ordinal, never a mapping or a complete pack table.
 result_t<void>
 session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std::uint64_t offset,
-                                std::span<std::byte> payload)
+                                std::span<std::byte> payload, std::optional<std::size_t> gap)
 {
     const auto &claim        = scoped_claims.at(pack);
     const auto  size         = k_pack_header_bytes + claim.pages * (geometry.size() + 4);
@@ -479,8 +480,11 @@ session_impl_t::read_scoped_run(const sha256_t &pack, const std::string &id, std
     if (auto read = store.get_checked_pack_range(id, size, offset, payload); !read)
         return read;
     auto ordinal = static_cast<std::uint32_t>((offset - k_pack_header_bytes) / geometry.size());
-    while (!payload.empty()) {
-        if (crc32c(payload.first(geometry.size())) != claim.checksums.at(ordinal++))
+    for (std::size_t index = 0; !payload.empty(); ++index, ++ordinal) {
+        auto page = payload.first(geometry.size());
+        if (index == gap)
+            std::ranges::fill(page, std::byte{});
+        else if (crc32c(page) != claim.checksums.at(ordinal))
             return std::unexpected(error_t{errc_t::corrupt, "scoped page checksum mismatch"});
         payload = payload.subspan(geometry.size());
     }
@@ -1130,14 +1134,16 @@ namespace {
 // Scoped writers have no base or sidecar. A staged slot carries its own checksum table;
 // an inherited slot must use the verified claims of the pin, even for the same pack ID.
 eresult_t<void>
-read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> out)
+read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> out,
+                   std::optional<std::uint64_t> overwritten = std::nullopt, std::span<bool> inherited = {})
 {
-    constexpr std::size_t cap   = 64 * 1024;
-    const std::size_t     psize = s.geometry.size();
-    const auto            last  = s.geometry.page_of(addr + out.size() - 1);
-    using located_t             = session_impl_t::located_t;
-    auto locate                 = [&](std::uint64_t page) -> eresult_t<located_t> {
-        if (s.dirty.contains(page))
+    constexpr std::size_t cap    = 64 * 1024;
+    const std::size_t     psize  = s.geometry.size();
+    const auto            last   = s.geometry.page_of(addr + out.size() - 1);
+    const auto            origin = s.geometry.page_of(addr);
+    using located_t              = session_impl_t::located_t;
+    auto locate                  = [&](std::uint64_t page) -> eresult_t<located_t> {
+        if (page == overwritten || s.dirty.contains(page))
             return located_t{};
         if (auto it = s.staged.find(page); it != s.staged.end())
             return it->second;
@@ -1148,35 +1154,51 @@ read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> o
 
     // Keep the lookup that stopped a run, including errors. Check the earlier payload
     // first and never repeat a tree walk when the node cache is disabled.
-    std::optional<eresult_t<located_t>> pending;
-    session_impl_t::bytes_t             partial;
+    std::optional<std::pair<std::uint64_t, eresult_t<located_t>>> pending;
+    session_impl_t::bytes_t                                       partial;
     while (!out.empty()) {
         const auto first  = s.geometry.page_of(addr);
         const auto offset = s.geometry.offset_of(addr);
-        auto       head   = pending ? std::move(*pending) : locate(first);
+        if (first == overwritten || s.dirty.contains(first)) {
+            const auto n = s.geometry.piece_len(offset, out.size());
+            if (first != overwritten)
+                std::ranges::copy(std::span(s.dirty.at(first)).subspan(offset, n), out.begin());
+            addr += n;
+            out = out.subspan(n);
+            continue;
+        }
+        auto head = pending && pending->first == first ? std::move(pending->second) : locate(first);
         pending.reset();
         if (!head)
             return std::unexpected(std::move(head.error()));
         if (!*head) {
-            // Dirty bytes take precedence; a hole or masked page stays zero.
+            // Holes and masked pages stay zero.
             const auto n = s.geometry.piece_len(offset, out.size());
-            if (auto read = s.resolve(addr, out.first(n), &*head); !read)
-                return read;
             addr += n;
             out = out.subspan(n);
             continue;
         }
 
-        const auto &slot  = **head;
-        std::size_t count = 1;
+        const auto                &slot  = **head;
+        std::size_t                count = 1;
+        std::optional<std::size_t> gap;
         while (count < cap / psize && first + count <= last) {
-            auto next = locate(first + count);
+            const auto page = first + count;
+            const bool skip = page == overwritten || s.dirty.contains(page);
+            // Bound the following run by the remaining request without extra tree lookups.
+            // Splitting it at the cap could fetch the dirty page without saving a request.
+            if (skip && (gap || psize > 4096 || page == last || last - first >= cap / psize))
+                break;
+            const auto index = count + skip;
+            auto       next  = locate(first + index);
             if (!next || !*next || (**next).object_id != slot.object_id || (**next).pack != slot.pack ||
-                (**next).byte_offset != slot.byte_offset + count * psize) {
-                pending.emplace(std::move(next));
+                (**next).byte_offset != slot.byte_offset + index * psize) {
+                pending.emplace(first + index, std::move(next));
                 break;
             }
-            ++count;
+            if (skip)
+                gap = count;
+            count = index + 1;
         }
         const auto size = count * psize;
         const auto n    = std::min<std::size_t>(out.size(), size - offset);
@@ -1187,14 +1209,25 @@ read_scoped_writer(session_impl_t &s, std::uint64_t addr, std::span<std::byte> o
         const auto id      = format_hex64(slot.object_id);
         OBJSTORE_HT_RUN(s, id, "cold", count);
         OBJSTORE_HT_RUNSCOPE(s.trace, "run", id);
-        auto read = slot.pack ? read_pack_pages(s.store, id, slot.byte_offset, psize, count, payload, nullptr,
-                                                count, slot.pack.get())
-                              : s.read_scoped_run(slot.object_id, id, slot.byte_offset, payload);
+        result_t<void> read;
+        if (!slot.pack)
+            read = s.read_scoped_run(slot.object_id, id, slot.byte_offset, payload, gap);
+        else if (gap)
+            read = read_staged_gap(s.store, id, slot.byte_offset, psize, payload, *slot.pack, *gap);
+        else
+            read = read_pack_pages(s.store, id, slot.byte_offset, psize, count, payload, nullptr, count,
+                                   slot.pack.get());
         OBJSTORE_HT_RUN_END(s);
         if (!read) {
             s.suspect_packs.insert(slot.object_id);
             return std::unexpected(store_error(std::move(read.error())));
         }
+        if (!inherited.empty() && !slot.pack) {
+            for (std::size_t i = 0; i < count; ++i)
+                inherited[first - origin + i] = i != gap;
+        }
+        if (gap && first + *gap != overwritten)
+            std::ranges::copy(s.dirty.at(first + *gap), payload.subspan(*gap * psize, psize).begin());
         if (n != size)
             std::ranges::copy(payload.subspan(offset, n), out.begin());
         addr += n;
@@ -1291,6 +1324,24 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         if (auto prepared = s.prepare_boundary(s.eof, pending); !prepared)
             return s.fail(std::move(prepared.error()));
     }
+    // Resolve both partial edges together, never looking up a fully replaced middle page.
+    // Clip the old image at EOF, not EOA, just as resolve does for a single edge.
+    session_impl_t::bytes_t edges;
+    bool                    inherited[3]{};
+    const auto              first = g.page_of(addr);
+    const auto              last  = g.page_of(range->end - 1);
+    if (is_scoped(s.config.map_policy) && g.offset_of(addr) && g.offset_of(range->end) &&
+        last > first && last - first <= 2 && last * g.size() < s.eof) {
+        const auto start = addr - g.offset_of(addr);
+        edges.resize((last - first + 1) * g.size());
+        const auto visible = std::min<std::uint64_t>(edges.size(), s.eof - start);
+        std::optional<std::uint64_t> overwritten;
+        if (last - first == 2)
+            overwritten = first + 1;
+        if (auto read = read_scoped_writer(s, start, std::span(edges).first(visible), overwritten, inherited);
+            !read)
+            return s.fail(std::move(read.error()));
+    }
     while (!in.empty()) {
         const auto              page   = g.page_of(addr);
         const auto              offset = g.offset_of(addr);
@@ -1300,12 +1351,21 @@ session_t::write(std::uint64_t addr, std::span<const std::byte> in)
         if (n != g.size()) {
 #ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
             bool native = false;
-            if (auto read = s.resolve(addr - offset, bytes, nullptr, &native); !read)
-                return s.fail(std::move(read.error()));
-#else
-            if (auto read = s.resolve(addr - offset, bytes); !read)
-                return s.fail(std::move(read.error()));
 #endif
+            if (!edges.empty()) {
+                std::ranges::copy(std::span(edges).subspan((page - first) * g.size(), g.size()), bytes.begin());
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+                native = inherited[page - first];
+#endif
+            }
+            else {
+#ifdef OBJSTORE_EXPERIMENTAL_PARENT_REUSE
+                if (auto read = s.resolve(addr - offset, bytes, nullptr, &native); !read)
+#else
+                if (auto read = s.resolve(addr - offset, bytes); !read)
+#endif
+                    return s.fail(std::move(read.error()));
+            }
             // Only the patch can change this staged page. Zeros synthesized past EOF
             // are not evidence of a match, and full replacements never read the old page.
             reuse = addr + n <= s.eof && s.staged.contains(page) &&

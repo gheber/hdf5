@@ -2,6 +2,7 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 #include "counted_store.hpp"
@@ -989,18 +990,20 @@ scoped_writer_runs()
     struct store_t : counted_store_t {
         using counted_store_t::counted_store_t;
         using runs_t = std::vector<std::pair<std::size_t, std::size_t>>;
-        runs_t runs;
-        bool   damage = false;
+        runs_t                     runs;
+        std::optional<std::size_t> damage_ordinal;
         result_t<void>
         get_checked_pack_range(std::string_view id, std::uint64_t total, std::uint64_t offset,
                                std::span<std::byte> out) override
         {
             CHECK(offset >= 64 && (offset - 64) % page == 0 && out.size() % page == 0);
-            CHECK(total == 64 + 18 * (page + 4) || total == 64 + 2 * (page + 4));
-            runs.emplace_back((offset - 64) / page, out.size() / page);
+            CHECK(total == 64 + 18 * (page + 4) || total == 64 + 2 * (page + 4) ||
+                  total == 64 + 31 * (page + 4) || total == 64 + 3 * (page + 4));
+            const auto first = (offset - 64) / page;
+            runs.emplace_back(first, out.size() / page);
             auto read = counted_store_t::get_immutable_range(immutable_kind_t::pack, id, offset, out);
-            if (read && damage && out.size() == 2 * page)
-                out.back() ^= std::byte{1};
+            if (read && damage_ordinal && first <= *damage_ordinal && *damage_ordinal < first + out.size() / page)
+                out[(*damage_ordinal - first + 1) * page - 1] ^= std::byte{1};
             return read;
         }
         void
@@ -1026,23 +1029,133 @@ scoped_writer_runs()
     for (std::size_t i = 0; i < data.size(); ++i)
         data[i] = static_cast<std::byte>(1 + i / page);
     auto writer = open();
+    bytes_t long_run(31 * page);
+    for (std::size_t i = 0; i < long_run.size(); ++i)
+        long_run[i] = static_cast<std::byte>(1 + i / page);
+    CHECK(writer->write(0, long_run) && writer->flush());
     CHECK(writer->write(start, data) && writer->flush());
     calls.pack_stats = 0; // Exclude the publication ledger.
     check_bytes(*writer, start + 1, std::span(data).subspan(1));
     calls.expect({{0, 16}, {16, 2}});
     CHECK(writer->set_eoa(eof) && writer->publish().status == publish_status_t::published);
 
+    writer.reset();
+    {
+        // Bridging the dirty ordinal would still take two requests, but transfer an extra page.
+        auto overlay     = open();
+        calls.pack_stats = 0;
+        std::fill_n(long_run.begin() + 14 * page, page, std::byte{55});
+        CHECK(overlay->write(14 * page, std::span(long_run).subspan(14 * page, page)));
+        check_bytes(*overlay, 0, long_run);
+        calls.expect({{0, 14}, {15, 16}});
+    }
+
+    // Distinct staged bytes make fallback to the inherited pack visible after a failed update.
+    for (auto ordinal : {0u, 1u, 2u}) {
+        auto    update = open();
+        bytes_t expected(3 * page, std::byte{41});
+        std::fill_n(expected.begin() + 2 * page, page, std::byte{43});
+        CHECK(update->write(start, expected) && update->flush());
+        CHECK(update->stats().staged == 3 && update->stats().packs_uploaded == 1);
+        std::fill_n(expected.begin() + page, page, std::byte{55});
+        CHECK(update->write(start + page, std::span(expected).subspan(page, page)));
+        CHECK(update->stats().staged == 2 && update->stats().dirty == 1);
+        calls.pack_stats     = 0;
+        calls.damage_ordinal = ordinal;
+        if (ordinal == 1)
+            check_bytes(*update, start, expected);
+        else {
+            bytes_t out(3 * page, std::byte{77});
+            check_error(update->read(start, out), errc_t::corrupt);
+            CHECK(out == bytes_t(3 * page, std::byte{77}));
+        }
+        calls.expect({{0, 3}});
+        CHECK(!update->sticky_error() && update->stats().staged == 2 && update->stats().dirty == 1);
+
+        const bytes_t patch(page + 2, std::byte{88});
+        if (ordinal == 1) {
+            CHECK(update->write(start + page - 1, patch));
+            CHECK(!update->stats().staged && update->stats().dirty == 3);
+            std::ranges::copy(patch, expected.begin() + page - 1);
+        }
+        else {
+            check_error(update->write(start + page - 1, patch), errc_t::corrupt);
+            CHECK(update->sticky_error() && update->eof() == eof);
+            CHECK(update->stats().staged == 2 && update->stats().dirty == 1);
+        }
+        calls.expect({{0, 3}});
+        calls.damage_ordinal.reset();
+        check_bytes(*update, start, expected);
+        if (ordinal == 1)
+            calls.expect({});
+        else
+            calls.expect({{0, 3}});
+    }
+
+    {
+        // The dirty overlay hides its pack ordinal even when the GET includes the damaged bytes.
+        auto overlay     = open();
+        calls.pack_stats = 0;
+        bytes_t expected(data.begin(), data.begin() + 4 * page);
+        std::fill_n(expected.begin() + page, page, std::byte{55});
+        CHECK(overlay->write(start + page, std::span(expected).subspan(page, page)));
+        bytes_t untouched(3 * page, std::byte{77});
+        for (auto ordinal : {0u, 2u}) {
+            calls.damage_ordinal = ordinal;
+            check_error(overlay->read(start, untouched), errc_t::corrupt);
+            CHECK(untouched == bytes_t(3 * page, std::byte{77}) && !overlay->sticky_error());
+            calls.expect({{0, 3}});
+        }
+        calls.damage_ordinal = 1;
+        check_bytes(*overlay, start, std::span(expected).first(3 * page));
+        calls.expect({{0, 3}});
+        std::fill_n(expected.begin() + 2 * page, page, std::byte{66});
+        CHECK(overlay->write(start + 2 * page, std::span(expected).subspan(2 * page, page)));
+        check_bytes(*overlay, start, expected);
+        calls.expect({{0, 1}, {3, 1}});
+    }
+
+    // A bad partial boundary must leave even the fully overwritten middle page untouched.
+    for (auto ordinal : {0u, 2u}) {
+        auto update          = open();
+        calls.pack_stats     = 0;
+        calls.damage_ordinal = ordinal;
+        check_error(update->write(start + page - 1, bytes_t(page + 2, std::byte{88})), errc_t::corrupt);
+        calls.expect({{0, 3}});
+        CHECK(update->sticky_error() && !update->stats().dirty && !update->stats().staged);
+        CHECK(update->eof() == eof);
+        calls.damage_ordinal.reset();
+        check_bytes(*update, start, std::span(data).first(3 * page));
+        calls.expect({{0, 3}});
+    }
+    for (auto gap : {1u, 2u}) {
+        auto update          = open();
+        calls.pack_stats     = 0;
+        calls.damage_ordinal = 1;
+        const bytes_t patch(gap * page + 2, std::byte{88});
+        CHECK(update->write(start + page - 1, patch));
+        if (gap == 1)
+            calls.expect({{0, 3}});
+        else
+            calls.expect({{0, 1}, {3, 1}});
+        bytes_t expected(data.begin(), data.begin() + (gap + 2) * page);
+        std::ranges::copy(patch, expected.begin() + page - 1);
+        check_bytes(*update, start, expected);
+        calls.expect({});
+    }
+
+    calls.damage_ordinal.reset();
     writer           = open();
     calls.pack_stats = 0;
     data.resize(data.size() + page); // Zero beyond logical EOF.
     check_bytes(*writer, start, data);
     calls.expect({{0, 16}, {16, 2}});
-    calls.damage = true; // Last byte of the second run, in the invisible EOF suffix.
+    calls.damage_ordinal = 17; // Last byte of the second run, in the invisible EOF suffix.
     bytes_t out(data.size(), std::byte{77});
     check_error(writer->read(start, out), errc_t::corrupt);
     CHECK(out == bytes_t(data.size(), std::byte{77}) && !writer->sticky_error());
     calls.expect({{0, 16}, {16, 2}});
-    calls.damage = false;
+    calls.damage_ordinal.reset();
     check_bytes(*writer, start + page - 1, std::span(data).subspan(page - 1, 2));
     calls.expect({{0, 2}});
 
@@ -1055,8 +1168,8 @@ scoped_writer_runs()
     CHECK(writer->write(start + 6 * page, std::span(data).subspan(6 * page, page)));
     calls.pack_stats = 0;
     check_bytes(*writer, start, data);
-    calls.expect({{0, 2}, {0, 2}, {4, 2}, {7, 2}});
-    calls.damage = true;
+    calls.expect({{0, 2}, {0, 2}, {4, 5}});
+    calls.damage_ordinal = 1;
     check_error(writer->read(start + 2 * page, std::span(out).first(2 * page)), errc_t::corrupt);
     CHECK(out == bytes_t(data.size(), std::byte{77}) && !writer->sticky_error());
     calls.expect({{0, 2}});
